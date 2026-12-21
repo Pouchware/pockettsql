@@ -5,6 +5,40 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
+    [Fact]
+    public async Task WriteDiagnosticsBigintLiteral()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        var table = $"dbo.Dest{Guid.NewGuid():N}";
+        async Task<List<object>> Run(string connectionString, bool reference)
+        {
+            var events = new List<object>();
+            await using var client = new SqlConnection(connectionString);
+            await client.OpenAsync();
+            if (reference) await VerifyReference(client);
+            await Execute(client, $"CREATE TABLE {table}(t TINYINT, b BIGINT); INSERT {table} VALUES (7,8)");
+            try
+            {
+                foreach (var sql in new[] { $"INSERT {table} VALUES (1, 'bad')", $"UPDATE {table} SET b='bad'" })
+                {
+                    var error = await Assert.ThrowsAsync<SqlException>(async () => { await Execute(client, sql); });
+                    foreach (SqlError e in error.Errors) events.Add((e.Number,e.Class,e.State));
+                    await using var cmd = new SqlCommand($"SELECT t,b FROM {table}", client);
+                    await using var rows = await cmd.ExecuteReaderAsync();
+                    Assert.True(await rows.ReadAsync());
+                    events.Add((rows.GetByte(0),rows.GetInt64(1)));
+                    Assert.False(await rows.ReadAsync());
+                }
+            }
+            finally { await Execute(client, $"DROP TABLE {table}"); }
+            log.WriteLine($"{reference} {string.Join(", ",events)}");
+            return events;
+        }
+        var expected = await Run(cs, true);
+        Assert.Equal(expected, await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
+    }
+
     [Theory]
     [InlineData("date", "20240231")]
     [InlineData("int", "not an integer")]

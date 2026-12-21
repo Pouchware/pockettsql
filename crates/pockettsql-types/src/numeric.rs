@@ -22,18 +22,23 @@ impl SqlType {
     /// An overflow of that accumulator wins over later malformed characters,
     /// but narrowing to SMALLINT or TINYINT happens after syntax validation.
     pub fn parse_integer_text(&self, text: &str) -> Result<i64, SqlError> {
+        self.parse_integer_text_from(text, true)
+    }
+
+    pub fn parse_integer_text_from(&self, text: &str, unicode: bool) -> Result<i64, SqlError> {
+        let source = if unicode { "nvarchar" } else { "varchar" };
         let range_error = || match self {
             Self::TinyInt | Self::SmallInt => SqlError::new(244, 16,
                 if *self == Self::TinyInt { 1 } else { 2 },
-                format!("The conversion of the nvarchar value '{text}' overflowed a {} column.", self.sql_server_name())),
+                format!("The conversion of the {source} value '{text}' overflowed an INT{} column. Use a larger integer column.", if *self == Self::TinyInt { 1 } else { 2 })),
             Self::Int => SqlError::new(248, 16, 1,
-                format!("The conversion of the nvarchar value '{text}' overflowed an int column.")),
+                format!("The conversion of the {source} value '{text}' overflowed an int column.")),
             _ => overflow(self),
         };
         let invalid = || if *self == Self::BigInt {
-            SqlError::new(8114, 16, 5, "Error converting data type nvarchar to bigint.")
+            SqlError::new(8114, 16, 5, format!("Error converting data type {source} to bigint."))
         } else {
-            SqlError::conversion_failed(text, self.sql_server_name())
+            SqlError::new(245, 16, 1, format!("Conversion failed when converting the {source} value '{text}' to data type {}.", self.sql_server_name()))
         };
         // SQL Server accepts ASCII spaces here, including after the sign.
         let trimmed = text.trim_matches(' ');

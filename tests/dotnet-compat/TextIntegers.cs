@@ -6,6 +6,38 @@ namespace DotnetCompat;
 public sealed partial class TypedOracleTests
 {
     [Theory]
+    [InlineData("int","not_an_int")]
+    [InlineData("int","2147483648")]
+    [InlineData("tinyint","256")]
+    [InlineData("smallint","32768")]
+    [InlineData("bigint","invalid")]
+    [InlineData("bigint","9223372036854775808")]
+    public async Task TextIntegerMessages(string type,string input)
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        async Task<List<object>> Run(string connectionString, bool reference)
+        {
+            var events = new List<object>();
+            await using var client = new SqlConnection(connectionString);
+            await client.OpenAsync();
+            if (reference) await VerifyReference(client);
+            foreach (var prefix in new[] { "", "N" })
+            {
+                await using var cmd = new SqlCommand(
+                    $"BEGIN TRY SELECT CAST({prefix}'{input}' AS {type}); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_STATE(),ERROR_MESSAGE(); END CATCH;", client);
+                await using var row = await cmd.ExecuteReaderAsync();
+                while (row.FieldCount != 3) { Assert.False(await row.ReadAsync()); Assert.True(await row.NextResultAsync()); }
+                Assert.True(await row.ReadAsync());
+                events.Add((row.GetInt32(0),row.GetInt32(1),row.GetString(2)));
+            }
+            log.WriteLine($"{reference} {string.Join(", ",events)}");
+            return events;
+        }
+        Assert.Equal(await Run(cs, true), await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
+    }
+
+    [Theory]
     [InlineData("tinyint")]
     [InlineData("smallint")]
     [InlineData("int")]

@@ -786,6 +786,12 @@ impl Instance {
     }
 
     pub fn set_wal_archive_dir(&self, dir: Option<PathBuf>) -> Result<(), SqlError> {
+        if let Some(path) = &dir {
+            WalArchiver::recover_pending(path, |db| {
+                let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db, "sa")));
+                self.open_raw_db(db, rt)
+            })?;
+        }
         let archiver = Arc::new(WalArchiver::new(dir)?);
         self.has_wal_archiver_flag
             .store(archiver.is_enabled(), Ordering::Release);

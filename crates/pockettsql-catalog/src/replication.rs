@@ -1,3 +1,5 @@
+mod commit;
+pub use commit::Publication;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -93,6 +95,9 @@ impl WalArchiver {
         let mut state = ArchiveState::default();
         if let Some(path) = &dir {
             fs::create_dir_all(path).map_err(archive_error)?;
+            if path.join("wal_archive.pending").try_exists().map_err(archive_error)? {
+                return Err(archive_error("pending SQLite commit requires instance recovery"));
+            }
             state = scan(path, |_| {})?;
         }
         Ok(Self {
@@ -126,6 +131,13 @@ impl WalArchiver {
             return Ok(0);
         }
         let mut state = self.state.lock();
+        let (entry, line) = Self::encode(&state, db, trimmed)?;
+        let mut file = Self::open_append(dir, &state)?;
+        Self::publish(&mut state, &mut file, &entry, &line)?;
+        Ok(entry.seq)
+    }
+
+    fn encode(state: &ArchiveState, db: &str, trimmed: &str) -> Result<(WalEntry, Vec<u8>), SqlError> {
         if state.poisoned {
             return Err(archive_error("previous write failed"));
         }
@@ -142,7 +154,11 @@ impl WalArchiver {
         entry.validate()?;
         let mut line = serde_json::to_vec(&entry).map_err(archive_error)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new()
+        Ok((entry, line))
+    }
+
+    fn open_append(dir: &Path, state: &ArchiveState) -> Result<File, SqlError> {
+        let file = OpenOptions::new()
             .create(state.seq == 0)
             .append(true)
             .open(dir.join("wal_archive.jsonl"))
@@ -150,13 +166,17 @@ impl WalArchiver {
         if file.metadata().map_err(archive_error)?.len() != state.bytes {
             return Err(archive_error("archive size changed"));
         }
-        if let Err(e) = file.write_all(&line).and_then(|_| file.sync_data()) {
+        Ok(file)
+    }
+
+    fn publish(state: &mut ArchiveState, file: &mut File, entry: &WalEntry, line: &[u8]) -> Result<(), SqlError> {
+        if let Err(e) = file.write_all(line).and_then(|_| file.sync_data()) {
             state.poisoned = true;
             return Err(archive_error(e));
         }
-        state.seq = seq;
+        state.seq = entry.seq;
         state.bytes += line.len() as u64;
-        Ok(seq)
+        Ok(())
     }
 
     fn matching(

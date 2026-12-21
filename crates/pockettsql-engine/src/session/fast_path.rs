@@ -864,6 +864,7 @@ impl Session {
 
                     let qs_entry = self.query_store.get_or_create_entry(sql);
                     Ok(Some(Arc::new(CompiledWritePlan {
+                        single_input: bound.single_input,
                         unused_params: unused_parameters(pdef_decls.as_deref(), &slots),
                         declarations: pdef_decls.clone(),
                         sqlite_sql: Box::from(bound.sql.as_str()),
@@ -1012,6 +1013,7 @@ impl Session {
             };
             return Ok(Some(CompiledDmlOutcome::Pending {
                 op,
+                single_input: plan.single_input.clone(),
                 cur_cmd: plan.tds_cur_cmd,
                 track_identity: plan.track_identity,
                 qs_entry: plan.qs_entry.clone(),
@@ -1078,7 +1080,22 @@ impl Session {
         if rc != rusqlite::ffi::SQLITE_DONE {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
-            return Err(self.map_sqlite_err(error).with_origin(pockettsql_types::error::ErrorOrigin::Dml));
+            let mut values = Vec::new();
+            let input = if let Some(input) = &plan.single_input
+                && error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+            {
+                for slot in &plan.slots {
+                    values.push(match slot {
+                        CompiledParamSlot::Literal(v) => v.clone(),
+                        CompiledParamSlot::RpcVar { param_pos, sql_type } => {
+                            let value = bindings.value(rpc_args, *param_pos)?;
+                            sql_value_to_sqlite_param(&fast_rpc_val_to_sql_value(value, sql_type)?)
+                        }
+                    });
+                }
+                Some((input.as_ref(), values.as_slice()))
+            } else { None };
+            return Err(self.map_sqlite_err_inner(error, input).with_origin(pockettsql_types::error::ErrorOrigin::Dml));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
         let track_identity = plan.track_identity;
@@ -1120,15 +1137,17 @@ impl Session {
         }))
     }
 
-    /// Completes an async group-commit `CompiledDmlOutcome::Pending` after the caller awaits `op`.
-    pub fn finish_pending_compiled_dml(
+    /// Await a queued write before recovering diagnostics from its actual bindings.
+    pub async fn complete_compiled_dml(
         &mut self,
-        res: Result<Result<(usize, i64), rusqlite::Error>, SqlError>,
-        cur_cmd: u16,
-        track_identity: bool,
-        qs_entry: Option<Arc<pockettsql_catalog::QueryStoreEntry>>,
-        started: Option<std::time::Instant>,
+        outcome: CompiledDmlOutcome,
     ) -> Result<(u64, u16), SqlError> {
+        let (mut op, single_input, cur_cmd, track_identity, qs_entry, started) = match outcome {
+            CompiledDmlOutcome::Done { row_count, cur_cmd } => return Ok((row_count, cur_cmd)),
+            CompiledDmlOutcome::Pending { op, single_input, cur_cmd, track_identity, qs_entry, started } =>
+                (op, single_input, cur_cmd, track_identity, qs_entry, started),
+        };
+        let res = (&mut op).await;
         // `WriteCoordinator` already updates `batches_committed`, `ops_committed`, and
         // `db_write_epoch` once per committed WAL batch (avoiding 64x cache-line RMWs here).
         release_shard_read_snapshots();
@@ -1169,7 +1188,9 @@ impl Session {
                 // group commit. Diagnostics can require the catalog again.
                 self.attach_shard_conn()?;
                 self.release_read_snapshot();
-                Err(self.map_sqlite_err(sqlite_err).with_origin(pockettsql_types::error::ErrorOrigin::Dml))
+                let params = op.take_failed_params();
+                let row = single_input.as_deref().zip(params.as_ref().map(|p| p.as_slice()));
+                Err(self.map_sqlite_err_inner(sqlite_err, row).with_origin(pockettsql_types::error::ErrorOrigin::Dml))
             }
             Err(sql_err) => Err(sql_err),
         }

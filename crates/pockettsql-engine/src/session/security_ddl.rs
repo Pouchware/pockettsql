@@ -1,6 +1,9 @@
 use super::fast_path::collect_table_names_from_set_expr;
-use super::helpers::*;
 use super::*;
+
+use pockettsql_binder::binder::SingleInsertInput;
+
+type DiagnosticInput<'a> = (&'a SingleInsertInput, &'a [rusqlite::types::Value]);
 
 struct DuplicateKey {
     oid: i64,
@@ -13,7 +16,9 @@ struct DuplicateKey {
 }
 
 impl DuplicateKey {
-    fn error(self, session: &Session, bound: Option<&pockettsql_binder::BoundWrite>) -> SqlError {
+    fn error(self, session: &Session, input: Option<DiagnosticInput<'_>>) -> SqlError {
+        let value = session.candidate_key(self.oid, &self.columns)
+            .or_else(|| input.and_then(|(row,params)| self.project_key(session,row,params)));
         let object = format!("{}.{}", self.schema, self.table);
         let name = self.name;
         let (number, mut message) = if self.primary || self.constraint {
@@ -22,12 +27,27 @@ impl DuplicateKey {
         } else {
             (2601, format!("Cannot insert duplicate key row in object '{object}' with unique index '{name}'."))
         };
-        let value = session.candidate_key(self.oid, &self.columns)
-            .or_else(|| bound.map(|write| extract_dup_key_hint(write, &self.columns)));
-        if let Some(value) = value.filter(|s| !s.is_empty()) {
+        if let Some(value) = value {
             message.push_str(&format!(" The duplicate key value is ({value})."));
         }
         SqlError::new(number, 14, 1, message)
+    }
+
+    // Preserve the original violation if its optional detail cannot be
+    // reconstructed. Never run another INSERT or evaluate arbitrary DML.
+    fn project_key(&self, session: &Session, input: &SingleInsertInput, params: &[rusqlite::types::Value]) -> Option<String> {
+        if self.oid != input.object_id { return None; }
+        let mut stmt = session.conn.prepare(&input.sql).ok()?;
+        if !stmt.readonly() || stmt.column_count() != input.columns.len() { return None; }
+        let mut rows = stmt.query(rusqlite::params_from_iter(params)).ok()?;
+        let row = rows.next().ok()??;
+        let mut parts = Vec::with_capacity(self.columns.len());
+        for key in &self.columns {
+            let i = input.columns.iter().position(|(name,_)| name.eq_ignore_ascii_case(key))?;
+            let value = sqlite_value_to_sql_value(row.get_ref(i).ok()?, &input.columns[i].1).ok()?;
+            parts.push(if value.is_null() { "<NULL>".into() } else { value.to_display_string() });
+        }
+        Some(parts.join(", "))
     }
 }
 
@@ -41,13 +61,19 @@ impl Session {
         err: rusqlite::Error,
         bound: &pockettsql_binder::BoundWrite,
     ) -> SqlError {
-        self.map_sqlite_err_inner(err, Some(bound))
+        if let Some(input) = &bound.single_input
+            && err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        {
+            let values = bound.params.iter().map(sql_value_to_sqlite_param).collect::<Vec<_>>();
+            return self.map_sqlite_err_inner(err, Some((input, &values)));
+        }
+        self.map_sqlite_err(err)
     }
 
     pub(super) fn map_sqlite_err_inner(
         &self,
         err: rusqlite::Error,
-        bound: Option<&pockettsql_binder::BoundWrite>,
+        input: Option<DiagnosticInput<'_>>,
     ) -> SqlError {
         // Shared-cache SQLite can reject the write before the logical table lock.
         if self.lock_timeout_ms == 0
@@ -121,7 +147,7 @@ impl Session {
                                 }),
                             );
                             match key {
-                                Ok(key) => return key.error(self, bound),
+                                Ok(key) => return key.error(self, input),
                                 // Legacy guards can carry an obsolete object ID. The
                                 // guard kind still determines the error number.
                                 Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -180,7 +206,7 @@ impl Session {
                             return DuplicateKey {
                                 oid, schema: schema_name, table: table_name, name,
                                 primary: pk != 0, constraint: constraint != 0, columns: col_names,
-                            }.error(self, bound);
+                            }.error(self, input);
                         }
                     }
                     return SqlError::unique_violation(format!(

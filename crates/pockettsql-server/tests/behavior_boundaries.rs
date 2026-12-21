@@ -2724,11 +2724,11 @@ async fn detached_group_commit_errors_restore_catalog_access() {
         engine.metrics().active_connections.store(2, std::sync::atomic::Ordering::Relaxed);
         let mut s = engine.open_session("master","sa").unwrap();
         let outcome = s.execute_compiled_dml_fast("INSERT Queued VALUES(@k)", "@k int", &[("@k",FastRpcVal::Int(7))]).unwrap();
-        let Some(CompiledDmlOutcome::Pending { op,cur_cmd,track_identity,qs_entry,started }) = outcome else {
-            panic!("expected a queued write");
-        };
+        let pending = outcome.expect("compiled insert");
+        assert!(matches!(pending, CompiledDmlOutcome::Pending { .. }));
         s.detach_shard_conn_if_clean();
-        let err = s.finish_pending_compiled_dml(op.await,cur_cmd,track_identity,qs_entry,started).unwrap_err();
+        let err = s.complete_compiled_dml(pending).await.unwrap_err();
+        assert!(err.message.ends_with("(7)."),"{err:?}");
         assert_eq!(err.number,2627,"{err:?}");
         assert!(err.message.contains("UQ_Q"),"{err:?}");
         s.attach_shard_conn().unwrap();

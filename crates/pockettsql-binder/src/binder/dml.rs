@@ -104,6 +104,23 @@ pub fn bind_insert_with_identity(
 
     let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
+    // Only primitive operands are safe to project again on a failed write.
+    // Assignment casts belong to this projection, not to the error formatter.
+    let single_input = if let InsertSource::Values(rows) = &stmt.source
+        && let [row] = rows.as_slice()
+        && row.len() == target_cols.len()
+        && stmt.top.is_none() && stmt.output.is_none()
+        && enc_cols.is_empty() && !ctx.reads_relation
+        && target_cols.iter().all(|c| c.masking_function.is_none())
+        && row.iter().all(|e| matches!(e, Expr::Null | Expr::Int(_) | Expr::Bool(_)
+            | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_)))
+    {
+        source.as_ref().map(|sql| std::sync::Arc::new(SingleInsertInput {
+            object_id: meta.object_id,
+            columns: target_cols.iter().map(|c| (c.name.clone(),c.sql_type.clone())).collect(),
+            sql: sql.clone(),
+        }))
+    } else { None };
     let mut sql = format!("INSERT INTO {phys}");
     let reads_relation = ctx.reads_relation;
     let mut output_into = None;
@@ -162,6 +179,7 @@ pub fn bind_insert_with_identity(
     let track_identity = cols.iter().any(|c| c.is_identity);
 
     Ok(BoundWrite {
+        single_input,
         sql,
         params: ctx.params,
         param_origins: ctx.param_origins,
@@ -677,6 +695,7 @@ pub fn bind_update(
             Vec::new()
         };
         return Ok(BoundWrite {
+            single_input: None,
             sql,
             params: ctx.params,
         param_origins: ctx.param_origins,
@@ -751,6 +770,7 @@ pub fn bind_update(
                 sets.join(", ")
             );
             return Ok(BoundWrite {
+                single_input: None,
                 sql,
                 params: ctx.params,
         param_origins: ctx.param_origins,
@@ -858,6 +878,7 @@ pub fn bind_update(
         };
 
         return Ok(BoundWrite {
+            single_input: None,
             sql,
             params: ctx.params,
         param_origins: ctx.param_origins,
@@ -944,6 +965,7 @@ pub fn bind_update(
     };
 
     Ok(BoundWrite {
+        single_input: None,
         sql,
         params: ctx.params,
         param_origins: ctx.param_origins,
@@ -1033,6 +1055,7 @@ pub fn bind_delete(
             Vec::new()
         };
         return Ok(BoundWrite {
+            single_input: None,
             sql,
             params: ctx.params,
         param_origins: ctx.param_origins,
@@ -1091,6 +1114,7 @@ pub fn bind_delete(
             let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
             let sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE {key} IN ({sub})");
             return Ok(BoundWrite {
+                single_input: None,
                 sql,
                 params: ctx.params,
         param_origins: ctx.param_origins,
@@ -1170,6 +1194,7 @@ pub fn bind_delete(
         };
 
         return Ok(BoundWrite {
+            single_input: None,
             sql,
             params: ctx.params,
         param_origins: ctx.param_origins,
@@ -1248,6 +1273,7 @@ pub fn bind_delete(
     };
 
     Ok(BoundWrite {
+        single_input: None,
         sql,
         params: ctx.params,
         param_origins: ctx.param_origins,

@@ -187,6 +187,7 @@ impl Session {
             self.trancount = 0;
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
+            self.tx_savepoints.clear();
             self.refresh_db_schema_handle(&canonical);
             self.reset_clean = true;
             return Ok(Some((cur, canonical)));
@@ -194,6 +195,7 @@ impl Session {
         if !skip_tran {
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
+            self.tx_savepoints.clear();
             if self.tx_had_ddl {
                 self.tx_had_ddl = false;
                 let cur_db = self.current_db();
@@ -427,6 +429,7 @@ impl Session {
     }
 
     pub fn begin_named_tx(&mut self, name: Option<&str>, isolation: Option<IsolationLevel>) -> Result<(), SqlError> {
+        self.require_committable()?;
         let previous = self.isolation_level;
         if let Some(level) = isolation {
             self.isolation_level = level;
@@ -459,6 +462,7 @@ impl Session {
             self.tx_has_writes = false;
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
+            self.tx_savepoints.clear();
             if matches!(
                 self.isolation_level,
                 IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
@@ -479,6 +483,18 @@ impl Session {
         self.journal_begin(name)
     }
 
+    pub(super) fn require_committable(&self) -> Result<(), SqlError> {
+        if self.xact_uncommittable {
+            return Err(SqlError::new(
+                3930,
+                16,
+                1,
+                "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn commit_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
@@ -488,14 +504,7 @@ impl Session {
                 "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
             ));
         }
-        if self.xact_uncommittable {
-            return Err(SqlError::new(
-                3930,
-                16,
-                1,
-                "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
-            ));
-        }
+        self.require_committable()?;
         if self.trancount == 1 {
             if !self.tx_sqlite_active && !self.tx_staged_ops.is_empty() {
                 self.materialize_tx_to_sqlite()?;
@@ -535,6 +544,7 @@ impl Session {
             self.tx_has_writes = false;
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
+            self.tx_savepoints.clear();
             self.tx_snapshot_ver = None;
             self.dropped_temps.clear();
             self.retired_temp_storage.clear();
@@ -579,14 +589,14 @@ impl Session {
                 "Cannot issue SAVE TRANSACTION when there is no active transaction.",
             ));
         }
-        let key = savepoint_key(name);
-        if !self.tx_sqlite_active {
-            self.tx_staged_ops.push(StagedTxOp::Savepoint(key));
+        self.require_committable()?;
+        let slot = self.tx_savepoints.len();
+        if self.tx_sqlite_active {
+            self.create_storage_mark(slot)?;
         } else {
-            self.conn
-                .execute_batch(&format!("SAVEPOINT \"__pql_user_{}\"", key.replace('"', "\"\"")))
-                .map_err(|e| self.map_sqlite_err(e))?;
+            self.tx_staged_ops.push(StagedTxOp::Savepoint(slot));
         }
+        self.tx_savepoints.push(savepoint_key(name));
         self.journal_control("SAVE TRANSACTION", Some(name))
     }
 
@@ -746,60 +756,44 @@ impl Session {
                 return Err(SqlError::new(6401, 16, 2,
                     "Cannot roll back . No transaction or savepoint of that name was found."));
             }
+            // Resolve names without mutating storage. Same-name savepoints
+            // shadow the outer transaction, even when rollback is forbidden.
             let key = savepoint_key(sp);
+            let Some(slot) = self.tx_savepoints.iter().rposition(|mark| mark == &key) else {
+                if self.outer_tx_name.as_deref() == Some(sp) {
+                    return self.rollback_tx(None);
+                }
+                return Err(SqlError::new(
+                    6401, 16, 1,
+                    format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
+                ));
+            };
+            if self.xact_uncommittable {
+                return Err(SqlError::new(3931, 16, 1,
+                    "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));
+            }
             if self.tx_sqlite_active {
                 let tv_snap = self.snapshot_table_vars();
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-                let escaped = key.replace('"', "\"\"");
-                match self
-                    .conn
-                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"__pql_user_{escaped}\""))
-                {
-                    Ok(()) => {
-                        self.restore_table_vars(tv_snap);
-                        self.purge_retired_temp_storage()?;
-                        self.reconcile_temp_tables()?;
-                        self.retain_allocation_counters(counters)?;
-                        return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
-                    }
-                    Err(e) if e.to_string().to_ascii_lowercase().contains("no such savepoint") => {
-                        if self
-                            .outer_tx_name
-                            .as_deref()
-                            .is_some_and(|n| n == sp)
-                        {
-                            return self.rollback_tx(None);
-                        }
-                        return Err(SqlError::new(
-                            6401,
-                            16,
-                            1,
-                            format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
-                        ));
-                    }
-                    Err(e) => return Err(self.map_sqlite_err(e)),
+                self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                self.tx_savepoints.truncate(slot + 1);
+                self.restore_table_vars(tv_snap);
+                let restored = self.purge_retired_temp_storage()
+                    .and_then(|()| self.reconcile_temp_tables())
+                    .and_then(|()| self.retain_allocation_counters(counters));
+                if let Err(err) = restored {
+                    self.xact_uncommittable = true;
+                    return Err(err);
                 }
-            } else if let Some(idx) = self
-                .tx_staged_ops
-                .iter()
-                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s == &key))
-            {
-                self.tx_staged_ops.truncate(idx + 1);
-                return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
-            } else if self
-                .outer_tx_name
-                .as_deref()
-                .is_some_and(|n| n == sp)
-            {
-                return self.rollback_tx(None);
             } else {
-                return Err(SqlError::new(
-                    6401,
-                    16,
-                    1,
-                    format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
-                ));
+                let index = self.tx_staged_ops.iter()
+                    .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
+                    .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
+                self.tx_staged_ops.truncate(index + 1);
+                self.tx_savepoints.truncate(slot + 1);
             }
+            return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
         }
         let mut retained = Ok(());
         if self.tx_sqlite_active {
@@ -822,6 +816,7 @@ impl Session {
         self.tx_has_writes = false;
         self.tx_touched_rows.clear();
         self.tx_staged_ops.clear();
+        self.tx_savepoints.clear();
         self.tx_snapshot_ver = None;
         self.dropped_temps.clear();
         self.journal = replay::Journal::default();
@@ -1671,15 +1666,15 @@ impl Session {
         Ok(())
     }
 
+    fn create_storage_mark(&self, slot: usize) -> Result<(), SqlError> {
+        self.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
     fn replay_staged_ops(&self) -> Result<(), SqlError> {
         for op in &self.tx_staged_ops {
             match op {
-                StagedTxOp::Savepoint(name) => {
-                    let escaped = name.replace('"', "\"\"");
-                    self.conn
-                        .execute_batch(&format!("SAVEPOINT \"__pql_user_{escaped}\""))
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
+                StagedTxOp::Savepoint(slot) => self.create_storage_mark(*slot)?,
                 StagedTxOp::Write(w) => {
                     retry_busy_cancellable(&self.cancel_flag, || {
                         self.conn.execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
@@ -1971,6 +1966,35 @@ pub(super) fn count_insert_values_tuples(values_tail: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_marks_before_touching_uncommittable_storage() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        for materialized in [false, true] {
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.begin_named_tx(Some("Root"), None).unwrap();
+            s.save_tx("a").unwrap();
+            s.save_tx("b").unwrap();
+            s.rollback_tx(Some("a")).unwrap();
+            s.save_tx("c").unwrap();
+            if materialized {
+                s.materialize_tx_to_sqlite().unwrap();
+            }
+            s.xact_uncommittable = true;
+            assert_eq!(s.save_tx("d").unwrap_err().number, 3930);
+            assert_eq!(s.begin_tx().unwrap_err().number, 3930);
+            assert_eq!(s.commit_tx().unwrap_err().number, 3930);
+            for (name, number) in [("b", 6401), ("A", 3931), ("C", 3931), ("d", 6401)] {
+                assert_eq!(s.rollback_tx(Some(name)).unwrap_err().number, number);
+            }
+            assert_eq!(s.trancount(), 1);
+            assert_eq!(s.tx_sqlite_active, materialized);
+            s.rollback_tx(Some("Root")).unwrap();
+            s.begin_tx().unwrap();
+            assert_eq!(s.rollback_tx(Some("c")).unwrap_err().number, 6401);
+            s.commit_tx().unwrap();
+        }
+    }
 
     #[test]
     fn failed_begin_and_pool_reset_release_snapshot_history() {

@@ -378,6 +378,7 @@ pub struct Session {
     tx_has_writes: bool,
     tx_sqlite_active: bool,
     tx_staged_ops: Vec<StagedTxOp>,
+    tx_savepoints: Vec<String>,
     stats_io: bool,
     stats_time: bool,
     showplan_text: bool,
@@ -437,7 +438,7 @@ pub(super) struct StagedWrite {
 #[derive(Debug, Clone)]
 pub(super) enum StagedTxOp {
     Write(StagedWrite),
-    Savepoint(String),
+    Savepoint(usize),
 }
 
 pub(super) const MAX_FAST_STMTS: usize = 32;
@@ -918,6 +919,7 @@ impl Session {
             tx_has_writes: false,
             tx_sqlite_active: false,
             tx_staged_ops: Vec::new(),
+            tx_savepoints: Vec::new(),
             stats_io: false,
             stats_time: false,
             showplan_text: false,

@@ -3428,3 +3428,17 @@ the tested writes. TextIntegers compares 368 scalar expressions and
 WriteDiagnostics compares 12 INSERT SELECT, UPDATE and ALTER sequences
 against both versions. Exact message wording, alternate collations and
 session-specific arithmetic settings remain open.
+
+### Typed default assignment
+
+Store both the source type and the lowered expression for newly bound
+defaults. Apply the ordinary checked assignment to the destination column
+at use time. This avoids accepting invalid stored cells that would fail
+only when read. Binary parameters in DDL now retain their bytes.
+
+DefaultCoercion matched 26 cases per reference, including numeric
+overflow, decimal precision, fixed widths, dates, explicit input and
+defaults. A local two-reopen test separately checks failed bulk atomicity,
+KEEP_NULLS, exact decimal and binary persistence. Legacy untyped defaults
+lack a reliable source type. Column backfill and generated values in
+replication still need independent verification.

@@ -113,7 +113,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 ))
                 .map_err(|e| SqlError::internal(e.to_string()))?;
                 let (prec, scale) = &resolved_ty.precision_and_scale();
-                let default_str = catalog_default(col.default.as_ref(), &resolved_ty, conn)?;
+                let default_str = catalog_default(col.default.as_ref(), conn)?;
                 let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
                     Some((cek, etype, alg)) => {
                         let cek_id =
@@ -687,7 +687,7 @@ fn execute_add_constraint(
             if target.default_expr.is_some() {
                 return Err(SqlError::constraint_creation(1781, 1, "Column already has a DEFAULT bound to it."));
             }
-            let tagged = catalog_default(Some(expr), &target.sql_type, conn)?;
+            let tagged = catalog_default(Some(expr), conn)?;
             conn.execute(
                 "UPDATE __sys_columns SET default_expr = ?1, default_definition = ?4, default_constraint_name = ?5 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![tagged, meta.object_id, column, definition, name],

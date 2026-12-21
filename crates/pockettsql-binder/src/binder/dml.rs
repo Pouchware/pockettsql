@@ -207,20 +207,26 @@ pub fn bind_insert_with_identity(
 // never executable. Recover the physical default or fail explicitly.
 fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
     let Some(def) = &col.default_expr else { return Ok(None) };
-    if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
+    let (sql_type, sql) = if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
         let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
         let si = ctx.push_param(SqlValue::String(schema.to_owned()));
         let ni = ctx.push_param(SqlValue::String(name.to_owned()));
-        return Ok(Some(format!("tsql_next_seq(?{si}, ?{ni})")));
-    }
-    if let Some(sql) = def.strip_prefix("__SQL__:") {
-        return Ok(Some(sql.to_owned()));
-    }
-    let sql: Option<String> = ctx.conn.query_row(
-        "SELECT dflt_value FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE",
-        [&meta.physical_name, &col.name], |row| row.get(0),
-    ).map_err(|e| SqlError::internal(e.to_string()))?;
-    sql.map(Some).ok_or_else(|| SqlError::internal("Cannot recover legacy column default."))
+        (SqlType::BigInt, format!("tsql_next_seq(?{si}, ?{ni})"))
+    } else if let Some(bound) = def.strip_prefix("__BOUND__:") {
+        let (spec, sql) = bound.split_once(':').ok_or_else(|| SqlError::internal("Malformed column default."))?;
+        let ty = SqlType::deserialize_spec(spec).ok_or_else(|| SqlError::internal("Invalid column default type."))?;
+        (ty, sql.to_owned())
+    } else if let Some(sql) = def.strip_prefix("__SQL__:") {
+        (SqlType::Null, sql.to_owned())
+    } else {
+        let sql: Option<String> = ctx.conn.query_row(
+            "SELECT dflt_value FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE",
+            [&meta.physical_name, &col.name], |row| row.get(0),
+        ).map_err(|e| SqlError::internal(e.to_string()))?;
+        (SqlType::Null, sql.ok_or_else(|| SqlError::internal("Cannot recover legacy column default."))?)
+    };
+    let input = crate::expr::BoundExpr { sql, sql_type, nullable: true };
+    checked_assignment(input, &col.sql_type, &meta.schema_name, &meta.table_name, &col.name, ctx).map(Some)
 }
 
 // Build the relation before choosing physical storage or INSTEAD OF

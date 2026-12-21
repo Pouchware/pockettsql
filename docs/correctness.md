@@ -1580,3 +1580,20 @@ queries took 2.63–3.15 ms on this host vs 3.12 ms for the default FLOAT join.
 Hints are requested, not proof of a physical algorithm. The mixed domain can
 fall back to SQLite. The FLOAT loop hint took 832 ms. Verify release builds,
 actual plans and larger workloads before drawing performance conclusions.
+
+### Exact comparisons across scales
+
+An alignment overflow compared only signs, so a DELETE matched all three
+ledger entries instead of one. Align the coefficient with fewer fractional
+digits by checked multiplication. An overflowing product lies outside the
+entire representable range of the other coefficient. The planner now uses
+the same comparison for integer and decimal keys, with canonical hashing
+for trailing zeros. Numeric equality ignores insignificant zeros. Verify
+scale separately through metadata and unscaled wire values.
+
+The local digit-padding check covers all 1,521 ordered scale pairs for six
+coefficient pairs of both signs. The SqlClient workload checks surviving
+rows and captures exact values for a future live comparison. Verify existing
+indexes with computed columns and mixed-scale data on upgrade. Further
+work includes mixed approximate ordering, preexisting statistics, and
+comparison behavior in other client paths.

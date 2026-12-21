@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::error::SqlError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct SqlDecimal {
     pub unscaled: i128,
     pub scale: u8,
@@ -435,21 +435,34 @@ impl SqlDecimal {
     }
 
     pub fn exact_cmp(&self, other: &Self) -> Ordering {
-        if self.scale == other.scale {
-            return self.unscaled.cmp(&other.unscaled);
+        // Align only the lower-scale coefficient. When multiplication
+        // overflows, the mathematical product lies strictly outside i128,
+        // so its sign alone orders it against any representable coefficient.
+        fn scaled_cmp(a: i128, shift: u8, b: i128) -> Ordering {
+            if a == 0 {
+                return 0.cmp(&b);
+            }
+            match 10_i128.checked_pow(u32::from(shift)).and_then(|p| a.checked_mul(p)) {
+                Some(scaled) => scaled.cmp(&b),
+                None => a.cmp(&0),
+            }
         }
-        if let Ok((a, b, _)) = Self::align(*self, *other) {
-            a.cmp(&b)
-        } else {
-            let sa = self.unscaled.signum();
-            let sb = other.unscaled.signum();
-            sa.cmp(&sb)
+        match self.scale.cmp(&other.scale) {
+            Ordering::Equal => self.unscaled.cmp(&other.unscaled),
+            Ordering::Less => scaled_cmp(self.unscaled, other.scale - self.scale, other.unscaled),
+            Ordering::Greater => scaled_cmp(other.unscaled, self.scale - other.scale, self.unscaled).reverse(),
         }
     }
 
     pub fn to_f64(&self) -> f64 {
         let div = 10_f64.powi(self.scale as i32);
         (self.unscaled as f64) / div
+    }
+}
+
+impl PartialEq for SqlDecimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.exact_cmp(other).is_eq()
     }
 }
 
@@ -549,6 +562,28 @@ mod tests {
         assert_eq!(dec("1").checked_div_to(dec("-8"), 3, 2).unwrap().to_string(), "-0.13");
         assert_eq!(dec("9.995").checked_div_to(dec("1"), 3, 2).unwrap_err().number, 8115);
         assert_eq!(max.checked_div_to(dec("0"), 38, 6).unwrap_err().number, 8134);
+    }
+
+    #[test]
+    fn decimal_order_all_scale_pairs() {
+        // Equalize coefficients by appending digits, independently of i128 arithmetic.
+        let max = 10_i128.pow(38) - 1;
+        for a in 0..=38 {
+            for b in 0..=38 {
+                for (x,y) in [(max,1),(max,max-1),(max/10,max),(1,max),(0,0),(10,1)] {
+                    let left = format!("{}{x:038}{}", "0".repeat(a), "0".repeat(b));
+                    let right = format!("{}{y:038}{}", "0".repeat(b), "0".repeat(a));
+                    for sign in [-1,1] {
+                        let lhs = SqlDecimal { unscaled: sign*x, scale: a as u8 };
+                        let rhs = SqlDecimal { unscaled: sign*y, scale: b as u8 };
+                        let expected = if sign > 0 { left.cmp(&right) } else { right.cmp(&left) };
+                        assert_eq!(lhs.cmp(&rhs), expected, "{lhs} vs {rhs}");
+                        assert_eq!(rhs.cmp(&lhs), expected.reverse());
+                        assert_eq!(lhs == rhs, expected.is_eq());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use chrono::NaiveDateTime;
-use pockettsql_types::SqlValue;
+use pockettsql_types::{SqlDecimal, SqlValue};
 use serde::{Deserialize, Serialize};
 
 /// Normalized, comparable, hashable key for join keys, GROUP BY keys, ORDER BY keys,
@@ -28,10 +28,6 @@ pub enum SqlKey {
     Bytes(Vec<u8>),
     TimestampTicks(i128),
     Guid([u8; 16]),
-}
-
-fn pow10_i128(exp: u8) -> Option<i128> {
-    10i128.checked_pow(exp as u32)
 }
 
 fn normalize_decimal(mut unscaled: i128, mut scale: u8) -> SqlKey {
@@ -141,79 +137,16 @@ impl SqlKey {
         }
     }
 
-    fn cmp_int_decimal(i: i128, u: i128, s: u8) -> Ordering {
-        if let Some(p) = pow10_i128(s)
-            && let Some(scaled_i) = i.checked_mul(p)
-        {
-            return scaled_i.cmp(&u);
-        }
-        // Fallback by splitting into integer + remainder so huge scales never misorder.
-        let p = pow10_i128(s);
-        if let Some(p) = p {
-            let u_int = u.div_euclid(p);
-            let u_rem = u.rem_euclid(p);
-            match i.cmp(&u_int) {
-                Ordering::Equal => {
-                    // u_rem > 0 (since fractional Decimal always has scale > 0 & rem != 0)
-                    if u_rem == 0 { Ordering::Equal } else { Ordering::Less }
-                }
-                ord => ord,
-            }
-        } else {
-            // scale >= 39: |u / 10^s| < 1 because i128 < 1.7e38 < 10^39
-            if i == 0 {
-                if u > 0 { Ordering::Less } else if u < 0 { Ordering::Greater } else { Ordering::Equal }
-            } else if i > 0 {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
-    }
-
-    fn cmp_decimal_decimal(ua: i128, sa: u8, ub: i128, sb: u8) -> Ordering {
-        if sa == sb {
-            return ua.cmp(&ub);
-        }
-        if sa < sb {
-            let diff = sb - sa;
-            if let Some(p) = pow10_i128(diff)
-                && let Some(scaled_a) = ua.checked_mul(p)
-            {
-                return scaled_a.cmp(&ub);
-            }
-        } else {
-            let diff = sa - sb;
-            if let Some(p) = pow10_i128(diff)
-                && let Some(scaled_b) = ub.checked_mul(p)
-            {
-                return ua.cmp(&scaled_b);
-            }
-        }
-        let fa = (ua as f64) / 10f64.powi(sa as i32);
-        let fb = (ub as f64) / 10f64.powi(sb as i32);
-        fa.total_cmp(&fb)
-    }
-
     fn cmp_numeric(&self, other: &Self) -> Ordering {
+        let exact = |key: &SqlKey| match *key {
+            SqlKey::Int(unscaled) => SqlDecimal { unscaled, scale: 0 },
+            SqlKey::Decimal { unscaled, scale } => SqlDecimal { unscaled, scale },
+            _ => unreachable!("expected an exact numeric key"),
+        };
         match (self, other) {
             (SqlKey::Int(a), SqlKey::Int(b)) => a.cmp(b),
-            (SqlKey::Int(a), SqlKey::Decimal { unscaled, scale }) => {
-                Self::cmp_int_decimal(*a, *unscaled, *scale)
-            }
-            (SqlKey::Decimal { unscaled, scale }, SqlKey::Int(b)) => {
-                Self::cmp_int_decimal(*b, *unscaled, *scale).reverse()
-            }
-            (
-                SqlKey::Decimal {
-                    unscaled: ua,
-                    scale: sa,
-                },
-                SqlKey::Decimal {
-                    unscaled: ub,
-                    scale: sb,
-                },
-            ) => Self::cmp_decimal_decimal(*ua, *sa, *ub, *sb),
+            (SqlKey::Int(_) | SqlKey::Decimal { .. }, SqlKey::Int(_) | SqlKey::Decimal { .. }) =>
+                exact(self).cmp(&exact(other)),
             (SqlKey::Float(ba), SqlKey::Float(bb)) => {
                 f64::from_bits(*ba).total_cmp(&f64::from_bits(*bb))
             }
@@ -265,6 +198,13 @@ impl Ord for SqlKey {
 
 impl Hash for SqlKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Constructors emit canonical keys, but callers and deserialization
+        // can also supply noncanonical coefficients with trailing zeros.
+        if let Self::Decimal { unscaled, scale } = self
+            && (*scale == 0 || unscaled % 10 == 0)
+        {
+            return normalize_decimal(*unscaled, *scale).hash(state);
+        }
         std::mem::discriminant(self).hash(state);
         match self {
             SqlKey::Null => {}
@@ -300,5 +240,27 @@ impl std::fmt::Display for SqlKey {
             SqlKey::TimestampTicks(m) => write!(f, "ts:{m}"),
             SqlKey::Guid(g) => write!(f, "guid:{:02x}{:02x}", g[0], g[1]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn exact_keys_deduplicate_across_representations() {
+        let mut keys = HashSet::new();
+        for scale in 0..=38 {
+            keys.insert(SqlKey::Decimal { unscaled: 10_i128.pow(u32::from(scale)), scale });
+        }
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains(&SqlKey::Int(1)));
+        let max = 10_i128.pow(38) - 1;
+        let large = SqlKey::Decimal { unscaled: max, scale: 1 };
+        let tiny = SqlKey::Decimal { unscaled: 1, scale: 38 };
+        assert!(large > tiny);
+        assert!(keys.insert(large));
+        assert!(keys.insert(tiny));
     }
 }

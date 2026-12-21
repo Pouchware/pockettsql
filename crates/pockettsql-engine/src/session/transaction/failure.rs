@@ -67,6 +67,23 @@ pub(super) fn is_xact_abort_txn_compilation_error(num: i32) -> bool {
 }
 
 impl Session {
+    // Direct RPC binding can fail before there is a statement to dispatch.
+    // SQL EXEC inside TRY uses the enclosing statement's handler instead.
+    pub(in crate::session) fn finish_rpc_transaction(
+        &mut self,
+        result: Result<(), SqlError>,
+        outputs: &[ExecOutput],
+    ) -> Result<(), SqlError> {
+        if let Err(error) = result {
+            if error.origin == ErrorOrigin::ParameterBinding {
+                let failure = self.statement_failure(&error, false);
+                self.apply_uncaught_failure(failure)?;
+            }
+            return Err(error);
+        }
+        self.finish_transaction_request(outputs)
+    }
+
     pub(in crate::session) fn apply_caught_failure(&mut self, error: &SqlError) {
         if self.statement_failure(error, error.origin == ErrorOrigin::Dml).doom_if_caught {
             self.transaction.doom();
@@ -190,5 +207,37 @@ mod tests {
         let violation = SqlError::new(547, 16, 1, "constraint");
         assert_eq!(policy.classify(&violation, true).disposition, Disposition::Continue);
         assert_eq!(policy.classify(&violation, false).disposition, Disposition::Rollback);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_entry_points_apply_binding_policy_before_returning_an_error() {
+    let engine = crate::Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch("CREATE PROCEDURE dbo.bind_float @x float AS SELECT @x").unwrap();
+    for wire in [false, true] {
+        for abort in [false, true] {
+            session.execute_batch(if abort { "SET XACT_ABORT ON" } else { "SET XACT_ABORT OFF" }).unwrap();
+            session.begin_tx().unwrap();
+            let call = RpcCall {
+                proc_name: "dbo.bind_float".into(),
+                proc_id: None,
+                params: vec![RpcParam::simple(
+                    Some("@x".into()), SqlValue::String("bad".into()), SqlType::VarChar(Some(32)), false,
+                )],
+            };
+            let err = if wire {
+                let mut outputs = session.execute_rpc_wire(call).unwrap();
+                let Some(ExecOutput::Error(err)) = outputs.pop() else { panic!("expected binding error") };
+                err
+            } else {
+                session.execute_rpc(call).unwrap_err()
+            };
+            assert_eq!(err.number, 8114);
+            assert_eq!(session.transaction.depth(), i32::from(!abort));
+            assert_eq!(session.transaction.xact_state(), i16::from(!abort));
+            if !abort { session.rollback_tx(None).unwrap(); }
+        }
     }
 }

@@ -228,17 +228,16 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     }
 
     let (table_pk_cols, pk_custom_name) = primary_key(&stmt.columns, &stmt.constraints)?;
-    let table_col_scope = build_ddl_col_scope(&stmt.columns);
+    let table_col_scope = DdlScope::definitions(&stmt.columns);
     let single_pk = table_pk_cols.len() == 1;
     let mut col_defs_sql = Vec::with_capacity(stmt.columns.len() + stmt.constraints.len());
-    let mut resolved_col_types = Vec::with_capacity(stmt.columns.len());
-    let mut resolved_col_nullables = Vec::with_capacity(stmt.columns.len());
+    let mut resolved = Vec::with_capacity(stmt.columns.len());
 
     for col in &stmt.columns {
         let is_pk_col = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
-        let (col_sql, inferred_ty, inferred_nullable) = build_column_sql_with_scope_named(
+        let mut bound = build_column_sql_with_scope_named(
             col,
             is_pk_col,
             single_pk,
@@ -246,9 +245,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             &table_col_scope,
             Some(table_name),
         )?;
-        col_defs_sql.push(col_sql);
-        resolved_col_types.push(inferred_ty);
-        resolved_col_nullables.push(inferred_nullable);
+        col_defs_sql.push(std::mem::take(&mut bound.sql));
+        resolved.push(bound);
     }
 
     // Give inline declarations a named physical table clause so
@@ -345,29 +343,20 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     let object_id = conn.last_insert_rowid();
 
     for (idx, col) in stmt.columns.iter().enumerate() {
-        let col_ty = &resolved_col_types[idx];
+        let col_ty = &resolved[idx].ty;
         let is_pk = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
         let nullable = if is_pk {
             false
         } else {
-            resolved_col_nullables[idx].unwrap_or(true)
+            resolved[idx].nullable.unwrap_or(true)
         };
         let (is_id, seed, inc) = match col.identity {
             Some((s, i)) => (1i64, s, i),
             None => (0i64, 1, 1),
         };
-        let collation = if col_ty.is_string() {
-            Some(
-                col.collation
-                    .as_deref()
-                    .map(|c| canonical_collation_name(c).unwrap_or(c).to_string())
-                    .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".into()),
-            )
-        } else {
-            None
-        };
+        let collation = resolved[idx].collation;
         let default_str = match col.default.as_ref() {
             Some(Expr::NextValueFor(obj)) => Some(format!(
                 "NEXT VALUE FOR {}.{}",
@@ -757,12 +746,13 @@ pub fn build_temp_table_ddl(
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
+    let scope = DdlScope::definitions(columns);
     let mut parts = Vec::with_capacity(columns.len() + 1);
     for col in columns {
         let is_pk_col = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
-        parts.push(build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &[], None)?.0);
+        parts.push(build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?.sql);
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
         c.name.eq_ignore_ascii_case(&table_pk_cols[0])
@@ -949,27 +939,39 @@ fn validate_rowversion_count<'a>(columns: impl Iterator<Item = &'a SqlType>) -> 
     Ok(())
 }
 
-pub(super) fn build_column_sql_with_scope_named(
+struct BoundColumn {
+    sql: String,
+    ty: SqlType,
+    nullable: Option<bool>,
+    collation: Option<&'static str>,
+}
+
+fn build_column_sql_with_scope_named(
     col: &ColumnDef,
     is_pk: bool,
     single_pk: bool,
     conn: &Connection,
-    table_scope: &[ScopeColumn],
+    table_scope: &DdlScope,
     table_name_opt: Option<&str>,
-) -> Result<(String, SqlType, Option<bool>), SqlError> {
+) -> Result<BoundColumn, SqlError> {
     let is_single_pk = is_pk && single_pk;
     if let Some(comp_expr) = &col.computed_expr {
-        let vars = EmptySessionVars;
-        let mut ctx = BindContext::new(conn, &vars);
-        let be = lower_expr(comp_expr, &mut ctx, table_scope)?;
+        let mut ctx = table_scope.context(conn);
+        let be = lower_expr(comp_expr, &mut ctx, &table_scope.columns)?;
         let expr_sql = inline_ddl_params(&be.sql, &ctx.params);
-        let sqlite_ty = sql_type_to_sqlite_affinity(&be.sql_type);
+        let collation = be.sql_type.is_string().then(|| {
+            crate::expr::projected_collation(comp_expr, &ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS")
+        });
+        let sqlite_ty = match collation {
+            Some(name) => format!("TEXT COLLATE {name}"),
+            None => sql_type_to_sqlite_affinity(&be.sql_type).to_owned(),
+        };
         let storage = if col.persisted { "STORED" } else { "VIRTUAL" };
         let col_sql = format!(
             "{} {sqlite_ty} GENERATED ALWAYS AS ({expr_sql}) {storage}",
             sqlite_ident(&col.name)
         );
-        return Ok((col_sql, be.sql_type, col.nullable));
+        return Ok(BoundColumn { sql: col_sql, ty: be.sql_type, nullable: col.nullable, collation });
     }
 
     let (eff_ty, alias_nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
@@ -990,7 +992,7 @@ pub(super) fn build_column_sql_with_scope_named(
 
     if is_int_identity_pk {
         parts.push("INTEGER PRIMARY KEY AUTOINCREMENT".into());
-        return Ok((parts.join(" "), eff_ty, eff_nullable));
+        return Ok(BoundColumn { sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation: None });
     }
 
     if col.encrypted_with.is_some() {
@@ -1049,7 +1051,8 @@ pub(super) fn build_column_sql_with_scope_named(
         parts.push(format!("CHECK ({ck_sql})"));
     }
 
-    Ok((parts.join(" "), eff_ty, eff_nullable))
+    let collation = ddl_collation(&eff_ty, col.collation.as_deref());
+    Ok(BoundColumn { sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation })
 }
 
 pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
@@ -1084,26 +1087,60 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
     }
 }
 
-pub(super) fn build_ddl_col_scope(columns: &[ColumnDef]) -> Vec<ScopeColumn> {
-    columns
-        .iter()
-        .filter(|c| c.computed_expr.is_none())
-        .map(|c| ScopeColumn {
-            qualifier: None,
-            display_name: c.name.clone(),
-            physical_name: c.name.clone(),
-            sql_type: c.sql_type.clone(),
-            nullable: c.nullable.unwrap_or(true),
-            is_identity: c.identity.is_some(),
-            computed_sql: None,
-        })
-        .collect()
+fn ddl_collation(ty: &SqlType, name: Option<&str>) -> Option<&'static str> {
+    ty.is_string().then(|| canonical_collation_name(name.unwrap_or("DATABASE_DEFAULT"))).flatten()
 }
 
-pub(super) fn lower_ddl_expr(expr: &Expr, conn: &Connection, scope: &[ScopeColumn]) -> Result<String, SqlError> {
-    let vars = EmptySessionVars;
-    let mut ctx = BindContext::new(conn, &vars);
-    let be = lower_expr(expr, &mut ctx, scope)?;
+#[derive(Default)]
+struct DdlScope {
+    columns: Vec<ScopeColumn>,
+    semantics: std::collections::HashMap<String, crate::binder::ProjectionSemantics>,
+}
+
+impl DdlScope {
+    fn definitions(columns: &[ColumnDef]) -> Self {
+        let mut scope = Self::default();
+        for c in columns.iter().filter(|c| c.computed_expr.is_none()) {
+            scope.add(&c.name, &c.sql_type, c.nullable.unwrap_or(true), c.identity.is_some(), c.collation.as_deref());
+        }
+        scope
+    }
+
+    fn catalog(meta: &TableMeta) -> Self {
+        let mut scope = Self::default();
+        for c in &meta.columns {
+            scope.add(&c.name, &c.sql_type, c.nullable, c.is_identity, c.collation_name.as_deref());
+        }
+        scope
+    }
+
+    fn add(&mut self, name: &str, ty: &SqlType, nullable: bool, is_identity: bool, label: Option<&str>) {
+        self.columns.push(ScopeColumn {
+            qualifier: None,
+            display_name: name.into(),
+            physical_name: name.into(),
+            sql_type: ty.clone(),
+            nullable,
+            is_identity,
+            computed_sql: None,
+        });
+        if let Some(collation) = ddl_collation(ty, label) {
+            self.semantics.insert(name.to_ascii_lowercase(), crate::binder::ProjectionSemantics {
+                collation: Some(collation), ..Default::default()
+            });
+        }
+    }
+
+    fn context<'a>(&self, conn: &'a Connection) -> BindContext<'a> {
+        let mut ctx = BindContext::new(conn, &EmptySessionVars);
+        ctx.relation_semantics.insert(String::new(), self.semantics.clone());
+        ctx
+    }
+}
+
+fn lower_ddl_expr(expr: &Expr, conn: &Connection, scope: &DdlScope) -> Result<String, SqlError> {
+    let mut ctx = scope.context(conn);
+    let be = lower_expr(expr, &mut ctx, &scope.columns)?;
     Ok(inline_ddl_params(&be.sql, &ctx.params))
 }
 

@@ -513,3 +513,47 @@ fn altered_collation_governs_writes_after_reopen() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn computed_keys_inherit_comparison_rules_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("pql_computed_coll_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE DerivedKeys(id INT PRIMARY KEY, k NVARCHAR(10) COLLATE Latin1_General_BIN2,
+                token AS REPLACE(k,N'a',N'x') PERSISTED, pos AS CHARINDEX(N'a',k));
+             INSERT DerivedKeys(id,k) VALUES (1,N'Aa'),(2,N'aa');
+             CREATE INDEX ix_token ON DerivedKeys(token)",
+        ).unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        assert_eq!(rows(&mut s, "SELECT token,pos FROM DerivedKeys WHERE id=1"),
+            vec![vec![SqlValue::String("Ax".into()), SqlValue::Int(2)]]);
+        assert!(rows(&mut s, "SELECT id FROM DerivedKeys WHERE token=N'ax'").is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ddl_predicates_share_column_comparison_rules() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Checks(id INT PRIMARY KEY, k NVARCHAR(10) COLLATE Latin1_General_BIN2,
+             CONSTRAINT CK_Upper CHECK(k<>N'a'));
+         INSERT Checks VALUES(1,N'A');
+         ALTER TABLE Checks ADD CONSTRAINT CK_Lower CHECK(k<>N'b');
+         INSERT Checks VALUES(2,N'B');
+         CREATE TABLE FilterKeys(id INT PRIMARY KEY, group_id INT NOT NULL, k NVARCHAR(10) COLLATE Latin1_General_BIN2);
+         CREATE UNIQUE INDEX ix_filter ON FilterKeys(group_id) WHERE k=N'a';
+         INSERT FilterKeys VALUES (1,1,N'A'),(2,1,N'a')",
+    ).unwrap();
+    for sql in ["INSERT Checks VALUES(3,N'a')", "INSERT Checks VALUES(4,N'b')"] {
+        assert_eq!(s.execute_batch(sql).unwrap_err().number, 547);
+    }
+    assert_eq!(s.execute_batch("INSERT FilterKeys VALUES(3,1,N'a')").unwrap_err().number, 2601);
+}

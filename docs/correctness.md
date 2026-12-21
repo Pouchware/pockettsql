@@ -1760,3 +1760,18 @@ The reopen test injects legacy metadata, checks the persisted correction,
 then verifies survivors on a second open. This does not recover past writes.
 Generated expressions, encrypted columns and indexes containing embedded
 older expressions require separate checks. Measure startup on large schemas.
+
+### Bind schema expressions against column comparison metadata
+
+A BIN2 source Aa produced persisted xx and virtual position 1 instead of
+Ax and 2. DDL built scopes with types and names but without collation.
+DdlScope now carries labels from declarations or current catalog columns
+for computed expressions, checks and index filters. BoundColumn supplies
+both the storage declaration and catalog metadata. ALTER uses the current
+catalog after each action instead of maintaining a second column list.
+
+Local tests reopen a newly created indexed table, check virtual and stored
+values, exercise CREATE and ALTER checks, and verify filtered uniqueness.
+Existing generated SQL that embedded a default label or an old UDF call
+cannot infer the original T-SQL from the result type alone. Migration of
+those expressions and their dependent indexes is still pending.

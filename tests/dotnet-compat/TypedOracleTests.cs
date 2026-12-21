@@ -106,6 +106,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                         {
                             sets[key].Add(reader.GetInt32(0));
                             Record(new { membershipSet = key, row });
+                            if (key == "pulse_id")
+                                Assert.Equal(reader.GetDateTimeOffset(2).UtcTicks, reader.GetDateTimeOffset(3).UtcTicks);
                             if (key == "left_id") Assert.Equal(reader.GetInt32(0), reader.GetInt32(1));
                         }
                         else Record(new { row });
@@ -144,6 +146,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Equal(sets["in_set"], sets["any_set"]);
         Assert.Equal(sets["in_set"], sets["left_id"]);
         Assert.Empty(sets["anti_set"]);
+        Assert.Equal(new[] { 1, 2 }, sets["survivor"]);
+        Assert.Equal(new[] { 1, 1, 2, 2, 3, 4 }, sets["pulse_id"]);
+        Assert.Equal(new[] { 3, 1, 2, 4 }, sets["time_order"]);
         Assert.Equal(new[] { 1, 2, 3 }, sets["empty_all"]);
         Assert.Equal(new[] { (1,2,2), (2,1,3) }, reviews);
         Assert.Equal(new[] { 3 }, unflagged);

@@ -52,6 +52,7 @@ mod fast_path;
 mod format_mstvf;
 mod helpers;
 mod rpc_cursors_meta;
+mod rpc_arguments;
 mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;

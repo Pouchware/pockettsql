@@ -272,54 +272,15 @@ impl Session {
             return Err(SqlError::internal("Module is not a scalar function."));
         };
 
-        let mut raw_args: Vec<Option<rusqlite::types::Value>> = vec![None; cf.params.len()];
-        let mut seen_named = false;
-        for (pos_idx, call_p) in params.iter().enumerate() {
-            if let Some(ref raw_name) = call_p.name {
-                seen_named = true;
-                let clean = raw_name.trim_start_matches('@');
-                let target_idx = cf
-                    .params
-                    .iter()
-                    .position(|dp| dp.name.trim_start_matches('@').eq_ignore_ascii_case(clean))
-                    .ok_or_else(|| {
-                        SqlError::new(
-                            8145,
-                            16,
-                            1,
-                            format!("@{clean} is not a parameter for function {}.", cf.name.display()),
-                        )
-                    })?;
-                let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &cf.params[target_idx].sql_type)?;
-                let v = coerce_value(call_p.value.clone(), &eff_ty)?;
-                raw_args[target_idx] = Some(sql_value_to_sqlite_param(&v));
-            } else {
-                if seen_named {
-                    return Err(SqlError::new(
-                        119,
-                        15,
-                        1,
-                        "Must pass parameter number and subsequent parameters as '@name = value'. After the form '@name = value' has been used, all subsequent parameters must be passed in the form '@name = value'.",
-                    ));
-                }
-                if pos_idx >= cf.params.len() {
-                    return Err(SqlError::new(
-                        8144,
-                        16,
-                        2,
-                        format!("Procedure or function {} has too many arguments specified.", cf.name.display()),
-                    ));
-                }
-                let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &cf.params[pos_idx].sql_type)?;
-                let v = coerce_value(call_p.value.clone(), &eff_ty)?;
-                raw_args[pos_idx] = Some(sql_value_to_sqlite_param(&v));
-            }
-        }
-
+        let bindings = super::rpc_arguments::bind(
+            &cf.name.display(), &cf.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+        )?;
         let mut final_raw_args = Vec::with_capacity(cf.params.len());
         for (i, dp) in cf.params.iter().enumerate() {
-            if let Some(val) = raw_args[i].take() {
-                final_raw_args.push(val);
+            if let Some(index) = bindings.position(i) {
+                let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &dp.sql_type)?;
+                let value = coerce_value(params[index].value.clone(), &eff_ty)?;
+                final_raw_args.push(sql_value_to_sqlite_param(&value));
             } else if let Some(def_expr) = &dp.default {
                 let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &dp.sql_type)?;
                 let dv = self.eval_expr_typed(def_expr, Some(&eff_ty))?;
@@ -394,6 +355,9 @@ impl Session {
             return Err(SqlError::internal("Corrupt stored procedure definition in __sys_modules."));
         };
 
+        let bindings = super::rpc_arguments::bind(
+            &cp.name.display(), &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+        )?;
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
         let mut proc_cursor_vars: HashMap<String, Option<CursorState>> = HashMap::new();
         let mut tvp_payloads: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();
@@ -402,15 +366,7 @@ impl Session {
                 proc_cursor_vars.insert(p.name.to_ascii_lowercase(), None);
                 continue;
             }
-            let provided = params
-                .iter()
-                .find(|rp| {
-                    rp.name
-                        .as_deref()
-                        .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&p.name))
-                        .unwrap_or(false)
-                })
-                .or_else(|| params.get(idx).filter(|rp| rp.name.is_none()));
+            let provided = bindings.position(idx).map(|pos| &params[pos]);
 
             if let Some(tt_obj) = &p.table_type {
                 if let Some(alias_ty) = self.resolve_alias_obj(tt_obj)? {

@@ -1332,8 +1332,12 @@ pub(super) fn rpc_argument<'a, T>(
 fn arguments_present(
     declarations: Option<&[CachedVarDecl]>, args: &[(&str, FastRpcVal<'_>)], definition: &str, sql: &str,
 ) -> Result<bool, SqlError> {
-    for (i, decl) in declarations.unwrap_or_default().iter().enumerate() {
-        if rpc_argument(args, i, &decl.name_lower, |arg| arg.0).is_none() {
+    let declarations = declarations.unwrap_or_default();
+    let bindings = super::rpc_arguments::bind(
+        "sp_executesql", declarations, |d| &d.name_lower, args, |arg| arg.0,
+    )?;
+    for (i, decl) in declarations.iter().enumerate() {
+        if bindings.position(i).is_none() {
             if decl.default_init.is_some() {
                 return Ok(false);
             }

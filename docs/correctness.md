@@ -2745,3 +2745,14 @@ without evaluating defaults again. The live 2022 and 2025 probe compares
 both SqlError sequences and the ordered rows left after both failures.
 Generated identity collisions, protected columns and temporal period
 keys still require independent probes.
+
+### Reused commands across transactional schema changes
+
+CachedInsertAcrossIndexChanges reuses parameterized SELECT * and INSERT
+commands while another connection adds, populates and drops a BIGINT
+column and creates and drops a composite unique index. Within a transaction
+it drops the index, inserts a duplicate, adds a column and rolls back to a
+savepoint before retrying the insert and committing a different key. The
+2022 and 2025 comparisons passed for typed values, column schema, row counts,
+error sequences and persisted rows. This schedule orders the DDL between
+commands. It does not test a DDL commit racing an in-flight statement.

@@ -31,6 +31,18 @@ changes DATALENGTH from 1 to 4. Changing only the second operand from
 2 to 1+1 preserves non-nullability. Check both transformations separately.
 Constant metadata inference remains partial for non-integer expressions.
 
+Conditional expressions must convert selected values before any parent
+operation. ISNULL uses the first typed input as its conversion target.
+CASE, IIF and COALESCE use the common branch type. Previously a decimal
+projection displayed 1.24 but multiplication by 1000 produced 1239.
+Both SQL Server versions returned 1240. NullTransport checks positive
+and negative rounding, scale reduction at precision 38, unused invalid
+branches and nullable alternatives. ConditionalScaleCampaign generates
+one to four conversion layers and compares rendered and amplified
+results plus metadata. Seeds 1933, 4583 and 7919 each cover 32 queries.
+These runs cover the selected branch with a fixed flag. Variable branch
+selection, nullable predicates and error schedules need separate evidence.
+
 ## Audit and backlog
 
 | Area | Current evidence and classification | Next verification |

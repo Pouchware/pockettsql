@@ -211,7 +211,10 @@ fn conditional_result(
     nullable: bool,
 ) -> BoundExpr {
     let ty = types.iter().fold(SqlType::Null, widen_branch_type);
-    let sql = if (ty.is_datetime() || matches!(ty, SqlType::Real | SqlType::Float))
+    // The selected value must inhabit the common domain before a parent
+    // consumes it. In particular, a decimal scale reduction can change
+    // arithmetic even when both projections display the same value.
+    let sql = if (ty.is_datetime() || ty.is_decimal() || matches!(ty, SqlType::Real | SqlType::Float))
         && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
         format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
     } else if ty.is_integer() && types.iter().any(SqlType::is_string) {

@@ -61,6 +61,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                 INSERT EventAudit SELECT {op},@total,(SELECT COUNT(*) FROM deleted),(SELECT COUNT(*) FROM inserted),
                     (SELECT SUM(v) FROM deleted),(SELECT SUM(v) FROM inserted);
                 END");
+        var membership = Workload("numeric_membership.sql");
+        var sets = new Dictionary<string, List<int>>();
         foreach (string sql in new[] {
             Workload("oee.sql"),
             Workload("shift_review.sql"),
@@ -68,6 +70,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
+            membership,
             Workload("merge_snapshot.sql"),
             Workload("merge_events.sql"),
             Workload("transition_output.sql"),
@@ -94,10 +97,18 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                         c.NumericScale, c.AllowDBNull
                     }).ToArray();
                     Record(new { columns });
+                    var key = reader.GetName(0);
+                    if (sql == membership) sets.Add(key, new());
                     while (await reader.ReadAsync())
                     {
                         var row = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
-                        Record(new { row });
+                        if (sql == membership)
+                        {
+                            sets[key].Add(reader.GetInt32(0));
+                            Record(new { membershipSet = key, row });
+                            if (key == "left_id") Assert.Equal(reader.GetInt32(0), reader.GetInt32(1));
+                        }
+                        else Record(new { row });
                         if (reader.FieldCount == 3 && reader.GetName(2) == "RunningReviews")
                             reviews.Add((reader.GetInt32(0),reader.GetInt32(1),reader.GetInt32(2)));
                         if (reader.FieldCount == 1 && reader.GetName(0) == "Unflagged")
@@ -129,6 +140,11 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     Record(new { error.Number, error.Class, error.State, error.Message });
             }
         }
+        Assert.Equal(new[] { 1, 2 }, sets["in_set"]);
+        Assert.Equal(sets["in_set"], sets["any_set"]);
+        Assert.Equal(sets["in_set"], sets["left_id"]);
+        Assert.Empty(sets["anti_set"]);
+        Assert.Equal(new[] { 1, 2, 3 }, sets["empty_all"]);
         Assert.Equal(new[] { (1,2,2), (2,1,3) }, reviews);
         Assert.Equal(new[] { 3 }, unflagged);
         Assert.Equal(new[] {

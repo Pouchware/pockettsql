@@ -1448,3 +1448,23 @@ mixed transaction boundaries, identity allocation and the separate Raft
 applied index require further crash and retry testing. Leader-side capture
 of partially successful statements needs a policy for preserving actual
 effects without replaying failed SQL.
+
+### Interrupted follower apply
+
+A persistent follower saves a fresh attempt ID together with its pending
+Raft prefix before applying any SQL. Entries execute sequentially. Each
+database records a receipt on its last entry in the group. The receipt
+binds the attempt, ordered entries (term, index, local flag, database and
+SQL) and final database index. Local DML and terminal transactions store
+this receipt in the same SQLite transaction as the rows. Other successful
+batches record it afterwards, leaving a possible manual recovery window.
+
+Startup validates the log and checks every required receipt before updating
+last_applied and clearing pending state in one Raft store transaction.
+It never retries uncertain SQL. Missing evidence, modified SQL, stale
+attempts, pending leader votes and snapshot interruptions still require
+explicit recovery. This assumes the original coherent data directory and
+serialized application. Receipts cannot validate external data changes
+or separately restored files. Tests reopen both stores after simulating an
+interruption with two databases. Process-kill and power-loss injection,
+large batch cost and leader-side recovery remain open.

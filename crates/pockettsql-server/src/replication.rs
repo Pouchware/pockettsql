@@ -48,6 +48,7 @@ struct RaftState {
     commit_index: u64,
     last_applied: u64,
     applying: bool,
+    follower_attempt: Option<[u8; 16]>,
     snapshot_index: u64,
     snapshot_term: u64,
     snapshot_blobs: Vec<(String, Vec<u8>)>,
@@ -67,6 +68,7 @@ impl RaftState {
             commit_index: 0,
             last_applied: 0,
             applying: false,
+            follower_attempt: None,
             snapshot_index: 0,
             snapshot_term: 0,
             snapshot_blobs: Vec::new(),
@@ -216,6 +218,7 @@ impl RaftStore {
                  snapshot_term INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS raft_pending (id INTEGER PRIMARY KEY CHECK(id=1));
+             CREATE TABLE IF NOT EXISTS raft_follower_attempt (id INTEGER PRIMARY KEY CHECK(id=1), nonce BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS raft_log (
                  idx INTEGER PRIMARY KEY,
                  term INTEGER NOT NULL,
@@ -234,34 +237,30 @@ impl RaftStore {
         })
     }
 
+    #[cfg(test)]
     fn load(&self) -> std::io::Result<RaftState> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| std::io::Error::other("Raft store lock poisoned"))?;
-        if guard
-            .query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| {
-                r.get::<_, bool>(0)
-            })
-            .map_err(std::io::Error::other)?
-        {
-            return Err(std::io::Error::other(
-                "Interrupted Raft apply. Restore a consistent database and Raft state before restarting.",
-            ));
-        }
-        drop(guard);
-        self.read_state().map_err(std::io::Error::other)
+        self.read_state(None).map_err(std::io::Error::other)
     }
 
-    fn read_state(&self) -> rusqlite::Result<RaftState> {
+    fn read_state(&self, engine: Option<&Engine>) -> rusqlite::Result<RaftState> {
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let c = guard.transaction()?;
-        if c.query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| {
-            r.get::<_, bool>(0)
-        })? {
+        let c = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| {
+            r.get(0)
+        })?;
+        let attempt: Option<[u8; 16]> = c
+            .query_row(
+                "SELECT nonce FROM raft_follower_attempt WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if pending != attempt.is_some() {
+            // Leader votes, snapshot installs and legacy interrupted writes
+            // have no follower receipt protocol. Never guess their outcome.
             return Err(rusqlite::Error::InvalidQuery);
         }
         let mut s = RaftState::new();
@@ -322,6 +321,41 @@ impl RaftStore {
             }
             previous = (entry.index, entry.term);
         }
+        if let Some(nonce) = attempt {
+            let engine = engine.ok_or(rusqlite::Error::InvalidQuery)?;
+            if s.last_applied >= s.commit_index {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let entries = s
+                .log
+                .iter()
+                .filter(|e| e.index > s.last_applied && e.index <= s.commit_index);
+            let receipts = follower_receipts(nonce, entries);
+            if receipts.is_empty() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            for (index, receipt) in receipts {
+                let entry = s.entry_at(index).ok_or(rusqlite::Error::InvalidQuery)?;
+                engine
+                    .open_session(&entry.db, "sa")
+                    .and_then(|s| s.verify_follower_receipt(&receipt))
+                    .map_err(|e| {
+                        warn!(?e, index, "Interrupted follower apply requires recovery");
+                        rusqlite::Error::InvalidQuery
+                    })?;
+            }
+            // Data is already durable. Do not execute the SQL again.
+            if c.execute(
+                "UPDATE raft_meta SET last_applied=commit_index WHERE id=1",
+                [],
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            c.execute("DELETE FROM raft_pending", [])?;
+            c.execute("DELETE FROM raft_follower_attempt", [])?;
+            s.last_applied = s.commit_index;
+        }
         c.commit()?;
         Ok(s)
     }
@@ -344,6 +378,13 @@ impl RaftStore {
                     store_counter(s.snapshot_term)?,
                 ],
             )?;
+            c.execute("DELETE FROM raft_follower_attempt", [])?;
+            if let Some(nonce) = s.follower_attempt {
+                if !s.applying {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                c.execute("INSERT INTO raft_follower_attempt VALUES(1, ?1)", [nonce])?;
+            }
             if s.applying {
                 c.execute("INSERT OR IGNORE INTO raft_pending VALUES(1)", [])?;
             } else {
@@ -377,10 +418,53 @@ impl RaftStore {
     }
 }
 
-fn apply_entry(engine: &Engine, entry: LogEntry) -> Result<(), SqlError> {
+// Entries run serially. A receipt on the last write to each database
+// witnesses its entire prefix. Bind it to this attempt and the exact log.
+fn follower_receipts<'a>(
+    nonce: [u8; 16],
+    entries: impl Iterator<Item = &'a LogEntry>,
+) -> HashMap<u64, [u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(nonce);
+    let mut last = HashMap::new();
+    for e in entries {
+        digest.update(e.index.to_le_bytes());
+        digest.update(e.term.to_le_bytes());
+        digest.update([u8::from(e.applied_locally)]);
+        for text in [&e.db, &e.sql] {
+            digest.update((text.len() as u128).to_le_bytes());
+            digest.update(text.as_bytes());
+        }
+        if !e.applied_locally {
+            last.insert(e.db.to_ascii_lowercase(), e.index);
+        }
+    }
+    last.into_values()
+        .map(|index| {
+            (
+                index,
+                digest
+                    .clone()
+                    .chain_update(index.to_le_bytes())
+                    .finalize()
+                    .into(),
+            )
+        })
+        .collect()
+}
+
+fn apply_entry(
+    engine: &Engine,
+    entry: LogEntry,
+    receipt: Option<[u8; 32]>,
+) -> Result<(), SqlError> {
     let mut session = engine.open_session(&entry.db, "sa")?;
     session.set_replay_mode(true);
-    session.apply_replay_unit(&entry.sql)
+    match receipt {
+        Some(receipt) => session.apply_follower_unit(&entry.sql, receipt),
+        None => session.apply_replay_unit(&entry.sql),
+    }
 }
 
 struct ReplicateRequest {
@@ -418,11 +502,16 @@ impl ClusterNode {
         let bound_addr = listener.local_addr()?;
         let total_nodes = cfg.peers.len() + 1;
 
+        let apply_engine = Engine::new(Arc::clone(&instance));
         let mut initial = RaftState::new();
         let store = match &cfg.state_dir {
             Some(dir) => {
                 let st = RaftStore::open(dir)?;
-                initial = st.load()?;
+                initial = st.read_state(Some(&apply_engine)).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "Cannot verify Raft state. Recovery required. {e}"
+                    ))
+                })?;
                 Some(st)
             }
             None => None,
@@ -453,7 +542,7 @@ impl ClusterNode {
             store,
             failed: AtomicBool::new(false),
             inbound: tokio::sync::Mutex::new(()),
-            apply_engine: Engine::new(Arc::clone(&instance)),
+            apply_engine,
             instance: Arc::clone(&instance),
             rep_tx,
         });
@@ -1196,6 +1285,9 @@ async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::
                                 entries.push(entry.clone());
                             }
                             s.applying = true;
+                            if node.store.is_some() {
+                                s.follower_attempt = Some(*uuid::Uuid::new_v4().as_bytes());
+                            }
                             dirty = true;
                         }
                         if dirty {
@@ -1216,10 +1308,15 @@ async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::
 
             if !pending.is_empty() {
                 let engine = Arc::clone(&node.apply_engine);
+                let attempt = node.state.lock().unwrap().follower_attempt;
                 let result = tokio::task::spawn_blocking(move || {
+                    let mut receipts = attempt
+                        .map(|nonce| follower_receipts(nonce, pending.iter()))
+                        .unwrap_or_default();
                     for entry in pending {
                         if !entry.applied_locally {
-                            apply_entry(&engine, entry)?;
+                            let receipt = receipts.remove(&entry.index);
+                            apply_entry(&engine, entry, receipt)?;
                         }
                     }
                     Ok::<_, SqlError>(())
@@ -1233,6 +1330,7 @@ async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::
                 }
                 let mut s = node.state.lock().unwrap();
                 s.last_applied = s.commit_index;
+                s.follower_attempt = None;
                 s.applying = false;
                 node.persist(&s, false)?;
             }
@@ -1479,6 +1577,83 @@ mod store_tests {
 #[cfg(test)]
 mod follower_tests {
     use super::*;
+    #[test]
+    fn interrupted_follower_requires_matching_receipts_from_every_database() {
+        let dir = std::env::temp_dir().join(format!("pql-receipts-{}", uuid::Uuid::new_v4()));
+        let instance = Instance::open_dir(dir.join("data")).unwrap();
+        let engine = Engine::new(instance.clone());
+        for db in ["Orders", "Stock"] {
+            instance.create_database(db).unwrap();
+            engine
+                .open_session(db, "sa")
+                .unwrap()
+                .execute_batch("CREATE TABLE t(i INT)")
+                .unwrap();
+        }
+        let store = RaftStore::open(&dir).unwrap();
+        let mut s = RaftState::new();
+        s.current_term = 1;
+        s.applying = true;
+        s.commit_index = 3;
+        let nonce = *uuid::Uuid::new_v4().as_bytes();
+        s.follower_attempt = Some(nonce);
+        for (index, db, sql) in [
+            (1, "Orders", "INSERT t VALUES(1)"),
+            (2, "Stock", "INSERT t VALUES(2)"),
+            (3, "Orders", "BEGIN TRAN; INSERT t VALUES(3); COMMIT"),
+        ] {
+            s.log.push(LogEntry {
+                index,
+                db: db.into(),
+                term: 1,
+                sql: sql.into(),
+                applied_locally: false,
+            });
+        }
+        store.save(&s, false).unwrap();
+        let mut receipts = follower_receipts(nonce, s.log.iter());
+        assert_eq!(receipts.len(), 2);
+        for entry in &s.log {
+            assert!(store.read_state(Some(&engine)).is_err());
+            apply_entry(&engine, entry.clone(), receipts.remove(&entry.index)).unwrap();
+        }
+        // A receipt is evidence only for the specific persisted attempt and log.
+        let original = s.log[0].sql.clone();
+        s.log[0].sql = "INSERT t VALUES(9)".into();
+        store.save(&s, false).unwrap();
+        assert!(store.read_state(Some(&engine)).is_err());
+        s.log[0].sql = original;
+        s.follower_attempt = Some(*uuid::Uuid::new_v4().as_bytes());
+        store.save(&s, false).unwrap();
+        assert!(store.read_state(Some(&engine)).is_err());
+        s.follower_attempt = Some(nonce);
+        store.save(&s, false).unwrap();
+        drop((engine, instance, store));
+
+        let store = RaftStore::open(&dir).unwrap();
+        let engine = Engine::new(Instance::open_dir(dir.join("data")).unwrap());
+        assert_eq!(store.read_state(Some(&engine)).unwrap().last_applied, 3);
+        assert_eq!(store.load().unwrap().last_applied, 3);
+        for (db, expected) in [("Orders", vec![1, 3]), ("Stock", vec![2])] {
+            let result = engine
+                .open_session(db, "sa")
+                .unwrap()
+                .execute_batch("SELECT i FROM t ORDER BY i")
+                .unwrap();
+            let pockettsql_types::ExecOutput::ResultSet(rows) = &result[0] else {
+                panic!()
+            };
+            assert_eq!(
+                rows.rows,
+                expected
+                    .into_iter()
+                    .map(|i| vec![pockettsql_types::SqlValue::Int(i)])
+                    .collect::<Vec<_>>()
+            );
+        }
+        drop((store, engine));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn retransmission_is_idempotent_and_failed_apply_never_advances_or_restarts_silently() {

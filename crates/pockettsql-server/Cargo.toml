@@ -10,6 +10,8 @@ description = "Run a local T-SQL database for SQL Server clients and integration
 include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
+sha2 = { workspace = true }
+uuid = { workspace = true }
 clap = { workspace = true }
 pockettsql-catalog = { workspace = true }
 pockettsql-engine = { workspace = true }

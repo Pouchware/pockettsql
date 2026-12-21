@@ -9,6 +9,12 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["abc", "abc", "3"]],
         },
         Scenario {
+            name: "coercion_isnull_before_arithmetic",
+            setup: "",
+            query: "SELECT CAST(ISNULL(CAST(NULL AS decimal(6,2)),1.239)*1000 AS int), CAST(ISNULL(CAST(NULL AS decimal(6,2)),-1.235)*1000 AS int), CAST(ISNULL(CAST(1 AS decimal(6,2)),9999999)*1000 AS int)",
+            expected_rows: vec![vec!["1240", "-1240", "1000"]],
+        },
+        Scenario {
             name: "coercion_lazy_branches",
             setup: "",
             query: "SELECT CASE WHEN 1=1 THEN 1 ELSE 'bad' END, COALESCE(2, 'bad'), ISNULL(3, 'bad'), IIF(1=0, 'bad', 4), COALESCE('002', 1) + 1;",

@@ -419,6 +419,8 @@ fn lower_call_body(
     let mut arg_is_raw = Vec::with_capacity(args.len());
     let mut nullable_argument = false;
     let mut nullable_iif_branch = false;
+    let mut all_nullable = true;
+    let mut coalesce_nullable = None;
     for a in args {
         match a {
             FunctionArg::Star => {
@@ -439,6 +441,17 @@ fn lower_call_body(
                 let be = lower_expr(e, ctx, scope)?;
                 nullable_iif_branch |= !arg_types.is_empty() && be.nullable;
                 nullable_argument |= be.nullable;
+                all_nullable &= be.nullable;
+                if fn_upper == "COALESCE" {
+                    // Constant NULL operands affect type precedence but cannot be selected.
+                    let mut input = e;
+                    while let Expr::Cast { expr, .. } | Expr::Convert { expr, .. } = input {
+                        input = expr;
+                    }
+                    if !matches!(input, Expr::Null) {
+                        coalesce_nullable.get_or_insert(be.nullable);
+                    }
+                }
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
                 let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
@@ -818,38 +831,31 @@ fn lower_call_body(
             }
         }
         "ISNULL" => {
-            let first_ty = match arg_types.first() {
-                Some(SqlType::Null) => arg_types.get(1).cloned().unwrap_or(SqlType::Null),
-                Some(ty) => ty.clone(),
-                None => SqlType::Null,
+            let [first, replacement] = arg_types.as_slice() else {
+                return Err(SqlError::new(174, 15, 1, "The isnull function requires 2 argument(s)."));
             };
-            let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
-            let sql = if first_ty.is_integer() && arg_types.get(1).is_some_and(|t| t != &first_ty) {
-                let spec_idx = ctx.push_param(SqlValue::String(first_ty.serialize_spec()));
-                let source = conversion_source(&arg_types[1], &first_ty);
-                format!("tsql_convert(?{spec_idx}, {raw_coalesce}, 0, 0{source})")
-            } else if matches!(
-                first_ty,
-                SqlType::Char(_)
-                    | SqlType::VarChar(Some(_))
-                    | SqlType::NChar(_)
-                    | SqlType::NVarChar(Some(_))
-                    | SqlType::Binary(_)
-                    | SqlType::VarBinary(_)
-            ) {
-                let spec_idx = ctx.push_param(SqlValue::String(first_ty.serialize_spec()));
-                format!("tsql_convert(?{spec_idx}, {raw_coalesce}, 0, 0)")
+            let target = match (first, replacement) {
+                (SqlType::Null, SqlType::Null) => &SqlType::Int,
+                (SqlType::Null, ty) => ty,
+                (ty, _) => ty,
+            };
+            // ISNULL converts only the selected replacement, before any parent
+            // expression observes it. Keep its source type off the first arm.
+            let fallback = if replacement != target && *replacement != SqlType::Null {
+                let idx = ctx.push_param(SqlValue::String(target.serialize_spec()));
+                let source = conversion_source(replacement, target);
+                format!("tsql_convert(?{idx}, {}, 0, 0{source})", arg_sqls[1])
             } else {
-                raw_coalesce
+                arg_sqls[1].clone()
             };
             BoundExpr {
-                sql,
-                sql_type: first_ty,
-                nullable: arg_types.get(1).is_none(),
+                sql: format!("COALESCE({}, {fallback})", arg_sqls[0]),
+                sql_type: target.clone(),
+                nullable: all_nullable,
             }
         }
         "COALESCE" => conditional_result(
-            ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, true,
+            ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
         ),
         "IIF" if arg_sqls.len() >= 3 => conditional_result(
             ctx,

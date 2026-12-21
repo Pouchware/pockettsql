@@ -212,7 +212,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     return Err(SqlError::new(4924, 16, 1, format!("Column '{cname}' does not exist in table '{table}'.")));
                 };
                 // Never strip a constraint or index to make DROP COLUMN succeed.
-                ensure_column_independent(conn, meta.object_id, cname)?;
+                ensure_column_independent(conn, &meta, cname)?;
                 if meta.columns[pos].is_identity {
                     let oid = meta.object_id;
                     conn.execute_batch(&format!("DROP TRIGGER IF EXISTS main.__pql_identity_{oid}")).map_err(storage_error)?;
@@ -290,13 +290,16 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 let rewrite = ColumnRewrite::required(&existing.sql_type, &eff_ty)
                     || eff_nullable.is_some_and(|nullable| nullable != existing.nullable)
                     || target_collation != existing.collation_name.as_deref();
+                if !rewrite && existing.sql_type != eff_ty {
+                    ensure_expression_independent(conn, &meta, &existing.name)?;
+                }
                 if !rewrite || matches!(eff_ty, SqlType::DateTime | SqlType::SmallDateTime) {
                     validate_alter_column_existing_rows(
                         conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
                     )?;
                 }
                 if rewrite {
-                    ensure_column_independent(conn, meta.object_id, &existing.name)?;
+                    ensure_column_independent(conn, &meta, &existing.name)?;
                     let edit = ColumnRewrite {
                         conversion,
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
@@ -1075,7 +1078,44 @@ fn drop_index_inner(
     Ok(())
 }
 
-fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> Result<(), SqlError> {
+// Stored SQL comes from the DDL binder. Column references are delimited
+// identifiers. Do not mistake string literals, function names, or the
+// generated column's own declaration for references to a source column.
+fn ensure_expression_independent(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), SqlError> {
+    use pockettsql_parser::{TokenKind, tokenize};
+    let check = |sql: &str| -> Result<(), SqlError> {
+        if tokenize(sql)?.iter().any(|t| matches!(&t.kind,
+            TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.eq_ignore_ascii_case(name)))
+        {
+            return Err(SqlError::new(4922, 16, 1, format!("An expression depends on column '{name}'.")));
+        }
+        Ok(())
+    };
+    if meta.columns.iter().any(|c| c.is_computed) {
+        let clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
+        for column in meta.columns.iter().filter(|c| c.is_computed) {
+            let quoted = sqlite_ident(&column.name);
+            let definition = clauses.iter().find_map(|sql| sql.trim_start().strip_prefix(&quoted))
+                .ok_or_else(|| SqlError::internal("Missing computed column definition."))?;
+            check(definition)?;
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT definition FROM __sys_check_constraints WHERE parent_object_id=?1
+         UNION ALL SELECT filter_definition FROM __sys_indexes
+            WHERE object_id=?1 AND filter_definition IS NOT NULL
+         UNION ALL SELECT filter_definition FROM __sys_user_stats
+            WHERE object_id=?1 AND filter_definition IS NOT NULL"
+    ).map_err(storage_error)?;
+    let mut rows = stmt.query([meta.object_id]).map_err(storage_error)?;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        check(&row.get::<_, String>(0).map_err(storage_error)?)?;
+    }
+    Ok(())
+}
+
+fn ensure_column_independent(conn: &Connection, meta: &TableMeta, cname: &str) -> Result<(), SqlError> {
+    let object_id = meta.object_id;
     let dependent: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM __sys_columns c
          WHERE c.object_id = ?1 AND c.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (
@@ -1088,7 +1128,7 @@ fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> 
     if dependent {
         return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
     }
-    Ok(())
+    ensure_expression_independent(conn, meta, cname)
 }
 
 /// Resolve conversion legality from catalog types before scanning for NULLs

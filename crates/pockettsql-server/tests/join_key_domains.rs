@@ -557,3 +557,25 @@ fn ddl_predicates_share_column_comparison_rules() {
     }
     assert_eq!(s.execute_batch("INSERT FilterKeys VALUES(3,1,N'a')").unwrap_err().number, 2601);
 }
+
+#[test]
+fn dependent_schema_expressions_block_collation_changes() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for dependency in [
+        "ALTER TABLE Dependencies ADD token AS REPLACE(k,N'a',N'x')",
+        "ALTER TABLE Dependencies ADD CONSTRAINT CK_k CHECK (k<>N'b')",
+        "CREATE UNIQUE INDEX IX_Filter ON Dependencies(id) WHERE k=N'a'",
+    ] {
+        s.execute_batch("CREATE TABLE Dependencies(id INT NOT NULL, k NVARCHAR(8) COLLATE Latin1_General_BIN2,
+            spare NVARCHAR(8), literal AS REPLACE(N'k', N'k', N'spare'));
+            INSERT Dependencies(id,k) VALUES(1,N'A'),(2,N'a')").unwrap();
+        s.execute_batch(dependency).unwrap();
+        let err = s.execute_batch("ALTER TABLE Dependencies ALTER COLUMN k NVARCHAR(8) COLLATE Turkish_CI_AS")
+            .expect_err(dependency);
+        assert_eq!(err.number, 4922, "{dependency}: {err:?}");
+        assert_eq!(rows(&mut s, "SELECT id FROM Dependencies WHERE k=N'a'"), vec![vec![SqlValue::Int(2)]]);
+        s.execute_batch("ALTER TABLE Dependencies ALTER COLUMN spare NVARCHAR(8) COLLATE Latin1_General_BIN2;
+            DROP TABLE Dependencies").unwrap();
+    }
+}

@@ -104,7 +104,7 @@ struct LockState {
     // Only active schema changes need a name-to-object mapping. Ordinary
     // row requests never scan the full set of held row locks.
     schema_objects: HashMap<LockKey, i64>,
-    read_gates: HashMap<LockKey, std::sync::Weak<RwLock<()>>>,
+    read_gates: HashMap<LockKey, Vec<std::sync::Weak<RwLock<()>>>>,
     wait_for: HashMap<u64, HashSet<u64>>,
     priorities: HashMap<u64, i8>,
     victims: HashSet<u64>,
@@ -257,19 +257,26 @@ impl LockManager {
         self.acquire_new(tx_id, key, mode, timeout_ms, None).map(|_| ())
     }
 
-    /// Plans retain a shared gate for each referenced table. Weak entries
-    /// allow eviction without coupling the plan cache to the lock manager.
-    pub fn read_gate(&self, key: LockKey) -> Arc<RwLock<()>> {
-        let mut state = self.state.lock();
-        if let Some(gate) = state.read_gates.get(&key).and_then(std::sync::Weak::upgrade) {
-            return gate;
-        }
-        if state.read_gates.len() >= 1024 {
-            state.read_gates.retain(|_, gate| gate.strong_count() != 0);
+    /// A session-local cached statement owns one gate across all its
+    /// dependencies. Readers never compete on a shared table cache line.
+    pub fn register_reader(&self, keys: &[LockKey]) -> Option<Arc<RwLock<()>>> {
+        if keys.is_empty() {
+            return None;
         }
         let gate = Arc::new(RwLock::new(()));
-        state.read_gates.insert(key, Arc::downgrade(&gate));
-        gate
+        let mut state = self.state.lock();
+        let map = &mut state.read_gates;
+        if map.len() >= 1024 && map.len() == map.capacity() {
+            map.retain(|_, readers| readers.iter().any(|g| g.strong_count() > 0));
+        }
+        for key in keys {
+            let readers = map.entry(key.clone()).or_default();
+            if readers.len() == readers.capacity() {
+                readers.retain(|g| g.strong_count() > 0);
+            }
+            readers.push(Arc::downgrade(&gate));
+        }
+        Some(gate)
     }
 
     /// Returns a release token only for a newly acquired name. A failed
@@ -285,8 +292,9 @@ impl LockManager {
         // Publishing ownership first bars new compiled readers. Drain prior
         // executions without holding the lock manager mutex. Both waits
         // consume the same timeout budget.
-        let gate = self.state.lock().read_gates.get(&key).and_then(std::sync::Weak::upgrade);
-        if let Some(gate) = gate {
+        let readers: Vec<_> = self.state.lock().read_gates.get(&key)
+            .into_iter().flatten().filter_map(std::sync::Weak::upgrade).collect();
+        for gate in readers {
             if timeout_ms < 0 {
                 drop(gate.write());
             } else {
@@ -651,6 +659,27 @@ mod version_tests {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    #[test]
+    fn schema_changes_wait_for_every_reader_of_a_join() {
+        let locks = LockManager::new();
+        let a = LockKey::schema("db", "dbo", "a");
+        let b = LockKey::schema("db", "dbo", "b");
+        let first = locks.register_reader(std::slice::from_ref(&a)).unwrap();
+        let second = locks.register_reader(&[a.clone(), b.clone()]).unwrap();
+        let change = |key| locks.begin_schema_change(2, key, 0, 0, None);
+        let a_read = first.read();
+        let join_read = second.read();
+        drop(a_read);
+        assert_eq!(change(a.clone()).unwrap_err().state, 56);
+        assert_eq!(change(b.clone()).unwrap_err().state, 56);
+        assert!(!locks.has_holders());
+        drop(join_read);
+        let _a_read = first.read();
+        let token = change(b).unwrap().unwrap();
+        locks.release_schema_change(2, token);
+        assert_eq!(change(a).unwrap_err().state, 56);
+    }
 
     #[test]
     fn schema_and_row_requests_conflict_in_both_orders() {

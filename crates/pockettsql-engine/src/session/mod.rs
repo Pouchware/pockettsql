@@ -146,6 +146,7 @@ pub(super) struct LocalPlanL1Entry {
     pub sql: Arc<str>,
     pub pdef: Arc<str>,
     pub plan: Arc<CompiledSelectPlan>,
+    pub read_gate: Option<Arc<RwLock<()>>>,
     pub stmt_gen: u64,
     pub raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
 }

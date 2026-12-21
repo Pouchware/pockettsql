@@ -3681,3 +3681,23 @@ off. A caught conversion left it uncommittable. Arithmetic overflow and
 division under ARITHABORT ON with ANSI_WARNINGS OFF differed from constraint
 violations. Verify additional origins (especially RPC binding, DDL, bulk
 loads, nested procedures and attention) before extending these conclusions.
+
+### Transaction ownership and binding failures
+
+The session transaction module owns logical scope, the storage coordinator,
+statement entry, failure disposition and transition events. Session adapters
+supply write and catalog events. The state machine tests enumerate all
+16,384 seven-step paths over begin, commit, doom and reset using a signed
+depth model. This is an internal invariant check, not SQL Server evidence.
+
+SQL Server 2022 and 2025 distinguish failed procedure argument binding
+from execution of an expression. With XACT_ABORT OFF, a bad string supplied
+to a float parameter produced 8114 and let the next write run. A failing
+CAST to float aborted the transaction. Supplying datetime2 to that parameter
+produced 206, state 2. StatementTermination compares both TRY and uncaught
+forms, the catch row, error sequence, transaction depth and surviving rows.
+The initial policy incorrectly treated every 8114 as a runtime conversion.
+Keep the binding origin through dispatch even when the error number matches.
+
+Pending verification includes direct driver RPC and prepared variants,
+failed physical cleanup, and isolation under writer upgrade contention.

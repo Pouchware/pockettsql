@@ -1305,16 +1305,9 @@ impl ColumnConversion {
                 && !matches!((source, target), (Date, Time(_)) | (Time(_), Date))) {
             return Ok(Self::StorageFunction);
         }
-        let incompatible = |a: &SqlType, b: &SqlType| {
-            (a.is_numeric() && matches!(b, UniqueIdentifier | Date | Time(_) | DateTime2(_) | DateTimeOffset(_)))
-                || matches!((a, b), (Date, Time(_)))
-        };
+        source.validate_assignment_pair(target)?;
         let from = source.sql_server_name();
         let to = target.sql_server_name();
-        if incompatible(source, target) || incompatible(target, source) {
-            return Err(SqlError::new(206, 16, 2,
-                format!("Operand type clash: {from} is incompatible with {to}")));
-        }
         Err(SqlError::internal(format!("Unsupported ALTER COLUMN conversion from {from} to {to}.")))
     }
 }

@@ -132,13 +132,32 @@ impl SqlType {
         }
     }
 
+    fn numeric_temporal_clash(&self, target: &Self) -> bool {
+        let modern_temporal = |ty: &Self| matches!(ty,
+            Self::Date | Self::Time(_) | Self::DateTime2(_) | Self::DateTimeOffset(_));
+        (self.is_numeric() && modern_temporal(target))
+            || (modern_temporal(self) && target.is_numeric())
+    }
+
+    /// Incompatible declared types fail even when the supplied value is NULL.
+    pub fn validate_assignment_pair(&self, target: &Self) -> Result<(), crate::SqlError> {
+        use SqlType::*;
+        if self.numeric_temporal_clash(target)
+            || (self.is_numeric() && *target == UniqueIdentifier)
+            || (*self == UniqueIdentifier && target.is_numeric())
+            || matches!((self, target), (Date, Time(_)) | (Time(_), Date))
+        {
+            return Err(crate::SqlError::new(206, 16, 2, format!(
+                "Operand type clash: {} is incompatible with {}",
+                self.sql_server_name(), target.sql_server_name())));
+        }
+        Ok(())
+    }
+
     /// CAST and CONVERT reject forbidden type pairs before evaluating
     /// the operand, including in TRY variants and for typed nulls.
     pub fn validate_explicit_conversion(&self, target: &Self) -> Result<(), crate::SqlError> {
-        let modern_temporal = |ty: &Self| matches!(ty,
-            Self::Date | Self::Time(_) | Self::DateTime2(_) | Self::DateTimeOffset(_));
-        if (self.is_numeric() && modern_temporal(target))
-            || (modern_temporal(self) && target.is_numeric())
+        if self.numeric_temporal_clash(target)
         {
             return Err(crate::SqlError::new(529, 16, 1, format!(
                 "Explicit conversion from data type {} to {} is not allowed.",

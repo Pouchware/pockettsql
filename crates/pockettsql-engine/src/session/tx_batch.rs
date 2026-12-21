@@ -260,6 +260,13 @@ impl Session {
             tm.columns.iter().map(|c| c.name.clone()).collect()
         };
 
+        if (!wire_col_names.is_empty() && wire_col_names.len() != target_cols.len())
+            || rows.iter().any(|row| row.len() != target_cols.len())
+        {
+            return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
+        }
+        let rowcount = i32::try_from(rows.len()).map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
+        let count = rows.len() as u64;
         let col_sql: Vec<String> = target_cols.iter().map(|c| sqlite_ident(c)).collect();
         let placeholders: Vec<String> = (1..=target_cols.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
@@ -291,7 +298,6 @@ impl Session {
                     .map(|row| {
                         let vals: Vec<String> = row
                             .iter()
-                            .take(target_cols.len())
                             .map(render_tsql_literal)
                             .collect();
                         format!("({})", vals.join(", "))
@@ -301,63 +307,36 @@ impl Session {
             }
         }
 
-        let started_tx = self.trancount == 0;
-        if started_tx {
-            retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE"))
-                .map_err(|e| self.map_sqlite_err(e))?;
+        self.with_write_scope(true, &mut Vec::new(), |session, _| {
+            let mut stmt = session.conn.prepare(&sql).map_err(|e| session.map_sqlite_err(e))?;
+            for row in &rows {
+                let params = row.iter().map(sql_value_to_sqlite_param);
+                stmt.execute(rusqlite::params_from_iter(params)).map_err(|e| session.map_sqlite_err(e))?;
+            }
+            Ok(())
+        })?;
+        if self.trancount == 0 && count > 0 {
+            self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
-
-        let res = (|| -> Result<u64, SqlError> {
-            let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
-            let mut count = 0u64;
-            for row in rows {
-                let params: Vec<rusqlite::types::Value> = row
-                    .iter()
-                    .take(target_cols.len())
-                    .map(sql_value_to_sqlite_param)
-                    .collect();
-                retry_busy(|| stmt.execute(rusqlite::params_from_iter(params.iter())))
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                count += 1;
-            }
-            Ok(count)
-        })();
-
-        match res {
-            Ok(count) => {
-                if started_tx {
-                    self.conn
-                        .execute_batch("COMMIT")
-                        .map_err(|e| self.map_sqlite_err(e))?;
+        if need_replay_sql {
+            let db_now = self.current_db();
+            for chunk_sql in replay_chunks {
+                if self.trancount > 0 {
+                    self.pending_wal_batches.push((db_now.clone(), chunk_sql));
+                } else {
+                    self.publish_write(&db_now, &chunk_sql)?;
                 }
-                if need_replay_sql {
-                    let db_now = self.current_db();
-                    for chunk_sql in replay_chunks {
-                        if self.trancount > 0 {
-                            self.pending_wal_batches.push((db_now.clone(), chunk_sql));
-                        } else {
-                            self.publish_write(&db_now, &chunk_sql)?;
-                        }
-                    }
-                }
-                self.metrics
-                    .bulk_rows_inserted
-                    .fetch_add(count, Ordering::Relaxed);
-                self.rowcount = count as i32;
-                if count > 0 && tm.columns.iter().any(|c| c.is_identity) {
-                    self.set_last_identity(self.conn.last_insert_rowid());
-                }
-                Ok(count)
-            }
-            Err(e) => {
-                if started_tx {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                }
-                Err(e)
             }
         }
+        self.metrics
+            .bulk_rows_inserted
+            .fetch_add(count, Ordering::Relaxed);
+        self.rowcount = rowcount;
+        if count > 0 && tm.columns.iter().any(|c| c.is_identity) {
+            self.set_last_identity(self.conn.last_insert_rowid());
+        }
+        Ok(count)
     }
-
 
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount == 0 {

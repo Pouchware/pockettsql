@@ -21,7 +21,15 @@ fn caught_uncommittable_transaction_is_rolled_back_before_reuse() {
          BEGIN CATCH SELECT XACT_STATE(); END CATCH",
     );
     assert!(matches!(outputs.last(), Some(ExecOutput::Error(err)) if err.number == 3998));
-    assert_eq!(scalar(outputs), SqlValue::SmallInt(-1));
+    let mut sets = outputs.iter().filter_map(|output| match output {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    });
+    let failed = sets.next().unwrap();
+    assert_eq!(failed.columns.len(), 1);
+    assert!(failed.rows.is_empty());
+    assert_eq!(sets.next().unwrap().rows, vec![vec![SqlValue::SmallInt(-1)]]);
+    assert!(sets.next().is_none());
     assert_eq!(s.trancount(), 0);
     s.reset_connection(true).unwrap();
     assert_eq!(s.execute_batch("COMMIT").unwrap_err().number, 3902);

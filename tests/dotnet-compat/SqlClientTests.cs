@@ -12,6 +12,20 @@ namespace DotnetCompat;
 [Collection("PocketTSQL")]
 public sealed class SqlClientTests(PocketTSQLServerFixture fx)
 {
+    [Fact]
+    public async Task OwnerPermissionProbeBindsAllArguments()
+    {
+        await using var conn = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false));
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            DECLARE @canRead INT = HAS_PERMS_BY_NAME(@objectName, 'OBJECT', 'SELECT');
+            SELECT @canRead;
+            """;
+        cmd.Parameters.Add("@objectName", SqlDbType.NVarChar, 128).Value = "sys.all_columns";
+        Assert.Equal(1, await cmd.ExecuteScalarAsync());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

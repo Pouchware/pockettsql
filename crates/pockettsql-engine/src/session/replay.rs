@@ -10,6 +10,38 @@ pub(super) struct Journal {
     final_request: Option<String>,
 }
 
+// These statements can share the current storage transaction. USE,
+// transaction control and options that change transaction ownership cannot.
+fn local_statement(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(_)
+        | Stmt::Insert(_)
+        | Stmt::Update(_)
+        | Stmt::Delete(_)
+        | Stmt::Merge(_)
+        | Stmt::Declare(_)
+        | Stmt::SetVar { .. }
+        | Stmt::SelectAssign(_)
+        | Stmt::NoOp => true,
+        Stmt::SetOption(opt) => [
+            "NOCOUNT",
+            "XACT_ABORT",
+            "NOEXEC",
+            "PARSEONLY",
+            "SHOWPLAN_TEXT",
+            "SHOWPLAN_XML",
+            "SHOWPLAN_ALL",
+        ]
+        .iter()
+        .any(|name| opt.option.eq_ignore_ascii_case(name)),
+        _ => false,
+    }
+}
+
+fn read_only_tail(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Select(s) if s.body.into_target().is_none()) || matches!(stmt, Stmt::NoOp)
+}
+
 impl Session {
     pub(super) fn replay_enabled(&self) -> bool {
         (!self.archiving_suppressed && self.instance.has_wal_archiver())
@@ -26,7 +58,12 @@ impl Session {
         (self.showplan_text || self.showplan_xml || self.showplan_all)
             && statements
                 .filter(|s| crate::engine::stmt_contains_write(s))
-                .all(|s| matches!(s, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
+                .all(|s| {
+                    matches!(
+                        s,
+                        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+                    )
+                })
             && !parsed.batches.iter().flat_map(|b| &b.statements).any(|s| {
                 matches!(
                     s,
@@ -47,18 +84,11 @@ impl Session {
             && self.trancount == 0
             && !self.implicit_transactions
             && !self.skips_request(parsed)
-            && parsed.batches.iter().flat_map(|b| &b.statements).all(|s| {
-                matches!(
-                    s,
-                    Stmt::Insert(_)
-                        | Stmt::Update(_)
-                        | Stmt::Delete(_)
-                        | Stmt::Merge(_)
-                        | Stmt::Declare(_)
-                        | Stmt::SetVar { .. }
-                        | Stmt::NoOp
-                )
-            })
+            && parsed
+                .batches
+                .iter()
+                .flat_map(|b| &b.statements)
+                .all(local_statement)
     }
 
     pub(super) fn replay_request(&self, parsed: &ParsedBatchEntry) -> bool {
@@ -92,24 +122,20 @@ impl Session {
             return false;
         }
         let mut depth = self.trancount;
-        let mut statements = parsed.batches.iter().flat_map(|b| &b.statements).peekable();
+        let mut statements = parsed.batches.iter().flat_map(|b| &b.statements);
         while let Some(stmt) = statements.next() {
             match stmt {
                 Stmt::BeginTran { .. } => depth += 1,
                 Stmt::CommitTran { .. } if depth > 1 => depth -= 1,
-                Stmt::CommitTran { .. } if depth == 1 && statements.peek().is_none() => {
+                Stmt::CommitTran { .. } if depth == 1 && statements.clone().all(read_only_tail) => {
                     if self.journal.writes || parsed.has_write {
                         self.journal.final_request = Some(sql.to_owned());
                         return true;
                     }
                 }
-                Stmt::Insert(_)
-                | Stmt::Update(_)
-                | Stmt::Delete(_)
-                | Stmt::Merge(_)
-                | Stmt::SaveTran { .. }
-                    if depth > 0 => {}
-                Stmt::Declare(_) | Stmt::SetVar { .. } | Stmt::NoOp => {}
+                Stmt::SaveTran { .. } if depth > 0 => {}
+                _ if local_statement(stmt)
+                    && (depth > 0 || !crate::engine::stmt_contains_write(stmt)) => {}
                 _ => return false,
             }
         }

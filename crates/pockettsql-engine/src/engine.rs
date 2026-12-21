@@ -725,8 +725,11 @@ impl SharedWritePlanCache {
 
 pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Select(_)
-        | Stmt::UseDatabase { .. }
+        Stmt::Select(sel) => sel.body.into_target().is_some_and(|target| {
+            let name = target.table_name();
+            target.parts.len() != 1 || !name.starts_with('#') || name.starts_with("##")
+        }),
+        Stmt::NoOp | Stmt::UseDatabase { .. }
         | Stmt::Declare(_)
         | Stmt::DeclareTable { .. }
         | Stmt::SetVar { .. }

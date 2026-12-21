@@ -214,8 +214,10 @@ impl Session {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
         }
+        let planned = self.showplan_text || self.showplan_xml || self.showplan_all;
+        let executes = !self.parseonly && !self.noexec && !planned;
         let res = self.exec_stmt_inner(stmt, outputs);
-        if res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
+        if executes && res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
             self.invalidate_db_schema();
         }
         res
@@ -268,7 +270,8 @@ impl Session {
         {
             return Ok(FlowSignal::None);
         }
-        if self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
+        if !(self.showplan_text || self.showplan_xml || self.showplan_all)
+            && self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
         }
         if self.trancount > 0
@@ -1012,6 +1015,10 @@ impl Session {
     fn exec_select_stmt(&mut self, sel: &SelectStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         self.check_select_permissions(sel)?;
         self.check_select_disabled_clustered_indexes(sel)?;
+        if sel.body.into_target().is_some() && (self.showplan_text || self.showplan_xml || self.showplan_all) {
+            let (bound, _) = pockettsql_binder::binder::bind_select_into(sel, &self.conn, self)?;
+            return self.emit_showplan(&bound.sql, outputs);
+        }
         self.maybe_sync_dynamic_sys_views(sel)?;
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);

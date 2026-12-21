@@ -325,3 +325,78 @@ fn successful_votes_publish_one_replayable_unit_per_commit() {
         assert_eq!(rows.rows, [1, 2, 4, 5].map(|n| vec![SqlValue::Int(n)]));
     }
 }
+
+struct Follower;
+impl pockettsql_catalog::ReplicationHook for Follower {
+    fn is_leader(&self) -> bool {
+        false
+    }
+    fn replicate_write(&self, _: &str, _: &str) -> Result<(), pockettsql_types::SqlError> {
+        panic!("a read-only replica cannot publish writes")
+    }
+}
+
+#[test]
+fn select_into_requires_a_write_vote_and_read_only_selects_do_not() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(instance.clone());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    instance.set_replication_hook(Some(std::sync::Arc::new(Follower)));
+    s.execute_batch("SELECT 1 AS i").unwrap();
+    for sql in [
+        "SELECT 1 AS i INTO target",
+        "IF 1=1 SELECT 1 AS i INTO target",
+    ] {
+        assert_eq!(s.execute_batch(sql).unwrap_err().number, 3906);
+    }
+    instance.set_replication_hook(Some(std::sync::Arc::new(RejectWrites(Default::default()))));
+    let err = s.execute_batch("SELECT 1 AS i INTO target").unwrap_err();
+    assert!(err.message.contains("quorum unavailable"), "{err}");
+    assert_eq!(
+        s.execute_batch("SELECT * FROM target").unwrap_err().number,
+        208
+    );
+}
+
+#[test]
+fn plan_only_select_into_cannot_create_a_table() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for mode in ["SHOWPLAN_TEXT", "SHOWPLAN_XML", "SHOWPLAN_ALL"] {
+        s.execute_batch(&format!("SET {mode} ON")).unwrap();
+        let out = s.execute_batch("SELECT 1 AS i INTO ghost").unwrap();
+        s.execute_batch(&format!("SET {mode} OFF")).unwrap();
+        assert_eq!(
+            s.execute_batch("SELECT * FROM ghost").unwrap_err().number,
+            208
+        );
+        assert!(matches!(out.first(), Some(ExecOutput::ResultSet(_))));
+    }
+}
+
+#[test]
+fn read_statements_cannot_bypass_replication_rollback() {
+    for sql in [
+        "INSERT t VALUES(1); SELECT i FROM t",
+        "SELECT 1 AS before_write; INSERT t VALUES(1)",
+        "BEGIN TRAN; INSERT t VALUES(1); SELECT i FROM t; COMMIT",
+        "BEGIN TRAN; INSERT t VALUES(1); COMMIT; SELECT i FROM t",
+        "SET NOCOUNT ON; INSERT t VALUES(1); SET NOCOUNT OFF",
+    ] {
+        let instance = Instance::in_memory().unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE t(i INT)").unwrap();
+        instance.set_replication_hook(Some(std::sync::Arc::new(RejectWrites(Default::default()))));
+        let err = s.execute_batch(sql).unwrap_err();
+        assert!(err.message.contains("quorum unavailable"), "{sql}: {err}");
+        if s.trancount() > 0 {
+            s.rollback_tx(None).unwrap();
+        }
+        let out = s.execute_batch("SELECT i FROM t").unwrap();
+        let ExecOutput::ResultSet(rows) = &out[0] else {
+            panic!()
+        };
+        assert!(rows.rows.is_empty(), "{sql}");
+    }
+}

@@ -456,7 +456,7 @@ impl Session {
             .enumerate()
             .map(|(i, col)| {
                 let (eff_ty, alias_null) = if col.computed_expr.is_some() {
-                    (types[i].clone(), None)
+                    (types[i].0.clone(), None)
                 } else {
                     resolve_sql_type_alias(&self.conn, &col.sql_type)
                         .unwrap_or_else(|_| (col.sql_type.clone(), None))
@@ -484,7 +484,7 @@ impl Session {
                     identity_increment: col.identity.map(|x| x.1).unwrap_or(1),
                     is_primary_key: is_pk,
                     is_computed: col.computed_expr.is_some(),
-                    default_expr: None,
+                    default_expr: types[i].1.clone(),
                     collation_name: col_collation,
                     masking_function: col.masking_function.clone(),
                 }

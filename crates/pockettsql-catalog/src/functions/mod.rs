@@ -21,8 +21,11 @@ use rusqlite::types::{Type, Value, ValueRef};
 use sha2::{Digest, Sha256, Sha512};
 use uuid::Uuid;
 
+pub use clock::{ClockScope, SessionClock};
+
 
 mod crypto_agg;
+mod clock;
 mod datetime;
 mod json_path;
 mod json_vector;
@@ -57,6 +60,7 @@ pub struct SessionRuntimeInfo {
     pub arithabort: bool,
     pub arithignore: bool,
     pub arithmetic_notice: Option<i32>,
+    pub clock: Arc<SessionClock>,
     pub ansi_warnings: bool,
     pub context_info: Option<Vec<u8>>,
     pub last_catch_procedure: Option<String>,
@@ -136,6 +140,7 @@ impl Default for SessionRuntimeInfo {
             arithabort: true,
             arithignore: false,
             arithmetic_notice: None,
+            clock: Arc::default(),
             ansi_warnings: true,
             context_info: None,
             last_catch_procedure: None,

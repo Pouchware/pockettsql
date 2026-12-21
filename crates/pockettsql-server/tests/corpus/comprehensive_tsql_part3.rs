@@ -261,7 +261,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "p3_temporal_between_and_from_to",
             setup: "CREATE TABLE TempBt (Id INT PRIMARY KEY CLUSTERED, Val INT, SysStart DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, SysEnd DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (SysStart, SysEnd)) WITH (SYSTEM_VERSIONING = ON);",
-            query: "INSERT INTO TempBt (Id, Val) VALUES (1, 10); UPDATE TempBt SET Val = 20 WHERE Id = 1; SELECT COUNT(*) FROM TempBt FOR SYSTEM_TIME BETWEEN '2020-01-01' AND '2099-12-31';",
+            query: "INSERT INTO TempBt (Id, Val) VALUES (1, 10); WAITFOR DELAY '00:00:00.050'; UPDATE TempBt SET Val = 20 WHERE Id = 1; SELECT COUNT(*) FROM TempBt FOR SYSTEM_TIME BETWEEN '2020-01-01' AND '2099-12-31';",
             expected_rows: vec![vec!["2"]],
         },
         // --- DateTime & DateTimeOffset Edge Cases ---

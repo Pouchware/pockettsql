@@ -191,12 +191,23 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         let start = outputs.len();
+        let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
+            | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
         match self.exec_stmt_once(stmt, outputs) {
             Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => {
                 self.wait_for_storage(stmt, outputs, start)
             }
             result => result,
         }
+    }
+
+    /// Every reading of the clock in a statement returns the same time.
+    pub(super) fn hold_clock(&self, hold: bool) -> pockettsql_catalog::ClockScope {
+        let runtime = self.runtime.read();
+        if self.transaction.depth() == 0 && self.trigger_depth == 0 {
+            runtime.clock.end_transaction();
+        }
+        runtime.clock.enter(hold)
     }
 
     /// SQL Server sessions working on different objects do not conflict, but

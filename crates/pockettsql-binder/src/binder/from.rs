@@ -785,30 +785,35 @@ fn lower_table_source(
                 let union_src = format!(
                     "(SELECT {col_csv} FROM {phys} UNION ALL SELECT {col_csv} FROM {hist_ident})"
                 );
+                let period = |e: &Expr, ctx: &mut BindContext<'_>| -> Result<String, SqlError> {
+                    let value = lower_expr(e, ctx, outer_scope)?;
+                    Ok(crate::expr::branch_sql(value.sql, &value.sql_type, &SqlType::DateTime2(7)))
+                };
+                // A version that lived for no time is only in the history table.
                 let pred = match st_clause {
-                    pockettsql_parser::SystemTimeClause::All => "1 = 1".to_string(),
+                    pockettsql_parser::SystemTimeClause::All => "1".to_string(),
                     pockettsql_parser::SystemTimeClause::AsOf(e) => {
-                        let eb = lower_expr(e, ctx, outer_scope)?;
-                        format!("({sc} <= {} AND {} < {ec})", eb.sql, eb.sql)
+                        let eb = period(e, ctx)?;
+                        format!("({sc} <= {} AND {} < {ec})", eb, eb)
                     }
                     pockettsql_parser::SystemTimeClause::FromTo(s, e) => {
-                        let sb = lower_expr(s, ctx, outer_scope)?;
-                        let eb = lower_expr(e, ctx, outer_scope)?;
-                        format!("({sc} < {} AND {ec} > {})", eb.sql, sb.sql)
+                        let sb = period(s, ctx)?;
+                        let eb = period(e, ctx)?;
+                        format!("({sc} < {} AND {ec} > {})", eb, sb)
                     }
                     pockettsql_parser::SystemTimeClause::Between(s, e) => {
-                        let sb = lower_expr(s, ctx, outer_scope)?;
-                        let eb = lower_expr(e, ctx, outer_scope)?;
-                        format!("({sc} <= {} AND {ec} > {})", eb.sql, sb.sql)
+                        let sb = period(s, ctx)?;
+                        let eb = period(e, ctx)?;
+                        format!("({sc} <= {} AND {ec} > {})", eb, sb)
                     }
                     pockettsql_parser::SystemTimeClause::ContainedIn(s, e) => {
-                        let sb = lower_expr(s, ctx, outer_scope)?;
-                        let eb = lower_expr(e, ctx, outer_scope)?;
-                        format!("({sc} >= {} AND {ec} <= {})", sb.sql, eb.sql)
+                        let sb = period(s, ctx)?;
+                        let eb = period(e, ctx)?;
+                        format!("({sc} >= {} AND {ec} <= {})", sb, eb)
                     }
                 };
                 format!(
-                    "(SELECT {col_csv} FROM {union_src} WHERE {pred}) AS {}",
+                    "(SELECT {col_csv} FROM {union_src} WHERE {pred} AND {sc} < {ec}) AS {}",
                     sqlite_ident(&qual)
                 )
             } else if let Some(ts) = tablesample {

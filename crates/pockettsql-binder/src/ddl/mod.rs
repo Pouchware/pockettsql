@@ -690,6 +690,14 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     Ok(())
 }
 
+fn period_scale(ty: &SqlType) -> u8 {
+    if let SqlType::DateTime2(scale) = ty { *scale } else { 7 }
+}
+
+fn period_start(ty: &SqlType) -> String {
+    format!("tsql_period_start({})", period_scale(ty))
+}
+
 pub(super) fn create_temporal_triggers(
     conn: &Connection,
     object_id: i64,
@@ -702,6 +710,8 @@ pub(super) fn create_temporal_triggers(
     let t_q = sqlite_ident(phys);
     let h_q = sqlite_ident(hist_phys);
     let start_q = sqlite_ident(start_col);
+    let start = cols.iter().find(|c| c.name.eq_ignore_ascii_case(start_col))
+        .map_or_else(|| period_start(&SqlType::DateTime2(7)), |c| period_start(&c.sql_type));
     let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
     let col_names: Vec<String> = cols
         .iter()
@@ -713,7 +723,7 @@ pub(super) fn create_temporal_triggers(
         .filter(|c| c.computed_expr.is_none())
         .map(|c| {
             if c.name.eq_ignore_ascii_case(end_col) {
-                "tsql_getutcdate()".to_string()
+                period_start(&c.sql_type)
             } else {
                 format!("OLD.{}", sqlite_ident(&c.name))
             }
@@ -732,7 +742,7 @@ pub(super) fn create_temporal_triggers(
         WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
         BEGIN
             INSERT INTO {h_q} ({cols_csv}) VALUES ({old_csv});
-            UPDATE {t_q} SET {start_q} = tsql_getutcdate() WHERE {key} = NEW.{key};
+            UPDATE {t_q} SET {start_q} = {start} WHERE {key} = NEW.{key};
         END;
         CREATE TRIGGER {trig_del} AFTER DELETE ON {t_q}
         WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
@@ -745,13 +755,16 @@ pub(super) fn create_temporal_triggers(
     Ok(())
 }
 
-/// Column types include the ones that computed expressions produce.
+/// The type of a column, which a computed expression decides, and its catalog
+/// default.
+pub type TempColumn = (SqlType, Option<String>);
+
 pub fn build_temp_table_ddl(
     phys: &str,
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
     conn: &Connection,
-) -> Result<(String, Vec<SqlType>), SqlError> {
+) -> Result<(String, Vec<TempColumn>), SqlError> {
     validate_identity_count(phys, columns.iter().filter(|c| c.identity.is_some()).count())?;
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(columns, constraints)?;
@@ -765,7 +778,7 @@ pub fn build_temp_table_ddl(
             .any(|p| p.eq_ignore_ascii_case(&col.name));
         let bound = build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?;
         parts.push(bound.sql);
-        types.push(bound.ty);
+        types.push((bound.ty, catalog_default(col.default.as_ref(), conn)?));
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
         c.name.eq_ignore_ascii_case(&table_pk_cols[0])
@@ -1035,12 +1048,14 @@ fn build_column_sql_with_scope_named(
     if let Some(def_expr) = &col.default {
         if !matches!(def_expr, Expr::NextValueFor(_)) {
             let default = bind_default_expr(def_expr, conn)?;
+            default.sql_type.validate_assignment_pair(&eff_ty)?;
             parts.push(format!("DEFAULT ({})", default.sql));
         }
     } else if col.is_row_start {
-        parts.push("DEFAULT (tsql_getutcdate())".into());
+        parts.push(format!("DEFAULT ({})", period_start(&eff_ty)));
     } else if col.is_row_end {
-        parts.push("DEFAULT ('9999-12-31 23:59:59.999')".into());
+        let digits = usize::from(period_scale(&eff_ty));
+        parts.push(format!("DEFAULT ('9999-12-31 23:59:59.{:0<3}')", "9".repeat(digits)));
     } else if matches!(eff_ty, SqlType::RowVersion) {
         parts.push("DEFAULT X'0000000000000000'".into());
     }

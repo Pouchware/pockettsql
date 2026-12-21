@@ -1598,7 +1598,7 @@ fn wave17_babelfish_tsql_compat() {
         sess.execute_batch("SELECT DATETRUNC(hour, CAST('12:34:56' AS TIME));")
             .unwrap(),
     );
-    assert_eq!(rs_tm.rows[0][0].to_display_string(), "12:00:00");
+    assert_eq!(rs_tm.rows[0][0].to_display_string(), "12:00:00.0000000");
 
     // 4. Expanded sys.* catalog views
     let rs_types = first_rs(

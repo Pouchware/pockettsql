@@ -67,6 +67,8 @@ pub fn round_smalldatetime(dt: NaiveDateTime) -> Result<NaiveDateTime, &'static 
 }
 
 /// Canonical storage and literal spelling, preserving up to seven fractional digits.
+/// The stored text of datetime2, datetime and smalldatetime. The form does not
+/// depend on the scale, because SQLite compares and orders the text.
 pub fn format_timestamp(dt: NaiveDateTime) -> String {
     let nanos = dt.and_utc().timestamp_subsec_nanos();
     if nanos.is_multiple_of(1_000_000) {

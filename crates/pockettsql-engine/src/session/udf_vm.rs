@@ -46,6 +46,8 @@ pub(super) fn register_scalar_udf_hook(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
     parse_cache: ParseCache,
 ) {
+    let clock = Arc::clone(&runtime.read().clock);
+    let table_clock = Arc::clone(&clock);
     let rt_scalar = Arc::clone(&runtime);
     let pc_scalar = parse_cache.clone();
     let _ = conn.create_scalar_function(
@@ -60,6 +62,7 @@ pub(super) fn register_scalar_udf_hook(
             }
             let _depth_guard = UdfDepthGuard::enter()
                 .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+            let _clock = clock.enter(false);
             let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
             let schema: String = ctx.get(0)?;
             let fn_name: String = ctx.get(1)?;
@@ -99,6 +102,7 @@ pub(super) fn register_scalar_udf_hook(
             }
             let _depth_guard = UdfDepthGuard::enter()
                 .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+            let _clock = table_clock.enter(false);
             let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
             let schema: String = ctx.get(0)?;
             let fn_name: String = ctx.get(1)?;

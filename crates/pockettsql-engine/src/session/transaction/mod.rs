@@ -291,6 +291,7 @@ impl Session {
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
+        let _clock = self.hold_clock(true);
         let result = self.transaction.require_usable()
             .and_then(|()| self.require_committable())
             .and_then(|()| self.check_attention()).and_then(|()| {
@@ -707,7 +708,11 @@ impl Session {
             } else {
                 self.transaction.storage_ended();
             }
-            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
+            let id = self.instance.allocate_tx_id();
+            let mut runtime = self.runtime.write();
+            runtime.current_tx_id = id;
+            runtime.clock.begin_transaction();
+            drop(runtime);
             self.tx_resources.snapshot_ver = snapshot;
             self.record_transaction(transaction_events::Change::Begin);
         }

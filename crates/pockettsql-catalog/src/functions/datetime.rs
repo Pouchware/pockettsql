@@ -6,14 +6,23 @@ pub(super) fn register_datetime_udfs(
 ) -> rusqlite::Result<()> {
     // 2. Date/Time functions
     // GETDATE has the resolution of datetime, SYSDATETIME that of datetime2(7).
-    let legacy_now = || {
-        let now = Utc::now().naive_utc();
-        round_sql_datetime(now).unwrap_or(now).format("%Y-%m-%d %H:%M:%S%.3f").to_string()
-    };
-    reg_fn(conn, "tsql_getdate", 0, move |_ctx| Ok(legacy_now()))?;
-    reg_fn(conn, "tsql_getutcdate", 0, move |_ctx| Ok(legacy_now()))?;
-    reg_fn(conn, "tsql_sysdatetime", 0, |_ctx| Ok(datetime2_text(Utc::now().naive_utc())))?;
-    reg_fn(conn, "tsql_sysdatetimeoffset", 0, |_ctx| Ok(format!("{} +00:00", datetime2_text(Utc::now().naive_utc()))))?;
+    let clock = Arc::clone(&runtime.read().clock);
+    for name in ["tsql_getdate", "tsql_getutcdate"] {
+        let clock = Arc::clone(&clock);
+        reg_fn(conn, name, 0, move |_ctx| {
+            let now = clock.statement_time();
+            Ok(round_sql_datetime(now).unwrap_or(now).format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        })?;
+    }
+    let now = Arc::clone(&clock);
+    reg_fn(conn, "tsql_sysdatetime", 0, move |_ctx| Ok(datetime2_text(now.statement_time())))?;
+    let now = Arc::clone(&clock);
+    reg_fn(conn, "tsql_sysdatetimeoffset", 0, move |_ctx| Ok(format!("{} +00:00", datetime2_text(now.statement_time()))))?;
+    // The period columns of a temporal table take the transaction start.
+    reg_fn(conn, "tsql_period_start", 1, move |ctx| {
+        let scale: u32 = ctx.get(0)?;
+        Ok(pockettsql_types::temporal::format_timestamp(crate::tz::round_dt_to_scale(clock.transaction_time(), scale)))
+    })?;
     let rt_typed = Arc::clone(&runtime);
     // DATEADD keeps the type of its input, which the fourth argument names.
     reg_det(conn, "tsql_dateadd", 4, move |ctx| {
@@ -46,11 +55,13 @@ pub(super) fn register_datetime_udfs(
         let out = apply_dateadd(&part, n, dt).ok_or_else(overflow)?;
         let text = match ty {
             SqlType::Date => out.format("%Y-%m-%d").to_string(),
-            SqlType::Time(_) => datetime2_text(out)[11..].to_owned(),
+            SqlType::Time(scale) => {
+                let (rounded, fraction) = crate::tz::format_subsec_fraction(out, scale.into());
+                format!("{}{fraction}", rounded.format("%H:%M:%S"))
+            }
             SqlType::DateTime => round_sql_datetime(out).map_err(|_| overflow())?
                 .format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
-            SqlType::SmallDateTime => round_smalldatetime(out).map_err(|_| overflow())?
-                .format("%Y-%m-%d %H:%M:%S").to_string(),
+            SqlType::SmallDateTime => datetime2_text(round_smalldatetime(out).map_err(|_| overflow())?),
             SqlType::DateTimeOffset(_) => format!("{} {}{:02}:{:02}", datetime2_text(out),
                 if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60),
             _ => datetime2_text(out),
@@ -368,13 +379,9 @@ pub(super) fn register_datetime_udfs(
             tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
-        if prec <= 0 {
-            Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
-        } else {
-            let width = (prec as usize).min(7);
-            let frac_str = format!("{frac:0>width$}");
-            Ok(Value::Text(format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
-        }
+        let digits = u32::try_from(prec).unwrap_or(0).min(7);
+        let nanos = frac * 10_i64.pow(9 - digits);
+        Ok(Value::Text(datetime2_text(dt + Duration::nanoseconds(nanos))))
     })?;
     reg_det(conn, "tsql_datetimefromparts", 7, |ctx| {
         for i in 0..7 {
@@ -440,7 +447,7 @@ pub(super) fn register_datetime_udfs(
             tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
-        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+        Ok(Value::Text(datetime2_text(dt)))
     })?;
     reg_det(conn, "tsql_datetimeoffsetfromparts", 10, |ctx| {
         for i in 0..10 {
@@ -1216,7 +1223,8 @@ pub(super) fn parse_datetime_val_fmt(v: ValueRef<'_>, dateformat: &str) -> Optio
 }
 
 fn datetime2_text(dt: NaiveDateTime) -> String {
-    format!("{}.{:07}", dt.format("%Y-%m-%d %H:%M:%S"), dt.nanosecond() % 1_000_000_000 / 100)
+    // Equal values must have equal text, because SQLite compares the text.
+    pockettsql_types::temporal::format_timestamp(dt)
 }
 
 fn valid_fraction(fraction: i64, scale: i64) -> bool {

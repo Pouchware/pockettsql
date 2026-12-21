@@ -52,9 +52,7 @@ fn date_midnight(target: &str, value: ValueRef<'_>) -> Option<Value> {
     // The existing scale-7 storage formatter uses milliseconds for exact
     // millisecond boundaries. Equality and set operations rely on that form.
     let suffix = match scale {
-        0 => " 00:00:00",
-        1..=6 => &" 00:00:00.000000"[..10 + usize::from(scale)],
-        7 => " 00:00:00.000",
+        0..=7 => " 00:00:00.000",
         _ => return None,
     };
     let mut result = String::with_capacity(date.len() + suffix.len());
@@ -1623,7 +1621,7 @@ pub(super) fn convert_value_with_style_fmt(
                     .0
             };
             let rounded = round_smalldatetime(dt).map_err(str::to_string)?;
-            Ok(Value::Text(rounded.format("%Y-%m-%d %H:%M:%S").to_string()))
+            Ok(Value::Text(pockettsql_types::temporal::format_timestamp(rounded)))
         }
         "DATETIME" => {
             let dt = if let ValueRef::Text(t) = val
@@ -1673,20 +1671,9 @@ pub(super) fn convert_value_with_style_fmt(
                         .to_string(),
                 );
             }
-            match explicit_scale {
-                Some(s) if s <= 6 => {
-                    let (rdt, frac) = crate::tz::format_subsec_fraction(dt, s);
-                    Ok(Value::Text(format!("{}{}", rdt.format("%Y-%m-%d %H:%M:%S"), frac)))
-                }
-                _ => {
-                    if dt.time().nanosecond() % 1_000_000 == 0 {
-                        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
-                    } else {
-                        let (rdt, frac) = crate::tz::format_subsec_fraction(dt, 7);
-                        Ok(Value::Text(format!("{}{}", rdt.format("%Y-%m-%d %H:%M:%S"), frac)))
-                    }
-                }
-            }
+            Ok(Value::Text(pockettsql_types::temporal::format_timestamp(
+                crate::tz::round_dt_to_scale(dt, explicit_scale.unwrap_or(7)),
+            )))
         }
         "DATETIMEOFFSET" => {
             let explicit_scale = upper.contains('(').then(|| {

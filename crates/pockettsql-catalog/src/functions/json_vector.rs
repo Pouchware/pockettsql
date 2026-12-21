@@ -243,6 +243,10 @@ pub(super) fn register_json_format_udfs(
         } else {
             String::new()
         };
+        let (type_tag, time_scale) = match type_tag.split_once(':') {
+            Some((tag, scale)) => (tag.to_owned(), scale.parse::<u32>().ok()),
+            None => (type_tag, None),
+        };
         let is_date_part = matches!(
             part.as_str(),
             "year"
@@ -373,14 +377,9 @@ pub(super) fn register_json_format_udfs(
                 .unwrap_or(t),
                 _ => unreachable!(),
             };
-            let formatted = if matches!(part.as_str(), "microsecond" | "mcs") {
-                trunc_t.format("%H:%M:%S%.6f").to_string()
-            } else if matches!(part.as_str(), "millisecond" | "ms") {
-                trunc_t.format("%H:%M:%S%.3f").to_string()
-            } else {
-                trunc_t.format("%H:%M:%S").to_string()
-            };
-            return Ok(Value::Text(formatted));
+            let (time, fraction) = crate::tz::format_subsec_fraction(
+                NaiveDate::default().and_time(trunc_t), time_scale.unwrap_or(7));
+            return Ok(Value::Text(format!("{}{fraction}", time.format("%H:%M:%S"))));
         }
 
         let dto_parsed: Option<(chrono::NaiveDateTime, i16)> = if type_tag == "datetimeoffset" {
@@ -448,29 +447,15 @@ pub(super) fn register_json_format_udfs(
                 .unwrap_or(dt),
             _ => unreachable!(),
         };
-        let subsec7 = truncated.time().nanosecond() / 100;
+        let text = pockettsql_types::temporal::format_timestamp(truncated);
         if let Some(off) = dto_offset {
             let sign = if off >= 0 { '+' } else { '-' };
-            let abs = off.abs();
-            return Ok(Value::Text(format!(
-                "{}.{subsec7:07} {}{:02}:{:02}",
-                truncated.format("%Y-%m-%d %H:%M:%S"),
-                sign,
-                abs / 60,
-                abs % 60
-            )));
+            return Ok(Value::Text(format!("{text} {sign}{:02}:{:02}", off.abs() / 60, off.abs() % 60)));
         }
         if type_tag == "date" || (type_tag.is_empty() && date_only && is_date_part) {
             Ok(Value::Text(truncated.date().format("%Y-%m-%d").to_string()))
-        } else if matches!(type_tag.as_str(), "datetime2") {
-            Ok(Value::Text(format!(
-                "{}.{subsec7:07}",
-                truncated.format("%Y-%m-%d %H:%M:%S")
-            )))
-        } else if matches!(part.as_str(), "microsecond" | "mcs") {
-            Ok(Value::Text(truncated.format("%Y-%m-%d %H:%M:%S%.6f").to_string()))
         } else {
-            Ok(Value::Text(truncated.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+            Ok(Value::Text(text))
         }
     })?;
 

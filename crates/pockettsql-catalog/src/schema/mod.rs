@@ -7,6 +7,7 @@ mod crud;
 mod rebuild;
 pub use rebuild::{TableCopy, rebuild_table, table_clauses};
 mod identity;
+mod timestamps;
 mod typed_keys;
 mod rowversion;
 pub use rowversion::{advance_rowversion, install_rowversion, remove_rowversion};
@@ -161,6 +162,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         reconcile_text_collations(conn)?;
         identity::upgrade(conn)?;
         rowversion::upgrade(conn)?;
+        timestamps::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;

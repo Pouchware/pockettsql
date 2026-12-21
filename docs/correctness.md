@@ -3991,5 +3991,20 @@ column types. AUTO assigns an unqualified column of a join to the preceding tabl
 
 The 183 conversion batches differ from SQL Server 2022 only in one missing error
 3621. Known differences: an UPDATE does not carry a variable from row to row and
-reads `SET @x = column = value` as a comparison, and temporal tables use the
-statement time in milliseconds instead of the transaction start.
+reads `SET @x = column = value` as a comparison.
+
+## Timestamps and the clock
+
+- SQLite compares the text of a timestamp. A `datetime2(0)` literal was stored as
+  `10:00:01` and a parameter as `10:00:01.000`, so `WHERE c = @p` found no row.
+  Only scale 3, and some values of scale 7, matched. All producers now write one
+  form, which does not depend on the scale. A file from an earlier version is
+  rewritten once when it opens; `PRAGMA user_version` records it.
+- A matrix of 90 scale and value pairs with 13 comparisons each (variable, key,
+  other scale, DATEADD, IN, range, aggregate) now agrees with SQL Server 2022.
+- A statement reads the clock once. GETDATE and SYSDATETIME return one value for
+  all rows; a function body reads the clock again, as on the server.
+- Period columns take the transaction start at the scale of the column. A row
+  version with equal start and end stays in the history table, but
+  `FOR SYSTEM_TIME` does not return it.
+- Defaults of a temporary table were stored without conversion to the column type.

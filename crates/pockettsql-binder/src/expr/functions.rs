@@ -2409,13 +2409,16 @@ fn lower_datepart_fn(
     if fn_upper == "DATETRUNC" {
         let type_tag = match arg_types.last() {
             Some(SqlType::Date) => "date",
-            Some(SqlType::Time(_)) => "time",
             Some(SqlType::SmallDateTime) => "smalldatetime",
             Some(SqlType::DateTime) => "datetime",
             Some(SqlType::DateTimeOffset(_)) => "datetimeoffset",
             _ => "datetime2",
         };
-        let tag_idx = ctx.push_param(SqlValue::String(type_tag.to_string()));
+        let type_tag = match arg_types.last() {
+            Some(SqlType::Time(scale)) => format!("time:{scale}"),
+            _ => type_tag.to_string(),
+        };
+        let tag_idx = ctx.push_param(SqlValue::String(type_tag));
         lowered_args.push(format!("?{tag_idx}"));
     }
     let sql_fn = match fn_upper {

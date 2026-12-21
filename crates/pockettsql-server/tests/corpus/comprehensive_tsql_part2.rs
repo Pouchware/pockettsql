@@ -143,7 +143,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "p2_temporal_current_vs_all_count",
             setup: "CREATE TABLE TempPol2 (Id INT PRIMARY KEY CLUSTERED, V NVARCHAR(10), SysStart DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, SysEnd DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (SysStart, SysEnd)) WITH (SYSTEM_VERSIONING = ON);",
-            query: "INSERT INTO TempPol2 (Id, V) VALUES (1, N'v1'); UPDATE TempPol2 SET V = N'v2' WHERE Id = 1; SELECT (SELECT COUNT(*) FROM TempPol2) AS CurCnt, (SELECT COUNT(*) FROM TempPol2 FOR SYSTEM_TIME ALL) AS AllCnt;",
+            query: "INSERT INTO TempPol2 (Id, V) VALUES (1, N'v1'); WAITFOR DELAY '00:00:00.050'; UPDATE TempPol2 SET V = N'v2' WHERE Id = 1; SELECT (SELECT COUNT(*) FROM TempPol2) AS CurCnt, (SELECT COUNT(*) FROM TempPol2 FOR SYSTEM_TIME ALL) AS AllCnt;",
             expected_rows: vec![vec!["1","2"]],
         },
         // --- COLLATION ---

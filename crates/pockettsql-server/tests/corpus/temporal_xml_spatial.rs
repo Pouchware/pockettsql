@@ -13,12 +13,64 @@ pub fn scenarios() -> Vec<Scenario> {
                     ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.EmpHistArchive));
                     GO
                     INSERT INTO EmpHist (Id, Salary) VALUES (1, 1000), (2, 2000);
+                    WAITFOR DELAY '00:00:00.050';
                     UPDATE EmpHist SET Salary = 1500 WHERE Id = 1;
                     DELETE FROM EmpHist WHERE Id = 2;",
             query: "SELECT COUNT(*) FROM EmpHist;
                     SELECT COUNT(*) FROM EmpHist FOR SYSTEM_TIME ALL WHERE Id = 1;
                     SELECT COUNT(*) FROM EmpHist FOR SYSTEM_TIME ALL WHERE Id = 2;",
             expected_rows: vec![vec!["1"], vec!["2"], vec!["1"]],
+        },
+        Scenario {
+            name: "temporal_versions_use_the_transaction_start",
+            setup: "CREATE TABLE TranHist (
+                        Id INT PRIMARY KEY,
+                        Val INT NOT NULL,
+                        SysStart DATETIME2(3) GENERATED ALWAYS AS ROW START NOT NULL,
+                        SysEnd DATETIME2(3) GENERATED ALWAYS AS ROW END NOT NULL,
+                        PERIOD FOR SYSTEM_TIME (SysStart, SysEnd)
+                    ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.TranHistArchive));
+                    GO
+                    INSERT INTO TranHist (Id, Val) VALUES (1, 1), (2, 2);
+                    WAITFOR DELAY '00:00:00.050';
+                    BEGIN TRAN;
+                    UPDATE TranHist SET Val = 10 WHERE Id = 1;
+                    WAITFOR DELAY '00:00:00.050';
+                    UPDATE TranHist SET Val = 11 WHERE Id = 1;
+                    DELETE FROM TranHist WHERE Id = 2;
+                    COMMIT;",
+            query: "SELECT COUNT(*), COUNT(DISTINCT SysEnd), SUM(IIF(SysStart = SysEnd, 1, 0)) FROM TranHistArchive;
+                    SELECT Id, Val FROM TranHist FOR SYSTEM_TIME ALL ORDER BY Id, Val;
+                    SELECT CONVERT(varchar(30), SysEnd, 121) FROM TranHist;",
+            expected_rows: vec![vec!["3", "1", "1"], vec!["1", "1"], vec!["1", "11"], vec!["2", "2"], vec!["9999-12-31 23:59:59.999"]],
+        },
+        Scenario {
+            name: "datetime2_variables_equal_columns_at_every_scale",
+            setup: "CREATE TABLE StampT (c0 DATETIME2(0), c1 DATETIME2(1), c2 DATETIME2(2), c4 DATETIME2(4), c5 DATETIME2(5), c7 DATETIME2(7), t TIME(1), s SMALLDATETIME);
+                    GO
+                    INSERT INTO StampT VALUES ('2024-01-01 10:00:01', '2024-01-01 10:00:01.5', '2024-01-01 10:00:01.12', '2024-01-01 10:00:01.1234', '2024-01-01 10:00:01.12', '2024-01-01 10:00:01.1234', '10:00:01.5', '2024-01-01 10:01');",
+            query: "DECLARE @v0 DATETIME2(0) = '2024-01-01 10:00:01', @v1 DATETIME2(1) = '2024-01-01 10:00:01.5', @v2 DATETIME2(2) = '2024-01-01 10:00:01.12', @v4 DATETIME2(4) = '2024-01-01 10:00:01.1234', @v5 DATETIME2(5) = '2024-01-01 10:00:01.12', @v7 DATETIME2(7) = '2024-01-01 10:00:01.1234', @t TIME(1) = '10:00:01.5', @s SMALLDATETIME = '2024-01-01 10:01';
+                    SELECT COUNT(*) FROM StampT WHERE c0 = @v0 AND c0 = DATEADD(second, 0, @v0); SELECT COUNT(*) FROM StampT WHERE c1 = @v1 AND c1 = DATEADD(second, 0, @v1); SELECT COUNT(*) FROM StampT WHERE c2 = @v2 AND c2 = DATEADD(second, 0, @v2); SELECT COUNT(*) FROM StampT WHERE c4 = @v4 AND c4 = DATEADD(second, 0, @v4); SELECT COUNT(*) FROM StampT WHERE c5 = @v5 AND c5 = DATEADD(second, 0, @v5); SELECT COUNT(*) FROM StampT WHERE c7 = @v7 AND c7 = DATEADD(second, 0, @v7);
+                    SELECT COUNT(*) FROM StampT WHERE t = DATEADD(second, 0, @t) AND s = @s AND DATETRUNC(hour, t) = TIMEFROMPARTS(10, 0, 0, 0, 0);",
+            expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
+        },
+        Scenario {
+            name: "temp_table_defaults_take_the_column_type",
+            setup: "",
+            query: "CREATE TABLE #d (i INT, a INT DEFAULT 1.7, b DECIMAL(9,2) DEFAULT 1.239, c CHAR(4) DEFAULT 'a', d DATETIME DEFAULT '2024-01-01 10:00:00.005', e DATETIME2(2) DEFAULT '20240101', f AS i * 1.5);
+                    INSERT INTO #d (i) VALUES (1);
+                    SELECT a, b, DATALENGTH(c), CONVERT(VARCHAR(30), d, 121), IIF(e = '2024-01-01', 1, 0), f FROM #d;",
+            expected_rows: vec![vec!["1", "1.24", "4", "2024-01-01 10:00:00.007", "1", "1.5"]],
+        },
+        Scenario {
+            name: "clock_is_constant_within_a_statement",
+            setup: "CREATE TABLE ClockT (i INT IDENTITY PRIMARY KEY, d DATETIME2 DEFAULT SYSDATETIME(), g DATETIME DEFAULT GETDATE());",
+            query: "INSERT INTO ClockT (d) SELECT SYSDATETIME() FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)) a(x) CROSS JOIN (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)) b(x) CROSS JOIN (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)) c(x);
+                    SELECT COUNT(*), COUNT(DISTINCT d), COUNT(DISTINCT g) FROM ClockT;
+                    DECLARE @end DATETIME2 = DATEADD(ms, 30, SYSDATETIME()), @n INT = 0;
+                    WHILE SYSDATETIME() < @end SET @n = 1;
+                    SELECT @n, IIF(SYSDATETIME() = SYSDATETIME(), 1, 0);",
+            expected_rows: vec![vec!["1000", "1", "1"], vec!["1", "1"]],
         },
         Scenario {
             name: "temporal_for_system_time_as_of_future_past",

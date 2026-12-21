@@ -617,6 +617,19 @@ impl Session {
         Ok(())
     }
 
+    // SQL Server aborts the shared transaction on a conflicting
+    // physical commit, SAVE or rollback to a named savepoint.
+    fn require_exclusive_transaction(&mut self, state: u8) -> Result<(), SqlError> {
+        if let Some(id) = self.pending_mars_transaction
+            && self.transaction_descriptor() == id
+        {
+            self.rollback_tx(None)?;
+            return Err(SqlError::new(3981, 16, state,
+                "The transaction operation cannot be performed because there are pending requests working on this transaction."));
+        }
+        Ok(())
+    }
+
     pub fn commit_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
@@ -625,6 +638,9 @@ impl Session {
                 1,
                 "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
             ));
+        }
+        if self.trancount == 1 {
+            self.require_exclusive_transaction(1)?;
         }
         self.require_committable()?;
         if self.trancount == 1 {
@@ -712,6 +728,7 @@ impl Session {
                 "Cannot issue SAVE TRANSACTION when there is no active transaction.",
             ));
         }
+        self.require_exclusive_transaction(2)?;
         self.require_committable()?;
         let slot = self.tx_savepoints.len();
         if self.tx_sqlite_active {
@@ -935,6 +952,7 @@ impl Session {
                     format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
                 ));
             };
+            self.require_exclusive_transaction(3)?;
             if self.xact_uncommittable {
                 return Err(SqlError::new(3931, 16, 1,
                     "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));

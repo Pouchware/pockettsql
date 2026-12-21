@@ -3188,3 +3188,23 @@ pre-execution cancellation diagnostic. An already aborted transaction is
 not rolled back again. WAITFOR independently tests execution without a DML
 termination INFO. The ten batch-owned cases matched 2022 and 2025 in both
 storage modes. Still test compilation after prior writes and nested RPCs.
+
+### MARS transaction ownership with open readers
+
+The previous implementation discarded ALL_HEADERS and let an independent
+request commit writes despite an outstanding reader. Both references abort
+the transaction with 3981, including when all rows fit one packet. Parse the
+descriptor and outstanding request count before dispatch. Require exclusive
+access at the engine boundary for physical COMMIT (state 1), SAVE (2) and
+rollback to a savepoint (3). Full rollback remains legal. Reject malformed or
+ambiguous MARS transaction header lists before execution. Exact diagnostics
+for malformed clients remain unverified.
+
+Nested depth follows logical batch completion. A flow-controlled reader can
+publish its earlier @@TRANCOUNT when its last packet leaves the server. Apply
+this only to the same still-active transaction. MarsTransaction.cs checks TM,
+SQL, RPC, dynamic SQL, nested operations, closed, drained and unread readers,
+transaction state and the rows observed by an independent connection. All 19
+matched both 2022 and 2025 in both storage modes. Pending: other execution
+environment fields, mismatched descriptors, non-SqlClient clients, and
+interleaving with more than two siblings.

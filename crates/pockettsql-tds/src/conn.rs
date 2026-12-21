@@ -1904,6 +1904,7 @@ fn execute_tds_request(
 }
 
 struct MarsSidState {
+    completion: Option<pockettsql_engine::session::transaction_events::MarsDepth>,
     seq_in: u32,
     seq_out: u32,
     peer_wndw: u32,

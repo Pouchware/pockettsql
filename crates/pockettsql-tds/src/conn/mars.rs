@@ -19,6 +19,26 @@ fn execute_request(
     max_body: usize,
 ) -> BatchResult {
     let mut prefix = Vec::new();
+    let header = match req.kind {
+        PacketType::SqlBatch | PacketType::Rpc | PacketType::TransactionManager
+            if req.status & 2 == 0 =>
+        {
+            let Some(header) = crate::packet::transaction_header(&req.body) else {
+                // Never execute an ambiguous COMMIT as an exclusive request.
+                encode_error(
+                    &mut prefix,
+                    &SqlError::internal("Invalid MARS transaction header."),
+                );
+                encode_done(&mut prefix, 0xfd, 2, 0, 0);
+                return BatchResult {
+                    prefix,
+                    out: TdsWorkOutcome::Raw(Vec::new()),
+                };
+            };
+            Some(header)
+        }
+        _ => None,
+    };
     // Process RESET before determining which transaction belongs to this
     // batch. IGNORE must still discard the request without executing it.
     if matches!(req.kind, PacketType::SqlBatch | PacketType::Rpc)
@@ -46,8 +66,9 @@ fn execute_request(
         req.status &= !0x18;
     }
     let initial = sess.transaction_descriptor();
-    let mut out =
-        execute_tds_request_outcome(sess, req.kind, req.status, req.body, client_ce, max_body);
+    let mut out = sess.with_mars_requests(header, |sess| {
+        execute_tds_request_outcome(sess, req.kind, req.status, req.body, client_ce, max_body)
+    });
     if let TdsWorkOutcome::Outputs { outputs, .. } = &mut out
         && let Err(error) = sess.finish_mars_batch(initial, outputs)
     {
@@ -115,6 +136,7 @@ pub(super) async fn handle_mars_connection(
     let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
     let mut queue = VecDeque::<Request>::new();
     let mut active: Option<Worker> = None;
+    let mut published = session.mars_depth();
     let mut session = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
 
@@ -131,6 +153,7 @@ pub(super) async fn handle_mars_connection(
                 && let Some(req) = queue.pop_front()
             {
                 let mut sess = Box::new(session.take().expect("idle MARS session"));
+                sess.publish_mars_depth(published);
                 let (ih, flag) = sess.interrupt_handle();
                 active = Some(Worker {
                     sid: req.sid,
@@ -201,6 +224,15 @@ pub(super) async fn handle_mars_connection(
                     &bytes,
                 ));
                 flush_sid_out(&mut stream, sid, st).await?;
+                // Preserve logical batch completion order across flow control.
+                // The engine may finish materializing a reader long before
+                // the last response packet can leave this SID.
+                let depth = sess.mars_depth();
+                if st.pending_out.is_empty() {
+                    published = depth;
+                } else {
+                    st.completion = Some(depth);
+                }
             }
             session = Some(*sess);
             active = None;
@@ -218,6 +250,7 @@ pub(super) async fn handle_mars_connection(
             sids.insert(
                 sid,
                 MarsSidState {
+                    completion: None,
                     seq_in: 0,
                     seq_out: 0,
                     peer_wndw: hdr.wndw.max(1),
@@ -265,6 +298,11 @@ pub(super) async fn handle_mars_connection(
             if let Some(st) = sids.get_mut(&sid) {
                 st.peer_wndw = st.peer_wndw.max(hdr.wndw);
                 flush_sid_out(&mut stream, sid, st).await?;
+                if st.pending_out.is_empty()
+                    && let Some(depth) = st.completion.take()
+                {
+                    published = depth;
+                }
             }
             continue;
         }
@@ -376,7 +414,13 @@ pub(super) async fn handle_mars_connection(
                     });
                 }
             }
-            if !flush_sid_out(&mut stream, sid, st).await? {
+            let sent = flush_sid_out(&mut stream, sid, st).await?;
+            if st.pending_out.is_empty()
+                && let Some(depth) = st.completion.take()
+            {
+                published = depth;
+            }
+            if !sent {
                 let ack = SmpHeader {
                     flags: SMP_ACK,
                     sid,

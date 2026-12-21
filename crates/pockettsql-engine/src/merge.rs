@@ -127,7 +127,7 @@ fn execute_merge_inner(
     let mut pending = Vec::new();
 
     let mut output = m.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-        sess, out, tgt_meta, Some((src_alias, src_cols)), None,
+        sess, out, tgt_meta, Some((src_alias, src_cols, m)), None,
     )).transpose()?;
 
     let target_scope: Vec<ScopeColumn> = tgt_meta
@@ -202,7 +202,13 @@ fn execute_merge_inner(
                         }
                         if !modified.insert(rowid) {
                             return Err(SqlError::new(8672, 16, 1,
-                                "The MERGE statement attempted to UPDATE or DELETE the same row more than once."));
+                                concat!(
+                                    "The MERGE statement attempted to UPDATE or DELETE the same row more than once. ",
+                                    "This happens when a target row matches more than one source row. ",
+                                    "A MERGE statement cannot UPDATE/DELETE the same row of the target table multiple times. ",
+                                    "Refine the ON clause to ensure a target row matches at most one source row, ",
+                                    "or use the GROUP BY clause to group the source rows."
+                                )));
                         }
                         pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: srow });
                         break;

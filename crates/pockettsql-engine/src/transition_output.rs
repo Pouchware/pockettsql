@@ -24,7 +24,7 @@ impl TransitionOutput {
         session: &Session,
         out: &OutputClause,
         meta: &TableMeta,
-        source: Option<(&str, &[ColumnMeta])>,
+        source: Option<(&str, &[ColumnMeta], &pockettsql_parser::MergeStmt)>,
         event: Option<TriggerEvent>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
@@ -48,23 +48,28 @@ impl TransitionOutput {
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
-        for (alias, hidden) in [
-            ("inserted", event == Some(TriggerEvent::Delete)),
-            ("deleted", event == Some(TriggerEvent::Insert)),
+        let actions = source.map(|(_, _, merge)| crate::merge::action_events(merge)).unwrap_or_default();
+        for (alias, absent) in [
+            ("inserted", TriggerEvent::Delete),
+            ("deleted", TriggerEvent::Insert),
         ] {
             for c in target {
                 add(
-                    if hidden { "" } else { alias },
+                    if event == Some(absent) { "" } else { alias },
                     &c.name,
                     &c.sql_type,
-                    source.is_some() || c.nullable,
+                    actions.contains(&absent) || c.nullable,
                     c.is_identity,
                 );
             }
         }
-        if let Some((alias, cols)) = source {
+        if let Some((alias, cols, merge)) = source {
+            let missing = |clause: &pockettsql_parser::MergeWhen|
+                matches!(clause, pockettsql_parser::MergeWhen::NotMatchedBySource { .. });
+            let nullable = merge.when_clauses.iter().any(missing);
+            let qualifier = if merge.when_clauses.iter().all(missing) { "" } else { alias };
             for c in cols {
-                add(alias, &c.name, &c.sql_type, true, c.is_identity);
+                add(qualifier, &c.name, &c.sql_type, nullable || c.nullable, c.is_identity);
             }
             ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
         }

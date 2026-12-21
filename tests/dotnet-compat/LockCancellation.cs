@@ -19,6 +19,17 @@ public sealed partial class TypedOracleTests
     [Theory]
     [MemberData(nameof(CancellationCases))]
     public async Task CancelBlockedWrite(bool schema, bool rpc, bool transaction, bool abort, bool caught)
+        => await CheckCancellation(schema, rpc, transaction, abort, caught, false);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task MarsCancelBlockedWrite(bool schema, bool rpc)
+        => await CheckCancellation(schema, rpc, false, false, false, true);
+
+    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -26,7 +37,7 @@ public sealed partial class TypedOracleTests
         async Task<List<object>> Run(string connectionString, bool reference)
         {
             await using var owner = new SqlConnection(connectionString);
-            await using var writer = new SqlConnection(connectionString);
+            await using var writer = new SqlConnection(new SqlConnectionStringBuilder(connectionString) { MultipleActiveResultSets = mars }.ConnectionString);
             await owner.OpenAsync();
             await writer.OpenAsync();
             if (reference) await VerifyReference(owner);
@@ -42,6 +53,12 @@ public sealed partial class TypedOracleTests
                     update = $"BEGIN TRY {update}; END TRY BEGIN CATCH THROW 50001, 'Attention reached CATCH', 1; END CATCH";
                 await using var cmd = new SqlCommand(update, writer);
                 if (rpc) cmd.Parameters.Add("@v", System.Data.SqlDbType.Int).Value = 100;
+                // Leave more than one SMP window unread while cancelling a different SID.
+                var siblingRows = string.Join(",", Enumerable.Range(1, 32).Select(n => $"({n})"));
+                await using var sibling = new SqlCommand(
+                    $"SELECT n, REPLICATE(N'x', 3900) FROM (VALUES {siblingRows}) AS v(n) ORDER BY n", writer);
+                await using var cursor = mars ? await sibling.ExecuteReaderAsync() : null;
+                if (cursor != null) Assert.True(await cursor.ReadAsync());
                 await Execute(owner, "BEGIN TRANSACTION");
                 Task<int> work;
                 try
@@ -64,6 +81,18 @@ public sealed partial class TypedOracleTests
                 {
                     foreach (SqlError e in ex.Errors)
                         events.Add((e.Number, e.Class, e.State, e.Message));
+                }
+                if (cursor != null)
+                {
+                    var padding = new string('x', 3900);
+                    for (var n = 1; n <= 32; ++n)
+                    {
+                        if (n > 1) Assert.True(await cursor.ReadAsync());
+                        Assert.Equal(n, cursor.GetInt32(0));
+                        Assert.Equal(padding, cursor.GetString(1));
+                    }
+                    Assert.False(await cursor.ReadAsync());
+                    await cursor.CloseAsync();
                 }
                 await using (var state = new SqlCommand($"SELECT @@TRANCOUNT, XACT_STATE(), v FROM dbo.{name} WHERE k=1", writer))
                 await using (var result = await state.ExecuteReaderAsync())

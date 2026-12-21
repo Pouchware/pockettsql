@@ -1287,6 +1287,24 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
         assert_eq!(reply[reply.len() - 12] & 4, active, "{sql}");
     }
 
+    // Child execution uses a separate result vector. Its first transaction
+    // starts after the caller's first result, not at the start of the batch.
+    for inner in [
+        "BEGIN TRAN; SELECT 2; COMMIT",
+        "EXEC sp_executesql N'BEGIN TRAN; SELECT 2; COMMIT'",
+        "EXEC sp_executesql N'EXEC sp_executesql N''BEGIN TRAN; SELECT 2; COMMIT'''",
+    ] {
+        let sql = format!("SELECT 1; {inner}; SELECT 3");
+        write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &sql_batch(&sql)).await.unwrap();
+        let (_, _, reply) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        let begin = reply.windows(5).position(|b| b == [0xe3, 11, 0, 8, 8]).unwrap();
+        let end = reply.windows(6).position(|b| b == [0xe3, 11, 0, 9, 0, 8]).unwrap();
+        assert!(begin >= 13 && end >= begin + 27, "{sql}: {reply:?}");
+        assert_eq!(&reply[begin-13..begin-11], &[0xfd, 0x11], "{sql}");
+        assert_eq!(&reply[end-13..end-11], &[0xfd, 0x15], "{sql}");
+        assert_eq!(reply[reply.len() - 12] & 4, 0);
+    }
+
     let rs = verifier.query("SELECT V FROM dbo.WireSp74 ORDER BY V;").await.unwrap();
     assert_eq!(rs.rows, vec![vec![SqlValue::Int(10)]]);
 

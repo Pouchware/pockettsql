@@ -14,6 +14,7 @@ pub struct Trace {
     pub initially_active: bool,
     pub events: Vec<(usize, Change, [u8; 8])>,
     pub(super) position: usize,
+    pub(super) base: usize,
 }
 
 impl Session {

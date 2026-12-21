@@ -1166,6 +1166,11 @@ impl Session {
         let proc_name = exec_stmt.proc_name.display();
         self.cursor_output_handoff.clear();
         let mut rpc_outputs = Vec::new();
+        // EXEC accumulates results in a child vector before appending them
+        // to its caller. Keep lifecycle events relative to the outer stream.
+        let parent_base = self.transaction_trace.as_mut().map(|trace| {
+            std::mem::replace(&mut trace.base, trace.position)
+        });
         let rpc_res = self.execute_rpc_into(
             RpcCall {
                 proc_name,
@@ -1174,6 +1179,10 @@ impl Session {
             },
             &mut rpc_outputs,
         );
+        if let (Some(trace), Some(base)) = (&mut self.transaction_trace, parent_base) {
+            trace.base = base;
+            trace.position = base + outputs.len() + rpc_outputs.len();
+        }
         let handoff = std::mem::take(&mut self.cursor_output_handoff);
         if !handoff.is_empty() && !cursor_out_targets.is_empty() {
             let mut pos_cur_idx = 0usize;

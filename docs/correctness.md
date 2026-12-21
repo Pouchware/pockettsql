@@ -39,10 +39,15 @@ Both SQL Server versions returned 1240. NullTransport checks positive
 and negative rounding, scale reduction at precision 38, unused invalid
 branches and nullable alternatives. ConditionalScaleCampaign generates
 one to four conversion layers and compares rendered and amplified
-results plus metadata. Seeds 1933, 4583 and 7919 each cover 32 queries.
+results plus metadata. Seeds 1933, 4583 and 7919 each cover 32 queries per mode.
 Each query reads flags 1, 0 and NULL in order. CASE and IIF thus see
-true, false and unknown predicates. Error schedules and non-NULL first
-operands in the generated ISNULL and COALESCE layers remain to verify.
+true, false and unknown predicates. A second mode varies the first
+ISNULL and COALESCE operand and selects the nested expression on NULL.
+ConditionalBranchDiagnostics compares 24 active and inactive decimal
+conversions, including overflow and malformed text. The binder checks
+constant fallback conversions for nullability without raising errors
+on inactive branches. Runtime and binding share checked_decimal.
+Further work includes session-dependent errors and nonconstant fallbacks.
 
 ## Audit and backlog
 

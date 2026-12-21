@@ -1367,36 +1367,21 @@ pub(super) fn convert_value_with_style_fmt(
                     .and_then(|rest| rest.trim_end_matches(')').split(',').nth(1))
                     .and_then(|s| s.trim().parse::<u8>().ok())
             };
-            let out = match target_scale {
-                Some(s) => d
-                    .rescale(s)
-                    .map_err(|e| format!("TSQL_ERR_8115_16_8:{}", e.message))?,
-                None => d,
+            // Use the same rounding and range check as expression metadata,
+            // assignments and native typed values. Omitted scales default to 0.
+            let target = match base {
+                "MONEY" => SqlType::Money,
+                "SMALLMONEY" => SqlType::SmallMoney,
+                _ => SqlType::Decimal {
+                    precision: target_prec.unwrap_or(18),
+                    scale: target_scale.unwrap_or(0),
+                },
             };
-            if let Some(p) = target_prec {
-                let s_eff = target_scale.unwrap_or(0);
-                let int_digits = out.unscaled.abs().checked_div(10_i128.pow(s_eff as u32)).unwrap_or(0);
-                let max_int = 10_i128.checked_pow((p.saturating_sub(s_eff)) as u32).unwrap_or(i128::MAX);
-                if int_digits >= max_int {
-                    return Err(format!(
-                        "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type {base_lower}."
-                    ));
-                }
-            }
-            if is_sm && (out.unscaled < i32::MIN as i128 || out.unscaled > i32::MAX as i128) {
-                return Err(
-                    "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type smallmoney."
-                        .into(),
-                );
-            }
-            if base == "MONEY" && (out.unscaled < i64::MIN as i128 || out.unscaled > i64::MAX as i128) {
-                return Err(
-                    "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type money."
-                        .into(),
-                );
-            }
+            let out = target.checked_decimal(d).map_err(|_| format!(
+                "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type {base_lower}."
+            ))?;
             if numeric_roundabort
-                && target_scale.is_some_and(|s| s < d.scale)
+                && out.scale < d.scale
                 && out.rescale(d.scale).map(|r| r.unscaled != d.unscaled).unwrap_or(true)
             {
                 return Err(format!(

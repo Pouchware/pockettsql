@@ -8,10 +8,13 @@ namespace DotnetCompat;
 public sealed partial class TypedOracleTests
 {
     [Theory]
-    [InlineData(1933)]
-    [InlineData(4583)]
-    [InlineData(7919)]
-    public async Task ConditionalScaleCampaign(int seed)
+    [InlineData(1933, false)]
+    [InlineData(1933, true)]
+    [InlineData(4583, false)]
+    [InlineData(4583, true)]
+    [InlineData(7919, false)]
+    [InlineData(7919, true)]
+    public async Task ConditionalScaleCampaign(int seed, bool varyFirst)
     {
         if (ReferenceConnection() is not string cs) return;
         await using var reference = new SqlConnection(cs);
@@ -50,11 +53,13 @@ public sealed partial class TypedOracleTests
                 foreach (var (op, scale) in steps)
                 {
                     var empty = $"CAST(NULL AS decimal(12,{scale}))";
+                    var first = varyFirst ? $"CAST(flag AS decimal(12,{scale}))" : empty;
+                    var predicate = varyFirst ? "flag=1 OR flag IS NULL" : "flag=1";
                     expr = op switch {
-                        0 => $"ISNULL({empty},{expr})",
-                        1 => $"COALESCE({empty},{expr})",
-                        2 => $"IIF(flag=1,{expr},{empty})",
-                        _ => $"(CASE WHEN flag=1 THEN {expr} ELSE {empty} END)"
+                        0 => $"ISNULL({first},{expr})",
+                        1 => $"COALESCE({first},{expr})",
+                        2 => $"IIF({predicate},{expr},{empty})",
+                        _ => $"(CASE WHEN {predicate} THEN {expr} ELSE {empty} END)"
                     };
                     expr = $"CONVERT(varchar(40),{expr})";
                 }
@@ -76,9 +81,34 @@ public sealed partial class TypedOracleTests
                 else i++;
             }
             var minimal = Query(layers);
-            log.WriteLine($"seed={seed} trial={trial} original={original} reduced={minimal}");
+            log.WriteLine($"seed={seed} varyFirst={varyFirst} trial={trial} original={original} reduced={minimal}");
             Assert.Equal(await Read(reference, minimal), await Read(local, minimal));
             Assert.Fail("Original mismatch was not repeatable");
         }
+    }
+
+    [Fact]
+    public async Task ConditionalBranchDiagnostics()
+    {
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        var failures = new List<string>();
+        foreach (var first in new[] { "NULL", "1" })
+        foreach (var fallback in new[] { "'bad'", "'10000'", "'-1.235'" })
+        foreach (var expr in new[] {
+            $"ISNULL(n,{fallback})", $"COALESCE(n,{fallback})",
+            $"CASE WHEN n IS NULL THEN {fallback} ELSE n END", $"IIF(n IS NULL,{fallback},n)"
+        })
+        {
+            var sql = $"SELECT {expr} AS v FROM (VALUES(CAST({first} AS decimal(6,2)))) t(n)";
+            var expected = await ScalarSnapshot(reference,sql);
+            var actual = await ScalarSnapshot(local,sql);
+            if (expected != actual) failures.Add($"{sql} expected {expected} actual {actual}");
+        }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 }

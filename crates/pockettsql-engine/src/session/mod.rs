@@ -894,7 +894,7 @@ impl Session {
             api_cursors: HashMap::new(),
             api_prepared_cursors: HashMap::new(),
             next_api_cursor_handle: 180150001,
-            fetch_status: -1,
+            fetch_status: 0,
             proc_id_stack: Vec::new(),
             user_stack: Vec::new(),
             is_sysadmin_login,

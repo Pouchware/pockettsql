@@ -52,6 +52,13 @@ macro_rules! batch_fields {
 }
 
 batch_fields! {
+    // A sibling must see the last completed batch, even when the
+    // streaming batch has already finished writing to shared storage.
+    rowcount: i32,
+    last_identity: Option<i64>,
+    scope_identity: Option<i64>,
+    last_error: i32,
+    fetch_status: i32,
     datefirst: i32,
     dateformat: String,
     language: String,

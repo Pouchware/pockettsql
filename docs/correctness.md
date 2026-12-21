@@ -3254,3 +3254,17 @@ SET cases matched both reference versions in both storage modes, including
 independent inspection of rows in two same-named tables. Default schema
 changes, drop/recreate under the same database name, security context
 switching and cursor handles still require verification.
+
+### Batch globals and local cursor lifetime
+
+The last completed MARS batch supplies row count, error, identity and fetch
+status to the next batch. A materialized but undrained result must not
+publish those values early. Local cursor bindings expire at batch exit,
+while the last fetch outcome survives. Both references started with fetch
+status zero and returned minus one after an out-of-range fetch.
+
+Six SqlClient cases matched SQL Server 2022 and 2025 in memory and on disk.
+They compare typed observations before, during and after a reader and the
+stored identity sequence after sibling writes. Error values were zero in
+these cases. Nonzero errors, mixed global/local cursors, nested cursor
+output parameters and cancellation during fetch still need separate probes.

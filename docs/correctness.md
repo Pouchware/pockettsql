@@ -2930,3 +2930,13 @@ equivalence. The live blocked bulk comparison checks SqlClient diagnostics
 (including termination INFO without an extra severity-11 error), progress,
 connection state and durable rows. Outstanding cases include XACT_ABORT,
 explicit transaction timeouts, snapshot races and MARS attention.
+
+### Bulk transaction completion
+
+The blocked SqlBulkCopy matrix now crosses external transaction ownership
+with XACT_ABORT ON and OFF. On SQL Server 2022 and 2025, ON rolls back
+an earlier marker write in the same transaction and invalidates the
+SqlTransaction. OFF leaves it committable. Previously both committed.
+Use the same uncaught statement rollback policy in bulk and batch and
+retain typed bulk outcomes through attention handling so transaction
+notifications reach SqlClient. MARS cancellation remains unverified.

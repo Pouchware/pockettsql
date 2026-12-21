@@ -135,6 +135,7 @@ enum TdsWorkOutcome {
         outputs: Vec<ExecOutput>,
         is_rpc: bool,
     },
+    Bulk(Result<u64, SqlError>),
     Raw(Vec<u8>),
 }
 
@@ -156,7 +157,6 @@ async fn run_interruptible_direct<S, F>(
     metrics: &Arc<pockettsql_engine::EngineMetrics>,
     client_ce: bool,
     pkt_scratch: &mut Vec<u8>,
-    packet_type: PacketType,
     work: F,
 ) -> std::io::Result<Option<Box<Session>>>
 where
@@ -219,6 +219,13 @@ where
                 .await?;
             Ok(Some(s))
         }
+        RunOutcome::Done(mut s, TdsWorkOutcome::Bulk(result)) => {
+            let mut resp = Vec::new();
+            encode_bulk(&mut resp, result, s.take_transaction_trace().into());
+            write_tds_message_buf(stream, PacketType::TabularResult, spid, max_packet_size,
+                &resp, pkt_scratch).await?;
+            Ok(Some(s))
+        }
         RunOutcome::Done(s, TdsWorkOutcome::Raw(bytes)) => {
             write_tds_message_buf(
                 stream,
@@ -236,17 +243,20 @@ where
             let mut attn = Vec::new();
             let mut tx = Notifications::from(s.take_transaction_trace());
             tx.emit(&mut attn, usize::MAX);
-            if let TdsWorkOutcome::Outputs { outputs, .. } = out
-                && let Some(ExecOutput::Error(error)) = outputs.last()
-                && error.is_attention()
-            {
+            match out {
+                TdsWorkOutcome::Outputs { outputs, .. } => {
+                    if let Some(ExecOutput::Error(error)) = outputs.last()
+                        && error.is_attention()
+                    {
+                        encode_error(&mut attn, error);
+                    }
+                }
                 // Bulk timeout reports termination INFO without the SQL
                 // batch's severity-11 ERROR. SqlClient adds its own cancel.
-                if packet_type == PacketType::BulkLoad {
-                    crate::tokens::encode_termination_info(&mut attn, error);
-                } else {
-                    encode_error(&mut attn, error);
+                TdsWorkOutcome::Bulk(Err(error)) if error.is_attention() => {
+                    crate::tokens::encode_termination_info(&mut attn, &error);
                 }
+                _ => {}
             }
             encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
             write_tds_message_buf(
@@ -260,7 +270,7 @@ where
             .await?;
             Ok(Some(s))
         }
-        RunOutcome::TimedOut(s) => {
+        RunOutcome::TimedOut(mut s) => {
             cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             let mut msg = Vec::new();
             let err = pockettsql_types::SqlError::new(
@@ -269,8 +279,10 @@ where
                 0,
                 "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation.",
             );
+            let mut tx = Notifications::from(s.take_transaction_trace());
+            tx.emit(&mut msg, usize::MAX);
             encode_error(&mut msg, &err);
-            encode_done(&mut msg, 0xFD, 0x0002, 0x0000, 0);
+            encode_done(&mut msg, 0xFD, tx.status(0x0002), 0x0000, 0);
             write_tds_message_buf(
                 stream,
                 PacketType::TabularResult,
@@ -1210,7 +1222,6 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1367,7 +1378,6 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1388,7 +1398,6 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1409,7 +1418,6 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1442,17 +1450,19 @@ pub async fn handle_connection_with_limits(
 }
 
 fn execute_bulk(s: &mut Session, payload: &[u8], client_ce: bool) -> Result<u64, SqlError> {
+    s.observe_transactions();
     let (cols, rows) = parse_bulk_load_payload(payload, client_ce)
         .inspect_err(|_| s.cancel_pending_bulk())?;
     s.execute_bulk_rows(&cols, rows)
 }
 
-fn encode_bulk(resp: &mut Vec<u8>, result: Result<u64, SqlError>) {
+fn encode_bulk(resp: &mut Vec<u8>, result: Result<u64, SqlError>, mut tx: Notifications) {
+    tx.emit(resp, usize::MAX);
     match result {
-        Ok(count) => encode_done(resp, 0xFD, 0x0010, 0x00F0, count),
+        Ok(count) => encode_done(resp, 0xFD, tx.status(0x0010), 0x00F0, count),
         Err(err) => {
             encode_error(resp, &err);
-            encode_done(resp, 0xFD, 0x0002, 0x0000, 0);
+            encode_done(resp, 0xFD, tx.status(0x0002), 0x0000, 0);
         }
     }
 }
@@ -1508,19 +1518,7 @@ fn execute_tds_request_outcome(
                 }
             }
         }
-        PacketType::BulkLoad => {
-            match execute_bulk(s, &payload, client_ce) {
-                Err(error) if error.is_attention() => TdsWorkOutcome::Outputs {
-                    outputs: vec![ExecOutput::Error(error)],
-                    is_rpc: false,
-                },
-                result => {
-                    let mut resp = Vec::new();
-                    encode_bulk(&mut resp, result);
-                    TdsWorkOutcome::Raw(resp)
-                }
-            }
-        }
+        PacketType::BulkLoad => TdsWorkOutcome::Bulk(execute_bulk(s, &payload, client_ce)),
         _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload, client_ce, max_body)),
     }
 }
@@ -1873,7 +1871,7 @@ fn execute_tds_request(
         }
         PacketType::BulkLoad => {
             let result = execute_bulk(s, &payload, client_ce);
-            encode_bulk(&mut resp, result);
+            encode_bulk(&mut resp, result, s.take_transaction_trace().into());
         }
         PacketType::TransactionManager => {
             s.observe_transactions();

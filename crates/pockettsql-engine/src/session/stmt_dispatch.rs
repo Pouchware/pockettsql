@@ -99,13 +99,7 @@ impl Session {
                         pc += 1;
                         continue;
                     }
-                    if self.try_depth == 0
-                        && self.trancount > 0
-                        && ((self.xact_abort && !ignore_xact_abort_error(&e))
-                            || is_batch_txn_aborting_error(e.number, is_dml))
-                    {
-                        self.rollback_tx(None)?;
-                    }
+                    self.rollback_failed_statement(&e, is_dml)?;
                     *progress += pc;
                     return Err(e);
                 }

@@ -75,8 +75,12 @@ public sealed partial class TypedOracleTests
         Assert.Equal(expected, await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
     }
 
-    [Fact]
-    public async Task AbortBulkCopyWhileWaitingForWriter()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AbortBulkCopyWhileWaitingForWriter(bool external, bool abort)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -89,10 +93,14 @@ public sealed partial class TypedOracleTests
             await writer.OpenAsync();
             if (reference) await VerifyReference(owner);
             var events = new List<object>();
-            await Execute(owner, $"CREATE TABLE dbo.{name}(id int PRIMARY KEY); INSERT dbo.{name} VALUES(1)");
+            await Execute(owner, $"CREATE TABLE dbo.{name}(id int PRIMARY KEY); INSERT dbo.{name} VALUES(1); CREATE TABLE dbo.{name}Marker(id int)");
             try
             {
-                using var bulk = new SqlBulkCopy(writer)
+                await Execute(writer, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
+                using var tx = external ? writer.BeginTransaction() : null;
+                await using var marker = new SqlCommand($"INSERT dbo.{name}Marker VALUES(9)", writer, tx);
+                await marker.ExecuteNonQueryAsync();
+                using var bulk = new SqlBulkCopy(writer, SqlBulkCopyOptions.Default, tx)
                 {
                     DestinationTableName = $"dbo.{name}", NotifyAfter = 1, BulkCopyTimeout = 2
                 };
@@ -119,6 +127,16 @@ public sealed partial class TypedOracleTests
                 {
                     await Execute(owner, "IF @@TRANCOUNT > 0 ROLLBACK");
                 }
+                events.Add(tx?.Connection != null);
+                await using (var state = new SqlCommand("SELECT @@TRANCOUNT, XACT_STATE()", writer, tx?.Connection == null ? null : tx))
+                await using (var result = await state.ExecuteReaderAsync())
+                {
+                    Assert.True(await result.ReadAsync());
+                    events.Add((result.GetInt32(0), result.GetValue(1)));
+                }
+                if (tx?.Connection != null) tx.Commit();
+                await using var count = new SqlCommand($"SELECT COUNT(*) FROM dbo.{name}Marker", owner);
+                events.Add((int)(await count.ExecuteScalarAsync())!);
                 await using var cmd = new SqlCommand($"SELECT id FROM dbo.{name} ORDER BY id", owner);
                 await using var rows = await cmd.ExecuteReaderAsync();
                 while (await rows.ReadAsync()) events.Add(("id", rows.GetInt32(0)));
@@ -129,7 +147,7 @@ public sealed partial class TypedOracleTests
             finally
             {
                 await writer.CloseAsync();
-                await Execute(owner, $"DROP TABLE dbo.{name}");
+                await Execute(owner, $"DROP TABLE dbo.{name}; DROP TABLE dbo.{name}Marker");
             }
         }
         var expected = await Run(cs, true);

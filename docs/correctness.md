@@ -1472,3 +1472,38 @@ interruption with two databases. A subprocess test aborts the final
 Raft metadata write, exits without closing SQLite, restarts the node and
 retransmits the RPC. Power-loss injection, large batch cost and leader-side
 recovery remain open.
+
+### Grouping sets and reporting windows
+
+Status is partially compatible, with live SQL Server comparison pending.
+The parser expands ROLLUP prefixes, CUBE subsets, explicit alternatives
+and their products without deduplicating requested groups. It checks the
+32-expression and 4,096-group limits before multiplying sets. See the
+[GROUP BY limits](https://learn.microsoft.com/en-us/sql/t-sql/queries/select-group-by-transact-sql)
+and [GROUPING_ID bit order](https://learn.microsoft.com/en-us/sql/t-sql/functions/grouping-id-transact-sql).
+
+The binder distinguishes source-row evaluation from group output. Omitted
+keys retain their types, become nullable and contribute to the mask in
+argument order. Aggregate inputs retain source values. A nested query owns
+its grouping state. Branches share compatible numbered slots with the same
+parameter origin. Nested UNION ALL terms avoid SQLite's flat compound limit.
+Grouping expansion precedes analytic windows, DISTINCT, ranking and TOP.
+
+Local evidence includes the following tests.
+
+- `grouping_semantics` covers all 4,096 masks of a twelve-key single-row
+  cube, genuine NULLs, empty inputs, grouping products, repeated sets,
+  HAVING, hidden sort keys, TOP, ties and cumulative windows.
+- `analytics_grouping_masks_nullable_keys` runs in the differential corpus.
+- `GroupingCampaign.cs` uses SqlClient with seeds 1291, 6977 and 17443,
+  each with 120 shuffled source rows. LINQ computes the expected dimensions,
+  counts, decimal balances and sums. The typed oracle records schema and
+  values for comparison with a configured reference.
+
+Open work includes collation-aware key equivalence, ambiguous qualifiers,
+correlated references to omitted keys, repeated volatile expressions,
+window nesting errors, duplicate output names, DISTINCT with windowed TOP,
+metadata under different compatibility levels and the cost of rescanning
+large inputs per group. Independent structural limits on SQLite statement
+size, expression depth and parameter count can still reject large queries.
+The local models do not prove SQL Server parity.

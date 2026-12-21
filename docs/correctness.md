@@ -18,7 +18,7 @@ local regression results. See [test commands](testing.md).
 | Storage, transactions and recovery | Partial. Explicit rollback has bounded identity coverage. | Local writer contention, trigger rollback and WAL restart covered in selected cases. Verify cancellation and recovery under concurrent DDL. |
 | TDS, clients and errors | Partial. The existing sqlcmd differential harness flattens trimmed display values. | Run the typed matrix against real servers. Check VARCHAR wire metadata and non-ASCII code pages. |
 | Feature inventory | Incomplete. | Map advertised claims to tests by version. Identify no-op, stub and unsupported paths. |
-| Live oracle | Pending. No configured Microsoft SQL Server 2022 or 2025 endpoint. | Run both, then other advertised versions. Azure SQL Edge is not a substitute. |
+| Live oracle | Partial. Live SqlClient baseline on SQL Server 2022 and 2025 below. | Resolve failures on both, then verify other advertised profiles. |
 
 ## Decisions
 
@@ -2304,11 +2304,13 @@ report 3998 after prior results if a caught error leaves a doomed transaction
 at the request boundary. Eight SQL batch and RPC schedules matched Edge
 for caught and uncaught THROW, with XACT_ABORT on and off.
 
-Do not infer RAISERROR parity from Edge. In TRY/CATCH with XACT_ABORT ON,
-Edge reported XACT_STATE -1 for severity 16 while our regression expects 1.
-Keep the distinction in [Microsoft's documentation](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-xact-abort-transact-sql?view=sql-server-ver16)
-pending direct tests against SQL Server 2022 and 2025. Audit durable replay
-of successful prefixes when a subsequent statement raises an error.
+Live SQL Server 2022 and 2025 confirmed the distinction between a
+RAISERROR caught in TRY/CATCH (XACT_STATE -1) and a direct RAISERROR
+(XACT_STATE 1) with XACT_ABORT ON. With no explicit rollback in CATCH,
+a doomed transaction produces 3998 at batch end. Test the retained reset
+path separately by injecting the doomed state before reset. The crash
+test uses Cargo's selected binary so custom target directories cannot
+silently test another checkout or a stale build.
 
 ### Durable writes preceding a terminal error
 
@@ -2327,3 +2329,14 @@ plus rejection with an independent reader. Partial compound writes in an
 open journaled transaction can require full rollback with an internal
 error. Mixed commit boundaries, prior nonfatal errors, control flow,
 and effects of a failed statement itself still require separate coverage.
+
+### First live typed baseline
+
+SQL Server 2022 16.0.4335.5 and SQL Server 2025 17.0.5075.4 ran in
+isolated local Developer containers. Both returned 35 passing and 19
+failing TypedOracleTests out of 54 each at 705f5c2. Failure groups were
+DocumentDiagnostics, ComputedDecimalOrder, JsonPathCampaign, ExtremaCampaign,
+ProjectionCampaign, MixedTemporalKeys, NestedScopeCampaign, ExtremaDecimalScale
+and OrderedWorkloads. Each generated test may stop at the first difference.
+Do not count unvisited cases as successes. The expanded DoomedTransactions
+test passed on both versions after correcting the caught RAISERROR rule.

@@ -12,24 +12,19 @@ fn scalar(out: Vec<ExecOutput>) -> SqlValue {
 }
 
 #[test]
-fn retained_transaction_cannot_be_promoted_from_doomed_to_committable() {
+fn caught_uncommittable_transaction_is_rolled_back_before_reuse() {
     let e = Engine::new(Instance::in_memory().unwrap());
     let mut s = e.open_session("master", "sa").unwrap();
-    let state = scalar(
-        s.execute_batch(
-            "CREATE TABLE TxLog(id INT PRIMARY KEY); SET XACT_ABORT ON;
-        BEGIN TRY BEGIN TRAN; INSERT TxLog VALUES(1); SELECT 1/0; END TRY
-        BEGIN CATCH SELECT XACT_STATE(); END CATCH",
-        )
-        .unwrap(),
+    let outputs = s.execute_batch_stream(
+        "CREATE TABLE TxLog(id INT PRIMARY KEY); SET XACT_ABORT ON;
+         BEGIN TRY BEGIN TRAN; INSERT TxLog VALUES(1); SELECT 1/0; END TRY
+         BEGIN CATCH SELECT XACT_STATE(); END CATCH",
     );
-    assert_eq!(state, SqlValue::SmallInt(-1));
+    assert!(matches!(outputs.last(), Some(ExecOutput::Error(err)) if err.number == 3998));
+    assert_eq!(scalar(outputs), SqlValue::SmallInt(-1));
+    assert_eq!(s.trancount(), 0);
     s.reset_connection(true).unwrap();
-    assert_eq!(
-        scalar(s.execute_batch("SELECT XACT_STATE()").unwrap()),
-        state
-    );
-    assert_eq!(s.execute_batch("COMMIT").unwrap_err().number, 3930);
+    assert_eq!(s.execute_batch("COMMIT").unwrap_err().number, 3902);
     s.reset_connection(false).unwrap();
     assert_eq!(
         scalar(s.execute_batch("SELECT COUNT(*) FROM TxLog").unwrap()),

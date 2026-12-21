@@ -2003,6 +2003,8 @@ mod tests {
                 s.materialize_tx_to_sqlite().unwrap();
             }
             s.xact_uncommittable = true;
+            s.reset_connection(true).unwrap();
+            assert!(s.xact_uncommittable);
             assert_eq!(s.save_tx("d").unwrap_err().number, 3930);
             assert_eq!(s.begin_tx().unwrap_err().number, 3930);
             assert_eq!(s.commit_tx().unwrap_err().number, 3930);

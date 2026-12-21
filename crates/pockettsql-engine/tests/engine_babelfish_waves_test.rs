@@ -2239,7 +2239,7 @@ fn wave22_p0_critical_fixes() {
         .unwrap_err();
     assert_eq!(err_out.number, 334);
 
-    // 3. XACT_STATE() = -1 blocks writes in CATCH (Msg 3930), while RAISERROR under XACT_ABORT ON does NOT doom tx
+    // 3. XACT_STATE() = -1 blocks writes in CATCH (Msg 3930), including a caught RAISERROR under XACT_ABORT ON
     let rs_xact = first_rs(
         sess.execute_batch(
             "CREATE TABLE dbo.p0_tx (id INT PRIMARY KEY);
@@ -2269,7 +2269,7 @@ fn wave22_p0_critical_fixes() {
     assert_eq!(rs_xact.rows[0][0], SqlValue::Int(-1));
     assert_eq!(rs_xact.rows[0][1], SqlValue::Int(3930));
 
-    // RAISERROR under XACT_ABORT ON keeps XACT_STATE() = 1
+    // Both SQL Server 2022 and 2025 report -1 inside CATCH.
     let rs_re = first_rs(
         sess.execute_batch(
             "SET XACT_ABORT ON;
@@ -2286,7 +2286,12 @@ fn wave22_p0_critical_fixes() {
         )
         .unwrap(),
     );
-    assert_eq!(rs_re.rows[0][0], SqlValue::Int(1));
+    assert_eq!(rs_re.rows[0][0], SqlValue::Int(-1));
+    let uncaught = sess.execute_batch_stream(
+        "SET XACT_ABORT ON; BEGIN TRAN; RAISERROR('soft err',16,1);
+         SELECT XACT_STATE(); ROLLBACK; SET XACT_ABORT OFF;",
+    );
+    assert_eq!(first_rs(uncaught).rows[0][0], SqlValue::SmallInt(1));
 
     // 4. EXECUTE AS USER enforces IMPERSONATE permission (lowpriv cannot impersonate dbo -> Msg 15517)
     sess.execute_batch("CREATE USER p0_lowpriv WITHOUT LOGIN;").unwrap();

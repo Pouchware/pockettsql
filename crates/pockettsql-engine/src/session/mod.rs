@@ -46,6 +46,7 @@ use crate::engine::{
 };
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
+mod catalog_scope;
 mod dml_triggers;
 mod btree_scan;
 mod fast_path;
@@ -1605,6 +1606,7 @@ impl Session {
             }
             None => obj,
         };
+        self.require_current_catalog(obj)?;
         let tbl = obj.table_name();
         if obj.parts.len() == 1
             && (tbl.starts_with('#') || tbl.starts_with('@'))

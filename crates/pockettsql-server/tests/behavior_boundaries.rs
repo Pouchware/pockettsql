@@ -2376,3 +2376,28 @@ fn explicit_schema_never_redirects_external_writes_to_dbo() {
         assert_eq!(set.rows, vec![vec![SqlValue::Int(7)]]);
     }
 }
+
+#[test]
+fn local_ddl_cannot_strip_a_database_qualifier() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE DATABASE Elsewhere").unwrap();
+    s.execute_batch("CREATE TABLE dbo.T(id INT); INSERT dbo.T VALUES (7); CREATE TABLE dbo.KeepMe(id INT)").unwrap();
+    for stmt in [
+        "TRUNCATE TABLE Elsewhere.dbo.T",
+        "DROP TABLE Elsewhere.dbo.T",
+        "ALTER TABLE Elsewhere.dbo.T ADD extra INT",
+        "CREATE INDEX Bad ON Elsewhere.dbo.T(id)",
+        "DROP TABLE dbo.KeepMe, Elsewhere.dbo.T",
+        "CREATE TABLE Elsewhere.dbo.Bad(id INT)",
+        "SELECT 1 AS id INTO Elsewhere.dbo.Bad",
+    ] {
+        assert!(s.execute_batch(stmt).is_err(), "{stmt}");
+        let result = s.execute_batch("SELECT * FROM dbo.T").unwrap();
+        let ExecOutput::ResultSet(set) = &result[0] else { panic!() };
+        assert_eq!(set.rows, vec![vec![SqlValue::Int(7)]], "{stmt}");
+        s.execute_batch("SELECT * FROM dbo.KeepMe").unwrap();
+        assert!(s.execute_batch("SELECT * FROM dbo.Bad").is_err());
+    }
+    s.execute_batch("TRUNCATE TABLE master.dbo.T").unwrap();
+}

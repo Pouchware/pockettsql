@@ -1654,3 +1654,19 @@ and DELETE survivors. The SqlClient campaign includes five collations.
 Live SQL Server 2022 and 2025 checks remain pending. Mixed set operands,
 explicit inner collation precedence, views and computed results still
 need separate verification.
+
+### Set-operation collation precedence
+
+A literal on the left of UNION caused SQLite to use its default comparison
+even when the right column used Turkish_CI_AS. Resolve each string result
+by position before generating either operand. Carry explicit precedence
+through compound expressions and reset it at a relation boundary. Reuse
+the positional conversion wrapper when a branch must adopt a different
+collation. Membership uses the same precedence rule.
+
+The embedded matrix exercises 24 permutations and the SqlClient campaign
+checks 80 result cardinalities. Equivalent spellings need not have a
+stable representative. Conflict numbers and states, UNION ALL with
+incompatible implicit labels, and nested expressions still need live
+verification. Equal-priority incompatible names currently fail during
+binding even where a later COLLATE might resolve them.

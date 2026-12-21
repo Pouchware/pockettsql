@@ -57,6 +57,24 @@ public sealed partial class TypedOracleTests
                 events.Add(JsonSerializer.Serialize(new { collation, sql, selected }));
                 Assert.Equal(new[] { 1, 2 }, selected);
             }
+            foreach (var (id, same) in new[] { (2, true), (3, false) })
+            foreach (var reverse in new[] { false, true })
+            foreach (var (op, expected) in new[] {
+                ("UNION", same ? 1 : 2), ("INTERSECT", same ? 1 : 0),
+                ("EXCEPT", same ? 0 : 1), ("UNION ALL", 2)
+            })
+            {
+                var literal = $"SELECT N'{first}' AS k";
+                var column = $"SELECT token FROM TextKeys WHERE id={id}";
+                var sql = reverse ? $"{column} {op} {literal}" : $"{literal} {op} {column}";
+                await using var cmd = new SqlCommand(sql, conn);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var count = 0;
+                while (await reader.ReadAsync()) count++;
+                // The representative of an equivalence class is not guaranteed.
+                events.Add(JsonSerializer.Serialize(new { collation, sql, count }));
+                Assert.Equal(expected, count);
+            }
             await Execute(conn,"DROP TABLE TextKeys");
         }
         await Execute(conn, """

@@ -14,7 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
-pub(crate) use helpers::projected_collation;
+pub(crate) use helpers::{collation_conflict, projected_collation};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };

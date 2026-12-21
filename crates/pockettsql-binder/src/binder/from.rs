@@ -234,7 +234,7 @@ fn lower_apply_derived(
         ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, collation: None }],
+            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, ..Default::default() }],
         );
         let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
         return Ok(wrap_inner_subquery_apply(
@@ -940,7 +940,7 @@ fn lower_derived_table(
         ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, collation: None }],
+            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, ..Default::default() }],
         );
         let sql = format!(
             "(SELECT ({}) AS {}) AS {}",

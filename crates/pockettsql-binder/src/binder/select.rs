@@ -517,7 +517,8 @@ fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMet
         }.with_key_collation();
         format!("{} AS {}", value.sql, sqlite_ident(&dst.name))
     }).collect::<Vec<_>>();
-    format!("SELECT {} FROM (WITH __pql_operand({}) AS ({sql}) SELECT * FROM __pql_operand)",
+    let name = private_cte_name("__pql_operand", &sql);
+    format!("SELECT {} FROM (WITH {name}({}) AS ({sql}) SELECT * FROM {name})",
         projection.join(", "), aliases.join(", "))
 }
 
@@ -1073,12 +1074,7 @@ impl RankStage {
         if top.percent {
             output.push("COUNT(*) OVER () AS __pockettsql_top_tot".into());
         }
-        // A caller can supply a CTE named __rank_input.
-        let mut source = String::from("__rank_input");
-        let folded = input.to_ascii_lowercase();
-        while folded.contains(&source) {
-            source.push('_');
-        }
+        let source = private_cte_name("__rank_input", &input);
         Ok(format!("SELECT {} FROM (WITH {source}({}) AS ({input}) SELECT * FROM {source})",
             output.join(", "), slots.join(", ")))
     }
@@ -1090,32 +1086,11 @@ fn lower_top(
     expr_scope: &[ScopeColumn],
 ) -> Result<Option<TopSpec>, SqlError> {
     let top_spec = if let Some(top) = top {
-        let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
-            let sub = crate::expr::lower_correlated_subquery(sq, ctx, expr_scope)?;
-            if sub.columns.len() != 1 {
-                return Err(SqlError::new(
-                    116,
-                    16,
-                    1,
-                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
-                ));
-            }
-            let raw_sub = format!("({})", sub.sql);
-            let checked = format!(
-                "(CASE WHEN (SELECT COUNT(*) FROM (SELECT 1 FROM {raw_sub} LIMIT 2)) > 1 THEN tsql_err_512() ELSE {raw_sub} END)"
-            );
-            if top.percent || top.with_ties {
-                checked
-            } else {
-                format!("tsql_top_limit({checked})")
-            }
+        let value = lower_expr(&top.expr, ctx, expr_scope)?.sql;
+        let limit_sql = if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
+            format!("tsql_top_limit({value})")
         } else {
-            let lsql = lower_expr(&top.expr, ctx, expr_scope)?.sql;
-            if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
-                format!("tsql_top_limit({lsql})")
-            } else {
-                lsql
-            }
+            value
         };
         Some((limit_sql, top.percent, top.with_ties))
     } else {

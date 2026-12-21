@@ -554,4 +554,12 @@ pub struct BoundWrite {
     pub assignments_fit: bool,
     pub track_identity: bool,
 }
-
+// Internal positional CTEs must not shadow a caller's CTE or outer alias.
+// Use one more underscore than any existing occurrence of this prefix.
+pub(crate) fn private_cte_name(prefix: &str, sql: &str) -> String {
+    let folded = sql.to_ascii_lowercase();
+    let suffix = folded.match_indices(prefix)
+        .map(|(i, _)| folded[i + prefix.len()..].bytes().take_while(|&b| b == b'_').count() + 1)
+        .max().unwrap_or(0);
+    format!("{prefix}{}", "_".repeat(suffix))
+}

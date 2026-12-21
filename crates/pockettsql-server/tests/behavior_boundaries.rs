@@ -2420,3 +2420,29 @@ fn synonym_target_preserves_delimited_identifier_boundaries() {
     let ExecOutput::ResultSet(set) = &result[0] else { panic!() };
     assert_eq!(set.rows,vec![vec![SqlValue::Int(42)]]);
 }
+
+#[test]
+fn scalar_subqueries_enforce_cardinality_before_writes() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ScalarSource(k INT,v INT);
+        INSERT ScalarSource VALUES(1,8),(2,NULL),(2,9);
+        CREATE TABLE ScalarSink(k INT,v INT);
+        INSERT ScalarSink VALUES(1,5),(2,6)").unwrap();
+    for sql in [
+        "SELECT (SELECT v FROM ScalarSource WHERE k=2)",
+        "SELECT (SELECT NULL UNION ALL SELECT NULL)",
+        "SELECT k FROM ScalarSink WHERE v=(SELECT v FROM ScalarSource)",
+        "SELECT TOP ((SELECT v FROM ScalarSource)) k FROM ScalarSink",
+        "SELECT k FROM ScalarSink ORDER BY k OFFSET (SELECT v FROM ScalarSource) ROWS",
+        "UPDATE ScalarSink SET v=(SELECT a.v FROM ScalarSource a WHERE a.k=ScalarSink.k)",
+        "INSERT ScalarSink VALUES(3,(SELECT v FROM ScalarSource))",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 512, "{sql}");
+    }
+    assert_eq!(s.execute_batch("SELECT (SELECT k,v FROM ScalarSource WHERE k=1)").unwrap_err().number,116);
+    let out = s.execute_batch("SELECT k,v,(SELECT TOP (1) a.v FROM ScalarSource a WHERE a.k=b.k ORDER BY a.v DESC),
+        (SELECT v FROM ScalarSource WHERE k=0) FROM ScalarSink b ORDER BY k").unwrap();
+    use SqlValue::{Int as I, Null as N};
+    assert!(matches!(&out[0], ExecOutput::ResultSet(rs) if rs.rows == vec![vec![I(1),I(5),I(8),N],vec![I(2),I(6),I(9),N]]), "{out:?}");
+}

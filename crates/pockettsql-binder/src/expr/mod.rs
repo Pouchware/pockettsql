@@ -1098,16 +1098,29 @@ fn lower_with_origin(
                 return Ok(res);
             }
             let sub = lower_correlated_subquery(sq, ctx, scope)?;
-            ctx.last_subquery_is_raw_json =
-                sub.columns.len() == 1 && sub.col_is_raw_json.first().copied().unwrap_or(false);
-            let ty = sub
-                .columns
-                .first()
-                .map(|c| c.sql_type.clone())
-                .unwrap_or(SqlType::Null);
+            let [column] = sub.columns.as_slice() else {
+                return Err(SqlError::new(
+                    116, 16, 1,
+                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
+                ));
+            };
+            ctx.last_subquery_is_raw_json = sub.col_is_raw_json.first().copied().unwrap_or(false);
+            // SQLite scalar subqueries silently discard every row after the first.
+            // Inspect at most two rows of the completed relation in one pass.
+            // COUNT(*) includes NULLs. The bare value is read only for a singleton.
+            let sql = if matches!(&sq.body, pockettsql_parser::SetExpr::Query(q)
+                if q.from.is_empty() && q.group_by_sets.is_none()) {
+                format!("({})", sub.sql)
+            } else {
+                let source = crate::binder::private_cte_name("__scalar_input", &sub.sql);
+                format!(
+                    "(WITH {source}(v) AS ({}) SELECT CASE COUNT(*) WHEN 0 THEN NULL WHEN 1 THEN v ELSE tsql_err_512() END FROM (SELECT v FROM {source} LIMIT 2))",
+                    sub.sql
+                )
+            };
             Ok(BoundExpr {
-                sql: format!("({})", sub.sql),
-                sql_type: ty,
+                sql,
+                sql_type: column.sql_type.clone(),
                 nullable: true,
             })
         }

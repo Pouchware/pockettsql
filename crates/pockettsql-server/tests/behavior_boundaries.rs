@@ -2461,3 +2461,33 @@ fn quantified_sources_do_not_shadow_outer_rows() {
         SELECT __item FROM OuterValues ORDER BY __item").unwrap();
     assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Null],vec![SqlValue::Int(1)]])), "{out:?}");
 }
+
+#[test]
+fn numeric_predicates_share_approximate_precedence() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE NumericKeys(d DECIMAL(24,4),f FLOAT,r REAL);
+        INSERT NumericKeys VALUES(9007199254740993,9007199254740992,16777216)").unwrap();
+    for pred in [
+        "d = ANY (SELECT f FROM NumericKeys)",
+        "f IN (SELECT d FROM NumericKeys)",
+        "f IN (SELECT f FROM NumericKeys WHERE d=f)",
+        "f IN (SELECT f FROM NumericKeys WHERE r=16777217)",
+        "CAST(16777217 AS REAL) IN (SELECT r FROM NumericKeys)",
+        "CASE WHEN f IS NULL THEN r ELSE 16777217 END = 16777216",
+        "d = f",
+        "d IS NOT DISTINCT FROM f",
+        "d <> CAST(9007199254740992 AS DECIMAL(24,4))",
+        "CAST(16777217 AS REAL) = CAST(16777216 AS REAL)",
+        "d BETWEEN f AND f",
+        "d IN (f)",
+        "CASE d WHEN f THEN 1 ELSE 0 END = 1",
+        "16777217 = r",
+        "16777217 = ALL (SELECT r FROM NumericKeys)",
+        "9007199254740993 = CAST(9007199254740992 AS FLOAT)",
+    ] {
+        let sql = format!("SELECT 1 FROM NumericKeys WHERE {pred}");
+        let out = s.execute_batch(&sql).unwrap();
+        assert!(matches!(&out[0],ExecOutput::ResultSet(rs) if rs.rows.len()==1), "{pred}: {out:?}");
+    }
+}

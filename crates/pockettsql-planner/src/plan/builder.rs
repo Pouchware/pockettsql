@@ -283,7 +283,7 @@ pub(super) fn build_plan_internal(
                 let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
                 let sub_idx = rels.len();
                 let sub_alias_low = format!("__sub_{sub_idx}");
-                used_aliases.insert(sub_alias_low.clone());
+                if !used_aliases.insert(sub_alias_low.clone()) { return None; }
 
                 let sub_stats = load_or_estimate_table_stats(conn, &ext_sub.table_meta).ok()?;
                 let mut sub_indexes =
@@ -407,7 +407,7 @@ pub(super) fn build_plan_internal(
                 let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
                 let sub_idx = rels.len();
                 let sub_alias_low = format!("__sub_{sub_idx}");
-                used_aliases.insert(sub_alias_low.clone());
+                if !used_aliases.insert(sub_alias_low.clone()) { return None; }
 
                 let sub_stats = load_or_estimate_table_stats(conn, &ext_sub.table_meta).ok()?;
                 let mut sub_indexes =
@@ -530,6 +530,14 @@ pub(super) fn build_plan_internal(
     }
 
     let mut referenced_cols: Vec<HashSet<String>> = vec![HashSet::new(); rels.len()];
+
+    // Decorrelated subqueries can push local filters directly to the scan.
+    // Check those expressions under the same type rules as JOIN and WHERE.
+    for rel in &rels[orig_rel_count..] {
+        for filter in &rel.base_filters {
+            resolve_and_canonicalize_expr(filter, &rels, &mut referenced_cols)?;
+        }
+    }
 
     // Rebind derived inner WHERE clauses onto rel.base_filters
     for (rel_idx, dw) in derived_wheres {

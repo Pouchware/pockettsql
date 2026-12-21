@@ -1141,54 +1141,40 @@ pub async fn handle_connection_with_limits(
                             reset_for_request(&mut session, pkt_status, &mut resp_buf)
                                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                         }
-                        match session.execute_batch(&sql_scratch) {
-                            Ok(outputs) => {
-                                let total_rows: usize = outputs
-                                    .iter()
-                                    .filter_map(|o| match o {
-                                        ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
-                                        _ => None,
-                                    })
-                                    .sum();
-                                if total_rows <= 64 || !resp_buf.is_empty() {
-                                    encode_outputs(&mut resp_buf, &outputs, false, client_ce, max_body);
-                                    write_tds_message_buf(
-                                        &mut stream,
-                                        PacketType::TabularResult,
-                                        spid,
-                                        max_packet_size,
-                                        &resp_buf,
-                                        &mut pkt_scratch,
-                                    )
-                                    .await?;
-                                } else {
-                                    write_outputs_streamed_with_bufs(
-                                        &mut stream,
-                                        spid,
-                                        max_packet_size,
-                                        &outputs,
-                                        false,
-                                        client_ce,
-                                        Notifications::default(),
-                                        &mut resp_buf,
-                                        &mut pkt_scratch,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            Err(err) => {
-                                encode_error(&mut resp_buf, &err);
-                                encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
-                                write_tds_message_buf(
-                                    &mut stream,
-                                    PacketType::TabularResult,
-                                    spid,
-                                    max_packet_size,
-                                    &resp_buf,
-                                    &mut pkt_scratch,
-                                )
-                                .await?;
-                            }
+                        // The embedder's all-or-error API discards completed rows.
+                        // Inline batches must emit the same stream as worker batches.
+                        let outputs = session.execute_batch_stream(&sql_scratch);
+                        let total_rows: usize = outputs
+                            .iter()
+                            .filter_map(|o| match o {
+                                ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
+                                _ => None,
+                            })
+                            .sum();
+                        if total_rows <= 64 || !resp_buf.is_empty() {
+                            encode_outputs(&mut resp_buf, &outputs, false, client_ce, max_body);
+                            write_tds_message_buf(
+                                &mut stream,
+                                PacketType::TabularResult,
+                                spid,
+                                max_packet_size,
+                                &resp_buf,
+                                &mut pkt_scratch,
+                            )
+                            .await?;
+                        } else {
+                            write_outputs_streamed_with_bufs(
+                                &mut stream,
+                                spid,
+                                max_packet_size,
+                                &outputs,
+                                false,
+                                client_ce,
+                                Notifications::default(),
+                                &mut resp_buf,
+                                &mut pkt_scratch,
+                            )
+                            .await?;
                         }
                         continue;
                     }

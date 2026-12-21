@@ -60,6 +60,8 @@ impl ResultSet {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecOutput {
     ResultSet(ResultSet),
+    /// Successful completion without an affected-row count (e.g. DDL).
+    Done,
     RowCount { count: u64, is_select: bool },
     Message(String),
     EnvDbChange { old_db: String, new_db: String },

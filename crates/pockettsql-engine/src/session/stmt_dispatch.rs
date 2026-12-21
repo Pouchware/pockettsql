@@ -422,10 +422,7 @@ impl Session {
                 pockettsql_planner::update_table_statistics(&self.conn, &meta)?;
                 self.rowcount = 0;
                 if !self.nocount {
-                    outputs.push(ExecOutput::RowCount {
-                        count: 0,
-                        is_select: false,
-                    });
+                    outputs.push(ExecOutput::Done);
                 }
                 Ok(FlowSignal::None)
             }
@@ -445,10 +442,7 @@ impl Session {
                 let _ = pockettsql_planner::update_table_statistics(&self.conn, &meta);
                 self.rowcount = 0;
                 if !self.nocount {
-                    outputs.push(ExecOutput::RowCount {
-                        count: 0,
-                        is_select: false,
-                    });
+                    outputs.push(ExecOutput::Done);
                 }
                 Ok(FlowSignal::None)
             }
@@ -456,10 +450,7 @@ impl Session {
                 execute_drop_statistics(&self.conn, targets)?;
                 self.rowcount = 0;
                 if !self.nocount {
-                    outputs.push(ExecOutput::RowCount {
-                        count: 0,
-                        is_select: false,
-                    });
+                    outputs.push(ExecOutput::Done);
                 }
                 Ok(FlowSignal::None)
             }
@@ -586,19 +577,13 @@ impl Session {
             Stmt::CreateDatabase { name } => {
                 self.instance.create_database(name)?;
                 let _ = self.instance.sync_connection_db_cache(&self.conn);
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropDatabase { name, if_exists } => {
                 self.instance.drop_database(name, *if_exists)?;
                 let _ = self.instance.sync_connection_db_cache(&self.conn);
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterDatabase { .. } => self.exec_alter_database_stmt(stmt, outputs),
@@ -716,27 +701,18 @@ impl Session {
             }
             Stmt::CreateSchema { name } => {
                 execute_create_schema(&self.conn, name)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropSchema { name, if_exists } => {
                 execute_drop_schema(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateLogin { name, password } => {
                 self.instance.create_login(name, password)?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterLogin {
@@ -752,26 +728,17 @@ impl Session {
                     default_database.as_deref(),
                 )?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterAuthorization { .. } => {
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropLogin { name, if_exists } => {
                 self.instance.drop_login(name, *if_exists)?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateTable(ct) => {
@@ -806,18 +773,12 @@ impl Session {
                         },
                     )?;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropTable { name, if_exists } => {
                 self.drop_single_table(name, *if_exists, outputs)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropTables { names, if_exists } => {
@@ -846,10 +807,7 @@ impl Session {
                     }
                     pending = next_pending;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateView(cv) => {
@@ -875,10 +833,7 @@ impl Session {
                         Ok(())
                     },
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropView { name, if_exists } => {
@@ -893,10 +848,7 @@ impl Session {
                     outputs,
                     |s| drop_module(&s.conn, schema, name.table_name(), "V", *if_exists),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateProcedure(cp) => {
@@ -922,10 +874,7 @@ impl Session {
                         Ok(())
                     },
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropProcedure { name, if_exists } => {
@@ -940,10 +889,7 @@ impl Session {
                     outputs,
                     |s| drop_module(&s.conn, schema, name.table_name(), "P", *if_exists),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateFunction(cf) => {
@@ -987,10 +933,7 @@ impl Session {
                         Ok(())
                     },
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropFunction { name, if_exists } => {
@@ -1014,10 +957,7 @@ impl Session {
                         }
                     },
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateTrigger(ct) => self.exec_create_trigger_stmt(ct, outputs),
@@ -1055,10 +995,7 @@ impl Session {
                         )?;
                     }
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::ToggleTrigger { .. } => self.exec_toggle_trigger_stmt(stmt, outputs),
@@ -1457,10 +1394,7 @@ impl Session {
                 )?;
             }
         }
-        outputs.push(ExecOutput::RowCount {
-            count: 0,
-            is_select: false,
-        });
+        outputs.push(ExecOutput::Done);
         Ok(FlowSignal::None)
     }
 
@@ -1563,10 +1497,7 @@ impl Session {
                             &helper(&target_db)?, master.as_ref(), &target_db, *enc_on)?;
                     }
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             _ => unreachable!(),
@@ -1715,10 +1646,7 @@ impl Session {
                         }
                     }
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             _ => unreachable!(),
@@ -1813,10 +1741,7 @@ impl Session {
                 let db = self.current_db();
                 self.instance
                     .create_sequence(&db, &self.conn, schema, name.table_name(), state)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropSequence { name, if_exists } => {
@@ -1829,10 +1754,7 @@ impl Session {
                     name.table_name(),
                     *if_exists,
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterSequence {
@@ -1933,10 +1855,7 @@ impl Session {
                         started: started_b,
                     }),
                 );
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             _ => unreachable!(),
@@ -2041,10 +1960,7 @@ impl Session {
                         }),
                     );
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             _ => unreachable!(),

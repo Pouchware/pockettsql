@@ -1531,6 +1531,18 @@ fn execute_tds_request_outcome(
     }
 }
 
+// DONE_COUNT means the count is valid, including zero. A statement
+// without a count must leave SqlClient.RecordsAffected unchanged.
+fn completion_fields(output: &ExecOutput, more: bool) -> (u16, u16, u64) {
+    let status = u16::from(more);
+    match output {
+        ExecOutput::Done => (status, 0, 0),
+        ExecOutput::RowCount { count, is_select } =>
+            (status | 0x0010, if *is_select { 0x00C1 } else { 0x00C3 }, *count),
+        _ => unreachable!("not a statement completion"),
+    }
+}
+
 // A SELECT that failed while producing rows must deliver ERROR before
 // DONE. Otherwise SqlClient reports a successful end of rows on Read().
 fn needs_result_done(next: Option<&ExecOutput>) -> bool {
@@ -1733,14 +1745,9 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 }
                 sw.flush_full_packets().await?;
             }
-            ExecOutput::RowCount { count, is_select } => {
-                let cmd = if *is_select { 0x00C1 } else { 0x00C3 };
-                let status = if is_rpc || has_more || has_ret_vals {
-                    0x0011
-                } else {
-                    0x0010
-                };
-                encode_done(sw.buffer_mut(), stmt_done_token, tx.status(status), cmd, *count);
+            completion @ (ExecOutput::Done | ExecOutput::RowCount { .. }) => {
+                let (status, cmd, count) = completion_fields(completion, is_rpc || has_more || has_ret_vals);
+                encode_done(sw.buffer_mut(), stmt_done_token, tx.status(status), cmd, count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 sw.flush_full_packets().await?;
             }
@@ -2014,14 +2021,9 @@ fn encode_traced(
                     last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 }
             }
-            ExecOutput::RowCount { count, is_select } => {
-                let cmd = if *is_select { 0x00C1 } else { 0x00C3 };
-                let status = if is_rpc || has_more || has_ret_vals {
-                    0x0011
-                } else {
-                    0x0010
-                };
-                encode_done(buf, stmt_done_token, tx.status(status), cmd, *count);
+            completion @ (ExecOutput::Done | ExecOutput::RowCount { .. }) => {
+                let (status, cmd, count) = completion_fields(completion, is_rpc || has_more || has_ret_vals);
+                encode_done(buf, stmt_done_token, tx.status(status), cmd, count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
             }
             ExecOutput::Message(msg) => {
@@ -2136,4 +2138,34 @@ fn direct_sink_keeps_metadata_and_only_complete_rows_on_failure() {
     sink.on_row_start();
     sink.discard_incomplete_row();
     assert_eq!(*sink.buf, complete);
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zero_and_absent_counts_are_distinct_in_both_encoders() {
+        let outputs = [
+            ExecOutput::Done,
+            ExecOutput::RowCount { count: 0, is_select: false },
+            ExecOutput::Done,
+        ];
+        for rpc in [false, true] {
+            let mut plain = Vec::new();
+            encode_outputs(&mut plain, &outputs, rpc, false, 4088);
+            let mut wire = Vec::new();
+            write_outputs_streamed(&mut wire, 42, 4096, &outputs, rpc, false, Notifications::default())
+                .await.unwrap();
+            assert_eq!(&wire[PacketHeader::SIZE..], plain.as_slice());
+            for (index, counted) in [false, true, false].into_iter().enumerate() {
+                let token = &plain[index * 13..][..13];
+                assert_eq!(token[0], if rpc { 0xff } else { 0xfd });
+                let status = u16::from_le_bytes([token[1], token[2]]);
+                assert_eq!(status & 0x10 != 0, counted);
+                assert_eq!(status & 1 != 0, rpc || index < 2);
+                assert_eq!(&token[5..], &[0; 8]);
+            }
+        }
+    }
 }

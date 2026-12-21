@@ -1078,12 +1078,12 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         | SqlType::DateTime2(_)
         | SqlType::Xml
         | SqlType::HierarchyId
-        | SqlType::SqlVariant
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
         | SqlType::Vector(_)
         | SqlType::UserDefined(_) => "TEXT",
+        SqlType::SqlVariant => "TEXT COLLATE TSQL_VARIANT",
         SqlType::DateTimeOffset(_) => "TEXT COLLATE DateTimeOffset_UTC",
         SqlType::Null => "TEXT",
     }

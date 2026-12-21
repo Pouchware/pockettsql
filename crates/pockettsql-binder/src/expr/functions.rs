@@ -537,7 +537,7 @@ fn lower_call_body(
             let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
                 sql: sql.clone(), sql_type: ty.clone(), nullable: true,
             }).collect::<Vec<_>>();
-            comparison_keys(&mut keys, coll);
+            comparison_keys(&mut keys, coll, ctx);
             // Return the original value, preserving leading zeros and the first type.
             let sql = if keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
                 format!("CASE WHEN ({}) = ({}) THEN NULL ELSE {} END", keys[0].sql, keys[1].sql, arg_sqls[0])

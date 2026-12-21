@@ -50,7 +50,9 @@ impl BoundExpr {
     /// Computed keys cannot inherit comparison semantics from a declaration.
     /// Collation preserves the original value, including its time zone offset.
     pub(crate) fn with_key_collation(mut self) -> Self {
-        if self.sql_type.is_decimal() {
+        if self.sql_type == SqlType::SqlVariant {
+            self.sql = format!("({}) COLLATE TSQL_VARIANT", self.sql);
+        } else if self.sql_type.is_decimal() {
             self.sql = format!("({}) COLLATE TSQL_DECIMAL", self.sql);
         } else if matches!(self.sql_type, SqlType::DateTimeOffset(_)) {
             self.sql = format!("({}) COLLATE DateTimeOffset_UTC", self.sql);
@@ -87,7 +89,14 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
-fn normalize_typed_operands(values: &mut [BoundExpr]) {
+fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr]) {
+    if values.iter().any(|v| v.sql_type == SqlType::SqlVariant) {
+        for value in values {
+            value.sql = format!("({}) COLLATE TSQL_VARIANT", pack_variant(ctx, &value.sql_type, &value.sql));
+            value.sql_type = SqlType::SqlVariant;
+        }
+        return;
+    }
     // Approximate numerics outrank exact numerics. SQLite compares INTEGER
     // and REAL without rounding the integer and stores DECIMAL as text.
     // Apply the common type before any predicate chooses its comparison key.
@@ -121,8 +130,8 @@ fn normalize_typed_operands(values: &mut [BoundExpr]) {
     }
 }
 
-fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
-    normalize_typed_operands(values);
+fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mut BindContext<'_>) {
+    normalize_typed_operands(ctx, values);
     if let Some(first) = values.first_mut() && matches!(first.sql_type, SqlType::DateTimeOffset(_)) {
         first.sql = format!("({}) COLLATE DateTimeOffset_UTC", first.sql);
         return;
@@ -679,14 +688,8 @@ fn lower_value(
                     };
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
-                    if l.sql_type == SqlType::SqlVariant {
-                        l.sql = format!("tsql_variant_unwrap({})", l.sql);
-                    }
-                    if r.sql_type == SqlType::SqlVariant {
-                        r.sql = format!("tsql_variant_unwrap({})", r.sql);
-                    }
                     let mut operands = [l, r];
-                    normalize_typed_operands(&mut operands);
+                    normalize_typed_operands(ctx, &mut operands);
                     let [l, r] = operands;
                     let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                         && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier
@@ -795,7 +798,7 @@ fn lower_value(
                 return Err(SqlError::syntax("Incorrect syntax near 'DISTINCT'.", 1));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
-            normalize_typed_operands(&mut operands);
+            normalize_typed_operands(ctx, &mut operands);
             let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                 if *negated {
@@ -936,7 +939,7 @@ fn lower_value(
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {
                 sql: format!("(({}) {kw} ({}))", keys[0].sql, items.join(", ")),
@@ -961,7 +964,7 @@ fn lower_value(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?);
+            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?, ctx);
             let [lhs, rhs] = keys;
             let query = if rhs.sql == "__item" {
                 sub.sql
@@ -986,7 +989,7 @@ fn lower_value(
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
             let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             let nullable = v.nullable || lo.nullable || hi.nullable;
@@ -1049,7 +1052,7 @@ fn lower_value(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?);
+            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?, ctx);
             let [a, b] = keys;
             let (lhs, rhs) = (a.into_order_sql(), b.into_order_sql());
             // FALSE < UNKNOWN < TRUE. Reduce once, retaining empty-set identities
@@ -1129,7 +1132,7 @@ fn lower_value(
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
                 }
                 let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
-                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
+                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
                 parts.push(keys[0].sql.clone());
             }
             for (idx, (w, t)) in when_clauses.iter().enumerate() {

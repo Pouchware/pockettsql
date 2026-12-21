@@ -216,7 +216,9 @@ pub(super) fn extract_rel_from_factor(
             if meta.columns.iter().any(|c| {
                 matches!(
                     c.sql_type,
-                    SqlType::Xml | SqlType::HierarchyId | SqlType::Geography | SqlType::Geometry
+                    // Native hash and sort keys flatten variant base types.
+                    // Keep variant relations on the binder's family-aware path.
+                    SqlType::SqlVariant | SqlType::Xml | SqlType::HierarchyId | SqlType::Geography | SqlType::Geometry
                 )
             }) {
                 return None;

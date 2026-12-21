@@ -14,6 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
+pub use helpers::text_source;
 pub(crate) use helpers::{collation_conflict, explicit_collation, projected_collation, text_input};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,

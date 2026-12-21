@@ -866,7 +866,7 @@ pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
     }
 }
 
-fn text_source(mut expr: &Expr) -> &Expr {
+pub fn text_source(mut expr: &Expr) -> &Expr {
     while let Some(input) = text_input(expr) {
         expr = input;
     }

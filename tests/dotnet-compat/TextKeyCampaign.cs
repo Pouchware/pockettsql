@@ -77,6 +77,26 @@ public sealed partial class TypedOracleTests
             }
             await Execute(conn,"DROP TABLE TextKeys");
         }
+        foreach (var locale in new[] { "Turkish_CI_AS", "Turkish_CS_AS" })
+        {
+            await using var cmd = new SqlCommand($"""
+                SELECT UPPER(v),LOWER(v),UPPER(LOWER(v)),LOWER(UPPER(v))
+                FROM (SELECT @text COLLATE {locale} AS v) AS t
+                """, conn);
+            var parameter = cmd.Parameters.Add("@text", System.Data.SqlDbType.NVarChar, 16);
+            foreach (var input in new string?[] { "IıİiŞ ", null })
+            {
+                parameter.Value = (object?)input ?? DBNull.Value;
+                await using var reader = await cmd.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                var values = new string?[4];
+                for (int i = 0; i < values.Length; i++)
+                    values[i] = reader.IsDBNull(i) ? null : reader.GetString(i);
+                Assert.False(await reader.ReadAsync());
+                events.Add(JsonSerializer.Serialize(new { locale, input, values }));
+                Assert.Equal(input is null ? new string?[4] : new[] { "IIİİŞ ", "ııiiş ", "IIİİŞ ", "ııiiş " }, values);
+            }
+        }
         await Execute(conn, """
             CREATE TABLE TransformedKeys(id INT PRIMARY KEY, tr NVARCHAR(8) COLLATE Turkish_CI_AS,
                 b NVARCHAR(8) COLLATE Latin1_General_BIN2);

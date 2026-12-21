@@ -75,7 +75,7 @@ impl RowSchema {
     }
 
     pub fn comparison_collation(&self, left: &Expr, right: &Expr) -> Collation {
-        self.resolve_slot(left).or_else(|| self.resolve_slot(right))
+        self.collation_slot(left).or_else(|| self.collation_slot(right))
             .map(|i| self.cols[i].collation).unwrap_or_default()
     }
 
@@ -89,8 +89,14 @@ impl RowSchema {
         }
     }
 
+    // A computed value can inherit its input's collation without being
+    // interchangeable with the input slot for evaluation or indexing.
+    fn collation_slot(&self, expr: &Expr) -> Option<usize> {
+        self.resolve_slot(pockettsql_binder::expr::text_source(expr))
+    }
+
     pub fn col_collation(&self, expr: &Expr) -> Collation {
-        self.resolve_slot(expr)
+        self.collation_slot(expr)
             .map(|i| self.cols[i].collation)
             .unwrap_or_default()
     }

@@ -70,7 +70,7 @@ impl Session {
         use pockettsql_types::error::ErrorOrigin;
         self.last_error = error.number;
         if matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
-            || matches!(error.number, 220 | 232 | 241 | 242 | 245 | 296 | 512 | 515 | 517 | 535
+            || matches!(error.number, 220 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
                 | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
             || (error.origin == ErrorOrigin::Dml && error.number == 547)
         {

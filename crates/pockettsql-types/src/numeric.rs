@@ -18,6 +18,44 @@ fn overflow(ty: &SqlType) -> SqlError {
 }
 
 impl SqlType {
+    /// Character input uses a signed INT accumulator for the narrow types.
+    /// An overflow of that accumulator wins over later malformed characters,
+    /// but narrowing to SMALLINT or TINYINT happens after syntax validation.
+    pub fn parse_integer_text(&self, text: &str) -> Result<i64, SqlError> {
+        let range_error = || match self {
+            Self::TinyInt | Self::SmallInt => SqlError::new(244, 16,
+                if *self == Self::TinyInt { 1 } else { 2 },
+                format!("The conversion of the nvarchar value '{text}' overflowed a {} column.", self.sql_server_name())),
+            Self::Int => SqlError::new(248, 16, 1,
+                format!("The conversion of the nvarchar value '{text}' overflowed an int column.")),
+            _ => overflow(self),
+        };
+        let invalid = || if *self == Self::BigInt {
+            SqlError::new(8114, 16, 5, "Error converting data type nvarchar to bigint.")
+        } else {
+            SqlError::conversion_failed(text, self.sql_server_name())
+        };
+        // SQL Server accepts ASCII spaces here, including after the sign.
+        let trimmed = text.trim_matches(' ');
+        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed).trim_start_matches(' ');
+        let negative = trimmed.starts_with('-');
+        let mut value = 0i64;
+        for byte in digits.bytes() {
+            if !byte.is_ascii_digit() {
+                return Err(invalid());
+            }
+            let digit = i64::from(byte - b'0');
+            value = value.checked_mul(10)
+                .and_then(|v| if negative { v.checked_sub(digit) } else { v.checked_add(digit) })
+                .ok_or_else(range_error)?;
+            if *self != Self::BigInt && i32::try_from(value).is_err() {
+                return Err(range_error());
+            }
+        }
+        if self.accepts_integer_storage(value) { Ok(value) } else { Err(range_error()) }
+    }
+
+
     /// A storage identity only when the entire source domain fits and
     /// no BIT normalization, rounding or session-dependent error is possible.
     pub fn widens_integer_to(&self, target: &Self) -> bool {
@@ -104,6 +142,9 @@ impl SqlValue {
             return self.as_bool().map(|v| v.map_or(Self::Null, Self::Bit));
         }
         if target.is_integer() || *target == SqlType::Null {
+            if let Self::String(text) = self && target.is_integer() {
+                return target.checked_integer(target.parse_integer_text(text)?);
+            }
             return match self.as_i64()? {
                 Some(i) => target.checked_integer(i),
                 None => Ok(Self::Null),
@@ -125,7 +166,12 @@ impl SqlValue {
                 Self::String(s) => SqlDecimal::parse(s)?,
                 other => SqlDecimal::parse(&other.to_display_string())?,
             };
-            return target.checked_decimal(decimal).map(Self::Decimal);
+            return target.checked_decimal(decimal).map(Self::Decimal).map_err(|mut error| {
+                if error.number == 8115 && matches!(target, SqlType::Decimal { .. }) {
+                    error.state = 8;
+                }
+                error
+            });
         }
         if matches!(target, SqlType::Float | SqlType::Real) {
             let f = match self {

@@ -1273,12 +1273,25 @@ pub(super) fn convert_value_with_style_fmt(
                     }))
                 }
                 ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("").trim();
+                    let raw = std::str::from_utf8(t).map_err(|_|
+                        "TSQL_ERR_245_16_1:Invalid character input.".to_owned())?;
+                    if source == "text" {
+                        use pockettsql_types::SqlType;
+                        let ty = match base {
+                            "BIGINT" => SqlType::BigInt,
+                            "SMALLINT" => SqlType::SmallInt,
+                            "TINYINT" => SqlType::TinyInt,
+                            _ => SqlType::Int,
+                        };
+                        return ty.parse_integer_text(raw).map(Value::Integer)
+                            .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message));
+                    }
+                    let s = raw.trim();
                     if s.is_empty() {
                         check_int_range(0)
                     } else if let Ok(i) = s.parse::<i64>() {
                         check_int_range(i)
-                    } else if source != "text" && let Ok(d) = SqlDecimal::parse(s) {
+                    } else if let Ok(d) = SqlDecimal::parse(s) {
                         let whole = if source == "decimal" {
                             d.unscaled / 10_i128.pow(u32::from(d.scale))
                         } else {

@@ -1352,9 +1352,14 @@ impl Session {
             && (skip_tran || self.current_db_cached.eq_ignore_ascii_case(&self.initial_db))
     }
 
+    pub(super) fn lock_wait(&self) -> pockettsql_catalog::locks::LockWait<'_> {
+        pockettsql_catalog::locks::LockWait::interruptible(self.lock_timeout_ms, &self.cancel_flag)
+    }
+
     #[inline]
     pub fn is_fast_inline_sql(&self, sql: &str) -> bool {
-        if contains_ascii_ignore_case(sql, "query_store") {
+        if self.instance.lock_manager.has_holders() || self.lock_timeout_ms >= 0
+            || contains_ascii_ignore_case(sql, "query_store") {
             return false;
         }
         self.parse_cached(sql)

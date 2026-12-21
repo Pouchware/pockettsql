@@ -1002,7 +1002,7 @@ pub(super) fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection => {}
+        ErrorOrigin::Engine | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::Projection => {}
     }
     let num = err.number;
     matches!(

@@ -148,7 +148,7 @@ impl Session {
         for name in stmt.query_table_references() {
             if !is_temp_or_var_obj(name) {
                 self.instance.lock_manager.acquire(self.session_id, self.schema_key(name),
-                    LockMode::SchemaProbe, self.lock_timeout_ms)?;
+                    LockMode::SchemaProbe, self.lock_wait())?;
             }
         }
         Ok(())
@@ -268,13 +268,13 @@ impl Session {
             let key = self.schema_key(name);
             if self.instance.lock_manager.has_holders() {
                 self.instance.lock_manager.acquire(
-                    self.session_id, key.clone(), LockMode::SchemaProbe, self.lock_timeout_ms,
+                    self.session_id, key.clone(), LockMode::SchemaProbe, self.lock_wait(),
                 )?;
             }
             let oid = self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
                 .map(|t| t.object_id);
             self.instance.lock_manager.begin_schema_change(
-                self.session_id, key, self.tx_savepoints.len(), self.lock_timeout_ms, oid,
+                self.session_id, key, self.tx_savepoints.len(), self.lock_wait(), oid,
             )?
         } else {
             None
@@ -297,12 +297,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         if self.cancel_flag.load(Ordering::Relaxed) {
-            return Err(SqlError::new(
-                0,
-                11,
-                0,
-                "A severe error occurred on the current command. Operation cancelled by user.",
-            ));
+            return Err(SqlError::cancelled());
         }
         if !(self.showplan_text || self.showplan_xml || self.showplan_all)
             && self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {

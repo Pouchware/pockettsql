@@ -2860,3 +2860,26 @@ The remaining 2.2% single-thread and 3.9% eight-thread RPC gaps include
 machine variability. The snapshot control also moved by 4.3%. Measure
 tail latency and cache churn under schema changes separately. This is an
 embedded engine benchmark, not a comparison to SQL Server.
+
+### Attention while a write waits for a lock
+
+An UPDATE waiting behind HOLDLOCK committed after SqlClient cancellation
+when the owner rolled back. A subsequent increment observed 111 instead
+of 11. Both SQL Server versions acknowledged cancellation before unlock.
+A schema wait delayed acknowledgement too. SQLite interrupt alone does
+not reach condition variables. Requests facing existing locks avoid
+inline execution, and logical and reader-drain waits now poll the same
+request cancellation flag at most 10 ms apart while blocked. Cancellation
+is checked before granting a lock and again before writing. Failed drains
+release provisional ownership. Worker startup no longer clears a pending
+attention. The wire response preserves the engine's cancellation diagnostic
+and sends 3621 for the observed DML wait with XACT_ABORT off. Attention
+bypasses TRY/CATCH.
+
+All 16 SqlClient combinations passed against both 2022 and 2025 (batch
+or RPC, row or schema wait, explicit or implicit statement transaction,
+XACT_ABORT on or off). They compare error sequences, acknowledgement
+before owner rollback, transaction state and a subsequent committed write.
+Local tests cover cancellation during reader drain and indefinite waits.
+Pending areas include inline admission races, bulk copy, queued commit,
+cancellation after SQLite begins writing and disconnect cleanup.

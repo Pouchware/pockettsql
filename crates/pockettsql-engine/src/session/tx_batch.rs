@@ -908,7 +908,6 @@ impl Session {
     fn execute_batch_request(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         self.cancel_pending_bulk();
         let started = std::time::Instant::now();
-        self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
         self.last_input_sql.clear();
@@ -1484,7 +1483,7 @@ impl Session {
                                     self.session_id,
                                     LockKey::row(&db_now, tm.object_id, rid.to_string()),
                                     lock_mode,
-                                    self.lock_timeout_ms,
+                                    self.lock_wait(),
                                 )?;
                                 row_locked = true;
                             }
@@ -1496,7 +1495,7 @@ impl Session {
                         self.session_id,
                         LockKey::table(&db_now, tm.object_id),
                         lock_mode,
-                        self.lock_timeout_ms,
+                        self.lock_wait(),
                     )?;
                 }
             }
@@ -1587,7 +1586,7 @@ impl Session {
                 self.session_id,
                 lkey,
                 LockMode::Exclusive,
-                self.lock_timeout_ms,
+                self.lock_wait(),
             )?;
             if self.trancount > 0 {
                 self.tx_touched_rows.push((oid, rk.clone()));

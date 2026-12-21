@@ -212,6 +212,62 @@ impl LockState {
     }
 }
 
+/// One deadline covers both logical locks and active compiled readers.
+/// Cancellation is independent of SQLite's interrupt mechanism.
+#[derive(Clone, Copy)]
+pub struct LockWait<'a> {
+    deadline: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl From<i64> for LockWait<'_> {
+    fn from(ms: i64) -> Self {
+        Self {
+            deadline: (ms >= 0).then(|| Instant::now() + Duration::from_millis(ms as u64)),
+            cancel: None,
+        }
+    }
+}
+
+impl<'a> LockWait<'a> {
+    pub fn interruptible(ms: i64, cancel: &'a AtomicBool) -> Self {
+        Self { cancel: Some(cancel), ..Self::from(ms) }
+    }
+
+    fn cancelled(self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn expired(self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
+    // External interrupt handles can set the flag without notifying the CV.
+    // Only blocked interruptible requests need periodic wakeups.
+    fn next_wait(self) -> Option<Duration> {
+        let left = self.deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        if self.cancel.is_some() {
+            let poll = Duration::from_millis(10);
+            Some(left.map_or(poll, |d| d.min(poll)))
+        } else {
+            left
+        }
+    }
+
+    fn drain(self, gate: &RwLock<()>) -> Result<(), SqlError> {
+        loop {
+            if self.cancelled() { return Err(SqlError::cancelled()); }
+            if let Some(delay) = self.next_wait() {
+                if gate.try_write_for(delay).is_some() { return Ok(()); }
+                if self.expired() { return Err(SqlError::lock_timeout(true)); }
+            } else {
+                drop(gate.write());
+                return Ok(());
+            }
+        }
+    }
+}
+
 pub struct LockManager {
     occupied: AtomicBool,
     state: Mutex<LockState>,
@@ -247,14 +303,14 @@ impl LockManager {
         st.victims.remove(&session_id);
     }
 
-    pub fn acquire(
+    pub fn acquire<'a>(
         &self,
         tx_id: u64,
         key: LockKey,
         mode: LockMode,
-        timeout_ms: i64,
+        wait: impl Into<LockWait<'a>>,
     ) -> Result<(), SqlError> {
-        self.acquire_new(tx_id, key, mode, timeout_ms, None).map(|_| ())
+        self.acquire_new(tx_id, key, mode, wait.into(), None).map(|_| ())
     }
 
     /// A session-local cached statement owns one gate across all its
@@ -281,11 +337,11 @@ impl LockManager {
 
     /// Returns a release token only for a newly acquired name. A failed
     /// nested DDL must never unlock a prior change by the same transaction.
-    pub fn begin_schema_change(
-        &self, tx_id: u64, key: LockKey, depth: usize, timeout_ms: i64, schema_oid: Option<i64>,
+    pub fn begin_schema_change<'a>(
+        &self, tx_id: u64, key: LockKey, depth: usize, wait: impl Into<LockWait<'a>>, schema_oid: Option<i64>,
     ) -> Result<Option<LockKey>, SqlError> {
-        let started = Instant::now();
-        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), timeout_ms, schema_oid)?;
+        let wait = wait.into();
+        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), wait, schema_oid)?;
         if !new {
             return Ok(None);
         }
@@ -295,14 +351,9 @@ impl LockManager {
         let readers: Vec<_> = self.state.lock().read_gates.get(&key)
             .into_iter().flatten().filter_map(std::sync::Weak::upgrade).collect();
         for gate in readers {
-            if timeout_ms < 0 {
-                drop(gate.write());
-            } else {
-                let remaining = Duration::from_millis(timeout_ms as u64).saturating_sub(started.elapsed());
-                if gate.try_write_for(remaining).is_none() {
-                    self.release_schema_change(tx_id, key);
-                    return Err(SqlError::lock_timeout(true));
-                }
+            if let Err(error) = wait.drain(&gate) {
+                self.release_schema_change(tx_id, key);
+                return Err(error);
             }
         }
         Ok(Some(key))
@@ -324,16 +375,16 @@ impl LockManager {
     }
 
     fn acquire_new(
-        &self, tx_id: u64, key: LockKey, mode: LockMode, timeout_ms: i64, schema_oid: Option<i64>,
+        &self, tx_id: u64, key: LockKey, mode: LockMode, wait: LockWait<'_>, schema_oid: Option<i64>,
     ) -> Result<bool, SqlError> {
-        let deadline = if timeout_ms < 0 {
-            None
-        } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
-        };
-
+        let schema = matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_));
         let mut st = self.state.lock();
         loop {
+            if wait.cancelled() {
+                st.wait_for.remove(&tx_id);
+                st.victims.remove(&tx_id);
+                return Err(SqlError::cancelled());
+            }
             if st.victims.remove(&tx_id) {
                 st.wait_for.remove(&tx_id);
                 self.cv.notify_all();
@@ -386,30 +437,12 @@ impl LockManager {
 
             st.wait_for.insert(tx_id, blockers.into_iter().collect());
 
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    st.wait_for.remove(&tx_id);
-                    return Err(SqlError::lock_timeout(matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_))));
-                }
-                let res = self.cv.wait_until(&mut st, dl);
-                if res.timed_out() {
-                    if st.victims.remove(&tx_id) {
-                        st.wait_for.remove(&tx_id);
-                        self.cv.notify_all();
-                        return Err(SqlError::new(
-                            1205,
-                            13,
-                            51,
-                            format!(
-                                "Transaction (Process ID {tx_id}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction."
-                            ),
-                        ));
-                    }
-                    if !st.blockers(tx_id, &key, mode, schema_oid).is_empty() {
-                        st.wait_for.remove(&tx_id);
-                        return Err(SqlError::lock_timeout(matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_))));
-                    }
-                }
+            if wait.expired() {
+                st.wait_for.remove(&tx_id);
+                return Err(SqlError::lock_timeout(schema));
+            }
+            if let Some(delay) = wait.next_wait() {
+                self.cv.wait_for(&mut st, delay);
             } else {
                 self.cv.wait(&mut st);
             }
@@ -659,6 +692,64 @@ mod version_tests {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+
+    #[test]
+    fn attention_stops_unbounded_waits_and_removes_wait_edges() {
+        let locks = LockManager::new();
+        let cancel = AtomicBool::new(false);
+        let key = LockKey::table("db", 12);
+        locks.acquire(1, key.clone(), LockMode::Shared, 0).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| locks.acquire(
+                2, key.clone(), LockMode::Exclusive, LockWait::interruptible(-1, &cancel),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !locks.state.lock().wait_for.contains_key(&2) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let waiting = locks.state.lock().wait_for.contains_key(&2);
+            cancel.store(true, Ordering::Release);
+            // Bound the test even if the waiter ignores cancellation.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !waiter.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let cancelled_before_unlock = waiter.is_finished();
+            locks.release_all(1);
+            assert!(waiting && cancelled_before_unlock);
+            assert!(waiter.join().unwrap().unwrap_err().is_attention());
+        });
+        assert!(locks.state.lock().wait_for.is_empty());
+        assert!(!locks.has_holders());
+        assert!(locks.acquire(2, key, LockMode::Exclusive,
+            LockWait::interruptible(0, &cancel)).unwrap_err().is_attention());
+        assert!(!locks.has_holders());
+    }
+
+    #[test]
+    fn attention_during_reader_drain_releases_schema_ownership() {
+        let locks = LockManager::new();
+        let cancel = AtomicBool::new(false);
+        let key = LockKey::schema("db", "dbo", "t");
+        let gate = locks.register_reader(std::slice::from_ref(&key)).unwrap();
+        let guard = gate.read();
+        std::thread::scope(|scope| {
+            let ddl = scope.spawn(|| locks.begin_schema_change(
+                2, key.clone(), 0, LockWait::interruptible(2000, &cancel), Some(12),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !locks.has_holders() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(locks.has_holders());
+            cancel.store(true, Ordering::Release);
+            assert!(ddl.join().unwrap().unwrap_err().is_attention());
+        });
+        assert!(!locks.has_holders());
+        assert!(locks.state.lock().schema_objects.is_empty());
+        drop(guard);
+        assert!(locks.begin_schema_change(2, key, 0, 0, Some(12)).unwrap().is_some());
+    }
 
     #[test]
     fn schema_changes_wait_for_every_reader_of_a_join() {

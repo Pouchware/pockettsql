@@ -253,8 +253,10 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     buf[len_pos + 1] = len_le[1];
     // Runtime write failures carry a trailing INFO token in SqlException.Errors.
     // A scalar SELECT or user-raised error with the same number does not.
-    if err.origin == pockettsql_types::error::ErrorOrigin::Dml
-        && matches!(err.number, 220 | 241 | 245 | 515 | 2601 | 2627 | 2628 | 8114 | 8152)
+    use pockettsql_types::error::ErrorOrigin;
+    if matches!(err.origin, ErrorOrigin::Attention { statement_terminated: true })
+        || (err.origin == ErrorOrigin::Dml
+            && matches!(err.number, 220 | 241 | 245 | 515 | 2601 | 2627 | 2628 | 8114 | 8152))
     {
         encode_info(buf, 3621, 0, 0, "The statement has been terminated.");
     }

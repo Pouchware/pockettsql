@@ -20,3 +20,21 @@ WHERE sample > ALL (SELECT exact_value FROM KeyMeasurements WHERE id<0) ORDER BY
 SELECT a.id AS left_id,b.id AS right_id
 FROM KeyMeasurements a JOIN KeyMeasurements b ON a.sample=b.exact_value
 ORDER BY a.id,b.id;
+
+CREATE TABLE PrecisionLedger(id INT PRIMARY KEY, balance DECIMAL(38,0), threshold DECIMAL(38,20));
+INSERT PrecisionLedger VALUES
+    (1,99999999999999999999999999999999999999,0.00000000000000000001),
+    (2,-99999999999999999999999999999999999999,-0.00000000000000000001),
+    (3,1,1.00000000000000000000);
+DELETE FROM PrecisionLedger WHERE balance = threshold;
+SELECT id AS survivor, balance, threshold FROM PrecisionLedger ORDER BY id;
+
+CREATE TABLE Pulse(id INT PRIMARY KEY, stamp DATETIMEOFFSET(7));
+INSERT Pulse VALUES
+    (1,'1969-12-31T23:59:59.9999999+00:00'),
+    (2,'1970-01-01T00:59:59.9999999+01:00'),
+    (3,'1969-12-31T23:59:59.9999998+00:00'),
+    (4,'1969-12-31T23:30:00.0000000-00:30');
+SELECT a.id AS pulse_id,b.id AS match_id,a.stamp,b.stamp
+FROM Pulse a JOIN Pulse b ON a.stamp=b.stamp ORDER BY a.id,b.id;
+SELECT id AS time_order,stamp FROM Pulse ORDER BY stamp,id;

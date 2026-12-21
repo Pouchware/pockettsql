@@ -3037,3 +3037,26 @@ Further checks needed for attached databases, rowversion-only changes,
 counter deltas in failed non-bulk statements, mixed batches that
 continue writing after rollback, archive append failure and vote
 rejection during rollback. Replication tests use an in-process hook.
+
+### Bulk performance check
+
+Local arm64 release build, LTO disabled, in-memory engine. Run
+`CARGO_PROFILE_RELEASE_LTO=false cargo run --locked --release -p pockettsql-engine --example bulk_measure`.
+Each cell is the median of four interleaved run medians, in microseconds
+for 5,000 rows after one warmup. Each run measures ten requests including
+negotiation, excluding construction of the inputs.
+
+| Table | bd3f534 | d065515 | Row writer count |
+| --- | ---: | ---: | ---: |
+| Heap | 3092 | 3218 | 3205 |
+| Integer primary key | 4147.5 | 4106 | 4108.5 |
+| Identity primary key | 5444.5 | 5601 | 5602 |
+| Identity primary key plus unique integer | 6709 | 10926.5 | 6878 |
+
+The observer trigger on a fully supplied secondary key accounted for
+most of the regression. RowWriter issues a single insert per attempt,
+so the failing position gives the consumed prefix. Keep the inner
+savepoint for counter retention and the observer for omitted keys.
+The remaining variation ranges from -0.9% to +3.7% relative to the
+baseline. This is a local microbenchmark, without network, WAL, client
+encoding or competing sessions. No inference about SQL Server speed.

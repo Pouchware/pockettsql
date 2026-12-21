@@ -2601,3 +2601,10 @@ file, repair and two reopens, trigger side effects and missing storage. This
 establishes rollback on ordinary errors only. Crash recovery across distinct
 WAL files, concurrent external file replacement, encrypted column keys and
 filegroup-specific SQL Server diagnostics remain unverified.
+
+SQLite omits the attached schema in column-based constraint errors. Resolve
+the local physical name only when it identifies a single catalog object.
+A directory fixture now distinguishes an explicit unique index (2601/14/1)
+from a primary key (2627/14/1) on the same secondary filegroup table. SQL
+Server 2022 and 2025 returned these triples on equivalent temporary tables.
+The reference probe did not provision secondary files.

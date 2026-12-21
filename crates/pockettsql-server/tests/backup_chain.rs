@@ -167,3 +167,52 @@ fn interrupted_log_cannot_be_exposed_by_restart_or_recovery_only() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn active_sessions_and_attached_databases_exclude_restore() {
+    let dir = std::env::temp_dir().join(format!("pql-exclusive-{}", std::process::id()));
+    let inst = Instance::open_dir(dir.join("data")).unwrap();
+    inst.set_file_io_policy(FileIoPolicy {
+        allow_file_io: true,
+        backup_dir: Some(dir.clone()),
+        bulk_dir: None,
+    });
+    let engine = Engine::new(inst.clone());
+    let mut admin = engine.open_session("master", "sa").unwrap();
+    admin.execute_batch("CREATE DATABASE ActiveDb").unwrap();
+    let mut client = engine.open_session("activedb", "sa").unwrap();
+    client.execute_batch("CREATE TABLE t(i INT)").unwrap();
+    inst.backup_database("ActiveDb", "base.bak").unwrap();
+    client.execute_batch("INSERT t VALUES(7)").unwrap();
+    let restore = "RESTORE DATABASE ActiveDb FROM DISK='base.bak' WITH REPLACE, NORECOVERY";
+    let err = admin.execute_batch(restore).unwrap_err();
+    assert_eq!((err.number, err.severity), (3101, 16));
+    assert!(!inst.is_database_restoring("ActiveDb"));
+    let result = client.execute_batch("SELECT i FROM t").unwrap();
+    let ExecOutput::ResultSet(set) = &result[0] else {
+        panic!()
+    };
+    assert_eq!(set.rows, vec![vec![SqlValue::Int(7)]]);
+    client.execute_batch("USE master").unwrap();
+    client
+        .execute_batch("SELECT i FROM ActiveDb.dbo.t")
+        .unwrap();
+    assert_eq!(admin.execute_batch(restore).unwrap_err().number, 3101);
+    client.reset_connection(false).unwrap();
+    assert_eq!(admin.execute_batch(restore).unwrap_err().number, 3101);
+    drop(client);
+    admin.execute_batch(restore).unwrap();
+    assert!(admin.execute_batch("SELECT i FROM ActiveDb.dbo.t").is_err());
+    assert_eq!(admin.execute_batch("USE ActiveDb").unwrap_err().number, 927);
+    admin
+        .execute_batch("RESTORE DATABASE ActiveDb WITH RECOVERY")
+        .unwrap();
+    admin.execute_batch("USE ActiveDb").unwrap();
+    let result = admin.execute_batch("SELECT i FROM t").unwrap();
+    let ExecOutput::ResultSet(set) = &result[0] else {
+        panic!()
+    };
+    assert!(set.rows.is_empty());
+    drop((admin, engine, inst));
+    fs::remove_dir_all(dir).unwrap();
+}

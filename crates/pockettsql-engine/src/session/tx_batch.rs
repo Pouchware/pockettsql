@@ -37,7 +37,7 @@ impl Session {
             self.fast_stmts.clear();
             self.conn.flush_prepared_statement_cache();
             let mut attached = self.attached_dbs.borrow_mut();
-            while let Some((key, alias)) = attached.iter().next() {
+            while let Some((key, (alias, _))) = attached.iter().next() {
                 self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(alias)), [])
                     .map_err(|e| self.map_sqlite_err(e))?;
                 let key = key.clone();
@@ -170,11 +170,13 @@ impl Session {
 
         let cur = self.current_db();
         if !skip_tran && !cur.eq_ignore_ascii_case(&self.initial_db) {
+            let pin = self.instance.pin_database(&self.initial_db)?;
             let (canonical, conn) = self
                 .instance
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
             self.fast_stmts.clear();
             self.conn.replace(conn);
+            self.db_pin = Some(pin);
             self.attach_scalar_udf_hook();
             self.trancount = 0;
             self.tx_sqlite_active = false;
@@ -517,7 +519,7 @@ impl Session {
     fn allocation_counters(&self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
         let mut snapshots = Vec::new();
         let attached = self.attached_dbs.borrow();
-        for alias in std::iter::once("main").chain(attached.values().map(String::as_str)) {
+        for alias in std::iter::once("main").chain(attached.values().map(|(alias, _)| alias.as_str())) {
             if self.conn.transaction_state(Some(alias))? != rusqlite::TransactionState::Write {
                 continue;
             }

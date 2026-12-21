@@ -793,7 +793,7 @@ impl Session {
         let db = match alias {
             _ if table.object_id < 0 => "tempdb".to_owned(),
             None | Some("main") => self.current_db_lower.clone(),
-            Some(name) => self.attached_dbs.borrow().iter().find(|(_, a)| a.as_str() == name)
+            Some(name) => self.attached_dbs.borrow().iter().find(|(_, (a, _))| a.as_str() == name)
                 .map(|(db, _)| db.clone()).ok_or_else(|| SqlError::invalid_object(&table.table_name))?,
         };
         Ok(format!("{}.{}.{}#{}", db, table.schema_name.to_ascii_lowercase(),

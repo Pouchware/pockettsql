@@ -1315,3 +1315,17 @@ Partial support only. A future multi-file format needs a consistent cut across
 all shards, per-file integrity and atomic restore publication. The local
 backup_chain test covers preservation of a previous backup and both absent
 and existing restore targets. Live parity remains unverified.
+
+### Replication snapshot limits
+
+Snapshot transport validates the complete name and base64 manifest before
+installation. Replication uses the same exclusive restore path as full backups.
+Encrypted exports and secondary filegroups are explicitly unsupported.
+Stale requests must not reinstall older state. Acknowledgements are bounded by
+the transmitted prefix. Local evidence includes Raft catch-up and failover.
+
+Pending correctness work includes serializing installation with concurrent
+apply and term changes, atomic multi-database installation, ensuring durable
+apply before acknowledgement, compaction at a consistent committed cut,
+and propagating persistent store failures. Manifest validation alone cannot
+prevent partial installation if a later database fails integrity checks.

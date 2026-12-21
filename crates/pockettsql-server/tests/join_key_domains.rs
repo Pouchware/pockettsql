@@ -417,3 +417,26 @@ fn case_mapping_keeps_turkish_locale_and_spaces() {
         s.execute_batch("DROP TABLE Letters").unwrap();
     }
 }
+
+#[test]
+fn charindex_respects_collation_position_and_width() {
+    use SqlValue::{BigInt, Int as I, Null};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (sql, expected) in [
+        ("SELECT CHARINDEX(N'a', N'Aa' COLLATE Latin1_General_BIN2)", I(2)),
+        ("SELECT CHARINDEX(N'I', N'iı' COLLATE Turkish_CI_AS)", I(2)),
+        ("SELECT CHARINDEX(N'e', N'é' COLLATE SQL_Latin1_General_CP1_CI_AI)", I(1)),
+        ("SELECT CHARINDEX(N'x', N'😀x' COLLATE Latin1_General_BIN2)", I(3)),
+        ("SELECT CHARINDEX(N'x', N'😀x' COLLATE Latin1_General_100_CI_AS_UTF8)", I(2)),
+        ("SELECT CHARINDEX(N'a ', N'aa ')", I(2)),
+        ("SELECT CHARINDEX(N'aaab', N'aaaaab', 2)", I(3)),
+        ("SELECT CHARINDEX(N'x', N'xx', NULL)", Null),
+        ("SELECT CHARINDEX(N'x', N'xx', -4)", I(1)),
+        ("SELECT CHARINDEX(N'x', N'xx', CAST(9223372036854775807 AS BIGINT))", I(0)),
+        ("SELECT CHARINDEX(N'a', CAST(N'ba' AS NVARCHAR(MAX)))", BigInt(2)),
+        ("SELECT CHARINDEX(0xFF, CAST(0x00FF AS VARBINARY(MAX)))", BigInt(2)),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![expected]], "{sql}");
+    }
+}

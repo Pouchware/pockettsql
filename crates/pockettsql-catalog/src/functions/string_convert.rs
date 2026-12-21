@@ -524,38 +524,35 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Text(out))
     })?;
     reg_det(conn, "tsql_charindex", -1, |ctx| {
-        if ctx.len() < 2 || ctx.len() > 3 {
-            return Err(rusqlite::Error::UserFunctionError("CHARINDEX expects 2 or 3 args".into()));
+        use pockettsql_types::{Collation, util};
+        // Older persisted expressions omit the collation and optional start.
+        if !(2..=4).contains(&ctx.len()) {
+            return Err(tsql_udf_err(174, 15, 1, "CHARINDEX requires 2 or 3 arguments."));
         }
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+        if (0..ctx.len().min(3)).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
             return Ok(Value::Null);
         }
-        let needle = value_ref_to_string(ctx.get_raw(0)).to_lowercase();
-        let haystack = value_ref_to_string(ctx.get_raw(1)).to_lowercase();
-        if needle.is_empty() {
-            return Ok(Value::Integer(0));
-        }
-        let start: i64 = if ctx.len() == 3 {
-            if matches!(ctx.get_raw(2), ValueRef::Null) {
-                1
-            } else {
-                ctx.get::<i64>(2)?.max(1)
+        let start = if ctx.len() < 3 { 1 } else {
+            match ctx.get_raw(2) {
+                ValueRef::Integer(n) => n,
+                v => value_ref_to_string(v).trim().parse::<i64>()
+                    .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid CHARINDEX start position."))?,
             }
-        } else {
-            1
         };
-        let char_skip = (start - 1) as usize;
-        let byte_offset = haystack
-            .char_indices()
-            .nth(char_skip)
-            .map(|(idx, _)| idx)
-            .unwrap_or(haystack.len());
-        if let Some(found_byte) = haystack[byte_offset..].find(&needle) {
-            let char_pos = haystack[..byte_offset + found_byte].chars().count() + 1;
-            Ok(Value::Integer(char_pos as i64))
-        } else {
-            Ok(Value::Integer(0))
-        }
+        let coll = if ctx.len() == 4 {
+            ctx.get_raw(3).as_str().ok().and_then(Collation::from_name)
+                .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid CHARINDEX collation."))?
+        } else { Collation::default() };
+        let pos = match (ctx.get_raw(0), ctx.get_raw(1)) {
+            (ValueRef::Blob(a), ValueRef::Blob(b)) => util::binary_index(a, b, start),
+            (ValueRef::Text(a), ValueRef::Text(b)) => util::charindex(
+                std::str::from_utf8(a).map_err(|_| tsql_udf_err(245, 16, 1, "Invalid search text."))?,
+                std::str::from_utf8(b).map_err(|_| tsql_udf_err(245, 16, 1, "Invalid source text."))?,
+                start, coll),
+            (a, b) => util::charindex(&value_ref_to_string(a), &value_ref_to_string(b), start, coll),
+        };
+        Ok(Value::Integer(i64::try_from(pos)
+            .map_err(|_| tsql_udf_err(8115, 16, 1, "CHARINDEX position overflow."))?))
     })?;
     reg_det(conn, "tsql_stuff", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {

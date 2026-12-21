@@ -931,24 +931,30 @@ pub(super) fn eval_scalar_function(
             }
         }
         "CHARINDEX" => {
-            if vals.len() >= 2 && !vals[0].is_null() && !vals[1].is_null() {
-                let needle = sql_as_string(&vals[0]).to_lowercase();
-                let hay = sql_as_string(&vals[1]).to_lowercase();
-                let start = vals
-                    .get(2)
-                    .and_then(sql_as_i128)
-                    .map(|x| (x - 1).max(0) as usize)
-                    .unwrap_or(0);
-                let sub: String = hay.chars().skip(start).collect();
-                if let Some(byte_idx) = sub.find(&needle) {
-                    let char_off = sub[..byte_idx].chars().count();
-                    Ok(SqlValue::Int((start + char_off + 1) as i32))
-                } else {
-                    Ok(SqlValue::Int(0))
-                }
-            } else {
-                Ok(SqlValue::Null)
+            if vals.iter().any(SqlValue::is_null) {
+                return Ok(SqlValue::Null);
             }
+            let Some(FunctionArg::Expr(source)) = args.get(1) else {
+                return Err(SqlError::new(174, 15, 1, "CHARINDEX requires 2 or 3 arguments."));
+            };
+            let slot = schema.resolve_slot(source)
+                .ok_or_else(|| SqlError::internal("Unresolved CHARINDEX source"))?;
+            let start = match vals.get(2) {
+                None => 1,
+                Some(v) => sql_as_i128(v).and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(|| SqlError::conversion_failed(&sql_as_string(v), "bigint"))?,
+            };
+            let coll = schema.cols[slot].collation;
+            let pos = match (&vals[0], &vals[1]) {
+                (SqlValue::Binary(a), SqlValue::Binary(b)) => pockettsql_types::util::binary_index(a, b, start),
+                (SqlValue::String(a), SqlValue::String(b)) => pockettsql_types::util::charindex(a, b, start, coll),
+                (a, b) => pockettsql_types::util::charindex(&sql_as_string(a), &sql_as_string(b), start, coll),
+            };
+            if schema.cols[slot].sql_type.charindex_result() == SqlType::BigInt {
+                i64::try_from(pos).map(SqlValue::BigInt)
+            } else {
+                i32::try_from(pos).map(SqlValue::Int)
+            }.map_err(|_| SqlError::arithmetic_overflow("CHARINDEX position"))
         }
         "CONCAT" => {
             let mut s = String::new();

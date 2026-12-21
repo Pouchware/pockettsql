@@ -149,6 +149,13 @@ impl SqlType {
         )
     }
 
+    pub fn charindex_result(&self) -> Self {
+        match self {
+            Self::VarChar(None) | Self::NVarChar(None) | Self::VarBinary(None) => Self::BigInt,
+            _ => Self::Int,
+        }
+    }
+
     pub fn is_string(&self) -> bool {
         matches!(
             self,

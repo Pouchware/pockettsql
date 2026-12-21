@@ -389,6 +389,22 @@ fn lower_call_body(
         simple
     } else {
         match fn_upper.as_str() {
+        "CHARINDEX" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(SqlError::new(174, 15, 1, "CHARINDEX requires 2 or 3 arguments."));
+            }
+            let operands = args[..2].iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e),
+                FunctionArg::Star => None,
+            });
+            let coll = helpers::comparison_collation(operands, ctx)?;
+            let start = arg_sqls.get(2).map(String::as_str).unwrap_or("1");
+            BoundExpr {
+                sql: format!("tsql_charindex({}, {}, {start}, '{coll}')", arg_sqls[0], arg_sqls[1]),
+                sql_type: arg_types[1].charindex_result(),
+                nullable: true,
+            }
+        }
         "NULLIF" if arg_sqls.len() == 2 => {
             let coll = args.iter().find_map(|a| match a {
                 FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
@@ -1927,7 +1943,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("LEN", 0, false, "tsql_len", SqlType::Int, true),
         ("LEFT", 0, false, "tsql_left", SqlType::NVarChar(None), true),
         ("RIGHT", 0, false, "tsql_right", SqlType::NVarChar(None), true),
-        ("CHARINDEX", 0, false, "tsql_charindex", SqlType::Int, true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
         ("STUFF", 0, false, "tsql_stuff", SqlType::NVarChar(None), true),
         ("REPLICATE", 0, false, "tsql_replicate", SqlType::NVarChar(None), true),

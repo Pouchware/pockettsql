@@ -261,3 +261,96 @@ pub fn tsql_patindex_pos(pat: &str, text: &str) -> i64 {
     }
     0
 }
+
+/// Linear search with memory proportional to the pattern. Count source
+/// units, never UTF-8 bytes of a normalized copy. A zero result is no match.
+fn locate<T: Eq>(pattern: &[T], input: impl Iterator<Item = (T, usize)>, start: i64) -> usize {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let Ok(skip) = usize::try_from(start.max(1) - 1) else { return 0 };
+    if let [single] = pattern {
+        let mut position = 0;
+        for (key, width) in input {
+            if position >= skip && key == *single {
+                return position + 1;
+            }
+            position += width;
+        }
+        return 0;
+    }
+    let mut prefix = vec![0; pattern.len()];
+    let mut matched = 0;
+    for i in 1..pattern.len() {
+        while matched > 0 && pattern[matched] != pattern[i] {
+            matched = prefix[matched - 1];
+        }
+        if pattern[matched] == pattern[i] {
+            matched += 1;
+        }
+        prefix[i] = matched;
+    }
+    matched = 0;
+    let mut position = 0;
+    let mut offsets = vec![0; pattern.len()];
+    for (i, (key, width)) in input.enumerate() {
+        let slot = i % pattern.len();
+        offsets[slot] = position;
+        position += width;
+        if offsets[slot] < skip {
+            continue;
+        }
+        while matched > 0 && pattern[matched] != key {
+            matched = prefix[matched - 1];
+        }
+        if pattern[matched] == key {
+            matched += 1;
+            if matched == pattern.len() {
+                return offsets[(slot + 1) % pattern.len()] + 1;
+            }
+        }
+    }
+    0
+}
+
+pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -> usize {
+    let sc = coll == crate::Collation::Latin1General100CiAsUtf8;
+    let mut chars = needle.chars();
+    let Some(first) = chars.next() else { return 0 };
+    if chars.as_str().is_empty() {
+        let key = coll.pattern_char(first);
+        return locate(&[key], text.chars().map(|c| {
+            (coll.pattern_char(c), if sc { 1 } else { c.len_utf16() })
+        }), start);
+    }
+    let pattern: Vec<_> = needle.chars().map(|c| coll.pattern_char(c)).collect();
+    locate(&pattern, text.chars().map(|c| {
+        (coll.pattern_char(c), if sc { 1 } else { c.len_utf16() })
+    }), start)
+}
+
+pub fn binary_index(needle: &[u8], bytes: &[u8], start: i64) -> usize {
+    locate(needle, bytes.iter().map(|&b| (b, 1)), start)
+}
+
+#[test]
+fn charindex_matches_naive_utf16_search() {
+    let mut seed = 0xbb67_ae85_84ca_a73bu64;
+    let mut draw = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+    let alphabet = ['a', 'A', 'a', 'b', '😀', 'ı', ' '];
+    for case in 0..4096 {
+        let text: String = (0..draw() % 60).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
+        let needle: String = (0..1 + draw() % 7).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
+        let start = i64::from(draw() % 70) - 4;
+        let units = text.encode_utf16().collect::<Vec<_>>();
+        let key = needle.encode_utf16().collect::<Vec<_>>();
+        let expected = units.windows(key.len()).enumerate()
+            .skip(usize::try_from(start.max(1) - 1).unwrap())
+            .find_map(|(i, w)| (w == key).then_some(i + 1)).unwrap_or(0);
+        assert_eq!(charindex(&needle, &text, start, crate::Collation::Latin1GeneralBin2),
+            expected, "case {case}, {needle:?}, {text:?}, {start}");
+    }
+}

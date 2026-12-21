@@ -2654,3 +2654,11 @@ release sample, median microseconds for 1/2/64/512-row VALUES on a two-column
 unique key were 65/55/197/1197 before capture and 55/84/222/1236 after capture.
 The setup cost on short batches needs investigation. These are single-machine
 measurements, not client throughput or a comparison against SQL Server.
+
+Two concurrent directory writers each alternated 20 failed batches and 20
+successful inserts. Seven runs retained 42 rows and reached ID 122 after
+restart and a final insert. This checks contention in one process. It does
+not exercise a process crash between the conflict and counter persistence.
+A prototype retaining the TEMP trigger reduced the short batch sample to
+61 microseconds but risks stale column references across DDL and affects
+unrelated writes on the same connection. Keep statement-local lifetime.

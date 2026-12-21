@@ -400,8 +400,7 @@ fn lower_select(
         order_clause = format!(" ORDER BY {}", obs.join(", "));
     }
 
-    if let Some((ref top_sql, percent, with_ties)) = top_spec_opt
-        && (with_ties || percent)
+    if let Some(TopSpec::Ranked { ref value, percent, ties }) = top_spec_opt
         && stmt.offset.is_none()
     {
         let out_select_cols: Vec<String> = columns
@@ -416,13 +415,13 @@ fn lower_select(
                 format!("__top.p{i} AS {nm}")
             })
             .collect();
-        let filter_sql = if percent && with_ties {
-            format!("__top.\"__pockettsql_top_rnk\" <= tsql_top_limit({top_sql}, __top.\"__pockettsql_top_tot\") ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
-        } else if percent {
-            format!("__top.\"__pockettsql_top_rn\" <= tsql_top_limit({top_sql}, __top.\"__pockettsql_top_tot\") ORDER BY __top.\"__pockettsql_top_rn\" ASC")
+        let key = if ties { "__pockettsql_top_rnk" } else { "__pockettsql_top_rn" };
+        let limit = if percent {
+            format!("tsql_top_limit({value}, __top.__pockettsql_top_tot)")
         } else {
-            format!("__top.\"__pockettsql_top_rnk\" <= tsql_top_limit({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+            format!("tsql_top_limit({value})")
         };
+        let filter_sql = format!("__top.{key} <= {limit} ORDER BY __top.{key} ASC");
         let rc_limit = if rc > 0 {
             format!(" LIMIT {rc}")
         } else {
@@ -459,7 +458,7 @@ fn lower_select(
             "-1".to_string()
         };
         sql.push_str(&format!(" LIMIT {limit} OFFSET tsql_offset({offset})"));
-    } else if let Some((top_sql, _, _)) = top_spec_opt {
+    } else if let Some(TopSpec::Limit(top_sql)) = top_spec_opt {
         if rc > 0 {
             sql.push_str(&format!(" LIMIT MIN(CAST(({top_sql}) AS INTEGER), {rc})"));
         } else {
@@ -479,7 +478,16 @@ fn lower_select(
     })
 }
 
-type TopSpec = (String, bool, bool);
+enum TopSpec {
+    Limit(String),
+    Ranked { value: String, percent: bool, ties: bool },
+}
+
+// SQLite LIMIT cannot reference an enclosing row. A ranked filter can.
+fn needs_rank(top: &TopClause, ctx: &BindContext<'_>) -> bool {
+    top.with_ties || top.percent ||
+        (!ctx.outer_scope.is_empty() && !matches!(&*top.expr, Expr::Int(_)))
+}
 // ORDER BY binds after lowering FROM. Keep input comparison metadata
 // available until each hidden order expression has been bound.
 #[derive(Default)]
@@ -897,7 +905,7 @@ fn lower_query_spec(
         } else {
             union_sql
         };
-        let windowed = q.top.as_ref().is_some_and(|t| t.with_ties || t.percent);
+        let windowed = q.top.as_ref().is_some_and(|t| needs_rank(t, ctx));
         let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope)?;
         if windowed {
             let mut rank = RankStage::new(first_cols.len());
@@ -1122,13 +1130,17 @@ fn lower_top(
     expr_scope: &[ScopeColumn],
 ) -> Result<Option<TopSpec>, SqlError> {
     let top_spec = if let Some(top) = top {
-        let value = lower_expr(&top.expr, ctx, expr_scope)?.sql;
-        let limit_sql = if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
-            format!("tsql_top_limit({value})")
+        ctx.limit_levels.push(ctx.outer_widths.len());
+        let result = lower_expr(&top.expr, ctx, expr_scope);
+        ctx.limit_levels.pop();
+        let value = result?.sql;
+        Some(if needs_rank(top, ctx) {
+            TopSpec::Ranked { value, percent: top.percent, ties: top.with_ties }
+        } else if matches!(&*top.expr, Expr::Int(_)) {
+            TopSpec::Limit(value)
         } else {
-            value
-        };
-        Some((limit_sql, top.percent, top.with_ties))
+            TopSpec::Limit(format!("tsql_top_limit({value})"))
+        })
     } else {
         None
     };
@@ -1213,7 +1225,7 @@ fn lower_group_branch(
 
     let mut proj_sqls = Vec::new();
     // Keep source expressions aligned with expanded wildcard columns.
-    let mut rank_keys = q.top.as_ref().filter(|t| t.with_ties || t.percent).map(|_| Vec::new());
+    let mut rank_keys = q.top.as_ref().filter(|t| needs_rank(t, ctx)).map(|_| Vec::new());
     let mut out_cols = Vec::new();
     let mut projected = Vec::new();
     let mut anon_counter = 0usize;

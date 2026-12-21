@@ -2134,3 +2134,15 @@ unambiguous lookups incorrectly return 209. A correlated ON incorrectly
 raised 4104 and illegal lateral CROSS JOIN reached storage (50000).
 All 774 executions matched SQL Edge after correction. Real SQL Server,
 multirow lateral cardinality, XML and TVF-specific cases remain pending.
+
+### Per-parent row limits
+
+Use the ranked projection for nonliteral TOP in a correlated query. SQLite
+LIMIT cannot see an enclosing row. Keep ordinary constant limits on the
+direct path. Reject references back to the query defining TOP (4115), even
+through a nested scalar SELECT. ApplyMultiplicity compares exact metadata
+and ordered rows from APPLY against Edge and an independent windowed join
+over seeds 239, 617 and 1907. It covers duplicates, NULLs, absent children,
+DISTINCT, ties, zero limits, per-parent limits and both sort directions.
+288 pairs passed on Edge. Extend to correlated OFFSET/FETCH and verify
+limit evaluation on empty input and all advertised SQL Server releases.

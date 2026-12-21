@@ -24,6 +24,14 @@ impl Session {
                 !ins.columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
             }
         };
+        self.omitted_key_needs_observer(table, omitted)
+    }
+
+    pub(super) fn omitted_key_needs_observer(
+        &self,
+        table: &TableMeta,
+        omitted: impl Fn(&pockettsql_catalog::ColumnCatalogMeta) -> bool,
+    ) -> Result<bool, SqlError> {
         let mut missing = table.columns.iter().filter(|c| !c.is_identity && omitted(c)).peekable();
         if missing.peek().is_none() {
             return Ok(false);

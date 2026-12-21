@@ -278,7 +278,14 @@ impl Session {
         self.cancel_pending_bulk();
         let result = result.or_else(|error| {
             self.rollback_failed_statement(&error, true)?;
-            Err(error)
+            use pockettsql_types::error::ErrorOrigin;
+            // Bulk statement errors carry termination INFO only when
+            // XACT_ABORT does not terminate the entire batch.
+            Err(if !self.xact_abort && error.origin == ErrorOrigin::Engine {
+                error.with_origin(ErrorOrigin::Dml)
+            } else {
+                error
+            })
         });
         self.finish_attention();
         result
@@ -411,7 +418,7 @@ impl Session {
         }
         self.check_attention()?;
         let mut generated = None;
-        self.with_write_scope(true, &mut Vec::new(), |session, _| {
+        self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
             // Read the live catalog inside the statement transaction. The
             // caller may have spent minutes sending rows after INSERT BULK.
             let current = if pending.is_temp {
@@ -434,8 +441,19 @@ impl Session {
             let explicit_id = tm.custom_identity().filter(|id| {
                 target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
             });
-            generated = session.insert_bound_rows(&target, &rows, explicit_id)?;
-            Ok(())
+            let observe = !pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
+                !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+            })?;
+            let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
+                generated = s.insert_bound_rows(&target, &rows, explicit_id)?;
+                Ok(())
+            };
+            if observe {
+                // Observe defaults and computed keys exactly once, after assignment.
+                session.with_write_candidate(tm, None, &mut 0, outputs, write)
+            } else {
+                write(session, outputs)
+            }
         })?;
         if persistent && self.trancount == 0 {
             self.instance.snapshot_manager.record_commit(

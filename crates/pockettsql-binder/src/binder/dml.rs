@@ -110,7 +110,7 @@ pub fn bind_insert_with_identity(
         .as_ref()
         .ok_or_else(|| SqlError::invalid_object(&stmt.table.display()))?;
     let temporal_opt = ctx.find_temporal_meta_cached(meta.object_id)?;
-    let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id).unwrap_or_default();
+    let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id)?;
 
     let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
@@ -1736,7 +1736,20 @@ fn bind_row_assignment(
         }).collect::<Vec<_>>();
         format!("SELECT {}", projection.join(", "))
     };
+    // Reuse the typed assignment projection only on constraint failure.
+    // Values here are parameter references, never the source expressions.
+    let diagnostic_input = if physical.is_some() && !values.is_empty()
+        && targets.iter().all(|c| c.masking_function.is_none())
+        && ctx.table_crypto_map_cached(0, meta.object_id)?.is_empty()
+    {
+        let columns = targets.iter().copied().chain(generated_identity.as_deref().map(|(_, c)| c))
+            .map(|c| (c.name.clone(), c.sql_type.clone())).collect();
+        Some(Box::new(SingleInsertInput {
+            object_id: meta.object_id, columns, sql: format!("SELECT {}", values.join(", ")),
+        }))
+    } else { None };
     Ok(BoundOutputInto {
+        diagnostic_input,
         insert_flow: None,
         generates_identity: physical.is_some() && columns.iter().any(|c| c.is_identity)
             && !targets.iter().any(|c| c.is_identity),

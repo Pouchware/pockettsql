@@ -76,11 +76,17 @@ public sealed partial class TypedOracleTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task AbortBulkCopyWhileWaitingForWriter(bool external, bool abort)
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, true, true)]
+    public async Task AbortBulkCopyOnFailure(bool external, bool abort, bool duplicate, bool defaulted = false)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -93,7 +99,10 @@ public sealed partial class TypedOracleTests
             await writer.OpenAsync();
             if (reference) await VerifyReference(owner);
             var events = new List<object>();
-            await Execute(owner, $"CREATE TABLE dbo.{name}(id int PRIMARY KEY); INSERT dbo.{name} VALUES(1); CREATE TABLE dbo.{name}Marker(id int)");
+            var definition = defaulted
+                ? $"id int NOT NULL, tenant int NOT NULL DEFAULT 42, CONSTRAINT PK_{name} PRIMARY KEY (tenant,id)"
+                : $"id int CONSTRAINT PK_{name} PRIMARY KEY";
+            await Execute(owner, $"CREATE TABLE dbo.{name}({definition}); INSERT dbo.{name}(id) VALUES(1); CREATE TABLE dbo.{name}Marker(id int)");
             try
             {
                 await Execute(writer, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
@@ -107,9 +116,11 @@ public sealed partial class TypedOracleTests
                 var data = new DataTable();
                 data.Columns.Add("id", typeof(int));
                 data.Rows.Add(2);
+                if (defaulted) bulk.ColumnMappings.Add("id", "id");
+                if (duplicate) data.Rows.Add(1);
                 int copied = 0;
                 bulk.SqlRowsCopied += (_, args) => copied++;
-                await Execute(owner, $"BEGIN TRAN; SELECT id FROM dbo.{name} WITH (HOLDLOCK)");
+                if (!duplicate) await Execute(owner, $"BEGIN TRAN; SELECT id FROM dbo.{name} WITH (HOLDLOCK)");
                 try
                 {
                     var work = bulk.WriteToServerAsync(data);

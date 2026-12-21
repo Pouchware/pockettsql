@@ -49,6 +49,15 @@ impl<'a> RowWriter<'a> {
             .chain(&target.diagnostics)
             .chain(&generated)
             .map(sql_value_to_sqlite_param);
+        let diagnose = |error: rusqlite::Error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                && let Some(input) = target.diagnostic_input.as_deref()
+            {
+                let params = values.clone().collect::<Vec<_>>();
+                return session.map_sqlite_err_inner(error, Some((input, &params)));
+            }
+            session.map_sqlite_err(error)
+        };
         if let Some(id) = explicit_id {
             // The SQLite rowid is unrelated to a custom identity. Read
             // the converted value, including when the input is textual.
@@ -58,17 +67,17 @@ impl<'a> RowWriter<'a> {
                 .prepare(&sql)
                 .map_err(|e| session.map_sqlite_err(e))?;
             let mut result = returning
-                .query(rusqlite::params_from_iter(values))
-                .map_err(|e| session.map_sqlite_err(e))?;
+                .query(rusqlite::params_from_iter(values.clone()))
+                .map_err(diagnose)?;
             let returned = result
                 .next()
-                .map_err(|e| session.map_sqlite_err(e))?
+                .map_err(diagnose)?
                 .ok_or_else(|| SqlError::internal("Bulk identity row missing."))?;
-            let cell = returned.get_ref(0).map_err(|e| session.map_sqlite_err(e))?;
+            let cell = returned.get_ref(0).map_err(diagnose)?;
             last = sqlite_value_to_sql_value(cell, &id.sql_type)?.as_i64()?;
             if result
                 .next()
-                .map_err(|e| session.map_sqlite_err(e))?
+                .map_err(diagnose)?
                 .is_some()
             {
                 return Err(SqlError::internal(
@@ -77,8 +86,8 @@ impl<'a> RowWriter<'a> {
             }
         } else {
             self.statement
-                .execute(rusqlite::params_from_iter(values))
-                .map_err(|e| session.map_sqlite_err(e))?;
+                .execute(rusqlite::params_from_iter(values.clone()))
+                .map_err(diagnose)?;
         }
 
         let step = if target

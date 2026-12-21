@@ -2940,3 +2940,15 @@ SqlTransaction. OFF leaves it committable. Previously both committed.
 Use the same uncaught statement rollback policy in bulk and batch and
 retain typed bulk outcomes through attention handling so transaction
 notifications reach SqlClient. MARS cancellation remains unverified.
+
+### Bulk key diagnostics
+
+Compare a successful prefix followed by a conflicting key under both
+XACT_ABORT settings. The SQL Server 2022 and 2025 probes check the
+entire SqlException collection, transaction state and two tables after
+commit. Both return the conflicting key in 2627 and only append 3621
+with XACT_ABORT OFF. A supplied key uses a read-only projection of
+already materialized parameters with assignment conversions. Omitted
+defaults and computed keys share the INSERT candidate observer instead
+of replaying defaults. The composite case omits a leading tenant key.
+Identity consumption on a rejected batch requires a separate probe.

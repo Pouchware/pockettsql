@@ -43,6 +43,59 @@ fn read_only_tail(stmt: &Stmt) -> bool {
 }
 
 impl Session {
+    /// Apply one complete journal entry. A normal client can consume result
+    /// sets following a statement error, but a replay cursor cannot skip it.
+    pub fn apply_replay_unit(&mut self, sql: &str) -> Result<(), SqlError> {
+        if !self.archiving_suppressed
+            || !self.replication_suppressed
+            || self.trancount != 0
+            || !self.conn.is_autocommit()
+        {
+            return Err(SqlError::internal("Replay requires an idle replay session"));
+        }
+        for output in self.execute_batch(sql)? {
+            if let super::ExecOutput::Error(error) = output {
+                return Err(error);
+            }
+        }
+        if self.trancount != 0 || !self.conn.is_autocommit() || self.pending_bulk.is_some() {
+            return Err(SqlError::internal(
+                "Incomplete transaction or bulk payload in replay entry",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn replay_archive(
+        &self,
+        canonical: &str,
+        entries: impl IntoIterator<Item = pockettsql_catalog::WalEntry>,
+    ) -> Result<(), SqlError> {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let mut replay = Self::new_replay_session(
+            self.instance.clone(),
+            canonical,
+            self.metrics.clone(),
+            self.parse_cache.clone(),
+        )?;
+        for entry in entries {
+            // Consecutive units may originate from unrelated connections.
+            // Preserve scope within an entry, including GO-separated requests.
+            replay.reset_connection(false)?;
+            replay.apply_replay_unit(&entry.sql)?;
+            if !replay.current_db().eq_ignore_ascii_case(canonical) {
+                return Err(SqlError::internal(
+                    "Replay changed the restore target database",
+                ));
+            }
+            pockettsql_catalog::Instance::advance_restore_position(&replay.conn, entry.seq)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn replay_enabled(&self) -> bool {
         (!self.archiving_suppressed && self.instance.has_wal_archiver())
             || (!self.replication_suppressed && self.instance.has_replication_hook())

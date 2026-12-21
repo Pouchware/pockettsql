@@ -79,4 +79,40 @@ public sealed partial class TypedOracleTests
         var actual = await Observe(local);
         if (expected != null) Assert.Equal(expected, actual);
     }
+
+    [Fact]
+    public async Task InvalidModuleReplacement()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        if (reference != null) await Execute(reference, "USE tempdb");
+        var name = "dbo.ValidFn_" + Guid.NewGuid().ToString("N");
+        foreach (var conn in new[] { reference, local })
+        {
+            if (conn == null) continue;
+            await Execute(conn, $"CREATE FUNCTION {name}(@x int) RETURNS TABLE AS RETURN (SELECT @x AS n)");
+            try
+            {
+                var read = $"SELECT n FROM {name}(37)";
+                var original = await ReadApplyRows(conn, read);
+                Assert.Equal("[[37]]", original.Rows);
+                foreach (var (query, code) in new[] {
+                    ("SELECT @x AS a UNION ALL SELECT 2 AS b ORDER BY a OFFSET 1 ROWS", 207),
+                    ("SELECT @x + 1", 4514),
+                    ("SELECT @x AS n, 2 AS n", 4506),
+                    ("SELECT @absent AS n", 137),
+                    ("SELECT * FROM Missing_" + Guid.NewGuid().ToString("N"), 208),
+                })
+                {
+                    var sql = $"ALTER FUNCTION {name}(@x int) RETURNS TABLE AS RETURN ({query})";
+                    var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, sql));
+                    Assert.Equal(code, error.Number);
+                    Assert.Equal(original, await ReadApplyRows(conn, read));
+                }
+            }
+            finally { await Execute(conn, $"DROP FUNCTION IF EXISTS {name}"); }
+        }
+    }
 }

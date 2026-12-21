@@ -2185,3 +2185,15 @@ contents and rollback. Transactional ALTER VIEW checks repeated query
 text before ALTER, after ALTER and after rollback. All matched SQL Edge.
 Reference objects have unique names in tempdb. Check invalid module
 replacement, prepared client handles, schema refresh and real releases.
+
+### Inline function definition integrity
+
+Inline TVFs previously skipped body binding at CREATE and ALTER. A broken
+replacement could report success and overwrite a usable definition.
+Bind the query before catalog writes or DDL triggers using the declared
+parameter types and no caller scalar variables. Validate projection names
+using the stored relation rules, with 4514 for unnamed function columns.
+InvalidModuleReplacement checks 207, 4514, 4506, 137 and 208 against
+SQL Edge and re-reads the original function after each failed replacement.
+Check table-valued parameters, recursive definitions, cross-database
+dependencies and independent SQL Server profiles separately.

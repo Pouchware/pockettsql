@@ -29,7 +29,7 @@ mod select;
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub use dml::{bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
-    bind_select, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
+    bind_select, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
 pub(crate) use select::{
     lower_for_json_scalar, lower_for_xml_scalar,
@@ -238,6 +238,7 @@ type RelationSemantics = HashMap<String, HashMap<String, ProjectionSemantics>>;
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
+    module_params: Option<&'a [pockettsql_parser::ProcParam]>,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
     copied_identity: Option<CopiedIdentity>,
@@ -270,6 +271,7 @@ impl<'a> BindContext<'a> {
         Self {
             conn,
             vars,
+            module_params: None,
             default_schema: "dbo",
             output_object: None,
             copied_identity: None,
@@ -373,8 +375,11 @@ impl<'a> BindContext<'a> {
     }
 
     pub fn resolve_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
-        self.vars
-            .get_var(name)
+        match self.module_params {
+            Some(params) => params.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+                .map(|p| (p.sql_type.clone(), SqlValue::Null)),
+            None => self.vars.get_var(name),
+        }
             .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))
     }
 

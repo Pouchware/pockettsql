@@ -878,7 +878,9 @@ impl Session {
                     | FunctionKind::MultiStatementTable { body, .. } => {
                         validate_function_body(body)?;
                     }
-                    FunctionKind::InlineTable { .. } => {}
+                    FunctionKind::InlineTable { query } => {
+                        pockettsql_binder::binder::validate_inline_function(cf, query, &self.conn, self)?;
+                    }
                 }
                 let schema = cf.name.schema_name().unwrap_or("dbo");
                 let obj_ty = match &cf.kind {

@@ -1442,89 +1442,79 @@ impl Session {
             return ddl_op(self);
         }
 
-        let sp_name = format!("__ddl_trig_sp_{}", self.trigger_depth);
-        self.conn
-            .execute_batch(&format!("SAVEPOINT \"{sp_name}\""))
-            .map_err(|e| self.map_sqlite_err(e))?;
+        let start = outputs.len();
+        let result = self.with_statement_boundary(false, |session| {
+            ddl_op(session)?;
+            let xml = build_eventdata_xml(
+                event_type,
+                schema_name,
+                object_name,
+                object_type,
+                tsql_cmd,
+                session.session_id as u32,
+                &session.current_db(),
+                &session.runtime.read().login_name,
+                session.current_user_name(),
+            );
+            let prev_in_ddl = session.in_ddl_trigger;
+            let prev_rb = session.ddl_trigger_rolled_back;
+            let prev_eventdata = session.runtime.read().eventdata_xml.clone();
+            session.runtime.write().eventdata_xml = Some(xml);
+            session.in_ddl_trigger = true;
+            session.ddl_trigger_rolled_back = false;
+            session.trigger_depth += 1;
+            session.nestlevel += 1;
 
-        if let Err(e) = ddl_op(self) {
-            let _ = self.conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
-            ));
-            return Err(e);
-        }
-
-        let xml = build_eventdata_xml(
-            event_type,
-            schema_name,
-            object_name,
-            object_type,
-            tsql_cmd,
-            self.session_id as u32,
-            &self.current_db(),
-            &self.runtime.read().login_name,
-            self.current_user_name(),
-        );
-        let prev_in_ddl = self.in_ddl_trigger;
-        let prev_rb = self.ddl_trigger_rolled_back;
-        let prev_eventdata = self.runtime.read().eventdata_xml.clone();
-        self.runtime.write().eventdata_xml = Some(xml);
-        self.in_ddl_trigger = true;
-        self.ddl_trigger_rolled_back = false;
-        self.trigger_depth += 1;
-        self.nestlevel += 1;
-
-        let mut trig_res: Result<(), SqlError> = Ok(());
-        for trig in matching {
-            if let Ok(parsed) = parse_batch(&trig.definition)
-                && let Some(Stmt::CreateTrigger(ct)) = parsed.statements.first()
-            {
-                for st in &ct.body {
-                    match self.exec_stmt(st, outputs) {
-                        Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
-                        Ok(_) => {}
-                        Err(err) => {
-                            trig_res = Err(err);
+            let mut trig_res: Result<(), SqlError> = Ok(());
+            for trig in matching {
+                if let Ok(parsed) = parse_batch(&trig.definition)
+                    && let Some(Stmt::CreateTrigger(ct)) = parsed.statements.first()
+                {
+                    for st in &ct.body {
+                        match session.exec_stmt(st, outputs) {
+                            Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
+                            Ok(_) => {}
+                            Err(err) => {
+                                trig_res = Err(err);
+                                break;
+                            }
+                        }
+                        if session.ddl_trigger_rolled_back {
                             break;
                         }
                     }
-                    if self.ddl_trigger_rolled_back {
-                        break;
-                    }
+                }
+                if trig_res.is_err() || session.ddl_trigger_rolled_back {
+                    break;
                 }
             }
-            if trig_res.is_err() || self.ddl_trigger_rolled_back {
-                break;
+
+            session.trigger_depth -= 1;
+            session.nestlevel -= 1;
+            session.in_ddl_trigger = prev_in_ddl;
+            let was_rb = session.ddl_trigger_rolled_back;
+            session.ddl_trigger_rolled_back = prev_rb;
+            session.runtime.write().eventdata_xml = prev_eventdata;
+
+            if was_rb || trig_res.is_err() {
+                return match trig_res {
+                    Err(e) => Err(e),
+                    Ok(()) => Err(SqlError::new(
+                        3609,
+                        16,
+                        1,
+                        "The transaction ended in the trigger. The batch has been aborted.",
+                    )),
+                };
             }
-        }
 
-        self.trigger_depth -= 1;
-        self.nestlevel -= 1;
-        self.in_ddl_trigger = prev_in_ddl;
-        let was_rb = self.ddl_trigger_rolled_back;
-        self.ddl_trigger_rolled_back = prev_rb;
-        self.runtime.write().eventdata_xml = prev_eventdata;
-
-        if was_rb || trig_res.is_err() {
-            let _ = self.conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
-            ));
+            Ok(())
+        });
+        if result.is_err() {
+            outputs.truncate(start);
             self.invalidate_db_schema();
-            return match trig_res {
-                Err(e) => Err(e),
-                Ok(()) => Err(SqlError::new(
-                    3609,
-                    16,
-                    1,
-                    "The transaction ended in the trigger. The batch has been aborted.",
-                )),
-            };
         }
-
-        self.conn
-            .execute_batch(&format!("RELEASE SAVEPOINT \"{sp_name}\""))
-            .map_err(|e| self.map_sqlite_err(e))?;
-        Ok(())
+        result
     }
 }
 

@@ -1,5 +1,6 @@
 //! Session transaction coordinator. Lifecycle state and error disposition
 //! are isolated from the storage, journal and protocol adapters.
+pub(super) mod cleanup;
 pub mod events;
 mod state;
 mod statement;
@@ -1976,28 +1977,14 @@ impl Session {
         }
         // Acquire the writer before reading transition rows. Retrying a late
         // lock upgrade would require replaying arbitrary statement effects.
-        let outer = self.conn.is_autocommit();
-        if outer {
-            retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
-                .map_err(|e| self.map_sqlite_err(e))?;
-        } else {
-            self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
-        }
         let start = outputs.len();
-        let result = execute(self, outputs).and_then(|()| {
-            // Even the last row may have been interrupted between SQLite calls.
-            self.check_attention()?;
-            self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" }).map_err(|e| self.map_sqlite_err(e))
+        let result = self.with_statement_boundary(true, |session| {
+            execute(session, outputs)?;
+            session.check_attention()
         });
         if result.is_err() {
             outputs.truncate(start);
-            if !self.conn.is_autocommit()
-                && let Err(e) = self.conn.execute_batch(if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" })
-            {
-                self.transaction.doom();
-                return Err(self.map_sqlite_err(e));
-            }
-        } else if self.transaction.depth() > 0 {
+        } else {
             self.transaction.mark_write();
         }
         result

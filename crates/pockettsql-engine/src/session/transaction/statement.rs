@@ -91,3 +91,83 @@ impl Session {
         Ok(())
     }
 }
+
+impl Session {
+    /// SQLite resolves duplicate savepoint names from the inside out. Each
+    /// nested operation releases only its own mark. A failed RELEASE (e.g.
+    /// deferred FK violation) still needs the same cleanup as a failed body.
+    pub(in crate::session) fn with_statement_boundary(
+        &mut self,
+        reserve_writer: bool,
+        execute: impl FnOnce(&mut Self) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let outer = reserve_writer && self.conn.is_autocommit();
+        if outer {
+            retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
+                .map_err(|e| self.map_sqlite_err(e))?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
+        }
+        let result = execute(self).and_then(|()| {
+            self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" })
+                .map_err(|e| self.map_sqlite_err(e))
+        });
+        if result.is_err() && !self.conn.is_autocommit() {
+            let unwind = if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" };
+            if let Err(error) = self.conn.execute_batch(unwind) {
+                self.transaction.doom();
+                return Err(self.map_sqlite_err(error));
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_statement_failure_preserves_outer_writes_and_user_marks() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.conn.execute_batch("CREATE TEMP TABLE boundary_test(i INTEGER)").unwrap();
+        s.begin_tx().unwrap();
+        s.save_tx("user_mark").unwrap();
+        s.materialize_tx_to_sqlite().unwrap();
+        s.with_statement_boundary(false, |outer| {
+            outer.conn.execute_batch("INSERT INTO boundary_test VALUES(1)").unwrap();
+            let error = outer.with_statement_boundary(true, |inner| {
+                inner.conn.execute_batch("INSERT INTO boundary_test VALUES(2)").unwrap();
+                Err(SqlError::new(50001, 16, 1, "abort inner"))
+            }).unwrap_err();
+            assert_eq!(error.number, 50001);
+            Ok(())
+        }).unwrap();
+        let sum = |session: &Session| session.conn.query_row(
+            "SELECT COALESCE(SUM(i),0) FROM boundary_test", [], |row| row.get::<_, i64>(0)
+        ).unwrap();
+        assert_eq!(sum(&s), 1);
+        s.rollback_tx(Some("user_mark")).unwrap();
+        assert_eq!(sum(&s), 0);
+        s.commit_tx().unwrap();
+    }
+
+    #[test]
+    fn failed_outer_release_unwinds_the_write() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.conn.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TEMP TABLE parent(i INTEGER PRIMARY KEY);
+            CREATE TEMP TABLE child(i INTEGER REFERENCES parent(i) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+        for reserve in [false, true] {
+            let result = s.with_statement_boundary(reserve, |session| {
+                session.conn.execute_batch("INSERT INTO child VALUES(1)").unwrap();
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(s.conn.is_autocommit());
+            assert_eq!(s.conn.query_row("SELECT COUNT(*) FROM child", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+}

@@ -204,48 +204,52 @@ impl Instance {
                 0
             };
 
-            let existing = self.resolve_database_name(db_name)?;
-            if existing.is_some() && !replace {
-                return Err(SqlError::new(
-                    3159,
-                    16,
-                    1,
-                    format!(
-                        "Database '{db_name}' already exists. Specify WITH REPLACE to overwrite it."
-                    ),
-                ));
-            }
-
-            let canonical = if let Some(name) = existing {
-                name
-            } else {
-                self.create_database(db_name)?;
-                db_name.to_string()
-            };
-
-            self.mark_restore_in_progress(&canonical)?;
-            self.write_coordinator.close_db(&canonical);
-            let _guard = self.catalog_lock.lock();
-            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
-            let mut dst_conn = self.open_raw_db(&canonical, rt)?;
-            {
-                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .map_err(|e| SqlError::internal(format!("Restore init failed: {e}")))?;
-                backup
-                    .run_to_completion(256, Duration::from_millis(5), None)
-                    .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
-            }
-            let key = canonical.to_ascii_lowercase();
-            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
-            let dbs = self.list_databases()?;
-            sync_databases_cache(&dst_conn, &dbs)?;
-            self.initialized_dbs.lock().insert(key, ver);
-            self.clear_query_store(&canonical);
-            self.bump_db_schema_version(&canonical);
+            self.install_snapshot(db_name, &src_conn, replace)?;
             Ok((backup_ts_ms, position))
         })();
         drop(temp_plain_file);
         restore_res
+    }
+
+    // Caller holds acquire_restore through recovery or transition to NORECOVERY.
+    fn install_snapshot(&self, db_name: &str, src_conn: &Connection, replace: bool) -> Result<(), SqlError> {
+        let existing = self.resolve_database_name(db_name)?;
+        if existing.is_some() && !replace {
+            return Err(SqlError::new(
+                3159,
+                16,
+                1,
+                format!(
+                    "Database '{db_name}' already exists. Specify WITH REPLACE to overwrite it."
+                ),
+            ));
+        }
+        let canonical = if let Some(name) = existing {
+            name
+        } else {
+            self.create_database(db_name)?;
+            db_name.to_string()
+        };
+        self.mark_restore_in_progress(&canonical)?;
+        self.write_coordinator.close_db(&canonical);
+        let _guard = self.catalog_lock.lock();
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
+        let mut dst_conn = self.open_raw_db(&canonical, rt)?;
+        {
+            let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)
+                .map_err(|e| SqlError::internal(format!("Restore init failed: {e}")))?;
+            backup
+                .run_to_completion(256, Duration::from_millis(5), None)
+                .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
+        }
+        let key = canonical.to_ascii_lowercase();
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let dbs = self.list_databases()?;
+        sync_databases_cache(&dst_conn, &dbs)?;
+        self.initialized_dbs.lock().insert(key, ver);
+        self.clear_query_store(&canonical);
+        self.bump_db_schema_version(&canonical);
+        Ok(())
     }
 
     pub fn backup_log(&self, db_name: &str, dest_path: &str) -> Result<usize, SqlError> {
@@ -409,85 +413,57 @@ impl Instance {
             ) {
                 continue;
             }
+            let _pin = self.pin_database(&name)?;
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
             let conn = self.open_raw_db(&name, rt)?;
-            let tmp = std::env::temp_dir().join(format!(
-                "pockettsql_snap_out_{}_{}.db",
-                sanitize_db_filename(&name),
-                Uuid::new_v4().simple()
-            ));
-            let tmp_str = tmp.to_string_lossy().into_owned();
-            let res = (|| -> Result<Vec<u8>, SqlError> {
-                conn.execute("VACUUM INTO ?1", params![tmp_str])
-                    .map_err(|e| SqlError::internal(format!("Snapshot export failed: {e}")))?;
-                fs::read(&tmp)
-                    .map_err(|e| SqlError::internal(format!("Snapshot read failed: {e}")))
-            })();
-            let _ = fs::remove_file(&tmp);
-            out.push((name, res?));
+            let tmp = StagedFile::new(&std::env::temp_dir().join("export.db"))?;
+            let path = tmp.path().to_str().ok_or_else(|| SqlError::internal("Invalid snapshot path"))?;
+            conn.execute("VACUUM INTO ?1", [path])
+                .map_err(|e| SqlError::internal(format!("Snapshot export failed: {e}")))?;
+            let copy = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| SqlError::internal(format!("Snapshot open failed: {e}")))?;
+            Self::require_single_file_snapshot(&copy)?;
+            if crate::tde::is_database_encrypted(&copy)? {
+                return Err(SqlError::internal("Encrypted database replication snapshots are unsupported"));
+            }
+            let bytes = fs::read(tmp.path())
+                .map_err(|e| SqlError::internal(format!("Snapshot read failed: {e}")))?;
+            out.push((name, bytes));
         }
         Ok(out)
     }
 
     pub fn restore_user_db_snapshot_bytes(&self, db_name: &str, bytes: &[u8]) -> Result<(), SqlError> {
-        if matches!(
+        if db_name.trim().is_empty() || matches!(
             db_name.to_ascii_lowercase().as_str(),
             "master" | "tempdb" | "model" | "msdb"
         ) {
-            return Ok(());
+            return Err(SqlError::internal("Invalid replication snapshot database"));
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "pockettsql_snap_in_{}_{}.db",
-            sanitize_db_filename(db_name),
-            Uuid::new_v4().simple()
-        ));
-        fs::write(&tmp, bytes)
-            .map_err(|e| SqlError::internal(format!("Snapshot temp write failed: {e}")))?;
-        let res = (|| -> Result<(), SqlError> {
-            let src_conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| SqlError::internal(format!("Snapshot open failed: {e}")))?;
-            let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
-            register_sqlite_extensions(&src_conn, src_rt)
-                .map_err(|e| SqlError::internal(format!("Snapshot init failed: {e}")))?;
-            // Keep validation and the SQLite backup reader on one snapshot.
-            let src_conn = src_conn.unchecked_transaction()
-                .map_err(|e| SqlError::internal(format!("Open restore snapshot failed: {e}")))?;
-            Self::require_single_file_snapshot(&src_conn)?;
-            let integrity: String = src_conn
-                .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                .map_err(|e| SqlError::internal(format!("Snapshot check failed: {e}")))?;
-            if !integrity.eq_ignore_ascii_case("ok") {
-                return Err(SqlError::internal(format!(
-                    "Snapshot integrity failure: {integrity}"
-                )));
-            }
-            let existing = self.resolve_database_name(db_name)?;
-            let canonical = if let Some(name) = existing {
-                name
-            } else {
-                self.create_database(db_name)?;
-                db_name.to_string()
-            };
-            self.write_coordinator.close_db(&canonical);
-            let _guard = self.catalog_lock.lock();
-            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
-            let mut dst_conn = self.open_raw_db(&canonical, rt)?;
-            {
-                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .map_err(|e| SqlError::internal(format!("Snapshot copy init failed: {e}")))?;
-                backup
-                    .run_to_completion(256, Duration::from_millis(5), None)
-                    .map_err(|e| SqlError::internal(format!("Snapshot copy failed: {e}")))?;
-            }
-            let key = canonical.to_ascii_lowercase();
-            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
-            let dbs = self.list_databases()?;
-            sync_databases_cache(&dst_conn, &dbs)?;
-            self.initialized_dbs.lock().insert(key, ver);
-            Ok(())
-        })();
-        let _ = fs::remove_file(&tmp);
-        res
+        let _restore = self.acquire_restore()?;
+        let tmp = StagedFile::new(&std::env::temp_dir().join("import.db"))?;
+        tmp.write(bytes)?;
+        let src_conn = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| SqlError::internal(format!("Snapshot open failed: {e}")))?;
+        let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
+        register_sqlite_extensions(&src_conn, src_rt)
+            .map_err(|e| SqlError::internal(format!("Snapshot init failed: {e}")))?;
+        // Keep validation and the SQLite backup reader on one snapshot.
+        let src_conn = src_conn.unchecked_transaction()
+            .map_err(|e| SqlError::internal(format!("Open restore snapshot failed: {e}")))?;
+        Self::require_single_file_snapshot(&src_conn)?;
+        let integrity: String = src_conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| SqlError::internal(format!("Snapshot check failed: {e}")))?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(SqlError::internal(format!(
+                "Snapshot integrity failure: {integrity}"
+            )));
+        }
+        if crate::tde::is_database_encrypted(&src_conn)? {
+            return Err(SqlError::internal("Encrypted database replication snapshots are unsupported"));
+        }
+        self.install_snapshot(db_name, &src_conn, true)?;
+        self.finish_restore(db_name, true)
     }
 }
-

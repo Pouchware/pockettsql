@@ -1284,66 +1284,62 @@ impl Session {
         let mut decl_inits: Vec<String> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
 
-        if let Some(pdef_param) = params.get(1)
-            && !pdef_param.value.is_null()
-        {
-            let pdef_str = pdef_param.value.to_display_string();
-            let pdef_trimmed = pdef_str.trim();
-            if !pdef_trimmed.is_empty() {
-                let decls = self.parse_pdef_shared(pdef_trimmed)?;
-                if !decls.is_empty() {
-                    child_vars.reserve(decls.len());
-                    for (i, d) in decls.iter().enumerate() {
-                        let provided = super::fast_path::rpc_argument(
-                            &params[2..], i, &d.name_lower, |p| p.name.as_deref().unwrap_or(""),
-                        );
-
-                        let (var_type, val) = match provided {
-                            Some(p)
-                                if p.is_encrypted
-                                    || (matches!(&p.value, SqlValue::Binary(_))
-                                        && !matches!(
-                                            &d.sql_type,
-                                            SqlType::Binary(_)
-                                                | SqlType::VarBinary(_)
-                                                | SqlType::RowVersion
-                                        )) =>
-                            {
-                                (SqlType::VarBinary(Some(8000)), p.value.clone())
-                            }
-                            Some(p) => (
-                                d.sql_type.clone(),
-                                coerce_value(p.value.clone(), &d.sql_type)?,
-                            ),
-                            None => {
-                                if let Some(def_expr) = &d.default_init {
-                                    let dv = self.eval_expr_typed(def_expr, Some(&d.sql_type))?;
-                                    (d.sql_type.clone(), dv)
-                                } else {
-                                    return Err(d.missing_argument(pdef_trimmed, &stmt_sql));
-                                }
-                            }
-                        };
-                        if provided.map(|p| p.is_output).unwrap_or(false) {
-                            output_names.push((
-                                d.orig_name.to_string(),
-                                provided.and_then(|p| p.name.clone()),
-                            ));
-                        }
-                        if needs_wal_sql {
-                            let clean_name = d.orig_name.trim_start_matches('@');
-                            decl_inits.push(format!(
-                                "DECLARE @{clean_name} {} = {};",
-                                var_type.serialize_spec(),
-                                render_tsql_literal(&val)
-                            ));
-                        }
-                        child_vars.insert(
-                            d.name_lower.to_string(),
-                            (var_type, val),
-                        );
+        let pdef_str = params.get(1).filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string()).unwrap_or_default();
+        let pdef_trimmed = pdef_str.trim();
+        let arguments = params.get(2..).unwrap_or_default();
+        if !pdef_trimmed.is_empty() || !arguments.is_empty() {
+            let decls = if pdef_trimmed.is_empty() { Arc::default() } else { self.parse_pdef_shared(pdef_trimmed)? };
+            let bindings = super::rpc_arguments::bind(
+                "sp_executesql", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
+            )?;
+            child_vars.reserve(decls.len());
+            for (i, d) in decls.iter().enumerate() {
+                let provided = bindings.position(i).map(|pos| &arguments[pos]);
+                let (var_type, val) = match provided {
+                    Some(p)
+                        if p.is_encrypted
+                            || (matches!(&p.value, SqlValue::Binary(_))
+                                && !matches!(
+                                    &d.sql_type,
+                                    SqlType::Binary(_)
+                                        | SqlType::VarBinary(_)
+                                        | SqlType::RowVersion
+                                )) =>
+                    {
+                        (SqlType::VarBinary(Some(8000)), p.value.clone())
                     }
+                    Some(p) => (
+                        d.sql_type.clone(),
+                        coerce_value(p.value.clone(), &d.sql_type)?,
+                    ),
+                    None => {
+                        if let Some(def_expr) = &d.default_init {
+                            let dv = self.eval_expr_typed(def_expr, Some(&d.sql_type))?;
+                            (d.sql_type.clone(), dv)
+                        } else {
+                            return Err(d.missing_argument(pdef_trimmed, &stmt_sql));
+                        }
+                    }
+                };
+                if provided.map(|p| p.is_output).unwrap_or(false) {
+                    output_names.push((
+                        d.orig_name.to_string(),
+                        provided.and_then(|p| p.name.clone()),
+                    ));
                 }
+                if needs_wal_sql {
+                    let clean_name = d.orig_name.trim_start_matches('@');
+                    decl_inits.push(format!(
+                        "DECLARE @{clean_name} {} = {};",
+                        var_type.serialize_spec(),
+                        render_tsql_literal(&val)
+                    ));
+                }
+                child_vars.insert(
+                    d.name_lower.to_string(),
+                    (var_type, val),
+                );
             }
         }
 

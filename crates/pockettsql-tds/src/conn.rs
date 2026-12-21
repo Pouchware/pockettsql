@@ -1494,6 +1494,14 @@ fn execute_tds_request_outcome(
     }
 }
 
+// A SELECT that failed while producing rows must deliver ERROR before
+// DONE. Otherwise SqlClient reports a successful end of rows on Read().
+fn needs_result_done(next: Option<&ExecOutput>) -> bool {
+    !matches!(next, Some(ExecOutput::RowCount { .. } | ExecOutput::Error(SqlError {
+        origin: pockettsql_types::error::ErrorOrigin::Projection, ..
+    })))
+}
+
 struct TdsDirectRowSink<'a> {
     row_start: Option<usize>,
     buf: &'a mut Vec<u8>,
@@ -1671,7 +1679,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                         sw.flush_full_packets().await?;
                     }
                 }
-                if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
+                if needs_result_done(outputs.get(idx + 1)) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {
@@ -2147,7 +2155,7 @@ fn encode_traced(
                     }
                 }
                 // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
-                if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
+                if needs_result_done(outputs.get(idx + 1)) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {

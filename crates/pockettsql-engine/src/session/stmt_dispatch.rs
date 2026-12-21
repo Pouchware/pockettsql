@@ -1173,7 +1173,12 @@ impl Session {
         }
         outputs.push(ExecOutput::ResultSet(rs));
         if let Some(err) = read_error {
-            return Err(err);
+            // CATCH consumes this error and starts a separate result stream.
+            return Err(if self.try_depth == 0 {
+                err.with_origin(pockettsql_types::error::ErrorOrigin::Projection)
+            } else {
+                err
+            });
         }
         if self.stats_io {
             self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);

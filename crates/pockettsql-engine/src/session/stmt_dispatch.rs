@@ -193,6 +193,7 @@ impl Session {
                 ));
             }
         }
+        self.validate_catalog_scope(stmt)?;
         if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
                 Stmt::CreateTable(_) | Stmt::Select(_) => Some("CREATE TABLE"),
@@ -426,9 +427,6 @@ impl Session {
                 columns,
                 keep_identity,
             } => {
-                if table.parts.len() > 3 || table.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached)) {
-                    return Err(SqlError::internal("Cross-database INSERT BULK is not supported."));
-                }
                 let schema = table.schema_name().unwrap_or("dbo").to_string();
                 let tname = table.table_name().to_string();
                 let is_temp = tname.starts_with('#') && !tname.starts_with("##");

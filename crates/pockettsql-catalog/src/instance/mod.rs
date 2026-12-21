@@ -29,6 +29,7 @@ use crate::schema::{
 use crate::writer::WriteCoordinator;
 
 
+mod backup_file;
 mod databases;
 mod security;
 mod storage;

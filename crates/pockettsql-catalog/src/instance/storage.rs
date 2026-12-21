@@ -1,3 +1,4 @@
+use super::backup_file::StagedFile;
 use super::*;
 
 impl Instance {
@@ -5,23 +6,8 @@ impl Instance {
         let canonical = self
             .resolve_database_name(db_name)?
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
-        let policy = self.file_io_policy.read().clone();
-        let dest = resolve_sandboxed_path(
-            policy.backup_dir.as_deref(),
-            dest_path,
-            policy.allow_file_io,
-            true,
-        )?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| SqlError::internal(format!("Cannot create backup directory: {e}")))?;
-        }
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-        let dest_str = dest.to_string_lossy().into_owned();
+        let dest = self.backup_destination(dest_path)?;
+        let snapshot = StagedFile::new(&dest)?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let conn = self.open_raw_db(&canonical, rt)?;
         let backup_ts_ms = chrono::Utc::now().timestamp_millis();
@@ -30,6 +16,10 @@ impl Instance {
             params![backup_ts_ms],
         )
         .map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
+        let path = snapshot.path().to_str()
+            .ok_or_else(|| SqlError::internal("Backup path is not UTF-8"))?;
+        conn.execute("VACUUM INTO ?1", params![path])
+            .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
         if crate::tde::is_database_encrypted(&conn)? {
             let mk = self.tde_master_key().ok_or_else(|| {
                 SqlError::new(
@@ -39,23 +29,15 @@ impl Instance {
                     "TDE database encryption is ON, but no --tde-master-key is configured on server.",
                 )
             })?;
-            let tmp_path = dest.with_extension(format!("tmp_{}.sqlite", Uuid::new_v4().simple()));
-            let tmp_str = tmp_path.to_string_lossy().into_owned();
-            conn.execute("VACUUM INTO ?1", params![tmp_str])
-                .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
-            let plain_bytes = fs::read(&tmp_path).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                SqlError::internal(format!("Read temporary backup failed: {e}"))
-            })?;
-            let _ = fs::remove_file(&tmp_path);
+            let plain_bytes = fs::read(snapshot.path())
+                .map_err(|e| SqlError::internal(format!("Read temporary backup failed: {e}")))?;
             let enc_bytes = crate::tde::encrypt_tde_bytes(&mk, &plain_bytes)?;
-            fs::write(&dest, enc_bytes)
-                .map_err(|e| SqlError::internal(format!("Write encrypted backup failed: {e}")))?;
+            let encrypted = StagedFile::new(&dest)?;
+            encrypted.write(&enc_bytes)?;
+            encrypted.publish(&dest)
         } else {
-            conn.execute("VACUUM INTO ?1", params![dest_str])
-                .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
+            snapshot.publish(&dest)
         }
-        Ok(())
     }
 
     pub fn restore_database(
@@ -89,7 +71,7 @@ impl Instance {
             policy.allow_file_io,
             false,
         )?;
-        let mut temp_plain_file: Option<PathBuf> = None;
+        let mut temp_plain_file = None;
         let open_path = {
             let mut prefix = [0u8; 8];
             let is_tde = fs::File::open(&src)
@@ -105,14 +87,11 @@ impl Instance {
                 })?;
                 let mk = self.tde_master_key();
                 let plain = crate::tde::decrypt_tde_bytes(mk.as_deref(), &enc)?;
-                let tmp = std::env::temp_dir().join(format!(
-                    "pockettsql_tde_restore_{}.db",
-                    Uuid::new_v4().simple()
-                ));
-                fs::write(&tmp, plain)
-                    .map_err(|e| SqlError::internal(format!("Failed writing decrypted backup: {e}")))?;
-                temp_plain_file = Some(tmp.clone());
-                tmp
+                let tmp = StagedFile::new(&std::env::temp_dir().join("restore.db"))?;
+                tmp.write(&plain)?;
+                let path = tmp.path().to_path_buf();
+                temp_plain_file = Some(tmp);
+                path
             } else {
                 src
             }
@@ -191,9 +170,7 @@ impl Instance {
             self.bump_db_schema_version(&canonical);
             Ok(backup_ts_ms)
         })();
-        if let Some(tmp) = temp_plain_file {
-            let _ = fs::remove_file(tmp);
-        }
+        drop(temp_plain_file);
         restore_res
     }
 
@@ -201,21 +178,10 @@ impl Instance {
         let canonical = self
             .resolve_database_name(db_name)?
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
-        let policy = self.file_io_policy.read().clone();
-        let dest = resolve_sandboxed_path(
-            policy.backup_dir.as_deref(),
-            dest_path,
-            policy.allow_file_io,
-            true,
-        )?;
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| SqlError::internal(format!("Cannot create log backup directory: {e}")))?;
-        }
+        let dest = self.backup_destination(dest_path)?;
+        let mut watermarks = self.log_backup_watermarks.write();
         let key = canonical.to_ascii_lowercase();
-        let after_seq = *self.log_backup_watermarks.read().get(&key).unwrap_or(&0);
+        let after_seq = *watermarks.get(&key).unwrap_or(&0);
         let entries = self.wal_archiver().entries_after_seq(&canonical, after_seq)?;
         let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(after_seq);
         let count = entries.len();
@@ -225,9 +191,10 @@ impl Instance {
             to_seq: max_seq,
             entries,
         }).map_err(|e| SqlError::internal(format!("Serialize log backup failed: {e}")))?;
-        fs::write(&dest, payload)
-            .map_err(|e| SqlError::internal(format!("Write log backup failed: {e}")))?;
-        self.log_backup_watermarks.write().insert(key, max_seq);
+        let staged = StagedFile::new(&dest)?;
+        staged.write(&payload)?;
+        staged.publish(&dest)?;
+        watermarks.insert(key, max_seq);
         Ok(count)
     }
 

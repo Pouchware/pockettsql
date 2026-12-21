@@ -1810,3 +1810,17 @@ SQL Server may normalize whitespace, brackets and function names.
 Original source retention does not reproduce normalized display text.
 The dependency flag still needs semantic inference. Legacy expressions
 with missing source must not be migrated as AS (NULL).
+
+### Migration preflight for computed definitions
+
+Migration used AS (NULL) for absent definitions. DDL emitters now return
+Result, and dry runs and assessments surface missing source. Before replacing
+an existing database, instantiate the base schema in a fresh in-memory
+engine so unresolved expressions fail before DROP. Propagate failures
+setting compatibility level. The test keeps a sentinel row through missing,
+blank, malformed and unresolved definitions, then exercises a valid replace.
+
+The preflight adds work only for existing replacement targets beyond DDL
+rendering and parsing. It does not make the subsequent data load, indexes,
+constraints, modules or multiple database replacements atomic. Verify
+large models and failures after schema creation separately.

@@ -111,13 +111,13 @@ pub fn sql_type_ddl(c: &ColumnDef) -> String {
     }
 }
 
-pub fn emit_create_table_type(tt: &TableTypeDef) -> String {
-    let cols: Vec<String> = tt.columns.iter().map(format_column_def).collect();
-    format!(
+pub fn emit_create_table_type(tt: &TableTypeDef) -> Result<String, SqlError> {
+    let cols: Vec<String> = tt.columns.iter().map(format_column_def).collect::<Result<_, _>>()?;
+    Ok(format!(
         "CREATE TYPE {} AS TABLE (\n  {}\n);",
         qualified_name(&tt.schema, &tt.name),
         cols.join(",\n  ")
-    )
+    ))
 }
 
 pub fn emit_create_sequence(seq: &SequenceDef) -> String {
@@ -138,14 +138,17 @@ pub fn emit_create_synonym(syn: &SynonymDef) -> String {
     )
 }
 
-fn format_column_def(c: &ColumnDef) -> String {
+fn format_column_def(c: &ColumnDef) -> Result<String, SqlError> {
     if c.is_computed {
         let expr = c
             .computed_definition
             .as_deref()
-            .unwrap_or("NULL");
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| SqlError::internal(format!(
+                "Missing computed expression for column '{}'.", c.name
+            )))?;
         let persisted = if c.is_persisted { " PERSISTED" } else { "" };
-        return format!("{} AS ({expr}){persisted}", bracket_ident(&c.name));
+        return Ok(format!("{} AS ({expr}){persisted}", bracket_ident(&c.name)));
     }
     let mut parts = vec![bracket_ident(&c.name), sql_type_ddl(c)];
     if let Some(col) = &c.collation_name
@@ -184,7 +187,7 @@ fn format_column_def(c: &ColumnDef) -> String {
             parts.push(format!("DEFAULT ({cleaned})"));
         }
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
 fn format_idx_cols(cols: &[IndexColumnDef]) -> String {
@@ -197,8 +200,8 @@ fn format_idx_cols(cols: &[IndexColumnDef]) -> String {
         .join(", ")
 }
 
-pub fn emit_create_table(t: &TableDef) -> String {
-    let mut lines: Vec<String> = t.columns.iter().map(format_column_def).collect();
+pub fn emit_create_table(t: &TableDef) -> Result<String, SqlError> {
+    let mut lines: Vec<String> = t.columns.iter().map(format_column_def).collect::<Result<_, _>>()?;
     if let Some(pk) = &t.primary_key
         && !pk.columns.is_empty()
     {
@@ -224,11 +227,11 @@ pub fn emit_create_table(t: &TableDef) -> String {
             bracket_ident(&chk.name)
         ));
     }
-    format!(
+    Ok(format!(
         "CREATE TABLE {} (\n  {}\n);",
         qualified_name(&t.schema, &t.name),
         lines.join(",\n  ")
-    )
+    ))
 }
 
 pub fn emit_create_index(schema: &str, table: &str, idx: &IndexDef) -> String {

@@ -1962,3 +1962,19 @@ SQL Edge informed expected results. Live 2022 and 2025 remain pending.
 The 64 MiB contiguous scalar budget applies to MAX concatenation. Legacy
 stored expressions lack binary type flags. Temporal and approximate numeric
 formatting, mixed code pages and native plan performance still need review.
+
+### Numeric projections across joins
+
+The native evaluator converted exact values through f64, ignored ROUND's
+third argument and used unchecked signed absolute value. Numeric functions
+now take the binding path before projection. BIGINT ABS checks the minimum
+value before SQLite can raise a generic error and respects the arithmetic
+session policy. SIGN preserves decimal scale with room for a whole digit.
+ROUND converts both control arguments to INT before evaluation.
+
+The typed numeric_projection workload checks negative values beyond 2^53,
+truncation versus rounding, BIGINT signs and a caught 8115 with state 2.
+SQL Edge probes exposed INT overflow for both ROUND arguments. Pending
+checks include SQL Server version-specific decimal metadata, POWER domain
+errors and approximate rounding extremes. The performance effect of
+falling back for these numeric join projections remains unmeasured.

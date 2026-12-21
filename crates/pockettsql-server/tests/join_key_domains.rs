@@ -756,3 +756,32 @@ fn concat_domains_and_null_separators_survive_joins() {
         assert_eq!(s.execute_batch(sql).unwrap_err().number, 189);
     }
 }
+
+#[test]
+fn numeric_functions_retain_exact_values_and_errors_across_joins() {
+    use SqlValue::{BigInt, Decimal};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Measures(id INT PRIMARY KEY, a DECIMAL(24,2), b BIGINT);
+        INSERT Measures VALUES(1,CAST('-9007199254740993.75' AS DECIMAL(24,2)),CAST('-9223372036854775808' AS BIGINT))").unwrap();
+    let dec = |text| Decimal(pockettsql_types::SqlDecimal::parse(text).unwrap());
+    assert_eq!(rows(&mut s, "SELECT SIGN(CAST(0.12 AS DECIMAL(2,2))),
+        SIGN(CAST(-0.12 AS DECIMAL(38,38))), ROUND(CAST(1.25 AS FLOAT),300)"),
+        vec![vec![dec("1.00"),dec("-1.0000000000000000000000000000000000000"),SqlValue::Float(1.25)]]);
+    for sql in ["SELECT ROUND(CAST(1.25 AS FLOAT),CAST(4294967296 AS BIGINT))",
+        "SELECT ROUND(12.55,1,CAST(4294967296 AS BIGINT))"] {
+        assert_eq!(s.execute_batch(sql).unwrap_err().number, 8115);
+    }
+    for from in ["Measures m", "Measures m JOIN Measures n ON m.id=n.id"] {
+        let sql = format!("SELECT ROUND(m.a,0,1),ROUND(m.a,0),ABS(m.a),FLOOR(m.a),CEILING(m.a),
+            SIGN(m.a),SIGN(m.b) FROM {from}");
+        assert_eq!(rows(&mut s, &sql), vec![vec![
+            dec("-9007199254740993.00"), dec("-9007199254740994.00"), dec("9007199254740993.75"),
+            dec("-9007199254740994"), dec("-9007199254740993"), dec("-1.00"), BigInt(-1),
+        ]], "{sql}");
+        for (expr, code) in [("ABS(m.b)",8115),("SQRT(m.a)",3623)] {
+            let err = s.execute_batch(&format!("SELECT {expr} FROM {from}")).unwrap_err();
+            assert_eq!(err.number, code, "{expr}: {err}");
+        }
+    }
+}

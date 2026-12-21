@@ -1302,12 +1302,17 @@ fn lower_call_body(
             sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
             nullable: true,
         },
-        "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" => {
+        "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" | "SIGN" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Float);
             let ty = match (&input, fn_upper.as_str()) {
                 (SqlType::TinyInt | SqlType::SmallInt, _) => SqlType::Int,
                 (SqlType::Bit | SqlType::Real, _) => SqlType::Float,
                 (SqlType::SmallMoney, _) => SqlType::Money,
+                (SqlType::Decimal { precision, scale }, "SIGN") => {
+                    // Both -1 and +1 require an integral digit.
+                    let scale = (*scale).min(37);
+                    SqlType::Decimal { precision: (*precision).max(scale + 1), scale }
+                }
                 (SqlType::Decimal { precision, .. }, "CEILING" | "FLOOR") =>
                     SqlType::Decimal { precision: *precision, scale: 0 },
                 (SqlType::Decimal { scale, .. }, "ABS" | "POWER") =>
@@ -1316,11 +1321,23 @@ fn lower_call_body(
                 (_, "POWER") => SqlType::Float,
                 _ => input.clone(),
             };
+            if fn_upper == "ROUND" {
+                if !(2..=3).contains(&arg_sqls.len()) {
+                    return Err(SqlError::new(174, 15, 1, "ROUND requires 2 or 3 arguments."));
+                }
+                for (sql, ty) in arg_sqls.iter_mut().zip(&arg_types).skip(1) {
+                    if !matches!(ty, SqlType::Int | SqlType::SmallInt | SqlType::TinyInt | SqlType::Null) {
+                        *sql = format!("tsql_convert('INT', {sql}, 0, 0)");
+                    }
+                }
+            }
             let args = arg_sqls.join(", ");
             let sql = match fn_upper.as_str() {
                 "CEILING" | "FLOOR" if input.is_integer() => args,
                 "CEILING" if input.is_decimal() => format!("tsql_dec_ceil({args})"),
                 "FLOOR" if input.is_decimal() => format!("tsql_dec_floor({args})"),
+                "SIGN" => format!("tsql_sign({args})"),
+                "ABS" if input == SqlType::BigInt => format!("tsql_abs_bigint({args})"),
                 "ABS" if input.is_decimal() => format!("tsql_dec_abs({args})"),
                 "CEILING" => format!("CEIL({args})"),
                 "ROUND" => format!("tsql_round({args})"),
@@ -1328,7 +1345,7 @@ fn lower_call_body(
                 _ => format!("{fn_upper}({args})"),
             };
             let sql = if (fn_upper == "POWER" && ty != SqlType::Float)
-                || (fn_upper == "ROUND" && matches!(ty, SqlType::Decimal { .. })) {
+                || (matches!(fn_upper.as_str(), "ROUND" | "SIGN") && ty.is_decimal()) {
                 format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
             } else {
                 checked_integer(sql, &ty)
@@ -2056,7 +2073,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("BINARY_CHECKSUM", 0, false, "tsql_binary_checksum", SqlType::Int, false),
         ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
-        ("SIGN", 0, false, "tsql_sign", SqlType::Int, true),
         ("SQRT", 0, false, "tsql_sqrt", SqlType::Float, true),
         ("LOG", 0, false, "tsql_log", SqlType::Float, true),
         ("LOG10", 0, false, "tsql_log10", SqlType::Float, true),

@@ -65,6 +65,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
     {
         var events = new List<string>();
         void Record(object entry) => events.Add(JsonSerializer.Serialize(entry));
+        var numericRows = 0;
+        var caughtAbs = false;
         var reviews = new List<(int Shift, int Count, int Running)>();
         var unflagged = new List<int>();
         var allocations = new List<(int Order, int Sku, int Quantity, int Received, int Remaining)>();
@@ -87,6 +89,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("oee.sql"),
             Workload("shift_review.sql"),
             Workload("ledger.sql"),
+            Workload("numeric_projection.sql"),
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
@@ -131,6 +134,23 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                             if (key == "left_id") Assert.Equal(reader.GetInt32(0), reader.GetInt32(1));
                         }
                         else Record(new { row });
+                        if (reader.FieldCount == 8 && reader.GetName(1) == "truncated_amount")
+                        {
+                            numericRows++;
+                            if (reader.GetInt32(0) == 1)
+                            {
+                                Assert.Equal(-9007199254740993m, reader.GetDecimal(1));
+                                Assert.Equal(-9007199254740994m, reader.GetDecimal(2));
+                                Assert.Equal(9007199254740993.75m, reader.GetDecimal(3));
+                                Assert.Equal(-1L, reader.GetInt64(7));
+                            }
+                        }
+                        if (key == "abs_error")
+                        {
+                            Assert.Equal(8115, reader.GetInt32(0));
+                            Assert.Equal(2, reader.GetInt32(1));
+                            caughtAbs = true;
+                        }
                         if (reader.FieldCount == 3 && reader.GetName(2) == "RunningReviews")
                             reviews.Add((reader.GetInt32(0),reader.GetInt32(1),reader.GetInt32(2)));
                         if (reader.FieldCount == 1 && reader.GetName(0) == "Unflagged")
@@ -182,6 +202,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Equal(new[] {
             (11,10,9,9,0), (11,20,3,3,0), (12,10,4,2,2), (12,30,1,0,1)
         }, allocations);
+        Assert.Equal(3, numericRows);
+        Assert.True(caughtAbs);
         return events;
     }
 

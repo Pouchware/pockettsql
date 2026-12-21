@@ -81,6 +81,8 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             }
             // Slicing needs compatibility-level arity, collation and typed
             // binary slicing. Bind it before lowering to the storage function.
+            // Numeric functions require bound precision, promotion and session
+            // error policy. A generic f64 evaluation is not equivalent.
             let supported = matches!(
                 up.as_str(),
                 "COUNT"
@@ -102,13 +104,6 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
                     | "RTRIM"
                     | "REPLACE"
                     | "CHARINDEX"
-                    | "ABS"
-                    | "ROUND"
-                    | "FLOOR"
-                    | "CEILING"
-                    | "SIGN"
-                    | "POWER"
-                    | "SQRT"
                     | "YEAR"
                     | "MONTH"
                     | "DAY"
@@ -916,7 +911,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),
                     _ => (SqlType::Int, true),
                 },
-                "YEAR" | "MONTH" | "DAY" | "SIGN" => {
+                "YEAR" | "MONTH" | "DAY" => {
                     (SqlType::Int, true)
                 }
                 "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" => (SqlType::NVarChar(None), true),
@@ -927,14 +922,6 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     }
                     _ => (SqlType::Null, true),
                 },
-                "ABS" | "FLOOR" | "CEILING" | "ROUND" => {
-                    if let Some(FunctionArg::Expr(e)) = args.first() {
-                        infer_expr_type(e, rels)
-                    } else {
-                        (SqlType::Float, true)
-                    }
-                }
-                "POWER" | "SQRT" => (SqlType::Float, true),
                 "COALESCE" | "ISNULL" => {
                     if let Some(FunctionArg::Expr(e)) = args.first() {
                         infer_expr_type(e, rels)

@@ -2,6 +2,25 @@ use super::json_vector::{format_rows_as_json_udf, parse_vector_f32};
 use super::datetime::*;
 use super::*;
 
+/// Slice at SQL character boundaries. ASCII prefixes have identical byte,
+/// scalar and UTF-16 offsets, even if the rest of the string is non-ASCII.
+fn slice_text(text: &str, lo: usize, hi: usize, sc: bool) -> rusqlite::Result<&str> {
+    if lo == hi || lo >= text.len() { return Ok(""); }
+    let end = hi.min(text.len());
+    if text.as_bytes()[..end].is_ascii() { return Ok(&text[lo..end]); }
+    let mut units = 0;
+    let mut begin = None;
+    for (i, c) in text.char_indices() {
+        if units == lo { begin = Some(i); }
+        if units == hi { return Ok(&text[begin.unwrap_or(i)..i]); }
+        units += if sc { 1 } else { c.len_utf16() };
+        if (units > lo && begin.is_none()) || units > hi {
+            return Err(tsql_udf_err(40510, 16, 1, "Cannot represent an isolated UTF-16 surrogate."));
+        }
+    }
+    Ok(&text[begin.unwrap_or(text.len())..])
+}
+
 // A typed DATE has no clock or offset. Canonical input can reuse its
 // validated date portion. Everything else must use the style-aware parser.
 fn date_midnight(target: &str, value: ValueRef<'_>) -> Option<Value> {
@@ -127,11 +146,17 @@ pub(super) fn register_string_and_convert_udfs(
             if (offset..ctx.len()).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
                 return Ok(Value::Null);
             }
-            let coll = if offset == 0 {
-                Collation::Latin1General100CiAsSc
+            let sc = if offset == 0 {
+                true
             } else {
-                ctx.get_raw(0).as_str().ok().and_then(Collation::from_name)
-                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid SUBSTRING collation."))?
+                match ctx.get_raw(0) {
+                    ValueRef::Integer(0) => false,
+                    ValueRef::Integer(1) => true,
+                    // Stored expressions may still pass the collation name.
+                    name => name.as_str().ok().and_then(Collation::from_name)
+                        .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid SUBSTRING collation."))?
+                        .supplementary_characters(),
+                }
             };
             // Clip the one-based interval after computing its exclusive end.
             let start = i128::from(ctx.get::<i64>(offset + 1)?) - 1;
@@ -151,18 +176,7 @@ pub(super) fn register_string_and_convert_udfs(
             }
             let text = ctx.get_raw(offset).as_str()
                 .map_err(|_| tsql_udf_err(8116, 16, 1, "Invalid SUBSTRING input."))?;
-            if lo == hi { return Ok(Value::Text(String::new())); }
-            let mut units = 0;
-            let mut begin = None;
-            for (i, c) in text.char_indices() {
-                if units == lo { begin = Some(i); }
-                if units == hi { return Ok(Value::Text(text[begin.unwrap_or(i)..i].to_owned())); }
-                units += if coll.supplementary_characters() { 1 } else { c.len_utf16() };
-                if (units > lo && begin.is_none()) || units > hi {
-                    return Err(tsql_udf_err(40510, 16, 1, "SUBSTRING cannot represent an isolated UTF-16 surrogate."));
-                }
-            }
-            Ok(Value::Text(text[begin.unwrap_or(text.len())..].to_owned()))
+            Ok(Value::Text(slice_text(text, lo, hi, sc)?.to_owned()))
         })?;
     }
     reg_det(conn, "tsql_like", -1, |ctx| {

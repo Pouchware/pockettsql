@@ -820,7 +820,7 @@ fn lower_call_body(
                 }
             }
             BoundExpr {
-                sql: format!("tsql_substring_collated('{coll}', {})", inputs.join(", ")),
+                sql: format!("tsql_substring_collated({}, {})", u8::from(domain.supplementary_characters()), inputs.join(", ")),
                 sql_type,
                 nullable: true,
             }

@@ -1745,3 +1745,18 @@ Local tests cover written values, typed RPC results, bounded/MAX expansion,
 and 4,096 seeded BIN2 comparisons against Rust substring replacement.
 Pending live checks include return metadata, mixed collations, legacy code
 pages, binary conversion, NUL, pattern limits and supplementary characters.
+
+### ALTER COLUMN comparison metadata and reopening old catalogs
+
+Changing a text column to BIN2 left its old case-insensitive catalog
+entry in place. After reopening, DELETE targeting a removed both a and A.
+Bind the target collation once, include it in rewrite eligibility, persist
+it in the same DDL savepoint and reload metadata for later actions.
+On catalog initialization compare ordinary unencrypted text columns with
+SQLite's declared column metadata. Repair stale catalog labels in the
+catalog transaction. Do not infer a SQL collation from SQLite BINARY.
+
+The reopen test injects legacy metadata, checks the persisted correction,
+then verifies survivors on a second open. This does not recover past writes.
+Generated expressions, encrypted columns and indexes containing embedded
+older expressions require separate checks. Measure startup on large schemas.

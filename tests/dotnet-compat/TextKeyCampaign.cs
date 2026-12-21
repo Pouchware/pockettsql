@@ -93,6 +93,20 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { columns, values }));
             Assert.False(await reader.ReadAsync());
         }
+        await using (var cmd = new SqlCommand("""
+            SELECT CAST(0x804142 AS VARCHAR(2)), CAST(0x410042 AS NVARCHAR(8)),
+                   CONVERT(CHAR(6),0x4142,2), CONVERT(VARCHAR(5),0x414243,1),
+                   CONVERT(VARCHAR(8),0x4142,NULL), TRY_CONVERT(VARCHAR(8),0x4142,3),
+                   CAST(CAST(0x80E9 AS VARCHAR(2)) AS VARBINARY(2))
+            """, conn))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var values = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
+            Assert.Equal(new object?[] { "€A", "AB", "4142  ", "0x41", null, null, "80E9" }, values);
+            events.Add(JsonSerializer.Serialize(new { values }));
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var (collation, first, equivalent, other, pattern) in new[] {
             ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab", "A%"),
             ("Latin1_General_BIN2", "Ab", "Ab  ", "ab", "A%"),

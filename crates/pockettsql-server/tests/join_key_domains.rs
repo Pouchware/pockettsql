@@ -808,3 +808,21 @@ fn cast_projection_and_nullable_antijoin_use_bound_domains() {
         (SELECT TRY_CAST(txt AS INT) FROM CastInputs)").is_empty());
     assert_eq!(rows(&mut s, "SELECT COUNT(TRY_CAST(txt AS INT)) FROM CastInputs"), vec![vec![Int(1)]]);
 }
+
+#[test]
+fn binary_conversion_respects_width_style_and_code_page() {
+    use SqlValue::{Binary, Null, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    assert_eq!(rows(&mut s, "SELECT CAST(0x804142 AS VARCHAR(2)),CONVERT(CHAR(4),0x4142),
+        CAST(0x410042 AS NVARCHAR(5)),CAST(0x41004200 AS NCHAR(1)),
+        CONVERT(VARCHAR(5),0x414243,1),CONVERT(VARCHAR(3),0x414243,2),
+        CONVERT(CHAR(6),0x4142,2),CONVERT(VARCHAR(8),0x4142,NULL),
+        CAST(CAST(0x80E9 AS VARCHAR(2)) AS VARBINARY(2))"),
+        vec![vec![S("€A".into()),S("AB  ".into()),S("AB".into()),S("A".into()),
+            S("0x41".into()),S("41".into()),S("4142  ".into()),Null,Binary(vec![0x80,0xE9])]]);
+    assert_eq!(rows(&mut s, "SELECT TRY_CONVERT(VARCHAR(8),0x4142,3),CONVERT(VARCHAR(1),0x4142,1)"),
+        vec![vec![Null,S(String::new())]]);
+    assert_eq!(s.execute_batch("SELECT CONVERT(VARCHAR(8),0x4142,'2')").unwrap_err().number, 8116);
+    assert_eq!(s.execute_batch("SELECT CONVERT(VARCHAR(8),0x4142,3)").unwrap_err().number, 9809);
+}

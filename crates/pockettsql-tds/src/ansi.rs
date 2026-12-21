@@ -1,7 +1,7 @@
 //! Default server collation (SQL_Latin1_General_CP1_CI_AS, sort id 52).
 //! A byte sequence valid in both encodings must follow the collation flag.
 use pockettsql_types::{SqlError, util::cp1252_byte_to_char};
-use std::borrow::Cow;
+pub(crate) use pockettsql_types::util::encode_cp1252 as encode;
 
 pub(crate) fn is_utf8(collation: &[u8]) -> bool {
     collation.get(3).is_some_and(|flags| flags & 4 != 0)
@@ -23,27 +23,6 @@ pub(crate) fn decode(bytes: &[u8], utf8: bool) -> Result<String, SqlError> {
     let mut result = String::with_capacity(bytes.len());
     append(&mut result, bytes, utf8)?;
     Ok(result)
-}
-
-pub(crate) fn encode(s: &str) -> Cow<'_, [u8]> {
-    if s.is_ascii() {
-        return Cow::Borrowed(s.as_bytes());
-    }
-    Cow::Owned(
-        s.chars()
-            .map(|c| {
-                if let Ok(byte) = u8::try_from(u32::from(c))
-                    && cp1252_byte_to_char(byte) == c
-                {
-                    return byte;
-                }
-                // Unrepresentable characters use the default code page substitution.
-                (0x80..=0x9f)
-                    .find(|&b| cp1252_byte_to_char(b) == c)
-                    .unwrap_or(b'?')
-            })
-            .collect(),
-    )
 }
 
 #[cfg(test)]

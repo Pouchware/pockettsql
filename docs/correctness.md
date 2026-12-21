@@ -1991,3 +1991,18 @@ Tests include 2^53 + 1, narrowing overflow, failed conversions in COUNT
 and NOT IN, string truncation and equivalent joined projections.
 Measure native eligibility changes on cast-heavy workloads. Pending work
 includes exact large literal inference, binary conversions and live parity.
+
+### Binary and character conversions
+
+CAST and CONVERT now bind through one path. The old special cases skipped
+target widths and interpreted default VARCHAR bytes as UTF-8. Binary input
+now carries a source tag into conversion. Style zero uses CP1252 or
+little-endian UTF-16 with zero extension of an odd byte. Hex styles clip at
+whole-byte boundaries. Fixed character outputs pad after conversion. The
+default ANSI encoder is shared with TDS. NULL style propagates NULL and
+invalid style argument types fail during binding.
+
+Rust and SqlClient regressions cover round trips, truncation, padding, odd
+bytes and style errors. SQL Edge provided local examples. Legacy stored
+byte UDFs have no width metadata. Verify code pages other than CP1252,
+isolated surrogate handling and live SQL Server 2022 and 2025 separately.

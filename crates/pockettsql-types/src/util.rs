@@ -481,3 +481,25 @@ pub fn cp1252_byte_to_char(b: u8) -> char {
         other => other as char,
     }
 }
+
+pub fn encode_cp1252(s: &str) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    if s.is_ascii() {
+        return Cow::Borrowed(s.as_bytes());
+    }
+    Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if let Ok(byte) = u8::try_from(u32::from(c))
+                    && cp1252_byte_to_char(byte) == c
+                {
+                    return byte;
+                }
+                // Unrepresentable characters use the default code page substitution.
+                (0x80..=0x9f)
+                    .find(|&b| cp1252_byte_to_char(b) == c)
+                    .unwrap_or(b'?')
+            })
+            .collect(),
+    )
+}

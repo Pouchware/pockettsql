@@ -87,7 +87,7 @@ pub(super) struct ApiCursorState {
 pub struct PendingBulkInsert {
     pub source_types: Vec<SqlType>,
     pub database: String,
-    pub object_id: i64,
+    pub target: TableMeta,
     pub table_schema: String,
     pub table_name: String,
     pub columns: Vec<String>,

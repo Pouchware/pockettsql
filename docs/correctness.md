@@ -2157,3 +2157,20 @@ uncorrelated pages retain direct LIMIT/OFFSET. The extended campaign matched
 on SQL Edge. This includes 24 per-parent page pairs. Correlated set-operation
 pagination, volatile bounds, empty-input validation and grouped pages need
 further investigation. SQL Server 2022/2025 checks remain outstanding.
+
+### Compound query pagination belongs to a grammar context
+
+SQL Edge distinguished a statement-level UNION ALL ordered by the first
+output name from a derived query ordered by the last operand's name.
+OFFSET 1 over two singleton branches retained the second row at statement
+level and the first row inside the derived table. A separate SELECT around
+the complete set restored whole-result pagination. The parser now attaches
+nested ordering and pagination to the operand before combining branches.
+No statement-text inspection is involved.
+
+SetPagination compares 96 APPLY and independent ROW_NUMBER pairs across
+four operators, order by name, ordinal or qualifier, both directions, both
+APPLY variants and optional FETCH. Eight additional controls cover branch
+ownership, CTEs, scalar subqueries and errors. These matched SQL Edge.
+Check SQL Server 2022 and 2025, explicit parenthesized operands, INSERT
+sources, view definitions and FOR XML/JSON ordering independently.

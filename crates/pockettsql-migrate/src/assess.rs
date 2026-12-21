@@ -236,17 +236,17 @@ pub fn assess_file(path: &Path) -> Result<AssessReport, String> {
 
         for t in &model.tables {
             total_items += 1;
-            let ddl = crate::ddl_emit::emit_create_table(t);
-            if parse_batch(&ddl).is_ok() {
-                supported += 1;
-            } else {
+            let parsed = crate::ddl_emit::emit_create_table(t).and_then(|ddl| parse_batch(&ddl));
+            if let Err(error) = parsed {
                 unsupported += 1;
                 findings.push(AssessFinding {
                     severity: AssessSeverity::Unsupported,
                     category: "TableDdl".into(),
                     location: format!("{}.{}", t.schema, t.name),
-                    message: "Table DDL could not be parsed by pockettsql.".into(),
+                    message: error.message,
                 });
+            } else {
+                supported += 1;
             }
         }
         for m in &model.modules {

@@ -263,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let ext = pockettsql_migrate::extract_live_database(&mut client, db_name)
                                 .await?;
                             for t in &ext.tables {
-                                sql_buf.push_str(&pockettsql_migrate::ddl_emit::emit_create_table(t));
+                                sql_buf.push_str(&pockettsql_migrate::ddl_emit::emit_create_table(t)?);
                                 sql_buf.push_str("\nGO\n");
                             }
                             for m in &ext.modules {

@@ -32,7 +32,7 @@ pub fn first_rs(outputs: &[ExecOutput]) -> Option<&ResultSet> {
 pub fn validate_dry_run(db: &MigratedDatabase) -> DatabaseMigrationResult {
     let mut warnings = db.warnings.clone();
     for tt in &db.table_types {
-        if let Err(e) = parse_batches(&emit_create_table_type(tt)) {
+        if let Err(e) = emit_create_table_type(tt).and_then(|ddl| parse_batches(&ddl)) {
             warnings.push(MigrationWarning {
                 category: "table_type_syntax".to_string(),
                 object_name: format!("{}.{}", tt.schema, tt.name),
@@ -50,7 +50,7 @@ pub fn validate_dry_run(db: &MigratedDatabase) -> DatabaseMigrationResult {
         }
     }
     for t in &db.tables {
-        if let Err(e) = parse_batches(&emit_create_table(t)) {
+        if let Err(e) = emit_create_table(t).and_then(|ddl| parse_batches(&ddl)) {
             warnings.push(MigrationWarning {
                 category: "table_ddl".to_string(),
                 object_name: format!("{}.{}", t.schema, t.name),
@@ -154,6 +154,12 @@ pub fn create_target_database(
     replace: bool,
 ) -> Result<Session, SqlError> {
     foreign_key_order(db)?;
+    // Resolve and parse before --replace can remove an existing target.
+    let type_ddl = db.table_types.iter().map(emit_create_table_type).collect::<Result<Vec<_>, _>>()?;
+    let table_ddl = db.tables.iter().map(emit_create_table).collect::<Result<Vec<_>, _>>()?;
+    for ddl in type_ddl.iter().chain(&table_ddl) {
+        parse_batches(ddl)?;
+    }
     let mut master = engine.open_session("master", "sa")?;
     let db_b = bracket_ident(&db.name);
     let db_esc = escape_sql_str(&db.name);
@@ -164,6 +170,11 @@ pub fn create_target_database(
         .is_some_and(|v| !v.is_null());
     if exists {
         if replace {
+            // A syntactically valid expression may still reference a missing
+            // column. Bind the same schema in isolation before dropping data.
+            let scratch = Engine::new(pockettsql_catalog::Instance::in_memory()?);
+            let mut preview = scratch.open_session("master", "sa")?;
+            install_schema(&scratch, &mut preview, db, &type_ddl, &table_ddl)?;
             master.execute_batch(&format!(
                 "ALTER DATABASE {db_b} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db_b};"
             ))?;
@@ -175,6 +186,14 @@ pub fn create_target_database(
         }
     }
 
+    install_schema(engine, &mut master, db, &type_ddl, &table_ddl)
+}
+
+fn install_schema(
+    engine: &Engine, master: &mut Session, db: &MigratedDatabase,
+    type_ddl: &[String], table_ddl: &[String],
+) -> Result<Session, SqlError> {
+    let db_b = bracket_ident(&db.name);
     master.execute_batch(&format!("CREATE DATABASE {db_b};"))?;
     let compat = db.compatibility_level.clamp(100, 170);
     // Use standard supported SQL Server compat levels cleanly
@@ -195,9 +214,9 @@ pub fn create_target_database(
     } else {
         100
     };
-    let _ = master.execute_batch(&format!(
+    master.execute_batch(&format!(
         "ALTER DATABASE {db_b} SET COMPATIBILITY_LEVEL = {compat_level};"
-    ));
+    ))?;
 
     let mut sess = engine.open_session(&db.name, "sa")?;
     // 1. Schemas
@@ -215,8 +234,8 @@ pub fn create_target_database(
     }
 
     // 2. Table types, sequences, synonyms
-    for tt in &db.table_types {
-        sess.execute_batch(&emit_create_table_type(tt))?;
+    for ddl in type_ddl {
+        sess.execute_batch(ddl)?;
     }
     for seq in &db.sequences {
         sess.execute_batch(&emit_create_sequence(seq))?;
@@ -226,8 +245,8 @@ pub fn create_target_database(
     }
 
     // 3. Base tables (without non-PK indexes or FKs)
-    for t in &db.tables {
-        sess.execute_batch(&emit_create_table(t))?;
+    for ddl in table_ddl {
+        sess.execute_batch(ddl)?;
     }
 
     Ok(sess)
@@ -621,4 +640,43 @@ mod tests {
         let src = "CREATE PROCEDURE [dbo].[spSame] @x INT AS BEGIN SELECT @x; END";
         assert_eq!(normalize_module_header_name(src, "dbo", "spSame"), src);
     }
+}
+
+#[test]
+fn missing_computed_expression_cannot_replace_an_existing_target() {
+    let engine = Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+    let mut master = engine.open_session("master", "sa").unwrap();
+    master.execute_batch("CREATE DATABASE ExistingTarget").unwrap();
+    {
+        let mut target = engine.open_session("ExistingTarget", "sa").unwrap();
+        target.execute_batch("CREATE TABLE KeepMe(id INT); INSERT KeepMe VALUES (42)").unwrap();
+    }
+    let mut model = crate::bacpac::parse_bacpac_model("ExistingTarget", r#"
+        <DataSchemaModel><Model>
+          <Element Type="SqlTable" Name="[dbo].[Incoming]">
+            <Relationship Name="Columns">
+              <Entry><Element Type="SqlSimpleColumn" Name="[dbo].[Incoming].[x]"/></Entry>
+              <Entry><Element Type="SqlComputedColumn" Name="[dbo].[Incoming].[formula]"/></Entry>
+            </Relationship>
+          </Element>
+        </Model></DataSchemaModel>"#).unwrap();
+    for definition in [None, Some("  "), Some("x +")] {
+        model.tables[0].columns[1].computed_definition = definition.map(str::to_owned);
+        assert!(validate_dry_run(&model).warnings.iter().any(|w| w.category == "table_ddl"));
+        assert!(create_target_database(&engine, &model, true).is_err());
+        let mut target = engine.open_session("ExistingTarget", "sa").unwrap();
+        let out = target.execute_batch("SELECT id FROM KeepMe").unwrap();
+        assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(42)]]);
+    }
+    model.tables[0].columns[1].computed_definition = Some("missing + 1".into());
+    assert!(create_target_database(&engine, &model, true).is_err());
+    {
+        let mut target = engine.open_session("ExistingTarget", "sa").unwrap();
+        let out = target.execute_batch("SELECT id FROM KeepMe").unwrap();
+        assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(42)]]);
+    }
+    model.tables[0].columns[1].computed_definition = Some("x + 1".into());
+    let mut target = create_target_database(&engine, &model, true).unwrap();
+    let out = target.execute_batch("INSERT Incoming(x) VALUES (2); SELECT formula FROM Incoming").unwrap();
+    assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(3)]]);
 }

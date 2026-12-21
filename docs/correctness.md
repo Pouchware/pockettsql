@@ -2733,3 +2733,15 @@ passed on both after the changes, including exact SqlError sequences and
 row counts. Detached group commit has a local regression test. Omitted
 key columns supplied by defaults, masked keys, concurrent schema changes,
 and throughput on computed inserts require separate verification.
+
+### Omitted composite key inputs
+
+A primitive VALUES row alone does not prove that every key component
+is supplied. With UNIQUE(n,k,d), inserting only k omitted both an implicit
+NULL and a DEFAULT 17 from diagnostics on SQL batches and RPCs. Both
+compiled admission and the dispatcher now check the omitted columns
+against enabled unique keys. Capture the actual candidate when needed
+without evaluating defaults again. The live 2022 and 2025 probe compares
+both SqlError sequences and the ordered rows left after both failures.
+Generated identity collisions, protected columns and temporal period
+keys still require independent probes.

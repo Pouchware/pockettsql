@@ -6,6 +6,50 @@ namespace DotnetCompat;
 public sealed partial class TypedOracleTests
 {
     [Fact]
+    public async Task OmittedConflictKeys()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        string name = $"Omitted{Guid.NewGuid():N}";
+        async Task<List<string>> Run(SqlConnection conn)
+        {
+            var events = new List<string>();
+            await Execute(conn, $"CREATE TABLE dbo.{name}(k int NOT NULL, d int NOT NULL DEFAULT 17, n int NULL, CONSTRAINT U_{name} UNIQUE(n,k,d))");
+            try
+            {
+                await Execute(conn, $"INSERT dbo.{name}(k) VALUES(1),(2)");
+                foreach (bool rpc in new[] { false, true })
+                {
+                    await using var cmd = new SqlCommand($"INSERT dbo.{name}(k) VALUES({(rpc ? "@v" : "1")})", conn);
+                    if (rpc) cmd.Parameters.Add("@v", System.Data.SqlDbType.Int).Value = 2;
+                    var ex = await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteNonQueryAsync());
+                    foreach (SqlError error in ex.Errors)
+                        events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
+                }
+                await using var query = new SqlCommand($"SELECT k,d,n FROM dbo.{name} ORDER BY k", conn);
+                await using var rows = await query.ExecuteReaderAsync();
+                while (await rows.ReadAsync())
+                    events.Add($"{rows.GetInt32(0)}/{rows.GetInt32(1)}/{rows.IsDBNull(2)}");
+                return events;
+            }
+            finally
+            {
+                await Execute(conn,$"DROP TABLE dbo.{name}");
+            }
+        }
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        var expected = await Run(reference);
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        var actual = await Run(local);
+        log.WriteLine(string.Join(Environment.NewLine,expected));
+        log.WriteLine(string.Join(Environment.NewLine,actual));
+        Assert.Equal(expected,actual);
+    }
+
+    [Fact]
     public async Task ReusedParameterizedConflictKeys()
     {
         var cs = ReferenceConnection();

@@ -7,6 +7,32 @@ use pockettsql_parser::{InsertSource, InsertStmt};
 type CandidateColumns = Vec<(String, SqlType)>;
 
 impl Session {
+    // A projection can only recover supplied values. Defaults, implicit
+    // NULLs and computed keys must be observed after storage assignment.
+    pub(super) fn insert_needs_observer(
+        &self,
+        table: &TableMeta,
+        ins: &InsertStmt,
+    ) -> Result<bool, SqlError> {
+        if !pockettsql_binder::binder::simple_insert_operands(ins) {
+            return Ok(true);
+        }
+        let omitted = |c: &pockettsql_catalog::ColumnCatalogMeta| {
+            if ins.columns.is_empty() {
+                c.is_computed || c.sql_type == SqlType::RowVersion
+            } else {
+                !ins.columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+            }
+        };
+        let mut missing = table.columns.iter().filter(|c| !c.is_identity && omitted(c)).peekable();
+        if missing.peek().is_none() {
+            return Ok(false);
+        }
+        Ok(self.candidate_columns(table, None)?.is_some_and(|keys| {
+            missing.any(|c| keys.iter().any(|(name, _)| name == &c.name))
+        }))
+    }
+
     pub(super) fn guarded_insert(
         &mut self,
         ins: &InsertStmt,
@@ -51,7 +77,10 @@ impl Session {
         } else {
             None
         };
-        let single = pockettsql_binder::binder::simple_insert_operands(ins);
+        let single = match capture {
+            Some(table) => !self.insert_needs_observer(table, ins)?,
+            None => pockettsql_binder::binder::simple_insert_operands(ins),
+        };
         let mut attempts = i64::from(single);
         let mut conflict = None;
         let multi = allocate || ins.output.is_some() || matches!(ins.source, InsertSource::Exec(_));

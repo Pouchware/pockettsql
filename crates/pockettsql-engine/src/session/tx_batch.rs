@@ -10,6 +10,43 @@ struct AllocationSnapshot {
 }
 
 impl Session {
+    // A rollback can undo the DROP of a previous borrower's temporary
+    // table. Retain only storage names until the transaction ends, never
+    // user-visible metadata that reconciliation could republish.
+    fn purge_retired_temp_storage(&mut self) -> Result<(), SqlError> {
+        for physical in &self.retired_temp_storage {
+            self.conn.execute(
+                &format!("DROP TABLE IF EXISTS temp.{}", sqlite_ident(physical)), [],
+            ).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        if !self.tx_sqlite_active {
+            self.retired_temp_storage.clear();
+        }
+        Ok(())
+    }
+
+    fn reset_session_storage(&mut self) -> Result<(), SqlError> {
+        self.runtime.write().temp_object_ids.clear();
+        self.retired_temp_storage.extend(self.temp_tables.drain().map(|(_, meta)| meta.physical_name));
+        self.retired_temp_storage.extend(self.dropped_temps.drain().map(|(name, _)| name));
+        self.purge_retired_temp_storage()?;
+
+        // SQLite owns attachments until DETACH or connection close. Preserve
+        // the mapping while a retained transaction may still use them.
+        if !self.tx_sqlite_active && !self.attached_dbs.borrow().is_empty() {
+            self.fast_stmts.clear();
+            self.conn.flush_prepared_statement_cache();
+            let mut attached = self.attached_dbs.borrow_mut();
+            while let Some((key, alias)) = attached.iter().next() {
+                self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(alias)), [])
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let key = key.clone();
+                attached.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
         // Fast path for warm connection pools (go-mssqldb, SqlClient, tedious):
         // when no session state was dirtied since creation or the previous reset,
@@ -47,16 +84,9 @@ impl Session {
             }
             self.outer_tx_name = None;
         }
-        self.runtime.write().temp_object_ids.clear();
-        let temp_keys: Vec<String> = self.temp_tables.keys().cloned().collect();
-        for k in temp_keys {
-            if let Some(meta) = self.temp_tables.remove(&k) {
-                let _ = self.conn.execute_batch(&format!(
-                    "DROP TABLE IF EXISTS {}",
-                    sqlite_ident(&meta.physical_name)
-                ));
-            }
-        }
+        self.reset_session_storage()?;
+        self.instance.app_locks.release_all_for_owner(LockOwner::Session(self.session_id));
+        let retain_transaction = skip_tran && self.trancount > 0;
         self.vars.clear();
         self.prepared.clear();
         self.rowcount = 0;
@@ -66,11 +96,12 @@ impl Session {
         self.try_depth = 0;
         self.nocount = false;
         self.xact_abort = false;
-        self.xact_uncommittable = false;
+        if !retain_transaction {
+            self.xact_uncommittable = false;
+        }
         self.last_catch_error = None;
         self.identity_insert_table = None;
         self.runtime.write().session_context.clear();
-        self.attached_dbs.borrow_mut().clear();
         self.pending_bulk = None;
         self.nestlevel = 0;
         self.active_instead_of.clear();
@@ -117,7 +148,9 @@ impl Session {
         self.ansi_padding = true;
         self.ansi_null_dflt_on = true;
         self.cursor_close_on_commit = false;
-        self.isolation_level = IsolationLevel::ReadCommitted;
+        if !retain_transaction {
+            self.isolation_level = IsolationLevel::ReadCommitted;
+        }
         self.lock_timeout_ms = -1;
         self.numeric_roundabort = false;
         self.parseonly = false;
@@ -407,6 +440,7 @@ impl Session {
             self.tx_staged_ops.clear();
             self.tx_snapshot_ver = None;
             self.dropped_temps.clear();
+            self.retired_temp_storage.clear();
             self.outer_tx_name = None;
             self.instance
                 .app_locks
@@ -626,6 +660,7 @@ impl Session {
                 {
                     Ok(()) => {
                         self.restore_table_vars(tv_snap);
+                        self.purge_retired_temp_storage()?;
                         self.reconcile_temp_tables()?;
                         return self.retain_allocation_counters(counters);
                     }
@@ -679,7 +714,7 @@ impl Session {
             self.tx_sqlite_active = false;
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
-            let reconciled = self.reconcile_temp_tables();
+            let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }
         self.trancount = 0;

@@ -47,6 +47,7 @@ impl Session {
             .map(|p| p.value.to_display_string())
             .unwrap_or_default();
 
+        let prepared = is_prepexec.then(|| super::rpc_dispatch::reserve_handle(&mut self.next_prep_handle)).transpose()?;
         let mut query_out = Vec::new();
         if !pdef.is_empty() {
             let mut synth = vec![
@@ -78,8 +79,7 @@ impl Session {
 
         let rs = cursor_result(query_out)?;
         let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
-        let cursor_handle = self.next_api_cursor_handle;
-        self.next_api_cursor_handle += 1;
+        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.next_api_cursor_handle)?;
         self.api_cursors.insert(
             cursor_handle,
             ApiCursorState {
@@ -96,10 +96,8 @@ impl Session {
             sql_type: SqlType::Int,
             value: SqlValue::Int(0),
         });
-        if is_prepexec {
-            let prep_handle = self.next_prep_handle;
-            self.next_prep_handle += 1;
-            self.prepared.insert(prep_handle, (pdef, stmt_sql));
+        if let Some(prep_handle) = prepared {
+            self.api_prepared_cursors.insert(prep_handle, (pdef, stmt_sql));
             let hname = params
                 .first()
                 .and_then(|p| p.name.clone())
@@ -250,8 +248,7 @@ impl Session {
             .value
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
-        let handle = self.next_prep_handle;
-        self.next_prep_handle += 1;
+        let handle = super::rpc_dispatch::reserve_handle(&mut self.next_prep_handle)?;
         self.api_prepared_cursors.insert(handle, (pdef, stmt_sql));
         outputs.push(ExecOutput::ReturnValue {
             name: "RETURN_VALUE".into(),
@@ -314,8 +311,7 @@ impl Session {
         }
         let rs = cursor_result(query_out)?;
         let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
-        let cursor_handle = self.next_api_cursor_handle;
-        self.next_api_cursor_handle += 1;
+        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.next_api_cursor_handle)?;
         self.api_cursors.insert(
             cursor_handle,
             ApiCursorState {

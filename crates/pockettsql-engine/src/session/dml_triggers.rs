@@ -142,7 +142,7 @@ impl Session {
             .map_err(|_| SqlError::arithmetic_overflow("SELECT INTO row count exceeds INT."))?;
         let dest_name = dest.table_name();
         if dest.parts.len() == 1 && dest_name.starts_with("##") {
-            if self.trancount > 0 {
+            if self.trancount > 0 || self.replica_boundary {
                 return Err(SqlError::internal("Transactional SELECT INTO a global temporary table is unsupported."));
             }
             let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));

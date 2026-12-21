@@ -1156,7 +1156,7 @@ pub(super) fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
         | Stmt::Delete(_)
         | Stmt::Merge(_)
         | Stmt::TruncateTable { .. } => true,
-        Stmt::Select(sel) => select_has_table_source(sel),
+        Stmt::Select(sel) => sel.body.into_target().is_some() || select_has_table_source(sel),
         _ => {
             stmt_is_ddl_like(stmt)
                 && !matches!(

@@ -46,7 +46,7 @@ const metadata = {
   ],
   architecture: [
     "How the SQLite-backed T-SQL engine works",
-    "Follow a query through the TDS listener, Rust parser, planner and execution engine to SQLite storage. Explore schema and SQL type mappings.",
+    "Trace a T-SQL query from a SQL Server driver or the embedded Rust API. See how PocketTSQL chooses an execution path and returns typed results.",
   ],
   testing: [
     "Test PocketTSQL against SQL Server",

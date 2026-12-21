@@ -13,50 +13,51 @@ function architecture(icon) {
   const rows = [
     [
       "network",
-      "TDS protocol",
-      "Your SQL Server driver sends a query over TDS 7.4 or 8.0. The embedded API skips this step.",
+      "Client connections",
+      "SQL Server drivers send batches and RPCs over TDS. Embedded Rust applications call the engine directly.",
       "clients",
     ],
     [
       "braces",
-      "Rust engine",
-      "The engine parses T-SQL, resolves names and types, and plans the query.",
+      "T-SQL execution",
+      "The engine uses the catalog to resolve names and types. It can execute a query plan in Rust or translate the query for SQLite.",
       "architecture",
     ],
     [
       "database",
       "SQLite storage",
-      "SQLite stores your tables in memory or on disk. Results travel back through the same connection.",
+      "SQLite stores tables and indexes in memory or on disk. The engine returns typed results through the same API that received the query.",
       "server",
     ],
   ];
   return `<section class="split architecture" id="architecture"><div class="diagram">${stack()}</div>
-<div><div class="kicker">How it works</div><h2>From driver to disk.</h2>
+<div><div class="kicker">How it works</div><h2>Two ways in. One engine.</h2>
 ${rows.map(([ic, title, desc, path]) => `<a class="layer-link" href="/docs/${path}/">${icon(ic)}<div><h3>${title} ${icon("arrow-up-right")}</h3><p>${desc}</p></div></a>`).join("")}
 </div></section>`;
 }
 function stack() {
-  const blocks = ["TDS", "Rust", "SQLite"]
+  const blocks = ["TDS endpoint", "T-SQL engine", "SQLite"]
     .map(
       (name, i) => `<g class="layer-${i}" transform="translate(0 ${88 * i})">
 <path d="M112 127v43l147 73 147-73v-43" fill="${["#fc7832", "#c7d3db", "#d0dce4"][i]}"/>
 <path d="M259 201v42l147-73v-43Z" fill="${i === 0 ? "#e34f0e" : "#95a8b6"}"/>
 <path d="M112 127l147 74 147-74-147-74Z" fill="${i === 0 ? "#ff965a" : "#f7fbfc"}"/>
 <path d="M259 201v42"/>
-<g transform="translate(138 153) skewY(26)" fill="#142532" stroke="none" font-family="Plex" font-size="16"> <text y="8">${name}</text></g>
+<g transform="translate(127 147) skewY(26.7)" fill="#142532" stroke="none" font-family="Plex" font-size="17"> <text y="8">${name}</text></g>
 <path d="M350 174l29-14" stroke-width="5"/>
 </g>`,
     )
     .reverse()
     .join("");
-  return `<svg class="stack" viewBox="0 0 540 465" role="img" aria-label="SQL Server clients connect over TDS to the Rust engine with SQLite storage"><defs><pattern id="grid" width="56" height="28" patternUnits="userSpaceOnUse"><path d="M0 0L56 28M56 0L0 28" stroke="#cbd4d8" stroke-width=".7"/></pattern></defs>
+  return `<svg class="stack" viewBox="0 0 540 465" role="img" aria-label="SQL drivers reach the T-SQL engine through the TDS endpoint. The Rust API enters the engine directly. SQLite stores tables in memory or on disk."><defs><pattern id="grid" width="56" height="28" patternUnits="userSpaceOnUse"><path d="M0 0L56 28M56 0L0 28" stroke="#cbd4d8" stroke-width=".7"/></pattern></defs>
 <rect width="540" height="465" fill="url(#grid)"/>
 <g stroke="#172736" fill="none" stroke-linejoin="round" stroke-width="1.65">
 <path d="M112 108V353M406 108V353M259 30V441" stroke-dasharray="3 5"/>
 ${blocks}
-<g transform="translate(259 128) matrix(1 .5 -1 .5 0 0)" fill="#152435"><ellipse cy="-24" rx="42" ry="16"/><path d="M-42 -15Q0 12 42 -15V2Q0 29 -42 2ZM-42 12Q0 39 42 12V29Q0 59 -42 29Z"/></g>
-<path d="M169 86L105 53H32M383 229L448 198H515M161 365L106 393H32"/>
-<g fill="#132638" stroke="none" font-size="14" font-family="Plex"><text x="32" y="43">PROTOCOL</text><text x="457" y="187">ENGINE</text><text x="32" y="418">STORAGE</text><circle cx="169" cy="86" r="4"/><circle cx="383" cy="229" r="4"/><circle cx="161" cy="365" r="4"/></g></g></svg>`;
+<g transform="translate(259 127) matrix(1 .5 -1 .5 0 0)" stroke-width="7" stroke-linecap="round">
+<path d="M-36 -13H31m-12-12 12 12-12 12M36 13H-31m12-12-12 12 12 12"/></g>
+<path d="M169 98L84 53H22M391 225L448 196H520M161 365L106 393H22"/>
+<g fill="#132638" stroke="none" font-size="18" font-family="Plex"><text x="22" y="42">SQL Server driver</text><text x="520" y="184" text-anchor="end">Rust API</text><text x="22" y="421">RAM / disk</text><circle cx="169" cy="98" r="4"/><circle cx="391" cy="225" r="4"/><circle cx="161" cy="365" r="4"/></g></g></svg>`;
 }
 
 export function buildDesigns({

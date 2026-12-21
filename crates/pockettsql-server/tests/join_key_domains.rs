@@ -133,3 +133,32 @@ fn offset_keys_compare_utc_ticks_across_epoch() {
         vec![vec![I(3)], vec![I(1)], vec![I(2)], vec![I(4)]]
     );
 }
+
+#[test]
+fn decimal_alignment_overflow_cannot_match_a_write_target() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Ledger(id INT PRIMARY KEY, balance DECIMAL(38,0), threshold DECIMAL(38,20));
+        INSERT Ledger VALUES
+        (1,99999999999999999999999999999999999999,0.00000000000000000001),
+        (2,-99999999999999999999999999999999999999,-0.00000000000000000001),
+        (3,1,1.00000000000000000000)",
+    )
+    .unwrap();
+    s.execute_batch("DELETE FROM Ledger WHERE balance=threshold")
+        .unwrap();
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM Ledger ORDER BY id"),
+        vec![vec![I(1)], vec![I(2)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM Ledger WHERE balance>threshold"),
+        vec![vec![I(1)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM Ledger WHERE threshold>balance"),
+        vec![vec![I(2)]]
+    );
+}

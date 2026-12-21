@@ -45,7 +45,10 @@ public sealed partial class TypedOracleTests
             await using var cmd = new SqlCommand("""
                 SELECT plant,line,shift_no,GROUPING_ID(plant,line,shift_no) AS mask,
                        GROUPING(line) AS all_lines, COUNT(line) AS assigned,
-                       SUM(units) AS units, SUM(cents) AS balance
+                       SUM(units) AS units, SUM(cents) AS balance,
+                       ROW_NUMBER() OVER (PARTITION BY GROUPING_ID(plant,line,shift_no)
+                                          ORDER BY plant,line,shift_no) AS position_in_level,
+                       SUM(SUM(units)) OVER (PARTITION BY GROUPING_ID(plant,line,shift_no)) AS level_units
                 FROM dbo.ShiftOutput GROUP BY CUBE(plant,line,shift_no)
                 ORDER BY mask,plant,line,shift_no
                 """, conn);
@@ -56,13 +59,17 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { seed, schema }));
             int? Key(int i) => reader.IsDBNull(i) ? null : reader.GetInt32(i);
             var index = 0;
+            long[] positions = new long[8];
+            var totalUnits = input.Sum(row => row.Units);
             while (await reader.ReadAsync())
             {
                 var actual = (Key(0), Key(1), Key(2), reader.GetInt32(3), reader.GetByte(4),
                     reader.GetInt32(5), reader.GetInt32(6), reader.GetDecimal(7));
                 Assert.True(index < expected.Length && expected[index] == actual,
                     $"CUBE seed {seed}, row {index}, expected {expected.ElementAtOrDefault(index)}, actual {actual}");
-                events.Add(JsonSerializer.Serialize(Enumerable.Range(0, 8).Select(i => Cell(reader, i))));
+                Assert.Equal(++positions[reader.GetInt32(3)], reader.GetInt64(8));
+                Assert.Equal(totalUnits, reader.GetInt32(9));
+                events.Add(JsonSerializer.Serialize(Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader, i))));
                 index++;
             }
             Assert.Equal(expected.Length, index);

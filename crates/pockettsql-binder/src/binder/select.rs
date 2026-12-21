@@ -248,6 +248,20 @@ fn lower_select(
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
+    let mut rewritten;
+    // ORDER BY is owned by SelectStmt. Rewrite its window inputs along
+    // with the projection before handing the body to the set binder.
+    let stmt = if !stmt.order_by.is_empty()
+        && let SetExpr::Query(q) = &stmt.body
+        && let Some((query, order)) = group_windows::split(q, &stmt.order_by)
+    {
+        rewritten = stmt.clone();
+        rewritten.body = SetExpr::Query(query);
+        rewritten.order_by = order;
+        &rewritten
+    } else {
+        stmt
+    };
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
 
     let prev_consumed = ctx.order_by_consumed_by_group_sets;
@@ -513,7 +527,14 @@ pub(super) fn lower_set_expr(
     outer_order_by: &[OrderByExpr],
 ) -> Result<LowerSetResult, SqlError> {
     match set_expr {
-        SetExpr::Query(q) => lower_query_spec(q, ctx, outer_order_by),
+        SetExpr::Query(q) => {
+            // Bare operands of a set operation do not pass through lower_select.
+            if outer_order_by.is_empty() && let Some((outer, _)) = group_windows::split(q, &[]) {
+                lower_query_spec(&outer, ctx, &[])
+            } else {
+                lower_query_spec(q, ctx, outer_order_by)
+            }
+        }
         SetExpr::Parenthesized(inner) => {
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;

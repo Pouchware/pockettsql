@@ -23,6 +23,7 @@ use crate::subst::subst_select;
 mod describe;
 mod dml;
 mod from;
+mod group_windows;
 mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};

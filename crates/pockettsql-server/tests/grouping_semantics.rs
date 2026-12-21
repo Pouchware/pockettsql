@@ -174,3 +174,21 @@ fn grouped_order_keys_bind_in_their_source_scope() {
     );
     assert_eq!(rs.rows, vec![vec![N]]);
 }
+
+#[test]
+fn windows_see_the_combined_rollup_relation() {
+    use SqlValue::{BigInt as B, Int as I, Null as N};
+    let rs=query("SELECT plant,SUM(qty) AS total,
+        ROW_NUMBER() OVER (ORDER BY SUM(qty) DESC) AS pos,
+        SUM(SUM(qty)) OVER (ORDER BY SUM(qty) DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running,
+        COUNT(*) OVER () AS groups_seen
+        FROM production GROUP BY ROLLUP(plant) ORDER BY pos");
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![N, I(42), B(1), I(42), I(3)],
+            vec![I(1), I(35), B(2), I(77), I(3)],
+            vec![I(2), I(7), B(3), I(84), I(3)],
+        ]
+    );
+}

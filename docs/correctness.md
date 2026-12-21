@@ -2210,3 +2210,21 @@ precedence. Existing transfer and contention tests now check the standalone
 zero state separately from the active read. All 24 generated transfer
 schedules matched Edge. Verify optimizer-elided reads, system tables,
 SELECT INTO, cached execution and both SQL Server releases.
+
+### Named rollback boundaries
+
+The AST distinguishes a quoted identifier starting with @ from a variable.
+Reject literal transaction names over 32 UTF-16 units during parsing, before
+prior writes in the batch can execute. Variable names retain whitespace
+and are length-limited at execution. NULL rollback means full rollback,
+empty text raises 6401 state 2, and non-string types raise 3914.
+
+Compare outer transaction names exactly. For savepoints, use the same
+default collation key in deferred operations and materialized SQLite
+savepoints. Resolve the most recent matching savepoint before considering
+the outer name. SQL Edge and SqlClient matched 20 schedules at READ
+COMMITTED and SERIALIZABLE, plus the variable-domain and batch-atomicity
+controls. Audit non-default server collations, supplementary Unicode at
+the width boundary, null SAVE semantics and archive replay separately.
+Changing transaction AST fields from String to TransactionName affects
+downstream users that construct parser nodes directly.

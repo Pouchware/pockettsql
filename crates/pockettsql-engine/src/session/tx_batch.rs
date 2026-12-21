@@ -2,6 +2,12 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+// Savepoints use default case-insensitive identifier comparison. The
+// outer transaction name, in contrast, is matched exactly.
+fn savepoint_key(name: &str) -> String {
+    pockettsql_types::Collation::default().fold(name.trim_end_matches(' '))
+}
+
 struct AllocationSnapshot {
     schema: String,
     rowversion: i64,
@@ -528,11 +534,12 @@ impl Session {
                 "Cannot issue SAVE TRANSACTION when there is no active transaction.",
             ));
         }
+        let key = savepoint_key(name);
         if !self.tx_sqlite_active {
-            self.tx_staged_ops.push(StagedTxOp::Savepoint(name.to_string()));
+            self.tx_staged_ops.push(StagedTxOp::Savepoint(key));
         } else {
             self.conn
-                .execute_batch(&format!("SAVEPOINT \"__pql_user_{}\"", name.replace('"', "\"\"")))
+                .execute_batch(&format!("SAVEPOINT \"__pql_user_{}\"", key.replace('"', "\"\"")))
                 .map_err(|e| self.map_sqlite_err(e))?;
         }
         self.journal_control("SAVE TRANSACTION", Some(name))
@@ -690,10 +697,15 @@ impl Session {
             ));
         }
         if let Some(sp) = savepoint {
+            if sp.is_empty() {
+                return Err(SqlError::new(6401, 16, 2,
+                    "Cannot roll back . No transaction or savepoint of that name was found."));
+            }
+            let key = savepoint_key(sp);
             if self.tx_sqlite_active {
                 let tv_snap = self.snapshot_table_vars();
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-                let escaped = sp.replace('"', "\"\"");
+                let escaped = key.replace('"', "\"\"");
                 match self
                     .conn
                     .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"__pql_user_{escaped}\""))
@@ -709,7 +721,7 @@ impl Session {
                         if self
                             .outer_tx_name
                             .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(sp))
+                            .is_some_and(|n| n == sp)
                         {
                             return self.rollback_tx(None);
                         }
@@ -725,14 +737,14 @@ impl Session {
             } else if let Some(idx) = self
                 .tx_staged_ops
                 .iter()
-                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s.eq_ignore_ascii_case(sp)))
+                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s == &key))
             {
                 self.tx_staged_ops.truncate(idx + 1);
                 return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
             } else if self
                 .outer_tx_name
                 .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(sp))
+                .is_some_and(|n| n == sp)
             {
                 return self.rollback_tx(None);
             } else {

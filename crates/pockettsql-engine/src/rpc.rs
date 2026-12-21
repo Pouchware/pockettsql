@@ -45,6 +45,8 @@ pub trait CompiledRowSink {
         self.on_columns(cols);
     }
     fn on_row_start(&mut self);
+    /// A fully decoded row can now be retained if a later row fails.
+    fn on_row_end(&mut self) {}
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>);
     /// A rejected row without an error requests buffered execution. A failed
     /// encoder must propagate its error instead of replaying the SELECT.

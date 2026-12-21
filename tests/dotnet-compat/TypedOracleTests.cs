@@ -696,7 +696,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     await Execute(master, $"DROP DATABASE [{db}]");
                     break;
                 }
-                catch (SqlException e) when (reference && e.Number == 3702 && attempt < 5)
+                catch (SqlException e) when (e.Number == 3702 && attempt < 5)
                 {
                     await Task.Delay(50 << attempt);
                 }

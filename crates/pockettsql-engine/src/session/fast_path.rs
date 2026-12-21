@@ -491,6 +491,7 @@ impl Session {
                         unsafe { read_fast_cell_direct(raw_stmt, cidx as std::ffi::c_int, kinds[cidx], &col.sql_type)? };
                     sink.on_cell(col, cell);
                 }
+                sink.on_row_end();
                 // SQLITE_DONE can immediately follow the failed cell. Never
                 // require another SQLITE_ROW to discover a rejected output.
                 if sink.should_abort() {
@@ -3193,6 +3194,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
             };
             sink.on_cell(col, cell);
         }
+        sink.on_row_end();
         emitted += 1;
     }
     Some(emitted)
@@ -3475,6 +3477,7 @@ impl Session {
                 };
                 sink.on_cell(col, cell);
             }
+            sink.on_row_end();
             emitted += 1;
         }
         Ok(Some(emitted))

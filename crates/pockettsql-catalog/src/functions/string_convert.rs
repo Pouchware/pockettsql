@@ -816,7 +816,8 @@ pub(super) fn register_string_and_convert_udfs(
         let target = ctx.get_raw(0).as_str()?;
         let val = ctx.get_raw(1);
         let style = if ctx.len() >= 3 {
-            ctx.get::<i64>(2).unwrap_or(0)
+            if matches!(ctx.get_raw(2), ValueRef::Null) { return Ok(Value::Null); }
+            ctx.get::<i64>(2)?
         } else {
             0
         };
@@ -1044,6 +1045,33 @@ pub(super) fn convert_value_with_style_fmt(
 ) -> Result<Value, String> {
     let upper = target.trim().to_ascii_uppercase();
     let base = upper.split('(').next().unwrap_or(&upper).trim();
+    if source == "binary" && let ValueRef::Blob(bytes) = val {
+        let width = upper.split_once('(').and_then(|(_, n)| n.trim_end_matches(')').parse::<usize>().ok());
+        let unicode = matches!(base, "NVARCHAR" | "NCHAR");
+        let mut text = match style {
+            0 if unicode => {
+                let units = bytes.chunks(2).take(width.unwrap_or(usize::MAX))
+                    .map(|pair| u16::from_le_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]));
+                char::decode_utf16(units).collect::<Result<String, _>>()
+                    .map_err(|_| "TSQL_ERR_40510_16_1:Cannot represent an isolated UTF-16 surrogate.".to_owned())?
+            }
+            0 => bytes.iter().take(width.unwrap_or(usize::MAX)).copied()
+                .map(pockettsql_types::util::cp1252_byte_to_char).collect(),
+            1 | 2 => {
+                let pairs = width.unwrap_or(usize::MAX) / 2;
+                let prefix = style == 1 && pairs != 0;
+                let keep = bytes.len().min(pairs - usize::from(prefix));
+                let hex = hex_bytes(&bytes[..keep]);
+                if prefix { format!("0x{hex}") } else { hex }
+            }
+            _ => return Err(format!("TSQL_ERR_9809_16_1:The style {style} is not supported for conversions from varbinary to {}.", base.to_ascii_lowercase())),
+        };
+        if matches!(base, "CHAR" | "NCHAR") && let Some(n) = width {
+            let used = if unicode { text.encode_utf16().count() } else { text.chars().count() };
+            text.extend(std::iter::repeat_n(' ', n.saturating_sub(used)));
+        }
+        return Ok(Value::Text(text));
+    }
     if matches!(base, "NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR") && style != 0 {
         if let ValueRef::Blob(bytes) = val {
             let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
@@ -1628,7 +1656,10 @@ pub(super) fn convert_value_with_style_fmt(
                     }
                     decode_hex_bytes(hex).ok_or_else(invalid)?
                 }
-                ValueRef::Text(t) if source == "unicode" => String::from_utf8_lossy(t)
+                ValueRef::Text(t) if source == "ansi" => pockettsql_types::util::encode_cp1252(
+                    std::str::from_utf8(t).map_err(|_| "TSQL_ERR_245_16_1:Invalid VARCHAR input.")?).into_owned(),
+                ValueRef::Text(t) if source == "unicode" => std::str::from_utf8(t)
+                    .map_err(|_| "TSQL_ERR_245_16_1:Invalid NVARCHAR input.")?
                     .encode_utf16().flat_map(u16::to_le_bytes).collect(),
                 ValueRef::Text(t) => t.to_vec(),
                 ValueRef::Integer(i) => {

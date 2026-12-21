@@ -130,12 +130,16 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
 pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+    if source.is_binary() && target.is_string() {
+        return ", 'binary'";
+    }
     if *source == SqlType::Date && matches!(target, SqlType::DateTime2(_)) {
         return ", 'date'";
     }
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return match source {
             SqlType::NChar(_) | SqlType::NVarChar(_) => ", 'unicode'",
+            SqlType::Char(_) | SqlType::VarChar(_) => ", 'ansi'",
             SqlType::TinyInt | SqlType::Bit => ", 'byte'",
             SqlType::SmallInt => ", 'smallint'",
             SqlType::Int => ", 'int'",
@@ -1172,14 +1176,15 @@ fn lower_value(
             parts.push("END".into());
             Ok(conditional_result(ctx, parts.join(" "), &branch_types, true))
         }
-        Expr::Cast {
-            expr,
-            sql_type,
-            is_try,
-        } => {
+        Expr::Cast { expr: input, sql_type, is_try }
+        | Expr::Convert { expr: input, sql_type, is_try, .. } => {
+            let style = match expr {
+                Expr::Convert { style, .. } => style.as_deref(),
+                _ => None,
+            };
             let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
             let sql_type = &eff_sql_type;
-            let inner = lower_expr(expr, ctx, scope)?;
+            let inner = lower_expr(input, ctx, scope)?;
             if *sql_type == SqlType::SqlVariant {
                 let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
                 return Ok(BoundExpr {
@@ -1188,26 +1193,7 @@ fn lower_value(
                     nullable: inner.nullable,
                 });
             }
-            if matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
-                match sql_type {
-                    SqlType::NVarChar(_) | SqlType::NChar(_) => {
-                        return Ok(BoundExpr {
-                            sql: format!("tsql_bytes_to_nvarchar({})", inner.sql),
-                            sql_type: sql_type.clone(),
-                            nullable: inner.nullable,
-                        });
-                    }
-                    SqlType::VarChar(_) | SqlType::Char(_) => {
-                        return Ok(BoundExpr {
-                            sql: format!("tsql_bytes_to_varchar({})", inner.sql),
-                            sql_type: sql_type.clone(),
-                            nullable: inner.nullable,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            if inner.sql_type.widens_integer_to(sql_type) {
+            if style.is_none() && inner.sql_type.widens_integer_to(sql_type) {
                 return Ok(BoundExpr {
                     sql: inner.sql,
                     sql_type: sql_type.clone(),
@@ -1219,73 +1205,34 @@ fn lower_value(
             } else {
                 inner.sql
             };
-            let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
-            let try_flag = if *is_try { 1 } else { 0 };
-            let source = conversion_source(&inner.sql_type, sql_type);
-            Ok(BoundExpr {
-                sql: format!("tsql_convert(?{spec_idx}, {inner_sql}, 0, {try_flag}{source})"),
-                sql_type: sql_type.clone(),
-                nullable: inner.nullable || *is_try,
-            })
-        }
-        Expr::Convert {
-            sql_type,
-            expr,
-            style,
-            is_try,
-        } => {
-            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
-            let sql_type = &eff_sql_type;
-            let inner = lower_expr(expr, ctx, scope)?;
-            if *sql_type == SqlType::SqlVariant {
-                let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
-                return Ok(BoundExpr {
-                    sql: format!("tsql_variant_pack(?{src_spec}, {})", inner.sql),
-                    sql_type: SqlType::SqlVariant,
-                    nullable: inner.nullable,
-                });
-            }
-            let is_style_zero = match style {
-                None => true,
-                Some(e) => matches!(e.as_ref(), Expr::Int(s) if s == "0"),
-            };
-            if is_style_zero && matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
-                match sql_type {
-                    SqlType::NVarChar(_) | SqlType::NChar(_) => {
-                        return Ok(BoundExpr {
-                            sql: format!("tsql_bytes_to_nvarchar({})", inner.sql),
-                            sql_type: sql_type.clone(),
-                            nullable: inner.nullable,
-                        });
+            let (style_sql, style_nullable) = match style {
+                Some(s) => {
+                    let bound = lower_expr(s, ctx, scope)?;
+                    if !matches!(bound.sql_type, SqlType::Null | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt) {
+                        return Err(SqlError::new(8116, 16, 1, format!(
+                            "Argument data type {} is invalid for argument 3 of convert function.",
+                            bound.sql_type.sql_server_name()
+                        )));
                     }
-                    SqlType::VarChar(_) | SqlType::Char(_) => {
-                        return Ok(BoundExpr {
-                            sql: format!("tsql_bytes_to_varchar({})", inner.sql),
-                            sql_type: sql_type.clone(),
-                            nullable: inner.nullable,
-                        });
-                    }
-                    _ => {}
+                    (bound.sql, bound.nullable)
                 }
-            }
-            let inner_sql = if inner.sql_type == SqlType::SqlVariant {
-                format!("tsql_variant_unwrap({})", inner.sql)
-            } else {
-                inner.sql
-            };
-            let style_sql = match style {
-                Some(s) => lower_expr(s, ctx, scope)?.sql,
-                None => "0".into(),
+                None => ("0".into(), false),
             };
             let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
             let try_flag = if *is_try { 1 } else { 0 };
-            let source = conversion_source(&inner.sql_type, sql_type);
+            let source = if inner.sql_type.is_string() && sql_type.is_binary()
+                && projected_collation(input, ctx) == Some("Latin1_General_100_CI_AS_SC_UTF8")
+                && matches!(inner.sql_type, SqlType::Char(_) | SqlType::VarChar(_)) {
+                ", 'utf8'"
+            } else {
+                conversion_source(&inner.sql_type, sql_type)
+            };
             Ok(BoundExpr {
                 sql: format!(
                     "tsql_convert(?{spec_idx}, {inner_sql}, {style_sql}, {try_flag}{source})"
                 ),
                 sql_type: sql_type.clone(),
-                nullable: inner.nullable || *is_try,
+                nullable: inner.nullable || style_nullable || *is_try,
             })
         }
         Expr::FunctionCall {

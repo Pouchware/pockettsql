@@ -1296,7 +1296,7 @@ pub async fn handle_connection_with_limits(
                                 reset_for_request(&mut session, pkt_status, &mut resp_buf)
                                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                             }
-                            match session.execute_rpc(call) {
+                            match session.execute_rpc_wire(call) {
                                 Ok(outputs) => {
                                     let total_rows: usize = outputs
                                         .iter()
@@ -1464,7 +1464,7 @@ fn execute_tds_request_outcome(
             match parse_rpc(body) {
                 Ok(call) => {
                     debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
-                    match s.execute_rpc(call) {
+                    match s.execute_rpc_wire(call) {
                         Ok(outputs) => TdsWorkOutcome::Outputs {
                             outputs,
                             is_rpc: true,
@@ -1788,7 +1788,7 @@ fn execute_tds_request(
             match parse_rpc(body) {
                 Ok(call) => {
                     debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
-                    match s.execute_rpc(call) {
+                    match s.execute_rpc_wire(call) {
                         Ok(outputs) => encode_outputs(&mut resp, &outputs, true, client_ce, max_body),
                         Err(err) => {
                             encode_error(&mut resp, &err);

@@ -22,6 +22,7 @@ fn local_statement(stmt: &Stmt) -> bool {
         | Stmt::Declare(_)
         | Stmt::SetVar { .. }
         | Stmt::SelectAssign(_)
+        | Stmt::Throw(_)
         | Stmt::NoOp => true,
         Stmt::SetOption(opt) => [
             "NOCOUNT",
@@ -338,6 +339,64 @@ impl Session {
         self.replica_boundary = true;
         let result = self.publish_write(&ready.db, &ready.sql);
         self.replica_boundary = false;
+        result
+    }
+
+    // SQL Server can keep earlier statements committable after a terminal
+    // error. A later COMMIT must never publish a journal missing that prefix.
+    pub(super) fn journal_failed_request(
+        &mut self,
+        db: &str,
+        original: &str,
+        replay: &str,
+        parsed: &ParsedBatchEntry,
+        completed: usize,
+        entry_depth: i32,
+    ) -> Result<(), SqlError> {
+        if self.xact_uncommittable || (entry_depth > 0 && self.trancount == 0) {
+            return Ok(());
+        }
+        let statements = || parsed.batches.iter().flat_map(|b| b.statements.iter());
+        // Only approve a local commit when the failing statement itself
+        // cannot have changed storage. A failed vote never sets the flag.
+        if self.replica_boundary && !matches!(statements().nth(completed), Some(Stmt::Throw(_))) {
+            return Ok(());
+        }
+        let mut prefix = statements().take(completed);
+        let writes = prefix.clone().any(crate::engine::stmt_contains_write);
+        let control = prefix.any(|s| matches!(s, Stmt::BeginTran { .. } | Stmt::SaveTran { .. }
+            | Stmt::CommitTran { .. } | Stmt::RollbackTran { .. }));
+        // A rollback must never be serialized as a successful prefix.
+        if self.trancount == 0 && (control || self.implicit_transactions) {
+            return Ok(());
+        }
+        // An incomplete compound statement may itself have executed writes.
+        // Do not guess which nested operations succeeded.
+        if self.trancount > 0 && statements().nth(completed).is_some_and(|s| !local_statement(s)
+            && crate::engine::stmt_contains_write(s)) {
+            self.xact_uncommittable = true;
+            return Err(SqlError::internal("Cannot journal a partially executed compound statement. Roll back the transaction."));
+        }
+        if !writes && !control {
+            return Ok(());
+        }
+        let result = (|| {
+            let offset = pockettsql_parser::parser::statement_start(original, self.quoted_identifier, completed)?;
+            let prelude = replay.strip_suffix(original)
+                .ok_or_else(|| SqlError::internal("Missing replay request source."))?;
+            let source = original.get(..offset)
+                .ok_or_else(|| SqlError::internal("Invalid replay statement boundary."))?;
+            let check = pockettsql_parser::parse_batches_with_options(source, self.quoted_identifier)?;
+            if !check.iter().flat_map(|b| b.statements.iter()).eq(statements().take(completed)) {
+                return Err(SqlError::internal("Replay statement prefix changed during parsing."));
+            }
+            self.journal_request(db, &format!("{prelude}{source}"), writes)
+        })();
+        if result.is_ok() && self.replica_boundary && writes {
+            self.approved_prefix = true;
+        } else if result.is_err() && self.trancount > 0 {
+            self.xact_uncommittable = true;
+        }
         result
     }
 

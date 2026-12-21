@@ -1318,10 +1318,14 @@ impl Session {
         if self.needs_replica_boundary(&parsed) {
             let start = outputs.len();
             let result = self.with_replica_boundary(|session| {
-                session.run_parsed_rpc(params, outputs, stmt_sql, &parsed)
+                let outcome = session.run_parsed_rpc(params, outputs, stmt_sql, &parsed);
+                match outcome {
+                    Err(error) if !session.approved_prefix => Err(error),
+                    _ => Ok(outcome),
+                }
             });
             if result.is_err() { outputs.truncate(start); }
-            return result;
+            return result?;
         }
         self.run_parsed_rpc(params, outputs, stmt_sql, &parsed)
     }
@@ -1427,13 +1431,14 @@ impl Session {
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
         let entry_trancount = self.trancount;
+        let mut progress = 0;
         let mut last_res = Ok(FlowSignal::None);
         let parent_batch = self.in_execute_batch;
         self.in_execute_batch |= needs_wal_sql;
         for b in batches.iter() {
             self.scope_identity = None;
             self.hoist_declares(&b.statements);
-            last_res = self.exec_stmt_list(&b.statements, outputs);
+            last_res = self.exec_stmt_list_tracked(&b.statements, outputs, &mut progress);
             if last_res.is_err() {
                 break;
             }
@@ -1444,7 +1449,12 @@ impl Session {
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed);
-        last_res?;
+        if let Err(err) = last_res {
+            if needs_wal_sql {
+                self.journal_failed_request(&db_at_start, &stmt_sql, &replay_sql, parsed, progress, entry_trancount)?;
+            }
+            return Err(err);
+        }
         if needs_wal_sql && self.trancount == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs[start..].iter().find(|out| matches!(out, ExecOutput::Error(_)))
         {

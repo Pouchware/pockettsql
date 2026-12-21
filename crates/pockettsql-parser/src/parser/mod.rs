@@ -20,6 +20,35 @@ pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Resul
     p.parse_batches()
 }
 
+/// Locate a top-level boundary using the original grammar, including GO,
+/// comments, quoted strings and compound statements. Only used on failure.
+pub fn statement_start(input: &str, quoted_identifier: bool, index: usize) -> Result<usize, SqlError> {
+    let mut p = Parser::new(input, tokenize_with_options(input, quoted_identifier)?);
+    let mut remaining = index;
+    loop {
+        p.skip_semicolons();
+        if p.check_kw("GO") {
+            p.advance();
+            if matches!(p.peek(), Some(Token { kind: TokenKind::IntLit(_), .. })) {
+                p.advance();
+            }
+            continue;
+        }
+        if p.is_eof() {
+            return Err(p.unexpected());
+        }
+        if remaining == 0 {
+            return Ok(p.tokens[p.pos].span.start);
+        }
+        let before = p.pos;
+        p.parse_stmt()?;
+        if p.pos == before {
+            return Err(p.unexpected());
+        }
+        remaining -= 1;
+    }
+}
+
 /// Consume a complete catalog identifier using the same rules as SQL text.
 pub fn parse_object_name(input: &str) -> Result<ObjectName, SqlError> {
     let mut parser = Parser::new(input, tokenize(input)?);

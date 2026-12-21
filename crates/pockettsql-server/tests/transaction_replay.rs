@@ -137,7 +137,12 @@ fn rejected_replication_keeps_dml_private() {
         let hook = std::sync::Arc::new(RejectWrites(Default::default()));
         instance.set_replication_hook(Some(hook.clone()));
         instance.set_wal_archive_dir(Some(dir.join("wal"))).unwrap();
-        for sql in ["INSERT t VALUES(2)", "UPDATE t SET i=3", "DELETE FROM t"] {
+        for sql in [
+            "INSERT t VALUES(2)",
+            "UPDATE t SET i=3",
+            "DELETE FROM t",
+            "INSERT t VALUES(2); THROW 51001, N'failure', 5;",
+        ] {
             let result = if rpc {
                 writer.execute_rpc(RpcCall {
                     proc_name: "sp_executesql".into(),
@@ -169,7 +174,7 @@ fn rejected_replication_keeps_dml_private() {
                     .is_empty()
             );
         }
-        assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 4);
         drop((writer, observer, engine, instance));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -617,6 +622,60 @@ fn named_control_replay_preserves_quoted_and_repeated_savepoints() {
             let rows = session.execute_batch("SELECT k FROM Marks ORDER BY k").unwrap();
             assert!(matches!(&rows[0], ExecOutput::ResultSet(rs)
                 if rs.rows == vec![vec![SqlValue::Int(1)],vec![SqlValue::Int(2)]]));
+        }
+    }
+}
+
+#[test]
+fn committed_prefix_survives_terminal_error_in_sql_and_rpc() {
+    for (rpc, explicit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let instance = Instance::in_memory().unwrap();
+        let leader = Engine::new(instance.clone());
+        let mut s = leader.open_session("master", "sa").unwrap();
+        let ddl = "CREATE TABLE PrefixLog(n INT)";
+        s.execute_batch(ddl).unwrap();
+        let votes = std::sync::Arc::new(Votes::default());
+        instance.set_replication_hook(Some(votes.clone()));
+        if explicit {
+            s.execute_batch("BEGIN TRAN; INSERT PrefixLog VALUES(1)").unwrap();
+        }
+        let body = "DECLARE @v INT = 2; /* 雪; THROW */ INSERT PrefixLog VALUES(@v);
+            THROW 51001, N'ignored; INSERT PrefixLog VALUES(99)', 5;
+            INSERT PrefixLog VALUES(3)";
+        let err = if rpc {
+            s.execute_rpc(RpcCall {
+                proc_name: "sp_executesql".into(),
+                proc_id: Some(10),
+                params: vec![
+                    RpcParam::simple(None, SqlValue::String(body.replace(" = 2", " = @p")), SqlType::NVarChar(None), false),
+                    RpcParam::simple(None, SqlValue::String("@p int".into()), SqlType::NVarChar(None), false),
+                    RpcParam::simple(Some("@p".into()), SqlValue::Int(2), SqlType::Int, false),
+                ],
+            }).unwrap_err()
+        } else {
+            s.execute_batch(body).unwrap_err()
+        };
+        assert_eq!(err.number, 51001);
+        assert_eq!(s.trancount(), i32::from(explicit));
+        if explicit {
+            s.execute_batch("COMMIT").unwrap();
+        }
+        let log = votes.0.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let replica = Engine::new(Instance::in_memory().unwrap());
+        let mut r = replica.open_session("master", "sa").unwrap();
+        r.execute_batch(ddl).unwrap();
+        r.set_replay_mode(true);
+        r.apply_replay_unit(&log[0].0).unwrap();
+        for session in [&mut s, &mut r] {
+            let out = session.execute_batch("SELECT n FROM PrefixLog ORDER BY n").unwrap();
+            let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+            let expected = if explicit {
+                vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]]
+            } else {
+                vec![vec![SqlValue::Int(2)]]
+            };
+            assert_eq!(rows.rows, expected, "{log:?}");
         }
     }
 }

@@ -390,7 +390,14 @@ impl Session {
                     || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
                         .is_some_and(|t| t.custom_identity().is_some());
                 let res = self.with_constraint_guard(target_meta_opt.as_ref(), allocate || ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
-                    session.exec_insert_with_triggers(ins, out)
+                    if ins.table.db_name().is_none()
+                        && !matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.len() == 1)
+                        && let Some(meta) = target_meta_opt.as_ref()
+                    {
+                        session.with_write_candidate(meta, None, out, |s, o| s.exec_insert_with_triggers(ins, o))
+                    } else {
+                        session.exec_insert_with_triggers(ins, out)
+                    }
                 });
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
@@ -1250,7 +1257,11 @@ impl Session {
         self.current_dml_verb = "UPDATE";
         self.current_dml_target_oid = target_oid;
         let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
-            session.exec_update_with_triggers(upd, out)
+            if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref() {
+                session.with_write_candidate(meta, Some(upd), out, |s, o| s.exec_update_with_triggers(upd, o))
+            } else {
+                session.exec_update_with_triggers(upd, out)
+            }
         });
         self.current_dml_verb = prev_verb;
         self.current_dml_target_oid = prev_oid;

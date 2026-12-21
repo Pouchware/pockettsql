@@ -31,6 +31,16 @@ mod system;
 
 pub use datetime::{parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
 
+/// Statement-local NEW values. Kept outside SQLite so an ABORT cannot erase
+/// the failing candidate before the session translates the storage error.
+#[derive(Debug, Clone)]
+pub struct WriteCandidate {
+    pub object_id: i64,
+    pub token: i64,
+    pub columns: Vec<(String, SqlType)>,
+    pub values: Vec<Value>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionRuntimeInfo {
     pub db_name: String,
@@ -78,6 +88,7 @@ pub struct SessionRuntimeInfo {
     pub ansi_defaults: bool,
     pub language: String,
     pub options_bitmask: i32,
+    pub write_candidate: Option<WriteCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +165,7 @@ impl Default for SessionRuntimeInfo {
             ansi_null_dflt_on: true,
             ansi_defaults: false,
             language: "us_english".into(),
+            write_candidate: None,
             options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
         }
     }
@@ -211,6 +223,18 @@ pub fn register_sqlite_extensions(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     stamps::register(conn)?;
+    let capture = Arc::clone(&runtime);
+    conn.create_scalar_function("__pql_candidate", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if !ctx.is_empty()
+            && let ValueRef::Integer(token) = ctx.get_raw(0)
+            && let Some(row) = capture.write().write_candidate.as_mut()
+            && row.token == token && ctx.len() == row.columns.len() + 1
+        {
+            row.values.clear();
+            row.values.extend((1..ctx.len()).map(|i| value_ref_to_owned(ctx.get_raw(i))));
+        }
+        Ok(0)
+    })?;
     // 1. Collations
     for &(name, compare) in KEY_COLLATIONS {
         conn.create_collation(name, compare)?;

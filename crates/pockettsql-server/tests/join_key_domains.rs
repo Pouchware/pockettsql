@@ -218,3 +218,39 @@ fn text_join_uses_column_collation() {
         s.execute_batch("DROP TABLE Names").unwrap();
     }
 }
+
+#[test]
+fn conflicting_text_keys_reject_writes_unless_explicitly_collated() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Tokens(id INT PRIMARY KEY, a NVARCHAR(8) COLLATE Turkish_CI_AS,b NVARCHAR(8) COLLATE Latin1_General_BIN2);
+        INSERT Tokens VALUES(1,N'I',N'ı'),(2,N'A',N'A')").unwrap();
+    for sql in [
+        "SELECT a.id FROM Tokens a JOIN Tokens b ON a.a=b.b",
+        "SELECT id FROM Tokens WHERE a=b",
+        "SELECT id FROM Tokens WHERE a IN (b)",
+        "SELECT id FROM Tokens WHERE a BETWEEN b AND b",
+        "SELECT CASE a WHEN b THEN 1 ELSE 0 END FROM Tokens",
+        "SELECT id FROM Tokens WHERE a LIKE b",
+        "UPDATE Tokens SET id=id+10 WHERE a=b",
+        "DELETE TOP (1) FROM Tokens WHERE a=b",
+        "DELETE FROM Tokens WHERE a=b",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 468);
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM Tokens WHERE a=b COLLATE Turkish_CI_AS ORDER BY id"
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM Tokens WHERE a COLLATE Latin1_General_BIN2=b"
+        ),
+        vec![vec![SqlValue::Int(2)]]
+    );
+}

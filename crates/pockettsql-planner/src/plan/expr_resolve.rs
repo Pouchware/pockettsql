@@ -454,6 +454,14 @@ pub(super) fn resolve_and_canonicalize_expr(
     let compatible = |a: &Expr, b: &Expr| {
         let l = infer_expr_type(a, rels).0;
         let r = infer_expr_type(b, rels).0;
+        if l.is_string() && r.is_string()
+            && let (Some((_, left)), Some((_, right))) = (projection_origin(a, rels), projection_origin(b, rels))
+        {
+            // Distinct column collations need binder precedence checks.
+            let name = |c: &pockettsql_catalog::ColumnCatalogMeta|
+                pockettsql_types::canonical_collation_name(c.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT"));
+            return name(left) == name(right);
+        }
         // All exact numeric keys share SqlDecimal ordering and normalize
         // integral decimal coefficients to the same hash as integers.
         let exact = |t: &SqlType| t.is_integer() || t.is_decimal();

@@ -360,6 +360,22 @@ fn wal_archive_and_pitr_stopat_e2e() {
         vec![vec!["1", "Base"], vec!["2", "KeepAfterBackup"]]
     );
 
+    // Even a torn tail outside the requested time range must fail before REPLACE.
+    sess.execute_batch("USE master;").unwrap();
+    let path = archive_dir.join("wal_archive.jsonl");
+    let mut archive = std::fs::read(&path).unwrap();
+    archive.extend_from_slice(b"{");
+    std::fs::write(path, archive).unwrap();
+    let err = sess.execute_batch(&format!(
+        "RESTORE DATABASE PitrDb FROM DISK = '{}' WITH REPLACE, STOPAT = '{stop_ts}';",
+        bak_file.display()
+    )).unwrap_err();
+    assert!(err.to_string().contains("WAL archive"), "{err}");
+    let mut reader = eng.open_session("PitrDb", "sa").unwrap();
+    assert_eq!(collect_rows(reader.execute_batch(
+        "SELECT Id, Note FROM dbo.Ledger ORDER BY Id;"
+    ).unwrap()), rows);
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

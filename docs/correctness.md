@@ -1199,3 +1199,9 @@ duplicate errors and persisted data across rollback and commit. Pending
 work includes live reference comparisons, full workspace rerun, schema
 changes between metadata and rows, identity-only and KEEP_IDENTITY
 imports, trigger options, concurrent visibility, WAL replay and cancellation.
+
+### Bulk and archive recovery decisions
+
+- Pin negotiated bulk metadata through the write scope. SqlClient 6.1.8 sends an explicit identity column for KeepIdentity and omits it otherwise. Tested locally with custom seed/increment, stale DDL and default generation (57 .NET tests and six Rust bulk cases). Explicit identity replay still needs independent verification.
+- Parse every archive line before filtering. Reject malformed records, missing terminators, unreadable input and global sequence gaps (including older archives with out-of-order writes). Per-database log backups may skip intervening global numbers. Validate their database, ordering and final watermark before STOPAT filtering. Preflight archive input before replacing the destination. Local catalog, PITR and replication checks include concurrent append and torn-tail preservation of the target.
+- Open risks include millisecond cutoff ambiguity, wall-clock reversal, SQLite commit vs archive publication, transaction grouping, cross-process writers, same-size edits, valid-prefix truncation before restart, and incomplete log chains. No SQL Server parity or crash durability inferred from local success.

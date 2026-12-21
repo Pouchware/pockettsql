@@ -219,24 +219,12 @@ impl Instance {
         let entries = self.wal_archiver().entries_after_seq(&canonical, after_seq)?;
         let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(after_seq);
         let count = entries.len();
-        let json_entries: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|e| {
-                serde_json::json!({
-                    "seq": e.seq,
-                    "ts_utc_ms": e.ts_utc_ms,
-                    "db": e.db,
-                    "sql": e.sql,
-                })
-            })
-            .collect();
-        let payload = serde_json::json!({
-            "database": canonical,
-            "from_seq": after_seq,
-            "to_seq": max_seq,
-            "entries": json_entries,
-        })
-        .to_string();
+        let payload = serde_json::to_vec(&crate::replication::LogBackup {
+            database: canonical,
+            from_seq: after_seq,
+            to_seq: max_seq,
+            entries,
+        }).map_err(|e| SqlError::internal(format!("Serialize log backup failed: {e}")))?;
         fs::write(&dest, payload)
             .map_err(|e| SqlError::internal(format!("Write log backup failed: {e}")))?;
         self.log_backup_watermarks.write().insert(key, max_seq);
@@ -270,39 +258,7 @@ impl Instance {
         let raw = fs::read_to_string(&src).map_err(|e| {
             SqlError::new(3201, 16, 1, format!("Cannot open backup device '{src_path}': {e}"))
         })?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            SqlError::internal(format!("Invalid transaction log backup '{src_path}': {e}"))
-        })?;
-        let mut out = Vec::new();
-        if let Some(arr) = val.get("entries").and_then(|x| x.as_array()) {
-            for item in arr {
-                let ts = item.get("ts_utc_ms").and_then(|x| x.as_i64()).unwrap_or(0);
-                if let Some(limit) = stop_at_ms
-                    && ts > limit
-                {
-                    continue;
-                }
-                let seq = item.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
-                let db = item
-                    .get("db")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(&canonical)
-                    .to_string();
-                let sql = item
-                    .get("sql")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                out.push(crate::replication::WalEntry {
-                    seq,
-                    ts_utc_ms: ts,
-                    db,
-                    sql,
-                });
-            }
-        }
-        out.sort_by_key(|e| (e.seq, e.ts_utc_ms));
-        Ok(out)
+        crate::replication::LogBackup::decode(&raw, &canonical, stop_at_ms)
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {

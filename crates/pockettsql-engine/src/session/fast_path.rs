@@ -79,6 +79,7 @@ impl Session {
             || self.stats_time
             || self.parseonly
             || self.numeric_roundabort
+            || self.instance.lock_manager.has_holders()
             || self.textsize < 2_147_483_647
             || self.implicit_transactions
             || self.trancount != 0

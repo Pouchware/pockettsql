@@ -40,6 +40,9 @@ pub enum LockMode {
     Shared,
     Update,
     Exclusive,
+    /// Pre-bind wait only. Never retained as a transaction data lock.
+    SchemaProbe,
+    SchemaModification(usize),
 }
 
 impl LockMode {
@@ -54,6 +57,8 @@ impl LockMode {
 
     fn strengthen(cur: Self, req: Self) -> Self {
         match (cur, req) {
+            (Self::SchemaModification(depth), _) | (_, Self::SchemaModification(depth)) =>
+                Self::SchemaModification(depth),
             (Self::Exclusive, _) | (_, Self::Exclusive) => Self::Exclusive,
             (Self::Update, _) | (_, Self::Update) => Self::Update,
             _ => Self::Shared,
@@ -69,6 +74,13 @@ pub struct LockKey {
 }
 
 impl LockKey {
+    // Object IDs cannot be resolved while the catalog itself is locked.
+    // Reserve a separate namespace for name-based DDL coordination.
+    pub fn schema(db: &str, schema: &str, table: &str) -> Self {
+        Self::row(db, i64::MIN, format!("{}:{}{}", schema.len(),
+            schema.to_ascii_lowercase(), table.to_ascii_lowercase()))
+    }
+
     pub fn table(db: &str, table_oid: i64) -> Self {
         Self {
             db: db.to_ascii_lowercase(),
@@ -219,6 +231,35 @@ impl LockManager {
         mode: LockMode,
         timeout_ms: i64,
     ) -> Result<(), SqlError> {
+        self.acquire_new(tx_id, key, mode, timeout_ms).map(|_| ())
+    }
+
+    /// Returns a release token only for a newly acquired name. A failed
+    /// nested DDL must never unlock a prior change by the same transaction.
+    pub fn begin_schema_change(
+        &self, tx_id: u64, key: LockKey, depth: usize, timeout_ms: i64,
+    ) -> Result<Option<LockKey>, SqlError> {
+        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), timeout_ms)?;
+        Ok(new.then_some(key))
+    }
+
+    pub fn release_schema_change(&self, tx_id: u64, key: LockKey) {
+        let mut st = self.state.lock();
+        if let Some(bucket) = st.holders.get_mut(&key)
+            && matches!(bucket.get(&tx_id), Some(LockMode::SchemaModification(_)))
+        {
+            bucket.remove(&tx_id);
+            if bucket.is_empty() {
+                st.holders.remove(&key);
+            }
+            self.occupied.store(!st.holders.is_empty(), Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
+
+    fn acquire_new(
+        &self, tx_id: u64, key: LockKey, mode: LockMode, timeout_ms: i64,
+    ) -> Result<bool, SqlError> {
         let deadline = if timeout_ms < 0 {
             None
         } else {
@@ -242,14 +283,17 @@ impl LockManager {
             let blockers = st.blockers(tx_id, &key, mode);
             if blockers.is_empty() {
                 st.wait_for.remove(&tx_id);
+                if mode == LockMode::SchemaProbe {
+                    return Ok(false);
+                }
                 let bucket = st.holders.entry(key).or_default();
                 let new_mode = bucket
                     .get(&tx_id)
                     .map(|&cur| LockMode::strengthen(cur, mode))
                     .unwrap_or(mode);
-                bucket.insert(tx_id, new_mode);
+                let new = bucket.insert(tx_id, new_mode).is_none();
                 self.occupied.store(true, Ordering::Release);
-                return Ok(());
+                return Ok(new);
             }
 
             if let Some(cycle) = st.deadlock_cycle_participants(tx_id, &blockers) {
@@ -276,12 +320,7 @@ impl LockManager {
             if let Some(dl) = deadline {
                 if Instant::now() >= dl {
                     st.wait_for.remove(&tx_id);
-                    return Err(SqlError::new(
-                        1222,
-                        16,
-                        51,
-                        "Lock request time out period exceeded.",
-                    ));
+                    return Err(SqlError::lock_timeout(matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_))));
                 }
                 let res = self.cv.wait_until(&mut st, dl);
                 if res.timed_out() {
@@ -299,18 +338,25 @@ impl LockManager {
                     }
                     if !st.blockers(tx_id, &key, mode).is_empty() {
                         st.wait_for.remove(&tx_id);
-                        return Err(SqlError::new(
-                            1222,
-                            16,
-                            51,
-                            "Lock request time out period exceeded.",
-                        ));
+                        return Err(SqlError::lock_timeout(matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_))));
                     }
                 }
             } else {
                 self.cv.wait(&mut st);
             }
         }
+    }
+
+    pub fn rollback_schema_locks(&self, tx_id: u64, slot: usize) {
+        let mut st = self.state.lock();
+        st.holders.retain(|_, bucket| {
+            if matches!(bucket.get(&tx_id), Some(LockMode::SchemaModification(depth)) if *depth > slot) {
+                bucket.remove(&tx_id);
+            }
+            !bucket.is_empty()
+        });
+        self.occupied.store(!st.holders.is_empty(), Ordering::Release);
+        self.cv.notify_all();
     }
 
     pub fn release_all(&self, tx_id: u64) {
@@ -343,6 +389,8 @@ impl LockManager {
                     LockMode::Shared => "S",
                     LockMode::Update => "U",
                     LockMode::Exclusive => "X",
+                    LockMode::SchemaModification(_) => "Sch-M",
+                    LockMode::SchemaProbe => "Sch-S",
                 };
                 out.push((
                     tx_id,
@@ -534,5 +582,32 @@ mod version_tests {
         drop(later);
         assert!(!manager.has_snapshot_activity());
         assert!(manager.history.lock().rows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema_waits_preserve_outer_changes_and_data_locks() {
+        let locks = LockManager::new();
+        let a = LockKey::schema("db", "dbo", "a");
+        let b = LockKey::schema("db", "dbo", "b");
+        let data = LockKey::row("db", 42, "1");
+        locks.acquire(1, data.clone(), LockMode::Exclusive, 0).unwrap();
+        let token = locks.begin_schema_change(1, a.clone(), 0, 0).unwrap().unwrap();
+        assert!(locks.begin_schema_change(1, a.clone(), 1, 0).unwrap().is_none());
+        locks.begin_schema_change(1, b.clone(), 1, 0).unwrap().unwrap();
+        let check = |key| locks.acquire(2, key, LockMode::SchemaProbe, 0);
+        assert_eq!(check(b.clone()).unwrap_err().state, 56);
+        locks.rollback_schema_locks(1, 0);
+        check(b).unwrap();
+        assert_eq!(check(a.clone()).unwrap_err().state, 56);
+        locks.release_schema_change(1, token);
+        check(a).unwrap();
+        assert_eq!(locks.acquire(2, data, LockMode::Shared, 0).unwrap_err().state, 51);
+        locks.release_all(1);
+        assert!(!locks.has_holders());
     }
 }

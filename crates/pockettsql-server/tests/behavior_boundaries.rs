@@ -2668,3 +2668,45 @@ fn duplicate_key_diagnostics_do_not_invent_values_from_other_rows_or_metadata() 
     let err = s.execute_batch("INSERT DupKeys VALUES(NULL,7)").unwrap_err();
     assert!(err.message.ends_with("(<NULL>, 7)."), "{err:?}");
 }
+
+#[test]
+fn competing_duplicate_batches_keep_identity_prefixes_across_restart() {
+    let dir = std::env::temp_dir().join(format!("pql_identity_prefix_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let db = Instance::open_dir(&dir).unwrap();
+        let mut setup = Engine::new(db.clone()).open_session("master", "sa").unwrap();
+        setup.execute_batch("CREATE TABLE Tickets(id INT IDENTITY PRIMARY KEY, k INT UNIQUE);
+            INSERT Tickets(k) VALUES(0)").unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for worker in 0..2 {
+                let db = db.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    let mut writer = Engine::new(db).open_session("master", "sa").unwrap();
+                    start.wait();
+                    for i in 1..=20 {
+                        let k = worker * 20 + i;
+                        let err = writer.execute_batch(&format!(
+                            "INSERT Tickets(k) VALUES(-{k}),(0),(1000)"
+                        )).unwrap_err();
+                        assert_eq!(err.number, 2627, "{err:?}");
+                        assert!(err.message.ends_with("(0)."), "{err:?}");
+                        writer.execute_batch(&format!("INSERT Tickets(k) VALUES({k})")).unwrap();
+                    }
+                });
+            }
+        });
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        // One seed, forty two-row attempts and forty successful inserts.
+        let out = s.execute_batch("INSERT Tickets(k) VALUES(41);
+            SELECT COUNT(*),MIN(k),MAX(id) FROM Tickets").unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows == vec![vec![SqlValue::Int(42),SqlValue::Int(0),SqlValue::Int(122)]])), "{out:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

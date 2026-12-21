@@ -1319,16 +1319,15 @@ and existing restore targets. Live parity remains unverified.
 ### Replication snapshot limits
 
 Snapshot transport validates the complete name and base64 manifest before
-installation. Replication uses the same exclusive restore path as full backups.
+installation. Replication and full backup share the active binding gate.
 Encrypted exports and secondary filegroups are explicitly unsupported.
 Stale requests must not reinstall older state. Acknowledgements are bounded by
 the transmitted prefix. Local evidence includes Raft catch-up and failover.
 
-Pending correctness work includes serializing installation with concurrent
-apply and term changes, atomic multi-database installation, ensuring durable
-apply before acknowledgement, compaction at a consistent committed cut,
-and propagating persistent store failures. Manifest validation alone cannot
-prevent partial installation if a later database fails integrity checks.
+Replica images use the batch publication protocol below. Raft state and user
+databases remain separate stores. Compaction checks the committed position
+before and after capture. Concurrent local writes that precede log publication
+still require a consistent snapshot barrier.
 
 ### Checkpoint identity and shutdown
 
@@ -1358,3 +1357,28 @@ Unverified boundaries include power loss and synchronization with the Raft
 state store. Superseded directory files and staged files left by a failed
 commit require safe reclamation. Replication still needs an explicit policy
 for omitted databases and compatibility metadata.
+
+### Raft log agreement and follower recovery
+
+The follower verifies term ordering, contiguity, payload consistency and the
+committed prefix before merging a batch. Empty heartbeats establish agreement
+only through the previous log index. Persistent counters use checked signed
+storage conversions. Invalid rows, missing log positions, failed writes and
+failed commits are errors. Failed persistence suspends participation.
+
+Inbound RPCs serialize vote changes, image installation and committed SQL
+execution. A persistent node records pending work before touching databases
+and clears that marker when it saves the resulting applied position. The
+marker covers uncertainty between the user data and Raft commits. On an
+interrupted application or mismatched committed and applied positions, startup
+refuses to participate. Recover from a consistent copy of both stores. Deleting
+the marker alone can cause duplicate writes or lost data.
+
+Local tests inject a late log insert failure, invalid signed values, corrupt
+payloads, a gapped suffix and TCP retransmission followed by an invalid write.
+They verify rollback, a single visible insertion, the unchanged applied
+position and startup refusal. Automatic repair, abrupt power failure,
+replica read isolation during failed batches, leader writes before quorum,
+deterministic replay of session-dependent SQL and persistent stores paired
+with volatile databases remain open. These tests do not prove consensus
+safety or SQL Server parity.

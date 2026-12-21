@@ -1861,8 +1861,9 @@ fn try_scan_sql_batch_sp_executesql<'a>(
             i = after_null;
             FastRpcVal::Null
         } else if let Some((s, next_i)) = parse_simple_quoted(sql, i) {
+            let unicode = matches!(b[i], b'N' | b'n');
             i = next_i;
-            FastRpcVal::Str(s)
+            if unicode { FastRpcVal::Str(s) } else { FastRpcVal::VarChar(s) }
         } else {
             let num_start = i;
             if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
@@ -1916,6 +1917,17 @@ fn is_safe_literal_terminator(b: &[u8], i: usize) -> bool {
                 || match_kw_ci(b, j, b"OPTION").is_some()
                 || match_kw_ci(b, j, b"FOR").is_some()
         }
+    }
+}
+
+// A literal longer than NVARCHAR(4000) has MAX semantics. Never send
+// it through a bounded assignment on the way to a comparison or a write.
+// UTF-8 byte length is an upper bound on the number of UTF-16 units.
+fn simple_text_type(text: &str) -> &'static str {
+    if text.len() <= 4000 || text.encode_utf16().take(4001).count() <= 4000 {
+        " NVARCHAR(4000)"
+    } else {
+        " NVARCHAR(MAX)"
     }
 }
 
@@ -2091,7 +2103,7 @@ fn try_simple_parameterize<'a>(
                     let pname = SP_PARAM_NAMES[count];
                     norm_sql.push_str(pname);
                     norm_pdef.push_str(pname);
-                    norm_pdef.push_str(" NVARCHAR(4000)");
+                    norm_pdef.push_str(simple_text_type(inner));
                     out_args[count] = (pname, FastRpcVal::Str(inner));
                     count += 1;
                     last_copied = j;
@@ -2341,7 +2353,7 @@ fn try_simple_parameterize_dml<'a>(
                 let pname = SP_PARAM_NAMES[count];
                 norm_sql.push_str(pname);
                 norm_pdef.push_str(pname);
-                norm_pdef.push_str(" NVARCHAR(4000)");
+                norm_pdef.push_str(simple_text_type(inner));
                 out_args[count] = (pname, FastRpcVal::Str(inner));
                 count += 1;
                 last_copied = j;

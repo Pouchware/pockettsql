@@ -539,7 +539,12 @@ impl Session {
                 ),
             ));
         }
-        for p in &cp.params {
+        for (idx, p) in cp.params.iter().enumerate() {
+            // A formal OUTPUT parameter may be supplied as input only.
+            // Do not shift later positional outputs into its caller slot.
+            if !bindings.position(idx).is_some_and(|pos| params[pos].is_output) {
+                continue;
+            }
             if p.is_cursor && p.is_output {
                 if let Some(Some(cs)) = proc_out_cursor_vars.get(&p.name.to_ascii_lowercase()) {
                     self.cursor_output_handoff

@@ -1275,7 +1275,7 @@ pub(super) fn convert_value_with_style_fmt(
                 ValueRef::Text(t) => {
                     let raw = std::str::from_utf8(t).map_err(|_|
                         "TSQL_ERR_245_16_1:Invalid character input.".to_owned())?;
-                    if source == "text" {
+                    if matches!(source, "text" | "varchar") {
                         use pockettsql_types::SqlType;
                         let ty = match base {
                             "BIGINT" => SqlType::BigInt,
@@ -1283,7 +1283,7 @@ pub(super) fn convert_value_with_style_fmt(
                             "TINYINT" => SqlType::TinyInt,
                             _ => SqlType::Int,
                         };
-                        return ty.parse_integer_text(raw).map(Value::Integer)
+                        return ty.parse_integer_text_from(raw, source == "text").map(Value::Integer)
                             .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message));
                     }
                     let s = raw.trim();

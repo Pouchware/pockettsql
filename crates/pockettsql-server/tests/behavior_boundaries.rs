@@ -232,11 +232,16 @@ fn rejected_assignments_leave_no_partial_rows() {
     for (stmt, number) in [
         ("INSERT Dest SELECT 1,2 UNION ALL SELECT 500,3", 220),
         ("INSERT Dest SELECT 500 AS x, 3 AS x", 220),
-        ("INSERT Dest VALUES (1, 'bad')", 245),
-        ("UPDATE Dest SET b='bad'", 245),
+        // SQL Server 2022 and 2025, WriteDiagnosticsBigintLiteral.
+        ("INSERT Dest VALUES (1, 'bad')", 8114),
+        ("UPDATE Dest SET b='bad'", 8114),
         ("INSERT Names VALUES ('bad'),(2)", 245),
     ] {
-        assert_eq!(s.execute_batch(stmt).unwrap_err().number, number, "{stmt}");
+        let err = s.execute_batch(stmt).unwrap_err();
+        assert_eq!(err.number, number, "{stmt}");
+        if number == 8114 {
+            assert_eq!((err.severity, err.state), (16, 5), "{stmt}");
+        }
         let out = s
             .execute_batch("SELECT t,b,(SELECT COUNT(*) FROM Names) FROM Dest")
             .unwrap();

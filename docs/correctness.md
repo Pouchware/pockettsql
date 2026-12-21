@@ -3442,3 +3442,11 @@ defaults. A local two-reopen test separately checks failed bulk atomicity,
 KEEP_NULLS, exact decimal and binary persistence. Legacy untyped defaults
 lack a reliable source type. Column backfill and generated values in
 replication still need independent verification.
+
+### Text-to-integer diagnostics
+
+Carry the ANSI/Unicode source family through integer casts. SQL Server 2022 and
+2025 agree on the six TextIntegerMessages probes (both literal families).
+WriteDiagnosticsBigintLiteral also confirms 8114/16/5 on malformed BIGINT
+writes with the previous row intact. Empty result sets before CATCH are
+skipped by this message probe, so it does not establish result-stream parity.

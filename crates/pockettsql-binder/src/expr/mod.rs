@@ -183,6 +183,7 @@ pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static 
     }
     match source {
         SqlType::Decimal { .. } => ", 'decimal'",
+        SqlType::Char(_) | SqlType::VarChar(_) => ", 'varchar'",
         ty if ty.is_string() => ", 'text'",
         _ => "",
     }

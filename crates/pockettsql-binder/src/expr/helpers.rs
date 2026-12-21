@@ -590,49 +590,46 @@ pub(super) fn resolve_scope_col(
     qual: Option<&str>,
     name: &str,
     scope: &[ScopeColumn],
-    outer_len: usize,
+    ctx: &BindContext<'_>,
 ) -> Result<ScopeColumn, SqlError> {
-    if let Some(q) = qual {
-        if let Some(c) = scope.iter().find(|c| {
-            c.qualifier
-                .as_deref()
-                .map(|cq| cq.eq_ignore_ascii_case(q))
-                .unwrap_or(false)
-                && c.display_name.eq_ignore_ascii_case(name)
-        }) {
-            return Ok(c.clone());
-        }
-        return Err(SqlError::invalid_column(&format!("{q}.{name}")));
-    }
-
-    let local_len = scope.len().saturating_sub(outer_len);
-    let local_matches: Vec<&ScopeColumn> = scope[..local_len]
-        .iter()
-        .filter(|c| c.display_name.eq_ignore_ascii_case(name))
-        .collect();
-    if !local_matches.is_empty() {
-        if local_matches.len() > 1 {
-            let first_q = local_matches[0].qualifier.as_deref().unwrap_or("");
-            if local_matches
-                .iter()
-                .any(|m| !m.qualifier.as_deref().unwrap_or("").eq_ignore_ascii_case(first_q))
-            {
-                return Err(SqlError::new(
-                    209,
-                    16,
-                    1,
-                    format!("Ambiguous column name '{name}'."),
-                ));
+    // The flattened column storage is nearest first. Search each lexical
+    // level separately so shadowing and ambiguity stop at the right depth.
+    let mut remaining = scope;
+    let inherited = if scope.ends_with(&ctx.outer_scope) { ctx.outer_scope.len() } else { 0 };
+    let widths = std::iter::once(scope.len() - inherited)
+        .chain(ctx.outer_widths.iter().rev().copied())
+        .chain(std::iter::once(usize::MAX));
+    for width in widths {
+        let (level, rest) = remaining.split_at(width.min(remaining.len()));
+        remaining = rest;
+        if let Some(q) = qual {
+            let mut found = false;
+            for c in level {
+                if c.qualifier.as_deref().is_some_and(|cq| cq.eq_ignore_ascii_case(q)) {
+                    found = true;
+                    if c.display_name.eq_ignore_ascii_case(name) {
+                        return Ok(c.clone());
+                    }
+                }
+            }
+            if found {
+                return Err(SqlError::invalid_column(name));
+            }
+        } else {
+            let mut matches = level.iter().filter(|c| c.display_name.eq_ignore_ascii_case(name));
+            if let Some(first) = matches.next() {
+                let q = first.qualifier.as_deref().unwrap_or("");
+                if matches.any(|c| !c.qualifier.as_deref().unwrap_or("").eq_ignore_ascii_case(q)) {
+                    return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
+                }
+                return Ok(first.clone());
             }
         }
-        return Ok(local_matches[0].clone());
+        if remaining.is_empty() { break; }
     }
-
-    if let Some(c) = scope[local_len..]
-        .iter()
-        .find(|c| c.display_name.eq_ignore_ascii_case(name))
-    {
-        return Ok(c.clone());
+    if let Some(q) = qual {
+        return Err(SqlError::new(4104, 16, 1,
+            format!("The multi-part identifier \"{q}.{name}\" could not be bound.")));
     }
     Err(SqlError::invalid_column(name))
 }
@@ -763,12 +760,17 @@ pub fn lower_correlated_subquery(
     scope: &[ScopeColumn],
 ) -> Result<crate::binder::BoundQuery, SqlError> {
     let prev = std::mem::take(&mut ctx.outer_scope);
-    let mut combined = scope.to_vec();
+    // Expression scopes already include their inherited suffix. Never
+    // append it again at each nesting level.
+    let local = scope.strip_suffix(prev.as_slice()).unwrap_or(scope);
+    ctx.outer_widths.push(local.len());
+    let mut combined = local.to_vec();
     combined.extend(prev.iter().cloned());
     ctx.outer_scope = combined;
     ctx.outer_semantics.push(ctx.relation_semantics.clone());
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
     ctx.outer_semantics.pop();
+    ctx.outer_widths.pop();
     ctx.outer_scope = prev;
     res
 }
@@ -1017,7 +1019,7 @@ pub(super) fn lower_ident_expr(
     scope: &[ScopeColumn],
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
-    match resolve_scope_col(None, name, scope, ctx.outer_scope.len()) {
+    match resolve_scope_col(None, name, scope, ctx) {
         Ok(col) => {
             ctx.check_output_column(col.qualifier.as_deref())?;
             *identity = col.is_identity;

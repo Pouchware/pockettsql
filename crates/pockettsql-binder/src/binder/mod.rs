@@ -155,7 +155,7 @@ impl SessionVarsView for EmptySessionVars {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScopeColumn {
     pub qualifier: Option<String>,
     pub display_name: String,
@@ -248,6 +248,7 @@ pub struct BindContext<'a> {
     pub has_volatile_sysvar: bool,
     pub ctes: HashMap<String, Vec<ScopeColumn>>,
     pub outer_scope: Vec<ScopeColumn>,
+    pub(crate) outer_widths: Vec<usize>,
     pub table_aliases: Vec<(String, TableMeta)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
@@ -278,6 +279,7 @@ impl<'a> BindContext<'a> {
             has_volatile_sysvar: false,
             ctes: HashMap::new(),
             outer_scope: Vec::new(),
+            outer_widths: Vec::new(),
             table_aliases: Vec::new(),
             active_rls_objects: Vec::new(),
             grouping: None,

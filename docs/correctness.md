@@ -2101,3 +2101,20 @@ handle across inline, worker and reset RPC paths. All 360 comparisons now
 match Edge. The preparation classification is partial. Verify additional
 syntax, deferred compilation and execution failures on SQL Server. Check
 subnormal values, non-default settings and float overflow separately.
+
+### Correlation scope and preparation diagnostics
+
+Keep lexical widths alongside the nearest-first correlation columns. Resolve
+qualifiers at the nearest visible level before looking up a column, and reject
+ambiguous unqualified matches at that level. Previously a three-level
+correlation with an inner alias d missing k returned the outer d.k value
+(3 after adding the parameter), where SQL Edge raised 207. Avoid appending
+the inherited suffix repeatedly when descending. Security predicates use the
+same scoped descent and restore the active-object stack on failure.
+
+Eight SqlClient preparation sequences compared against Edge, including
+ambiguous outer columns (209) and missing qualifiers (4104). Edge temporary
+table controls distinguished UNION ORDER BY with the invisible second
+qualifier (4104) from a missing column on the visible first qualifier (207).
+Both wave tests now require both diagnostics. Extend the same checks to
+APPLY, XML projections, recursive CTEs and multi-part diagnostic text.

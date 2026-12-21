@@ -900,7 +900,7 @@ fn wave11_babelfish_tsql_compat() {
     assert_eq!(rs_m.rows[0][2].to_display_string(), "104320.1230");
     assert_eq!(rs_m.rows[0][3].to_display_string(), "10032.1230");
 
-    // 4. UNION ORDER BY first-branch alias vs invalid second-branch qualifier (Msg 207)
+    // 4. UNION ORDER BY first-branch alias vs invalid second-branch qualifier (Msg 4104)
     sess.execute_batch(
         "CREATE TABLE dbo.w11_u1 (c1 INT);
          CREATE TABLE dbo.w11_u2 (c2 INT);
@@ -918,6 +918,15 @@ fn wave11_babelfish_tsql_compat() {
     assert_eq!(
         sess.execute_batch(
             "SELECT c1 FROM dbo.w11_u1 UNION SELECT c2 FROM dbo.w11_u2 ORDER BY w11_u2.c2;",
+        )
+        .unwrap_err()
+        .number,
+        4104
+    );
+    // A visible first-branch qualifier with a missing column is a different error.
+    assert_eq!(
+        sess.execute_batch(
+            "SELECT c1 FROM dbo.w11_u1 UNION SELECT c2 FROM dbo.w11_u2 ORDER BY w11_u1.c2;",
         )
         .unwrap_err()
         .number,
@@ -1009,6 +1018,15 @@ fn wave12_babelfish_tsql_compat() {
     assert_eq!(
         sess.execute_batch(
             "SELECT c1 FROM dbo.w12_u1 UNION SELECT c2 FROM dbo.w12_u2 ORDER BY dbo.w12_u2.c2;",
+        )
+        .unwrap_err()
+        .number,
+        4104
+    );
+    // A visible first-branch qualifier with a missing column is a different error.
+    assert_eq!(
+        sess.execute_batch(
+            "SELECT c1 FROM dbo.w12_u1 UNION SELECT c2 FROM dbo.w12_u2 ORDER BY dbo.w12_u1.c2;",
         )
         .unwrap_err()
         .number,

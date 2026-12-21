@@ -1058,6 +1058,9 @@ impl Session {
             let (rs, error) = rs_res?;
             (rs, b_json_flags, error)
         };
+        if read_error.is_none() {
+            self.return_committed_reader(committed);
+        }
         // The raw rows are internal for serialized projections.
         if (sel.for_json.is_some() || sel.for_xml.is_some()) && let Some(err) = &read_error {
             return Err(err.clone());

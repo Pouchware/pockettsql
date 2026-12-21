@@ -3785,3 +3785,26 @@ A separate schedule starting a TEMP write *after* another connection takes
 a schema modification lock still encounters SQLite shared-cache schema
 locking in memory. The current campaign establishes its TEMP write before
 the blocker takes the lock. Keep that setup-order limitation open.
+
+### Waking a locking reader
+
+TransactionReadWakeup holds a write on one connection while a second
+connection reads the same key, both with and without an earlier TEMP write.
+The read must wait and then observe the committed value, or the original
+value on rollback. An initial version passed timeout checks but after a
+commit read 10, 10, 11 on disk instead of 11, 11, 11. In shared memory the
+row probe could prevent the writer from committing.
+
+The transaction coordinator supplies a separate read-only statement reader
+for eligible committed reads during a TEMP-only write transaction. It uses
+the same cancellation flag. A successful statement may return it to the
+same transaction only if no SQLite transaction is open. Schema version
+changes invalidate it. A main database write, attached database, TEMP or
+table variable reference, or staged operation prevents this split.
+Mixed TEMP and persistent queries, cross-database queries and pending DDL
+need further visibility testing.
+
+Local unoptimized microbenchmark, 100 reads interleaved with 10 commits on
+a second connection, in memory. Opening a reader per statement took
+105–119 ms across three reruns. Reusing an idle reader took 5.97–6.00 ms.
+This measures only the committed_reads workload on this machine.

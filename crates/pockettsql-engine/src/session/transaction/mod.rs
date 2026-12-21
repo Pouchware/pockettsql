@@ -14,6 +14,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Resources {
+    // Never share a committed reader across logical transactions.
+    committed_reader: Option<(u64, Connection)>,
     snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
     touched_rows: Vec<(i64, String)>,
     staged_ops: Vec<StagedTxOp>,
@@ -824,6 +826,7 @@ impl Session {
             self.tx_resources.staged_ops.clear();
             self.tx_resources.bulk_untrusted.clear();
             self.tx_resources.snapshot_ver = None;
+            self.tx_resources.committed_reader = None;
             self.dropped_temps.clear();
             self.retired_temp_storage.clear();
             self.instance
@@ -1147,6 +1150,7 @@ impl Session {
         self.tx_resources.staged_ops.clear();
         self.tx_resources.bulk_untrusted.clear();
         self.tx_resources.snapshot_ver = None;
+        self.tx_resources.committed_reader = None;
         self.dropped_temps.clear();
         self.journal = replay::Journal::default();
         if completed.ddl {
@@ -1734,7 +1738,7 @@ impl Session {
     // A TEMP write can pin a main-database snapshot even though this
     // transaction has no changes there. READ COMMITTED needs a statement
     // snapshot after the writer releases its lock, not the TEMP snapshot.
-    pub(super) fn committed_reader(&self, sel: &SelectStmt) -> Result<Option<Connection>, SqlError> {
+    pub(super) fn committed_reader(&mut self, sel: &SelectStmt) -> Result<Option<Connection>, SqlError> {
         if self.transaction.depth() == 0 || !self.transaction.storage_active()
             || self.isolation_level != IsolationLevel::ReadCommitted
             || self.has_staged_ops() || self.transaction.schema_changed()
@@ -1757,6 +1761,11 @@ impl Session {
             || name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys"))) {
             return Ok(None);
         }
+        if let Some((version, reader)) = self.tx_resources.committed_reader.take()
+            && version == self.db_schema_ver.load(Ordering::Acquire)
+        {
+            return Ok(Some(reader));
+        }
         let (_, mut reader) = self.instance.open_database_connection(
             &self.current_db(), Arc::clone(&self.runtime),
         )?;
@@ -1770,6 +1779,16 @@ impl Session {
             &reader, self.session_id, Arc::clone(&self.runtime), self.parse_cache.clone(),
         );
         Ok(Some(reader))
+    }
+
+    pub(super) fn return_committed_reader(&mut self, reader: Option<Connection>) {
+        if let Some(reader) = reader
+            && self.transaction.depth() > 0
+            && reader.is_autocommit()
+            && matches!(reader.transaction_state(None::<&str>), Ok(rusqlite::TransactionState::None))
+        {
+            self.tx_resources.committed_reader = Some((self.db_schema_ver.load(Ordering::Acquire), reader));
+        }
     }
 
     pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt, reader: &Connection) -> Result<(), SqlError> {

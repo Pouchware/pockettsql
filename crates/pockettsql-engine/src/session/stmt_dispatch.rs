@@ -516,6 +516,7 @@ impl Session {
                 table,
                 columns,
                 keep_identity,
+                check_constraints,
             } => {
                 let schema = table.schema_name().unwrap_or("dbo").to_string();
                 let tname = table.table_name().to_string();
@@ -535,6 +536,7 @@ impl Session {
                     table_name: tname,
                     columns: columns.iter().map(|(c, _)| c.clone()).collect(),
                     keep_identity: *keep_identity,
+                    check_constraints: *check_constraints,
                     is_temp,
                 });
                 Ok(FlowSignal::None)

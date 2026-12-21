@@ -260,7 +260,7 @@ pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
     use pockettsql_types::error::ErrorOrigin;
     if matches!(err.origin, ErrorOrigin::Attention { statement_terminated: true })
         || (err.origin == ErrorOrigin::Dml
-            && matches!(err.number, 220 | 241 | 515 | 2601 | 2627 | 2628 | 8114 | 8152))
+            && matches!(err.number, 220 | 241 | 515 | 547 | 2601 | 2627 | 2628 | 8114 | 8152))
     {
         encode_info(buf, 3621, 0, 0, "The statement has been terminated.");
     }

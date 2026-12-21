@@ -1,36 +1,55 @@
 # Architecture
 
-```
-MS-TDS Client (sqlcmd / SqlClient / EF Core)
-       │ TCP :1433 (TDS 7.4 / TDS 8.0 Encrypt=Strict)
-       ▼
-[ pockettsql-server ]  ── Tokio listener, graceful shutdown, CLI
-[ pockettsql-migrate ] ── Live MS-TDS & DacFx .bacpac migration CLI / library
-       │
-       ▼
-[ pockettsql-tds ]     ── Packet framing, PRELOGIN, LOGIN7, SQL_BATCH, RPC, TM_XACT, Tokens
-       │
-       ▼
-[ pockettsql-engine ]  ── Stateful Session, Procedural VM (DECLARE/IF/WHILE/TRY-CATCH/sp_executesql)
-       │
-       ├──► [ pockettsql-parser ]  ── logos lexer + recursive-descent/Pratt T-SQL AST
-       ├──► [ pockettsql-planner ] ── CBO (analyze/selfuncs/equivclass/DP join/pathkeys) + Parallel Executor
-       ├──► [ pockettsql-binder ]  ── Type-aware binder, expression inference, SQLite lowering
-       └──► [ pockettsql-catalog ] ── Instance (master.db + {db}.db), sys.*/INFO_SCHEMA, UDFs, CI_AS, AppLock
-                  │
-                  ▼
-       [ pockettsql-types ]        ── SqlType, SqlDecimal (i128), Guid, DateTime2, Collation, SqlError
+PocketTSQL accepts SQL Server client traffic over TDS and exposes an embedded Rust API. Both use the same session engine. SQLite provides storage and executes part of the query workload.
+
+## Two entry points
+
+```text
+SQL Server driver             Rust application
+        │ TDS                         │
+        ▼                             │
+   TDS endpoint                       │
+        └──────────► Session ◄────────┘
+                        │
+                  T-SQL execution
+                        │
+                     SQLite
 ```
 
-## Storage & Type Mapping
+A SQL Server driver opens a TCP connection. The server negotiates the connection, authenticates the login and decodes SQL batches and RPC parameters. An embedded application calls `Engine::open_session` directly, so it needs no listener or wire encoding.
 
-- **Multi-DB Instance**: `master.db` tracks databases (`__master_databases`); each user database lives in `{data_dir}/{dbname}.db` (or `:memory:` in memory mode) with WAL journaling and `foreign_keys = ON`.
-- **Schemas**: Within a SQLite database, tables in schema `s` and name `t` map to physical table `s__t`, while `__sys_schemas`, `__sys_tables`, `__sys_columns`, `__sys_indexes`, and `__sys_fks` preserve exact SQL Server names and types.
-- **System Catalogs**: `sys.tables`, `sys.columns`, `sys.schemas`, `sys.objects`, `sys.types`, `sys.indexes`, `sys.foreign_keys`, `sys.databases`, and `INFORMATION_SCHEMA.{TABLES,COLUMNS,SCHEMATA}` are backed by queryable SQLite views.
-- **Exact Types**:
-  - `DECIMAL(p, s)` / `NUMERIC` / `MONEY`: stored as canonical sortable fixed-point representation and computed via exact `i128` UDFs (`tsql_dec_*`), never `f64`.
-  - `UNIQUEIDENTIFIER`: stored as 16-byte `BLOB` and encoded on TDS wire using Microsoft's mixed-endian layout.
-  - `SQL_Latin1_General_CP1_CI_AS`: registered via `rusqlite::Connection::create_collation` with case-insensitive + ANSI trailing-space-trimmed comparison.
+A session owns the current database, transaction state and `SET` options. Sessions on the same instance share catalog state, locks and storage. Two sessions can see the same table while using different transaction settings.
+
+## Follow a query
+
+Suppose `dbo.Scores` has a unique `player` column and an `int` column named `points`.
+
+```sql
+SELECT TOP (1) player, points
+FROM dbo.Scores
+WHERE points >= 50
+ORDER BY points DESC, player ASC;
+```
+
+**Parse and resolve.** The parser represents the row limit, filter and ordering as parts of a T-SQL statement. The catalog supplies the table definition, column types and collation. Here, ordering by player breaks ties between equal scores.
+
+**Choose an execution path.** For eligible reads the engine asks the Rust planner for a plan. The planner can use statistics to choose operators such as scans and joins. Session settings and pending transaction writes can rule out that path. If the planner declines, the binder translates the query into SQLite SQL with bound parameters and result metadata. A planner error propagates to the caller.
+
+**Read and return.** Both paths can read SQLite data. The winning row must come from the requested ordering before the row limit takes effect. The engine uses the result metadata to expose `points` as an `int`. The embedded caller receives a typed result set. The TDS endpoint encodes column metadata, rows and completion tokens for the driver.
+
+Repeated parameterized calls can reuse prepared work. A fast path may skip parsing or binding, so a diagram of one query describes only one route through the engine.
+
+## Where data lives
+
+In memory mode, shared SQLite databases live for the lifetime of the instance. In directory mode, `master.db` maps each logical database to a storage key. Renaming a database keeps its physical identity. Secondary filegroups can use additional SQLite files.
+
+The catalog preserves T-SQL names and declared types separately from SQLite storage. For example, a `uniqueidentifier` occupies 16 bytes in SQLite. The TDS encoder uses SQL Server's byte order when sending it to a client.
+
+## Writes and recovery
+
+A session can stage writes in an explicit transaction before applying them to SQLite. Eligible autocommit writes can share a commit through a writer for the target database and filegroup. SQLite's write-ahead log supports local recovery. The optional SQL archive records replayable operations for point-in-time restore.
+
+Full backup currently supports a single database image. A catalog that refers to secondary filegroups causes an explicit error. Test the queries, driver and recovery procedures your application relies on against your target SQL Server version.
 
 ## Compatibility Roadmap
 

@@ -131,10 +131,7 @@ const pages = [
     "Reference",
     text("../ARCHITECTURE.md")
       .split("## Compatibility Roadmap")[0]
-      .replace(
-        "# Architecture",
-        "Follow a statement from a client connection to SQLite storage.",
-      ),
+      .replace("# Architecture", ""),
   ],
   [
     "testing",

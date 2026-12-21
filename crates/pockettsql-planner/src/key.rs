@@ -188,7 +188,10 @@ impl Ord for SqlKey {
                 (SqlKey::Text(a), SqlKey::Text(b)) => a.cmp(b),
                 (SqlKey::Bytes(a), SqlKey::Bytes(b)) => a.cmp(b),
                 (SqlKey::TimestampTicks(a), SqlKey::TimestampTicks(b)) => a.cmp(b),
-                (SqlKey::Guid(a), SqlKey::Guid(b)) => a.cmp(b),
+                (SqlKey::Guid(a), SqlKey::Guid(b)) => {
+                    // Persist the original bytes and permute only for ordering.
+                    pockettsql_types::guid_order_key(*a).cmp(&pockettsql_types::guid_order_key(*b))
+                }
                 _ => Ordering::Equal,
             },
             ord => ord,

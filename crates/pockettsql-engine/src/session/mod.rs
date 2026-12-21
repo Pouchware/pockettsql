@@ -1526,6 +1526,7 @@ impl Session {
         let mut writer = insert_flow::RowWriter::new(self, target)?;
         let mut last = None;
         for (index, row) in rows.iter().enumerate() {
+            self.check_attention()?;
             last = writer.push(self, row, explicit_id.filter(|_| index + 1 == rows.len()))?;
         }
         Ok(last)
@@ -1555,6 +1556,7 @@ impl Session {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
         for row in rows {
+            self.check_attention()?;
             let params: Vec<rusqlite::types::Value> =
                 row.iter().take(into_cols.len()).map(sql_value_to_sqlite_param).collect();
             stmt.execute(rusqlite::params_from_iter(params.iter()))

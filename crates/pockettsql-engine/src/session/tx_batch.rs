@@ -771,11 +771,20 @@ impl Session {
         retained
     }
 
-    pub(super) fn publish_write(&self, db: &str, sql: &str) -> Result<(), SqlError> {
+    pub(super) fn publish_write(&mut self, db: &str, sql: &str) -> Result<(), SqlError> {
         if !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
         {
-            hook.replicate_write(db, sql)?;
+            if self.replica_boundary {
+                if self.replica_vote.is_some() {
+                    return Err(SqlError::internal("Multiple replication votes for one local commit"));
+                }
+                if let Some(index) = hook.replicate_pending(db, sql)? {
+                    self.replica_vote = Some((hook, index));
+                }
+            } else {
+                hook.replicate_write(db, sql)?;
+            }
         }
         if !self.archiving_suppressed {
             self.instance.wal_archiver().append(db, sql)?;
@@ -853,14 +862,25 @@ impl Session {
     pub(super) fn with_replica_boundary<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T, SqlError>) -> Result<T, SqlError> {
         retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(true))
             .map_err(|e| self.map_sqlite_err(e))?;
+        self.replica_boundary = true;
         let result = action(self).and_then(|value| {
             retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))?;
             Ok(value)
         });
+        self.replica_boundary = false;
+        let completion = self.finish_replica_vote(result.is_ok());
         if result.is_err() && !self.conn.is_autocommit() {
             self.rollback_storage()?;
         }
+        completion?;
         result
+    }
+
+    fn finish_replica_vote(&mut self, committed: bool) -> Result<(), SqlError> {
+        if let Some((hook, index)) = self.replica_vote.take() {
+            hook.finish_local_commit(index, committed)?;
+        }
+        Ok(())
     }
 
     fn execute_parsed_batch(&mut self, sql: &str, parsed: &ParsedBatchEntry, started: std::time::Instant) -> (Vec<ExecOutput>, Option<SqlError>) {

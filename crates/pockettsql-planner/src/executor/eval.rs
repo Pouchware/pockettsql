@@ -56,12 +56,13 @@ pub(super) fn sql_as_string(v: &SqlValue) -> String {
         SqlValue::Float(x) => x.to_string(),
         SqlValue::Decimal(d) => d.to_string(),
         SqlValue::Date(d) => d.format("%Y-%m-%d").to_string(),
-        SqlValue::DateTime2(dt) => dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        SqlValue::DateTime2(dt) => pockettsql_types::temporal::format_timestamp(*dt),
         SqlValue::DateTimeOffset { dt, offset_minutes } => format!(
-            "{} {:+03}:{:02}",
-            dt.format("%Y-%m-%d %H:%M:%S%.3f"),
-            offset_minutes / 60,
-            offset_minutes.abs() % 60
+            "{} {}{:02}:{:02}",
+            pockettsql_types::temporal::format_timestamp(*dt),
+            if *offset_minutes < 0 { '-' } else { '+' },
+            offset_minutes.unsigned_abs() / 60,
+            offset_minutes.unsigned_abs() % 60
         ),
         SqlValue::Guid(g) => pockettsql_types::format_guid_upper(g),
         SqlValue::Binary(b) => format!("0x{}B", b.len()),

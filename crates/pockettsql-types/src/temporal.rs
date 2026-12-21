@@ -65,3 +65,15 @@ pub fn round_smalldatetime(dt: NaiveDateTime) -> Result<NaiveDateTime, &'static 
     }
     Ok(out)
 }
+
+/// Canonical storage and literal spelling, preserving up to seven fractional digits.
+pub fn format_timestamp(dt: NaiveDateTime) -> String {
+    let nanos = dt.and_utc().timestamp_subsec_nanos();
+    if nanos.is_multiple_of(1_000_000) {
+        dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    } else {
+        let frac7 = format!("{:07}", nanos / 100);
+        let trimmed = frac7.trim_end_matches('0');
+        format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), trimmed)
+    }
+}

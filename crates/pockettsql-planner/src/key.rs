@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use chrono::{Datelike, NaiveDateTime};
+use chrono::NaiveDateTime;
 use pockettsql_types::SqlValue;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// 3. `Float` canonicalizes `-0.0` to `+0.0` and NaN to a single bit pattern.
 /// 4. Under `CI_AS` collations, strings trim trailing ASCII spaces (SQL Server ANSI comparison)
 ///    and lowercase; under `CS`/`BIN2`, case and trailing whitespace are preserved.
-/// 5. `Date`, `DateTime2`, and UTC `DateTimeOffset` normalize into `TimestampMicros(i128)` so
+/// 5. `Date`, `DateTime2`, and UTC `DateTimeOffset` normalize into `TimestampTicks(i128)` so
 ///    date/datetime joins and comparisons agree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SqlKey {
@@ -26,11 +26,9 @@ pub enum SqlKey {
     Float(u64),
     Text(String),
     Bytes(Vec<u8>),
-    TimestampMicros(i128),
+    TimestampTicks(i128),
     Guid([u8; 16]),
 }
-
-const UNIX_EPOCH_CE_DAYS: i64 = 719_163; // NaiveDate::from_ymd_opt(1970, 1, 1).num_days_from_ce()
 
 fn pow10_i128(exp: u8) -> Option<i128> {
     10i128.checked_pow(exp as u32)
@@ -63,13 +61,11 @@ fn normalize_float(f: f64) -> SqlKey {
     SqlKey::Float(f.to_bits())
 }
 
-fn naive_dt_to_micros(dt: NaiveDateTime) -> i128 {
-    let days = dt.date().num_days_from_ce() as i64 - UNIX_EPOCH_CE_DAYS;
-    let time = dt.time();
-    use chrono::Timelike;
-    let secs = (time.hour() as i64) * 3600 + (time.minute() as i64) * 60 + (time.second() as i64);
-    let total_secs = days as i128 * 86_400 + secs as i128;
-    total_secs * 1_000_000 + (time.nanosecond() as i128 / 1_000)
+// SQL Server's finest stored timestamp unit is 100 ns. Use seconds and
+// subsecond ticks separately to support dates outside the i64 nanos range.
+fn timestamp_ticks(dt: NaiveDateTime) -> i128 {
+    let dt = dt.and_utc();
+    i128::from(dt.timestamp()) * 10_000_000 + i128::from(dt.timestamp_subsec_nanos() / 100)
 }
 
 impl SqlKey {
@@ -95,13 +91,13 @@ impl SqlKey {
             SqlValue::Guid(g) => SqlKey::Guid(*g),
             SqlValue::Date(d) => {
                 let dt = d.and_hms_opt(0, 0, 0).unwrap_or_default();
-                SqlKey::TimestampMicros(naive_dt_to_micros(dt))
+                SqlKey::TimestampTicks(timestamp_ticks(dt))
             }
-            SqlValue::DateTime2(dt) => SqlKey::TimestampMicros(naive_dt_to_micros(*dt)),
+            SqlValue::DateTime2(dt) => SqlKey::TimestampTicks(timestamp_ticks(*dt)),
             SqlValue::DateTimeOffset { dt, offset_minutes } => {
-                let local_micros = naive_dt_to_micros(*dt);
-                let utc_micros = local_micros - (*offset_minutes as i128) * 60 * 1_000_000;
-                SqlKey::TimestampMicros(utc_micros)
+                let local_ticks = timestamp_ticks(*dt);
+                let utc_ticks = local_ticks - i128::from(*offset_minutes) * 60 * 10_000_000;
+                SqlKey::TimestampTicks(utc_ticks)
             }
             SqlValue::Variant { value, .. } => Self::from_sql_value(value, ci_as),
         }
@@ -117,7 +113,7 @@ impl SqlKey {
             SqlKey::Int(_) | SqlKey::Decimal { .. } | SqlKey::Float(_) => 1,
             SqlKey::Text(_) => 2,
             SqlKey::Bytes(_) => 3,
-            SqlKey::TimestampMicros(_) => 4,
+            SqlKey::TimestampTicks(_) => 4,
             SqlKey::Guid(_) => 5,
         }
     }
@@ -131,7 +127,7 @@ impl SqlKey {
                 Some((*unscaled as f64) / 10f64.powi(*scale as i32))
             }
             SqlKey::Float(bits) => Some(f64::from_bits(*bits)),
-            SqlKey::TimestampMicros(m) => Some(*m as f64),
+            SqlKey::TimestampTicks(m) => Some(*m as f64),
             _ => None,
         }
     }
@@ -258,7 +254,7 @@ impl Ord for SqlKey {
                 ) => self.cmp_numeric(other),
                 (SqlKey::Text(a), SqlKey::Text(b)) => a.cmp(b),
                 (SqlKey::Bytes(a), SqlKey::Bytes(b)) => a.cmp(b),
-                (SqlKey::TimestampMicros(a), SqlKey::TimestampMicros(b)) => a.cmp(b),
+                (SqlKey::TimestampTicks(a), SqlKey::TimestampTicks(b)) => a.cmp(b),
                 (SqlKey::Guid(a), SqlKey::Guid(b)) => a.cmp(b),
                 _ => Ordering::Equal,
             },
@@ -280,7 +276,7 @@ impl Hash for SqlKey {
             SqlKey::Float(bits) => bits.hash(state),
             SqlKey::Text(s) => s.hash(state),
             SqlKey::Bytes(b) => b.hash(state),
-            SqlKey::TimestampMicros(m) => m.hash(state),
+            SqlKey::TimestampTicks(m) => m.hash(state),
             SqlKey::Guid(g) => g.hash(state),
         }
     }
@@ -301,7 +297,7 @@ impl std::fmt::Display for SqlKey {
             SqlKey::Float(bits) => write!(f, "{}", f64::from_bits(*bits)),
             SqlKey::Text(s) => write!(f, "'{s}'"),
             SqlKey::Bytes(b) => write!(f, "0x{}B", b.len()),
-            SqlKey::TimestampMicros(m) => write!(f, "ts:{m}"),
+            SqlKey::TimestampTicks(m) => write!(f, "ts:{m}"),
             SqlKey::Guid(g) => write!(f, "guid:{:02x}{:02x}", g[0], g[1]),
         }
     }

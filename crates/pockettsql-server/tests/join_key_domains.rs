@@ -1,0 +1,135 @@
+use pockettsql_catalog::Instance;
+use pockettsql_engine::{Engine, Session};
+use pockettsql_types::{ExecOutput, SqlValue};
+use std::time::Instant;
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<SqlValue>> {
+    s.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .into_iter()
+        .find_map(|out| match out {
+            ExecOutput::ResultSet(rs) => Some(rs.rows),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn temporal_join_preserves_seventh_digit() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Samples(id INT PRIMARY KEY, t DATETIME2(7));
+        INSERT Samples VALUES (1,'2025-01-01 00:00:00.0000001'),(2,'2025-01-01 00:00:00.0000002'),(3,NULL)").unwrap();
+    for hint in [
+        "",
+        " OPTION (HASH JOIN)",
+        " OPTION (MERGE JOIN)",
+        " OPTION (LOOP JOIN)",
+    ] {
+        let sql = format!(
+            "SELECT a.id,b.id FROM Samples a JOIN Samples b ON a.t=b.t ORDER BY a.id,b.id{hint}"
+        );
+        assert_eq!(
+            rows(&mut s, &sql),
+            vec![vec![I(1), I(1)], vec![I(2), I(2)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn mixed_numeric_join_matches_exact_keys() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Measures(id INT PRIMARY KEY, d DECIMAL(24,4), f FLOAT)")
+        .unwrap();
+    let n: i32 = std::env::var("PQL_JOIN_ROWS")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(128);
+    for start in (0..n).step_by(250) {
+        let values = (start..n.min(start + 250))
+            .map(|i| {
+                let f = 9007199254740992i64 + 4 * i64::from(i);
+                format!("({i},{},{f})", f + 1)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        s.execute_batch(&format!("INSERT Measures VALUES {values}"))
+            .unwrap();
+    }
+    let expected: Vec<_> = (0..n)
+        .map(|i| vec![SqlValue::Int(i), SqlValue::Int(i)])
+        .collect();
+    for key in ["a.f=b.f", "a.d=b.f", "a.f=b.d"] {
+        for hint in [
+            "",
+            " OPTION (HASH JOIN)",
+            " OPTION (MERGE JOIN)",
+            " OPTION (LOOP JOIN)",
+        ] {
+            let sql = format!(
+                "SELECT a.id,b.id FROM Measures a JOIN Measures b ON {key} ORDER BY a.id,b.id{hint}"
+            );
+            let mut times = Vec::new();
+            for _ in 0..if n > 128 { 6 } else { 1 } {
+                let start = Instant::now();
+                let actual = rows(&mut s, &sql);
+                times.push(start.elapsed());
+                assert_eq!(actual.len(), expected.len(), "{sql}");
+                assert_eq!(actual, expected, "{sql}");
+            }
+            if times.len() > 1 {
+                times.remove(0);
+                times.sort();
+                eprintln!("{n} {key}{hint} {:?}", times[2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn offset_keys_compare_utc_ticks_across_epoch() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Events(id INT PRIMARY KEY, t DATETIMEOFFSET(7));
+        INSERT Events VALUES (1,'1969-12-31T23:59:59.9999999+00:00'),
+        (2,'1970-01-01T00:59:59.9999999+01:00'),
+        (3,'1969-12-31T23:59:59.9999998+00:00'),
+        (4,'1969-12-31T23:30:00.0000000-00:30')",
+    )
+    .unwrap();
+    for hint in [
+        "",
+        " OPTION (HASH JOIN)",
+        " OPTION (MERGE JOIN)",
+        " OPTION (LOOP JOIN)",
+    ] {
+        let sql = format!(
+            "SELECT a.id,b.id FROM Events a JOIN Events b ON a.t=b.t ORDER BY a.id,b.id{hint}"
+        );
+        assert_eq!(
+            rows(&mut s, &sql),
+            vec![
+                vec![I(1), I(1)],
+                vec![I(1), I(2)],
+                vec![I(2), I(1)],
+                vec![I(2), I(2)],
+                vec![I(3), I(3)],
+                vec![I(4), I(4)]
+            ],
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT COUNT(*) FROM Events GROUP BY t ORDER BY t"),
+        vec![vec![I(1)], vec![I(2)], vec![I(1)]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM Events ORDER BY t,id"),
+        vec![vec![I(3)], vec![I(1)], vec![I(2)], vec![I(4)]]
+    );
+}

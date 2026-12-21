@@ -1563,3 +1563,20 @@ Live verification remains pending for mixed numeric membership and rounding.
 Measure the native fallback cost on heterogeneous joins. Audit type inference
 for literals, REAL arithmetic intermediates, double rounding, mixed character
 collations and conversion errors before widening native eligibility.
+
+### Join key precision
+
+Planner timestamps now use 100 ns ticks relative to the Unix epoch. A
+microsecond key collapsed adjacent DATETIME2(7) samples and doubled the
+self-join result. Test pre-epoch instants, equal UTC values at different
+offsets, grouping and ordering. TimestampTicks is a new serialized statistics
+variant. Legacy TimestampMicros histogram entries cannot supply the lost
+digit. Refresh statistics to rebuild those estimates from stored data.
+
+Run PQL_JOIN_ROWS=1024 cargo test -p pockettsql-server --test join_key_domains
+mixed_numeric -- --nocapture for an embedded debug-build probe. Each timing
+is the median of five warm runs with exact row checks. Mixed DECIMAL/FLOAT
+queries took 2.63–3.15 ms on this host vs 3.12 ms for the default FLOAT join.
+Hints are requested, not proof of a physical algorithm. The mixed domain can
+fall back to SQLite. The FLOAT loop hint took 832 ms. Verify release builds,
+actual plans and larger workloads before drawing performance conclusions.

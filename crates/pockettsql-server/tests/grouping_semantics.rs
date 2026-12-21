@@ -80,3 +80,55 @@ fn grouping_expressions_are_scoped_and_checked_before_parameter_lowering() {
         assert_eq!(s.execute_batch(sql).unwrap_err().number, num, "{sql}");
     }
 }
+
+#[test]
+fn cube_covers_every_mask_across_compound_query_boundaries() {
+    for width in [7, 9, 12] {
+        let keys = (1..=width)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let vals = (1..=width)
+            .map(|i| format!("{i} AS k{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rs = query(&format!(
+            "SELECT GROUPING_ID({keys}) AS mask,COUNT(*) AS n FROM (SELECT {vals}) t GROUP BY CUBE({keys}) ORDER BY mask"
+        ));
+        assert_eq!(rs.rows.len(), 1 << width);
+        for (mask, row) in (0..).zip(&rs.rows) {
+            assert_eq!(*row, vec![SqlValue::Int(mask), SqlValue::Int(1)]);
+        }
+    }
+}
+
+#[test]
+fn grouping_products_keep_composite_keys_and_duplicate_groups() {
+    use SqlValue::Int as I;
+    let rs = query(
+        "SELECT GROUPING_ID(plant,line,qty) AS mask, SUM(qty) AS total FROM production
+        WHERE qty=7 GROUP BY CUBE((plant,line)), GROUPING SETS ((qty), (), ()) ORDER BY mask",
+    );
+    assert_eq!(rs.rows, [0, 1, 1, 6, 7, 7].map(|id| vec![I(id), I(7)]));
+    let rs = query(
+        "SELECT plant,GROUPING_ID(plant,line) AS mask,COUNT(line) AS n FROM production
+        GROUP BY plant, ROLLUP(line) HAVING GROUPING(line)=1 ORDER BY plant",
+    );
+    assert_eq!(
+        rs.rows,
+        vec![vec![I(1), I(1), I(2)], vec![I(2), I(1), I(1)]]
+    );
+    let rs = query("SELECT COUNT(*) AS n FROM production WHERE qty=0 GROUP BY ()");
+    assert_eq!(rs.rows, vec![vec![I(0)]]);
+}
+
+#[test]
+fn grouping_limits_are_enforced_before_expansion() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (op, n, code) in [("CUBE", 13, 10703), ("ROLLUP", 33, 10706)] {
+        let keys = vec!["i"; n].join(",");
+        let sql = format!("SELECT COUNT(*) FROM (SELECT 1 AS i) d GROUP BY {op}({keys})");
+        assert_eq!(s.execute_batch(&sql).unwrap_err().number, code);
+    }
+}

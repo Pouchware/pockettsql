@@ -177,7 +177,7 @@ impl ScopeColumn {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundParamOrigin {
     Literal,
     Var(String),
@@ -220,6 +220,7 @@ pub struct BindContext<'a> {
     pub table_aliases: Vec<(String, TableMeta)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
+    repeated_params: Option<std::ops::Range<usize>>,
     pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
     pub order_by_consumed_by_group_sets: bool,
     pub last_identity: Option<i64>,
@@ -249,6 +250,7 @@ impl<'a> BindContext<'a> {
             table_aliases: Vec::new(),
             active_rls_objects: Vec::new(),
             grouping: None,
+            repeated_params: None,
             window_defs: HashMap::new(),
             order_by_consumed_by_group_sets: false,
             last_identity: vars.last_identity(),
@@ -311,15 +313,31 @@ impl<'a> BindContext<'a> {
     }
 
     pub fn push_param(&mut self, val: SqlValue) -> usize {
-        self.params.push(val);
-        self.param_origins.push(BoundParamOrigin::Literal);
-        self.params.len()
+        self.bind_param(BoundParamOrigin::Literal, val)
     }
 
     pub fn push_var_param(&mut self, name: &str, val: SqlValue) -> usize {
+        self.bind_param(BoundParamOrigin::Var(name.to_ascii_lowercase()), val)
+    }
+
+    fn bind_param(&mut self, origin: BoundParamOrigin, val: SqlValue) -> usize {
+        // Repeated branches may reuse an earlier slot only if the origin
+        // will still be identical after rebinding a cached plan. A different
+        // expression order or a volatile value simply gets a fresh slot.
+        if let Some(index) = self.repeated_params.as_mut().and_then(Iterator::next)
+            && self.param_origins.get(index) == Some(&origin)
+            && let Some(prior) = self.params.get(index)
+            && match (prior, &val) {
+                (SqlValue::Real(a), SqlValue::Real(b)) => a.to_bits() == b.to_bits(),
+                (SqlValue::Float(a), SqlValue::Float(b)) => a.to_bits() == b.to_bits(),
+                (SqlValue::Variant { .. }, _) => false,
+                _ => prior == &val,
+            }
+        {
+            return index + 1;
+        }
         self.params.push(val);
-        self.param_origins
-            .push(BoundParamOrigin::Var(name.to_ascii_lowercase()));
+        self.param_origins.push(origin);
         self.params.len()
     }
 

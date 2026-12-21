@@ -718,10 +718,17 @@ fn lower_query_spec(
                 alias: Some(hname.clone()),
             });
         }
+        let first_param = ctx.params.len();
+        let mut first_end = first_param;
         for (idx, active_set) in sets.iter().enumerate() {
             sub_q.group_by.clone_from(active_set);
-            let (s_sql, s_cols, _, _s_scope, s_raw) =
-                lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true)?;
+            let outer_params = ctx.repeated_params.replace(first_param..first_end);
+            let branch = lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true);
+            ctx.repeated_params = outer_params;
+            let (s_sql, s_cols, _, _s_scope, s_raw) = branch?;
+            if idx == 0 {
+                first_end = ctx.params.len();
+            }
             let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
             if idx == 0 {
                 first_cols = s_cols[..visible_len].to_vec();
@@ -764,6 +771,15 @@ fn lower_query_spec(
             }
             union_sqls.push(s_sql);
         }
+        // SQLite limits the terms of a single compound SELECT. Nest
+        // bounded UNION ALL groups without changing row multiplicity.
+        let union_sql = if union_sqls.len() > 256 {
+            union_sqls.chunks(256)
+                .map(|chunk| format!("SELECT * FROM ({})", chunk.join(" UNION ALL ")))
+                .collect::<Vec<_>>().join(" UNION ALL ")
+        } else {
+            union_sqls.join(" UNION ALL ")
+        };
         let visible_idents: Vec<String> = first_cols
             .iter()
             .enumerate()
@@ -812,7 +828,7 @@ fn lower_query_spec(
                 format!(
                     "SELECT {} FROM ({}) AS __gs ORDER BY {}",
                     visible_idents.join(", "),
-                    union_sqls.join(" UNION ALL "),
+                    union_sql,
                     obs.join(", ")
                 ),
                 first_cols,
@@ -822,7 +838,7 @@ fn lower_query_spec(
             ));
         }
         return Ok((
-            format!("SELECT * FROM ({})", union_sqls.join(" UNION ALL ")),
+            format!("SELECT * FROM ({union_sql})"),
             first_cols,
             None,
             first_scope,

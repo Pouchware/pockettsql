@@ -204,16 +204,36 @@ impl Session {
     }
 
     pub(super) fn flush_query_store_for_current_db(&mut self) -> Result<(), SqlError> {
-        let db = self.current_db();
-        let dirty = self.instance.take_dirty_query_store_entries(&db);
-        if dirty.is_empty() {
+        if !self.query_store.has_dirty.load(Ordering::Acquire) {
             return Ok(());
         }
-        let own_tx = self.transaction.depth() == 0 && !self.transaction.storage_active();
-        if own_tx {
-            let _ = retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"));
+        self.release_read_snapshot();
+        if self.transaction.depth() != 0 || !self.conn.is_autocommit() {
+            return Err(SqlError::internal("Query Store flush requires an independent transaction."));
         }
-        for (sql, count_exec, total_us, last_us, last_ms) in dirty {
+        let db = self.current_db();
+        let mut dirty = Vec::new();
+        // Claim cumulative counters only after acquiring the writer so an
+        // older snapshot cannot overwrite a newer flush.
+        let result = self.with_statement_boundary(true, |session| {
+            dirty = session.instance.take_dirty_query_store_entries(&db);
+            session.persist_query_store(&dirty).map_err(|err| session.map_sqlite_err(err))
+        });
+        if result.is_err() && !dirty.is_empty() {
+            // Requeue keys only. Concurrent increments live in the counters.
+            let entries = self.query_store.entries.read();
+            for (sql, ..) in &dirty {
+                if let Some(entry) = entries.get(sql) {
+                    entry.dirty.store(true, Ordering::Release);
+                }
+            }
+            self.query_store.has_dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn persist_query_store(&mut self, dirty: &[(String, u64, u64, u64, u64)]) -> rusqlite::Result<()> {
+        for &(ref sql, count_exec, total_us, last_us, last_ms) in dirty {
             let trimmed = sql.trim();
             if trimmed.is_empty() {
                 continue;
@@ -226,54 +246,46 @@ impl Session {
                         .format("%Y-%m-%d %H:%M:%S%.3f")
                         .to_string()
                 });
-            let _ = self.conn.prepare_cached(
+            self.conn.prepare_cached(
                 "INSERT OR IGNORE INTO __sys_query_store_query_text (query_sql_text) VALUES (?1)",
-            ).and_then(|mut s| s.execute(params![trimmed]));
-            let Ok(text_id) = self.conn.prepare_cached(
+            ).and_then(|mut s| s.execute(params![trimmed]))?;
+            let text_id = self.conn.prepare_cached(
                 "SELECT query_text_id FROM __sys_query_store_query_text WHERE query_sql_text = ?1",
-            ).and_then(|mut s| s.query_row(params![trimmed], |r| r.get::<_, i64>(0))) else {
-                continue;
-            };
+            ).and_then(|mut s| s.query_row(params![trimmed], |r| r.get::<_, i64>(0)))?;
             let qid_opt: Option<i64> = self
                 .conn
                 .prepare_cached("SELECT query_id FROM __sys_query_store_query WHERE query_text_id = ?1 LIMIT 1")
-                .and_then(|mut s| s.query_row(params![text_id], |r| r.get(0)).optional())
-                .ok()
-                .flatten();
+                .and_then(|mut s| s.query_row(params![text_id], |r| r.get(0)).optional())?;
             let query_id = match qid_opt {
                 Some(id) => {
-                    let _ = self.conn.execute(
+                    self.conn.execute(
                         "UPDATE __sys_query_store_query SET last_execution_time = ?1 WHERE query_id = ?2",
                         params![now, id],
-                    );
+                    )?;
                     id
                 }
                 None => {
-                    if self.conn.execute(
+                    self.conn.execute(
                         "INSERT INTO __sys_query_store_query (query_text_id, object_id, count_compiles, last_execution_time) VALUES (?1, 0, 1, ?2)",
                         params![text_id, now],
-                    ).is_err() {
-                        continue;
-                    }
+                    )?;
                     self.conn.last_insert_rowid()
                 }
             };
             let pid_opt: Option<i64> = self
                 .conn
                 .prepare_cached("SELECT plan_id FROM __sys_query_store_plan WHERE query_id = ?1 LIMIT 1")
-                .and_then(|mut s| s.query_row(params![query_id], |r| r.get(0)).optional())
-                .ok()
-                .flatten();
+                .and_then(|mut s| s.query_row(params![query_id], |r| r.get(0)).optional())?;
             let plan_id = match pid_opt {
                 Some(pid) => {
-                    let _ = self.conn.execute(
+                    self.conn.execute(
                         "UPDATE __sys_query_store_plan SET last_execution_time = ?1 WHERE plan_id = ?2",
                         params![now, pid],
-                    );
+                    )?;
                     pid
                 }
                 None => {
-                    let bound_sql = self.parse_cached(&sql).ok().and_then(|entry| {
+                    let bound_sql = self.parse_cached(sql).ok().and_then(|entry| {
                         let st = entry
                             .batches
                             .iter()
@@ -295,16 +307,14 @@ impl Session {
                     let plan_xml = match bound_sql.as_deref() {
                         Some(bsql) => {
                             let details = self.explain_sqlite_plan(bsql);
-                            self.format_showplan_xml(&sql, &details)
+                            self.format_showplan_xml(sql, &details)
                         }
-                        None => self.format_showplan_xml(&sql, &[String::from("PLAN CACHED")]),
+                        None => self.format_showplan_xml(sql, &[String::from("PLAN CACHED")]),
                     };
-                    if self.conn.execute(
+                    self.conn.execute(
                         "INSERT INTO __sys_query_store_plan (query_id, query_plan, is_forced_plan, last_execution_time) VALUES (?1, ?2, 0, ?3)",
                         params![query_id, plan_xml, now],
-                    ).is_err() {
-                        continue;
-                    }
+                    )?;
                     self.conn.last_insert_rowid()
                 }
             };
@@ -318,23 +328,18 @@ impl Session {
             let cur_rs: Option<i64> = self
                 .conn
                 .prepare_cached("SELECT runtime_stats_id FROM __sys_query_store_runtime_stats WHERE plan_id = ?1 LIMIT 1")
-                .and_then(|mut s| s.query_row(params![plan_id], |r| r.get(0)).optional())
-                .ok()
-                .flatten();
+                .and_then(|mut s| s.query_row(params![plan_id], |r| r.get(0)).optional())?;
             if let Some(rs_id) = cur_rs {
-                let _ = self.conn.execute(
+                self.conn.execute(
                     "UPDATE __sys_query_store_runtime_stats SET count_executions = ?1, avg_duration = ?2, last_duration = ?3, avg_logical_io_reads = ?4, last_execution_time = ?5 WHERE runtime_stats_id = ?6",
                     params![count_exec as i64, avg_d, last_d, reads, now, rs_id],
-                );
+                )?;
             } else {
-                let _ = self.conn.execute(
+                self.conn.execute(
                     "INSERT INTO __sys_query_store_runtime_stats (plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![plan_id, count_exec as i64, avg_d, last_d, reads, now],
-                );
+                )?;
             }
-        }
-        if own_tx {
-            let _ = retry_busy(|| self.conn.execute_batch("COMMIT;"));
         }
         Ok(())
     }

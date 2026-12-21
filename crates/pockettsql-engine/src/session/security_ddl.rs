@@ -87,8 +87,27 @@ impl Session {
                         .iter()
                         .map(|s| s.split_once('.').map(|(_, c)| c).unwrap_or(s).to_string())
                         .collect();
+                    let cols_joined = col_names.join(",");
+                    // Local indexes live only in temp.sqlite_schema. An explicit
+                    // unique index reports 2601, unlike a PK/UNIQUE constraint.
+                    if self.temp_tables.values().any(|t| t.physical_name == phys) {
+                        let index = self.conn.query_row(
+                            "SELECT i.name FROM pragma_index_list(?1,'temp') i
+                             JOIN pragma_index_info(i.name,'temp') k
+                             WHERE i.[unique] AND i.origin='c'
+                             GROUP BY i.name HAVING count(*)=count(k.name)
+                             AND group_concat(k.name, ',' ORDER BY k.seqno)=?2 COLLATE NOCASE
+                             LIMIT 1",
+                            params![phys, cols_joined], |row| row.get::<_,String>(0)
+                        ).optional();
+                        match index {
+                            Ok(Some(_)) => return SqlError::new(2601,14,1,
+                                "Cannot insert duplicate key row with a unique index."),
+                            Err(e) => return SqlError::internal(e.to_string()),
+                            Ok(None) => {}
+                        }
+                    }
                     if let Some((oid, schema_name, table_name)) = self.resolve_physical_table(phys) {
-                        let cols_joined = col_names.join(",");
                         let idx_row: Option<(String, i64, i64)> = self
                             .conn
                             .query_row(

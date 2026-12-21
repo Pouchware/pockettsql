@@ -1,6 +1,7 @@
 use pockettsql_catalog::Instance;
 use pockettsql_engine::Engine;
 use pockettsql_types::{ExecOutput, SqlValue};
+use std::fs;
 
 fn check(engine: &Engine, name: &str, value: i32) {
     let mut s = engine.open_session(name, "sa").unwrap();
@@ -38,4 +39,58 @@ fn active_bindings_exclude_drop_and_rename() {
     inst.drop_database("Busy", false).unwrap();
     create(&engine, "Busy", 2);
     check(&engine, "Busy", 2);
+}
+
+#[test]
+fn rename_preserves_memory_contents_and_releases_the_old_name() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    create(&engine, "Before", 7);
+    engine
+        .instance()
+        .rename_database("Before", "After")
+        .unwrap();
+    check(&engine, "After", 7);
+    create(&engine, "Before", 42);
+    check(&engine, "Before", 42);
+    check(&engine, "After", 7);
+}
+
+#[test]
+fn catalog_keys_do_not_alias_files_or_filegroups() {
+    let dir = std::env::temp_dir().join(format!("pql-key-{}", std::process::id()));
+    let open = || Engine::new(Instance::open_dir(&dir).unwrap());
+    let names = ["a", "a__fg_b", "a.b", "a_b", "a?b", "製造", "💾", "Ürün"];
+    {
+        let engine = open();
+        for (i, name) in names.iter().enumerate() {
+            create(&engine, name, i as i32);
+        }
+        let mut s = engine.open_session("a", "sa").unwrap();
+        s.execute_batch("CREATE TABLE Side(i INT) ON b; INSERT Side VALUES(11)")
+            .unwrap();
+        drop(s);
+        engine.instance().rename_database("a", "After").unwrap();
+        create(&engine, "a", 99);
+    }
+    {
+        let engine = open();
+        check(&engine, "After", 0);
+        let mut s = engine.open_session("After", "sa").unwrap();
+        let result = s.execute_batch("SELECT i FROM Side").unwrap();
+        let ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, vec![vec![SqlValue::Int(11)]]);
+        drop(s);
+        let unrelated = dir.join("a__fg_unrelated.db");
+        fs::write(&unrelated, b"not a shard").unwrap();
+        engine.instance().drop_database("After", false).unwrap();
+        assert_eq!(fs::read(&unrelated).unwrap(), b"not a shard");
+        assert!(!dir.join("a__fg_b.db").exists());
+        check(&engine, "a", 99);
+        for (i, name) in names.iter().enumerate().skip(1) {
+            check(&engine, name, i as i32);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -54,19 +54,30 @@ impl Instance {
     pub fn create_database(&self, name: &str) -> Result<(), SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
+        let _guard = self.catalog_lock.lock();
         let existing: Option<String> = master
             .query_row(
                 "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![name],
                 |r| r.get(0),
             )
-            .ok();
+            .optional().map_err(|e| SqlError::internal(e.to_string()))?;
         if existing.is_some() {
             return Err(SqlError::database_already_exists(name));
         }
 
         let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let def_compat = self.sql_version().default_compat_level();
+        let storage = self.allocate_storage_key(&master, name)?;
+        let db_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
+        let conn = self.open_storage_db(name, db_rt, storage.clone(), true)?;
+        if matches!(self.mode, StorageMode::Directory(_)) {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        initialize_db_catalog(&conn)?;
+        let mut keys = self.storage_keys.write();
+        crate::schema::catalog_transaction(&master, |master| {
         master
             .execute(
                 "INSERT INTO __master_databases (name, create_date, compatibility_level) VALUES (?1, ?2, ?3)",
@@ -74,18 +85,15 @@ impl Instance {
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
 
-        // Initialize the new database's catalog
-        let _guard = self.catalog_lock.lock();
-        let db_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
-        let conn = self.open_raw_db(name, db_rt)?;
-        if matches!(self.mode, StorageMode::Directory(_)) {
-            conn.execute_batch("PRAGMA journal_mode = WAL;")
+            master.execute("INSERT INTO __master_storage VALUES (last_insert_rowid(), ?1)", [&storage])
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
-        initialize_db_catalog(&conn)?;
+            let dbs = self.list_databases_from(master)?;
+            sync_databases_cache(&conn, &dbs)
+        })?;
+        keys.insert(name.to_ascii_lowercase(), storage);
+        drop(keys);
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = self.list_databases_from(&master)?;
-        sync_databases_cache(&conn, &dbs)?;
         sync_databases_cache(&master, &dbs)?;
         let mut init_map = self.initialized_dbs.lock();
         init_map.insert(name.to_ascii_lowercase(), ver);
@@ -115,6 +123,24 @@ impl Instance {
             return Err(SqlError::new(3702, 16, 1,
                 format!("Cannot drop database \"{name}\" because it is currently in use.")));
         }
+        let _guard = self.catalog_lock.lock();
+        let Some(safe) = self.storage_key(&key) else {
+            return if if_exists { Ok(()) } else { Err(SqlError::database_not_found(name)) };
+        };
+        // Only retire filegroups referenced by this database's own catalog.
+        // A matching filename in the directory is not evidence of ownership.
+        let mut files = Vec::new();
+        if let StorageMode::Directory(dir) = &self.mode {
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
+            let conn = self.open_raw_db(name, rt)?;
+            for fg in Self::catalog_filegroups(&conn)? {
+                if let Some((alias, path)) = self.shard_db_spec(name, &fg)
+                    && alias != "main" {
+                    files.push(path);
+                }
+            }
+            files.push(dir.join(format!("{safe}.db")));
+        }
         let deleted = master
             .execute(
                 "DELETE FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -137,39 +163,20 @@ impl Instance {
         self.clear_query_store(name);
         self.db_catalog_caches.write().remove(&key);
         // Keep the epoch monotonic so shared plans cannot match a recreated database.
-        let _guard = self.catalog_lock.lock();
+        self.storage_keys.write().remove(&key);
         self.initialized_dbs.lock().remove(&key);
-        match &self.mode {
-            StorageMode::Memory { .. } => {
-                self.mem_anchors.lock().remove(&key);
-            }
-            StorageMode::Directory(dir) => {
-                let safe = sanitize_db_filename(&key);
-                for ext in ["db", "db-wal", "db-shm"] {
-                    let p = dir.join(format!("{safe}.{ext}"));
-                    if ext == "db" {
-                        crate::aes_vfs::unregister_encrypted_db_path(&p);
-                    }
-                    remove_file_retry(&p);
-                }
-                if let Ok(entries) = fs::read_dir(dir) {
-                    let fg_prefix = format!("{safe}__fg_");
-                    for entry in entries.flatten() {
-                        if let Some(fname) = entry.file_name().to_str()
-                            && fname.starts_with(&fg_prefix)
-                        {
-                            crate::aes_vfs::unregister_encrypted_db_path(&entry.path());
-                            remove_file_retry(&entry.path());
-                        }
-                    }
-                }
-            }
-        }
+        self.mem_anchors.lock().remove(&safe);
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.initialized_dbs.lock().insert("master".to_string(), ver);
         self.bump_db_schema_version(name);
+        for file in files {
+            crate::aes_vfs::unregister_encrypted_db_path(&file);
+            for ext in ["db", "db-wal", "db-shm", "db-journal"] {
+                remove_file_retry(&file.with_extension(ext))?;
+            }
+        }
         Ok(())
     }
 
@@ -248,32 +255,26 @@ impl Instance {
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&old_key);
 
-        match &self.mode {
-            StorageMode::Memory { .. } => {
-                let mut anchors = self.mem_anchors.lock();
-                if let Some(conn) = anchors.remove(&old_key) {
-                    anchors.insert(new_key.clone(), conn);
-                }
-            }
-            StorageMode::Directory(dir) => {
-                let old_safe = sanitize_db_filename(&old_key);
-                let new_safe = sanitize_db_filename(&new_key);
-                for ext in ["db", "db-wal", "db-shm"] {
-                    let src = dir.join(format!("{old_safe}.{ext}"));
-                    let dst = dir.join(format!("{new_safe}.{ext}"));
-                    if src.exists() {
-                        let _ = fs::rename(&src, &dst);
-                    }
-                }
-            }
-        }
-
+        let mut keys = self.storage_keys.write();
+        let storage = keys.get(&old_key).cloned().ok_or_else(|| SqlError::database_not_found(&canonical_old))?;
         master
             .execute(
                 "UPDATE __master_databases SET name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![new_name, canonical_old],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+        keys.remove(&old_key);
+        keys.insert(new_key.clone(), storage);
+        drop(keys);
+        self.log_backup_watermarks.write().remove(&old_key);
+        let mut sequences = self.sequences.lock();
+        let moved: Vec<_> = sequences.keys().filter(|(db, _, _)| db == &old_key).cloned().collect();
+        for key in moved {
+            if let Some(state) = sequences.remove(&key) {
+                sequences.insert((new_key.clone(),key.1,key.2),state);
+            }
+        }
+        drop(sequences);
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.db_catalog_version.fetch_add(1, Ordering::Release);
@@ -625,7 +626,7 @@ impl Instance {
         let StorageMode::Directory(dir) = &self.mode else {
             return None;
         };
-        let safe_db = sanitize_db_filename(&db_name.to_ascii_lowercase());
+        let safe_db = self.storage_key(db_name)?;
         if filegroup.eq_ignore_ascii_case("PRIMARY") || filegroup.trim().is_empty() {
             Some(("main".to_string(), dir.join(format!("{safe_db}.db"))))
         } else {
@@ -686,20 +687,22 @@ impl Instance {
         Ok(Some(alias))
     }
 
+    fn catalog_filegroups(conn: &Connection) -> Result<Vec<String>, SqlError> {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT filegroup FROM __sys_tables WHERE LOWER(filegroup) != 'primary'")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))
+    }
+
     fn attach_existing_filegroups(&self, db_name: &str, conn: &Connection) -> Result<(), SqlError> {
         if !matches!(self.mode, StorageMode::Directory(_)) {
             return Ok(());
         }
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT filegroup FROM __sys_tables WHERE LOWER(filegroup) != 'primary'")
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let fgs: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| SqlError::internal(e.to_string()))?
-            .flatten()
-            .collect();
-        drop(stmt);
-        for fg in fgs {
+        for fg in Self::catalog_filegroups(conn)? {
             self.ensure_filegroup_attached(db_name, conn, &fg)?;
         }
         Ok(())
@@ -709,7 +712,7 @@ impl Instance {
         let canonical = self
             .resolve_database_name(db_name)?
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
-        let key = canonical.to_ascii_lowercase();
+        let key = self.storage_key(&canonical).ok_or_else(|| SqlError::database_not_found(&canonical))?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let conn = self.open_raw_db(&canonical, rt)?;
         self.ensure_db_initialized(&canonical, &conn)?;
@@ -717,7 +720,7 @@ impl Instance {
         let dsn = match &self.mode {
             StorageMode::Memory { instance_tag } => memory_db_uri(instance_tag, &key),
             StorageMode::Directory(dir) => {
-                let safe = sanitize_db_filename(&key);
+                let safe = key;
                 dir.join(format!("{safe}.db")).to_string_lossy().into_owned()
             }
         };
@@ -728,8 +731,7 @@ impl Instance {
         let StorageMode::Directory(dir) = &self.mode else {
             return None;
         };
-        let key = db_name.to_ascii_lowercase();
-        let safe = sanitize_db_filename(&key);
+        let safe = self.storage_key(db_name)?;
         let path = dir.join(format!("{safe}.db"));
         if crate::aes_vfs::is_registered_encrypted_path(&path) || !path.exists() {
             return None;

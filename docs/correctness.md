@@ -1283,3 +1283,22 @@ It does not simulate torn sectors, power loss or interrupted master writes.
 
 Pending live comparisons include object error precedence, synonym behavior,
 cross-catalog triggers, isolation and metadata visibility under concurrent DDL.
+
+### Database lifetime and physical identity
+
+Session and attachment pins exclude DROP and rename. The pool checks instance
+identity and catalog epoch before reuse. The master catalog assigns a stable
+storage key per database ID. Rename keeps the original files and memory URI.
+Retired keys remain reserved to isolate old WAL handles. Ordinary user opens
+require existing storage. DROP derives shard paths from catalog entries.
+
+Legacy bootstrap backfills sanitized stems in a transaction. Duplicate stems
+or reserved filegroup delimiters fail closed. Preserve a complete directory
+backup before migration. Older builds derive paths from logical names and
+must not open migrated stores after rename or key reassignment.
+
+Local evidence covers active bindings, memory rename, name reuse, directory
+restart, Unicode and punctuation collisions, and unrelated file survival.
+Pending work includes crash injection between catalog commit and cleanup,
+orphan reclamation, legacy migration fixtures, filegroup name collisions,
+TDE file enumeration, checkpoint busy reporting and live SQL Server comparisons.

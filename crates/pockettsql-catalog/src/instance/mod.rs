@@ -33,6 +33,7 @@ mod backup_file;
 mod databases;
 mod security;
 mod recovery;
+mod storage_keys;
 mod storage;
 
 #[derive(Debug, Clone)]
@@ -342,6 +343,7 @@ pub struct Instance {
     mode: StorageMode,
     /// Keeps in-memory SQLite databases alive for the lifetime of this `Instance`.
     mem_anchors: Mutex<HashMap<String, Connection>>,
+    storage_keys: RwLock<HashMap<String,String>>,
     catalog_lock: Mutex<()>,
     initialized_dbs: Mutex<HashMap<String, u64>>,
     db_catalog_version: AtomicU64,
@@ -398,6 +400,7 @@ impl Instance {
         let inst = Arc::new(Self {
             mode: StorageMode::Memory { instance_tag: tag },
             mem_anchors: Mutex::new(HashMap::new()),
+            storage_keys: RwLock::new(HashMap::new()),
             catalog_lock: Mutex::new(()),
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
@@ -442,6 +445,7 @@ impl Instance {
         let inst = Arc::new(Self {
             mode: StorageMode::Directory(path),
             mem_anchors: Mutex::new(HashMap::new()),
+            storage_keys: RwLock::new(HashMap::new()),
             catalog_lock: Mutex::new(()),
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
@@ -516,7 +520,7 @@ impl Instance {
             crate::aes_vfs::ensure_aes_vfs_registered();
         }
         for name in rows.flatten() {
-            let safe = sanitize_db_filename(&name.to_ascii_lowercase());
+            let Some(safe) = self.storage_key(&name) else { continue };
             let main_path = dir.join(format!("{safe}.db"));
             if let Some(aes_key) = key_opt {
                 crate::aes_vfs::register_encrypted_db_path(&main_path, aes_key);
@@ -585,7 +589,7 @@ impl Instance {
         self.write_coordinator.close_db(&canonical);
         let _guard = self.catalog_lock.lock();
 
-        let safe = sanitize_db_filename(&canonical.to_ascii_lowercase());
+        let safe = self.storage_key(&canonical).ok_or_else(|| SqlError::database_not_found(&canonical))?;
         let mut db_files = vec![dir.join(format!("{safe}.db"))];
         if let Ok(entries) = fs::read_dir(dir) {
             let fg_prefix = format!("{safe}__fg_");
@@ -966,6 +970,7 @@ impl Instance {
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
+        self.load_storage_keys(master)?;
         let fixed_srv_roles: &[(i64, &str)] = &[
             (2, "public"),
             (3, "sysadmin"),
@@ -1040,7 +1045,12 @@ impl Instance {
         db_name: &str,
         runtime: Arc<RwLock<SessionRuntimeInfo>>,
     ) -> Result<Connection, SqlError> {
-        let key = db_name.to_ascii_lowercase();
+        let key = self.storage_key(db_name).ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let create = matches!(key.as_str(), "master" | "model" | "msdb" | "tempdb");
+        self.open_storage_db(db_name, runtime, key, create)
+    }
+
+    fn open_storage_db(&self, db_name: &str, runtime: Arc<RwLock<SessionRuntimeInfo>>, key: String, create: bool) -> Result<Connection, SqlError> {
         let conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
                 let uri = memory_db_uri(instance_tag, &key);
@@ -1070,10 +1080,12 @@ impl Instance {
                 .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?
             }
             StorageMode::Directory(dir) => {
-                let safe = sanitize_db_filename(&key);
+                let safe = key;
+                let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+                if create { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
                 let path = dir.join(format!("{safe}.db"));
                 let mut use_aes = crate::aes_vfs::is_registered_encrypted_path(&path);
-                if !use_aes && self.is_user_db_marked_tde(db_name)? {
+                if !create && !use_aes && self.is_user_db_marked_tde(db_name)? {
                     if let Some(mk) = self.tde_master_key() {
                         let aes_key = crate::tde::derive_key_256(&mk);
                         crate::aes_vfs::ensure_aes_vfs_registered();
@@ -1092,11 +1104,11 @@ impl Instance {
                     crate::aes_vfs::ensure_aes_vfs_registered();
                     Connection::open_with_flags_and_vfs(
                         &path,
-                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                        flags,
                         crate::aes_vfs::AES_VFS_NAME,
                     )
                 } else {
-                    Connection::open(&path)
+                    Connection::open_with_flags(&path, flags)
                 }
                 .map_err(|e| SqlError::internal(format!("Failed to open db '{db_name}': {e}")))?;
                 let sc = *self.storage_config.read();
@@ -1364,22 +1376,19 @@ fn prepare_journal_transition(conn: &Connection, timeout: Duration) -> Result<()
     }
 }
 
-fn remove_file_retry(p: &Path) {
-    #[cfg(not(windows))]
-    {
-        let _ = fs::remove_file(p);
-    }
-    #[cfg(windows)]
-    {
-        for attempt in 0..8 {
-            match fs::remove_file(p) {
-                Ok(()) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => return,
+fn remove_file_retry(p: &Path) -> Result<(), SqlError> {
+    let mut retries = if cfg!(windows) { 7 } else { 0 };
+    loop {
+        match fs::remove_file(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(20));
             }
+            Err(e) => return Err(SqlError::internal(format!(
+                "Database dropped but storage cleanup failed for {}: {e}", p.display()
+            ))),
         }
     }
 }

@@ -369,7 +369,7 @@ pub struct Instance {
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
     tde_master_key: RwLock<Option<String>>,
     restoring_dbs: RwLock<HashMap<String, recovery::Phase>>,
-    restore_lock: Mutex<()>,
+    restore_lock: RwLock<()>,
     db_users: Mutex<HashMap<String, std::sync::Weak<()>>>,
     log_backup_watermarks: RwLock<HashMap<String, u64>>,
     linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
@@ -426,7 +426,7 @@ impl Instance {
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
             restoring_dbs: RwLock::new(HashMap::new()),
-            restore_lock: Mutex::new(()),
+            restore_lock: RwLock::new(()),
             db_users: Mutex::new(HashMap::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
@@ -471,7 +471,7 @@ impl Instance {
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
             restoring_dbs: RwLock::new(HashMap::new()),
-            restore_lock: Mutex::new(()),
+            restore_lock: RwLock::new(()),
             db_users: Mutex::new(HashMap::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
@@ -679,9 +679,10 @@ impl Instance {
     }
 
     pub fn bump_db_schema_version(&self, db_name: &str) {
+        // Retire read snapshots before readers can observe the new version.
+        self.bump_db_write_epoch(db_name);
         let h = self.db_schema_version_handle(db_name);
         h.fetch_add(1, Ordering::Release);
-        self.bump_db_write_epoch(db_name);
     }
 
     pub fn db_write_epoch_handle(&self, db_name: &str) -> Arc<AtomicU64> {
@@ -1173,13 +1174,13 @@ impl Instance {
     fn list_databases_from(&self, master: &Connection) -> Result<Vec<(i64, String, String, i32)>, SqlError> {
         let mut stmt = master
             .prepare("SELECT database_id, name, create_date, compatibility_level FROM __master_databases ORDER BY database_id ASC")
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(crate::schema::storage_error)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(crate::schema::storage_error)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|e| SqlError::internal(e.to_string()))?);
+            out.push(row.map_err(crate::schema::storage_error)?);
         }
         Ok(out)
     }
@@ -1187,7 +1188,7 @@ impl Instance {
     pub fn list_databases(&self) -> Result<Vec<(i64, String, String, i32)>, SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
-        self.list_databases_from(&master)
+        crate::schema::retry_locked(|| self.list_databases_from(&master))
     }
 
     pub fn resolve_database_name(&self, name: &str) -> Result<Option<String>, SqlError> {

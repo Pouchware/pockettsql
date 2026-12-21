@@ -69,6 +69,17 @@ impl Session {
         }
     }
 
+    /// Compiling a plan reads the catalog through this connection. A snapshot
+    /// from before a schema change would cache the old columns as current.
+    #[inline]
+    pub(in crate::session) fn retire_stale_snapshot(&mut self) {
+        if self.read_snap_active
+            && self.read_snap_epoch != self.db_write_epoch.load(Ordering::Acquire)
+        {
+            self.release_read_snapshot();
+        }
+    }
+
     #[inline]
     pub(in crate::session) fn prepare_read_snapshot(&mut self) -> Result<(), SqlError> {
         if !self.read_snap_allowed {

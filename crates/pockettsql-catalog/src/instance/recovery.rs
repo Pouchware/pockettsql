@@ -6,16 +6,26 @@ pub(super) enum Phase {
     Applying = 2,
 }
 
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn catalog_error(e: rusqlite::Error) -> SqlError {
     SqlError::internal(format!("Restore state catalog: {e}"))
 }
 
 impl Instance {
-    // Exclude concurrent restores and DROP while the target is being replaced.
-    // Never wait here: archived SQL could itself attempt a catalog operation.
-    pub fn acquire_restore(&self) -> Result<parking_lot::MutexGuard<'_, ()>, SqlError> {
+    // Exclude other restores, DROP and RENAME while a target is replaced.
+    // Archived SQL can attempt a catalog operation on this same thread, so
+    // the wait is bounded instead of deadlocking.
+    pub fn acquire_restore(&self) -> Result<parking_lot::RwLockWriteGuard<'_, ()>, SqlError> {
         self.restore_lock
-            .try_lock()
+            .try_write_for(RESTORE_WAIT)
+            .ok_or_else(|| SqlError::internal("Restore operation already active"))
+    }
+
+    // Catalog changes only conflict with a restore, not with each other.
+    pub(super) fn exclude_restore(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>, SqlError> {
+        self.restore_lock
+            .try_read_for(RESTORE_WAIT)
             .ok_or_else(|| SqlError::internal("Restore operation already active"))
     }
 

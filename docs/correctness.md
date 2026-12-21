@@ -3846,6 +3846,25 @@ failed identity allocations, assignments, compound control
 flow and multiple GO batches. A SQL text log alone cannot generally
 reconstruct session state or nondeterministic values.
 
+### Retained disk snapshots and schema changes
+
+On disk the compiled read path keeps a WAL snapshot between requests. After
+ALTER TABLE on another connection it looked up the catalog and prepared the
+new plan before leaving that snapshot. ADD and DROP COLUMN then returned a
+raw SQLite "no such column" error, and the outdated column list could enter
+the shared catalog cache under the new schema version. Compiled reads and
+writes now retire a stale snapshot before plan lookup. The write epoch is
+published before the schema version so that a new version always implies
+retirement. CachedInsertAcrossIndexChanges failed in all four variants on
+disk against both references. It passes in memory, so run both storage modes.
+
+### Live sqlcmd differential defaults
+
+ODBC sqlcmd starts with QUOTED_IDENTIFIER OFF. The reference rejected
+filtered indexes, computed columns and XML methods before comparing them.
+The harness now passes -I on both paths and reports each difference as it
+occurs. Four workers run scenarios in separate databases.
+
 ### Variables across split writes
 
 A DECLARE, SET or NOCOUNT/XACT_ABORT statement previously kept the whole
@@ -3885,3 +3904,28 @@ competing append from inside a live commit callback. Subprocess crash
 tests also exercise lock release on exit. This does not provide fencing
 against removal of the lock file by an external actor, filesystems without
 reliable local locks, or switching to another directory during a request.
+
+## Physical storage contention between sessions
+
+SQL Server sessions working on different objects do not block each other.
+SQLite admits one writer per file, and a shared-cache memory database rejects
+access to `sqlite_master` and to the catalog tables at once while another
+connection changes them. These rejections reached clients as error 50000
+(`database table is locked`), and `DROP DATABASE` failed with
+`Restore operation already active` when two sessions dropped different
+databases at the same time.
+
+- The engine now waits and repeats a statement that failed only because of
+  such a lock. `LOCK_TIMEOUT` and attention end the wait. Without a timeout it
+  ends after 30 seconds with error 1222. Compound statements and procedures are
+  never repeated, because each nested statement waits on its own.
+- `CREATE DATABASE` repeats its individual catalog steps. `DROP DATABASE` and
+  database renames exclude restores but no longer exclude each other.
+- A DDL statement compiles its rollback before it starts. Another connection's
+  schema change could previously prevent the rollback from compiling and leave
+  the session inside an unknown SQLite transaction.
+
+The wait does not remove the single-writer limit. A session that keeps an
+explicit write transaction open still blocks writers of unrelated tables, and
+on disk a transaction whose read snapshot is stale reports 1222 without waiting.
+The tests in `concurrent_databases.rs` run six sessions in memory and on disk.

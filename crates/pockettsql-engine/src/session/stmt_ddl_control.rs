@@ -800,7 +800,19 @@ impl Session {
                 self.vars.insert(key, (ty, next));
                 Ok(FlowSignal::None)
             }
-            Stmt::SelectAssign(sa) => self.exec_select_assign_stmt(sa),
+            Stmt::SelectAssign(sa) => {
+                // A storage lock repeats the statement, so earlier assignments
+                // of the failed attempt must not accumulate.
+                let before: Vec<_> = sa.assignments.iter()
+                    .filter_map(|(name, _, _)| self.vars.get_key_value(&name.to_ascii_lowercase()))
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                let result = self.exec_select_assign_stmt(sa);
+                if matches!(&result, Err(e) if e.origin == ErrorOrigin::StorageLock) {
+                    self.vars.extend(before);
+                }
+                result
+            }
             Stmt::SetOption(opt) => self.exec_set_option_stmt(opt),
             Stmt::If {
                 condition,

@@ -18,13 +18,21 @@ fn storage_error(e: rusqlite::Error) -> SqlError {
 /// Physical DDL and catalog rows must commit as one statement, including
 /// when the caller already owns a transaction or a trigger savepoint.
 pub fn atomic_ddl(conn: &Connection, operation: impl FnOnce() -> Result<(), SqlError>) -> Result<(), SqlError> {
+    // Shared-cache DDL on another connection prevents compiling even ROLLBACK.
+    // Compile it first, or a rejected statement would leave this connection
+    // inside a transaction that the session does not know about.
+    let outer = conn.is_autocommit();
+    let mut rollback = if outer { Some(conn.prepare("ROLLBACK").map_err(storage_error)?) } else { None };
     conn.execute_batch("SAVEPOINT __pql_schema_change").map_err(storage_error)?;
     let result = operation().and_then(|()| {
         conn.execute_batch("RELEASE __pql_schema_change").map_err(storage_error)
     });
     if result.is_err() && !conn.is_autocommit() {
-        conn.execute_batch("ROLLBACK TO __pql_schema_change; RELEASE __pql_schema_change")
-            .map_err(storage_error)?;
+        // The program can still expire and need the schema again.
+        pockettsql_catalog::schema::retry_locked(|| match &mut rollback {
+            Some(program) => program.execute([]).map(|_| ()),
+            None => conn.execute_batch("ROLLBACK TO __pql_schema_change; RELEASE __pql_schema_change"),
+        }.map_err(storage_error))?;
     }
     result
 }

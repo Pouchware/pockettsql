@@ -75,10 +75,8 @@ impl Session {
         input: Option<DiagnosticInput<'_>>,
     ) -> SqlError {
         // Shared-cache SQLite can reject the write before the logical table lock.
-        if self.lock_timeout_ms == 0
-            && matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy))
-        {
-            return SqlError::lock_timeout(false);
+        if matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy)) {
+            return if self.lock_timeout_ms == 0 { SqlError::lock_timeout(false) } else { SqlError::storage_lock() };
         }
         let msg = err.to_string();
         if msg == "integer overflow" {

@@ -204,17 +204,57 @@ fn reconcile_text_collations(conn: &Connection) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// Shared-cache memory databases report a table lock at once. The busy
+/// timeout only covers locks between separate files or caches.
+pub(crate) fn storage_error(e: rusqlite::Error) -> SqlError {
+    storage_error_in("", e)
+}
+
+fn storage_error_in(context: &str, e: rusqlite::Error) -> SqlError {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy) => {
+            SqlError::storage_lock()
+        }
+        _ => SqlError::internal(format!("{context}{e}")),
+    }
+}
+
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 200 } else { 15_000 });
+
+/// Repeat a catalog step rejected by another connection's lock. The step
+/// must leave no effect when it fails.
+pub fn retry_locked<T>(mut step: impl FnMut() -> Result<T, SqlError>) -> Result<T, SqlError> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    let mut delay = std::time::Duration::from_millis(1);
+    loop {
+        match step() {
+            Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock && std::time::Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn catalog_transaction(
     conn: &Connection,
-    initialize: impl FnOnce(&Connection) -> Result<(), SqlError>,
+    mut initialize: impl FnMut(&Connection) -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
+    retry_locked(|| catalog_transaction_once(conn, &mut initialize))
+}
+
+fn catalog_transaction_once(
+    conn: &Connection,
+    initialize: &mut dyn FnMut(&Connection) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     // Keep a rollback guard alive through COMMIT. Deferred constraints or
     // lock contention can reject COMMIT while leaving the transaction open.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| SqlError::internal(format!("Failed to begin catalog transaction: {e}")))?;
+        .map_err(|e| storage_error_in("Failed to begin catalog transaction: ", e))?;
     let result = initialize(&tx).and_then(|()| {
         tx.execute_batch("COMMIT;")
-            .map_err(|e| SqlError::internal(format!("Failed to commit catalog transaction: {e}")))
+            .map_err(|e| storage_error_in("Failed to commit catalog transaction: ", e))
     });
     if let Err(cause) = result {
         if !tx.is_autocommit() {

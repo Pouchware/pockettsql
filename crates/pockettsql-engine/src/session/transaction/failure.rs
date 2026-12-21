@@ -19,7 +19,7 @@ pub(in crate::session) struct StatementFailure {
 
 impl StatementFailure {
     pub(in crate::session) fn diagnostic(self, error: SqlError) -> SqlError {
-        if self.report_statement_end && error.origin == ErrorOrigin::Engine {
+        if self.report_statement_end && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::StorageLock) {
             error.with_origin(ErrorOrigin::Dml)
         } else {
             error
@@ -37,7 +37,7 @@ struct Policy {
 impl Policy {
     fn classify(self, error: &SqlError, is_dml: bool) -> StatementFailure {
         let runtime = matches!(error.origin,
-            ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection);
+            ErrorOrigin::Engine | ErrorOrigin::StorageLock | ErrorOrigin::Dml | ErrorOrigin::Projection);
         let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
@@ -154,7 +154,7 @@ fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
+        ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::StorageLock | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
     }
     let num = err.number;
     matches!(

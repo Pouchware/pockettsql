@@ -1,7 +1,10 @@
 use super::*;
 
 fn error(e: rusqlite::Error) -> SqlError {
-    SqlError::internal(format!("Database storage identity: {e}"))
+    match crate::schema::storage_error(e) {
+        e if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => e,
+        e => SqlError::internal(format!("Database storage identity: {}", e.message)),
+    }
 }
 
 fn ordinary(key: &str) -> bool {

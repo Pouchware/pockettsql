@@ -75,3 +75,48 @@ fn pending_attention_survives_dispatch_and_expires_with_the_request() {
     assert!(err.is_attention());
     session.execute_batch("INSERT t VALUES (8)").unwrap();
 }
+
+struct Width(usize);
+
+impl CompiledRowSink for Width {
+    fn on_columns(&mut self, cols: &[ColumnMeta]) {
+        self.0 = cols.len();
+    }
+    fn on_row_start(&mut self) {}
+    fn on_cell(&mut self, _: &ColumnMeta, _: FastCellRef<'_>) {}
+}
+
+#[test]
+fn retained_disk_snapshot_cannot_outlive_a_schema_change() {
+    let dir = std::env::temp_dir().join(format!("pql-snap-schema-{}", std::process::id()));
+    let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+    let mut reader = engine.open_session("master", "sa").unwrap();
+    let mut ddl = engine.open_session("master", "sa").unwrap();
+    ddl.execute_batch("CREATE TABLE c(k int NOT NULL, d int NOT NULL); INSERT c VALUES(1,2)").unwrap();
+    let sql = "SELECT * FROM c WHERE k=1";
+    let mut read = |expected: usize, step: &str| {
+        for pass in 0..3 {
+            // The server uses buffered execution when no plan is available.
+            let mut sink = Width(0);
+            let streamed = reader
+                .execute_compiled_select_streaming(sql, "", &[], false, &mut sink)
+                .unwrap_or_else(|e| panic!("{step}, pass {pass}: {e}"));
+            if streamed.is_none() {
+                let out = reader.execute_batch(sql).unwrap_or_else(|e| panic!("{step}, pass {pass}: {e}"));
+                let pockettsql_types::ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+                sink.0 = rows.columns.len();
+            }
+            assert_eq!(sink.0, expected, "{step}, pass {pass}");
+        }
+        assert!(reader.has_read_snapshot(), "{step} did not retain a snapshot");
+    };
+    read(2, "initial");
+    ddl.execute_batch("ALTER TABLE c ADD amount bigint NULL").unwrap();
+    ddl.execute_batch("UPDATE c SET amount=4294967297 WHERE k=1").unwrap();
+    ddl.execute_batch(sql).unwrap();
+    read(3, "add column");
+    ddl.execute_batch("ALTER TABLE c DROP COLUMN amount").unwrap();
+    read(2, "drop column");
+    drop((reader, ddl, engine));
+    std::fs::remove_dir_all(dir).unwrap();
+}

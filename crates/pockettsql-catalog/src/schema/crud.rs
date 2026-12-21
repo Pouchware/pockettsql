@@ -37,13 +37,13 @@ pub fn sync_databases_cache(
 
     let refresh = |conn: &Connection| {
         conn.execute("DELETE FROM __sys_databases_cache", [])
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(storage_error)?;
         for (id, name, created, compat) in dbs {
             conn.execute(
                 "INSERT INTO __sys_databases_cache (database_id, name, create_date, compatibility_level) VALUES (?1, ?2, ?3, ?4)",
                 params![id, name, created, compat],
             )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(storage_error)?;
         }
         Ok(())
     };
@@ -92,13 +92,13 @@ pub fn sync_server_principals_cache(
 
     let refresh = |conn: &Connection| -> Result<(), SqlError> {
         conn.execute("DELETE FROM __sys_server_principals_cache", [])
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(storage_error)?;
         for (pid, name, is_disabled, default_db, create_date) in rows {
             conn.execute(
                 "INSERT INTO __sys_server_principals_cache (principal_id, name, type, type_desc, is_disabled, create_date, modify_date, default_database_name, default_language_name, is_fixed_role) VALUES (?1, ?2, 'S', 'SQL_LOGIN', ?3, ?4, ?4, ?5, 'us_english', 0)",
                 params![pid, name, is_disabled, create_date, default_db],
             )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(storage_error)?;
         }
         Ok(())
     };
@@ -1436,7 +1436,7 @@ fn busy_cache_commit_releases_writer_and_preserves_previous_snapshot() {
         reader.execute_batch("BEGIN; SELECT * FROM __sys_databases_cache;").unwrap();
         let replacement = [(2, "new".to_owned(), "2026".to_owned(), 160)];
         let err = sync_databases_cache(&writer, &replacement).unwrap_err();
-        assert!(err.message.contains("Failed to commit catalog transaction"), "{err:?}");
+        assert_eq!(err.origin, pockettsql_types::error::ErrorOrigin::StorageLock, "{err:?}");
         assert!(writer.is_autocommit());
         let name = || writer.query_row("SELECT name FROM __sys_databases_cache", [], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(name(), "old");

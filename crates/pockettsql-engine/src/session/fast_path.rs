@@ -1,6 +1,13 @@
 use super::*;
 use pockettsql_binder::lower::storage_text;
 
+fn is_storage_lock(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy)
+    )
+}
+
 impl Session {
     pub(super) fn parse_pdef_shared(&self, pdef_trimmed: &str) -> Result<Arc<[CachedVarDecl]>, SqlError> {
         if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
@@ -172,7 +179,10 @@ impl Session {
         }
         self.maybe_sync_db_cache();
 
-        let cur_ver = self.db_schema_ver.load(Ordering::Relaxed);
+        // Pairs with bump_db_schema_version. A new version implies that the
+        // epoch retiring older snapshots is visible as well.
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.retire_stale_snapshot();
 
         // Fast L1 hit without hashing or Arc refcount traffic when matching the MRU entry.
         let l1_idx = if let Some(e0) = self.local_plan_l1.first()
@@ -426,6 +436,8 @@ impl Session {
             }
         }
 
+        // Prepare inside the snapshot that will run the statement.
+        self.prepare_read_snapshot()?;
         let cur_stmt_gen = self.fast_stmts.generation;
         let raw_stmt = {
             let entry = &mut self.local_plan_l1[l1_idx];
@@ -434,6 +446,8 @@ impl Session {
             } else {
                 let s = match self.fast_stmts.get_or_prepare(&self.conn, &entry.plan, cur_ver) {
                     Ok(s) => s,
+                    // Only the general path can wait and repeat a statement.
+                    Err(e) if is_storage_lock(&e) => return Ok(None),
                     Err(e) => return Err(self.map_sqlite_err(e)),
                 };
                 entry.stmt_gen = self.fast_stmts.generation;
@@ -441,7 +455,6 @@ impl Session {
                 s
             }
         };
-        self.prepare_read_snapshot()?;
 
         let plan = &self.local_plan_l1[l1_idx].plan;
         unsafe { pockettsql_catalog::writer::validate_bind_count(raw_stmt, plan.slots.len()) }
@@ -510,6 +523,9 @@ impl Session {
             } else {
                 let error = raw_sqlite_error(&self.conn, rc);
                 drop(guard);
+                if row_count == 0 && is_storage_lock(&error) {
+                    return Ok(None);
+                }
                 return Err(self.map_sqlite_err(error));
             }
         }
@@ -664,7 +680,10 @@ impl Session {
         }
         self.maybe_sync_db_cache();
 
-        let cur_ver = self.db_schema_ver.load(Ordering::Relaxed);
+        // Pairs with bump_db_schema_version. A new version implies that the
+        // epoch retiring older snapshots is visible as well.
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.retire_stale_snapshot();
 
         let l1_idx = if let Some(e0) = self.local_write_l1.first()
             && e0.schema_ver == cur_ver
@@ -1063,6 +1082,8 @@ impl Session {
                     .get_or_prepare_write(&self.conn, &entry.plan, cur_ver)
                 {
                     Ok(s) => s,
+                    // Only the general path can wait and repeat a statement.
+                    Err(e) if is_storage_lock(&e) => return Ok(None),
                     Err(e) => return Err(self.map_sqlite_err(e)),
                 };
                 entry.stmt_gen = self.fast_stmts.generation;
@@ -1110,6 +1131,9 @@ impl Session {
         if rc != rusqlite::ffi::SQLITE_DONE {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
+            if is_storage_lock(&error) {
+                return Ok(None);
+            }
             let mut values = Vec::new();
             let input = if let Some(input) = &plan.single_input
                 && error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)

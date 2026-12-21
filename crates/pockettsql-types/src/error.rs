@@ -13,6 +13,9 @@ pub enum ErrorOrigin {
     SchemaChangeTimeout,
     ConstraintCreation { summary_state: u8, local_binding: bool },
     Dml,
+    /// Another connection holds a physical SQLite lock. No statement effect
+    /// remains, so the session can wait and repeat the statement.
+    StorageLock,
     ColumnRewrite,
     Projection,
     RaiseError,
@@ -201,6 +204,19 @@ impl SqlError {
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
+        let message = message.into();
+        // Catalog, binder and engine code all report SQLite failures as text.
+        // Classify contention here so no layer leaks it as an internal error.
+        if ["database is locked", "database table is locked", "database schema is locked"]
+            .iter()
+            .any(|text| message.contains(text))
+        {
+            return Self::storage_lock();
+        }
         Self::new(50000, 16, 1, message)
+    }
+
+    pub fn storage_lock() -> Self {
+        Self::lock_timeout(false).with_origin(ErrorOrigin::StorageLock)
     }
 }

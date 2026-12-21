@@ -190,6 +190,60 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        let start = outputs.len();
+        match self.exec_stmt_once(stmt, outputs) {
+            Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => {
+                self.wait_for_storage(stmt, outputs, start)
+            }
+            result => result,
+        }
+    }
+
+    /// SQL Server sessions working on different objects do not conflict, but
+    /// SQLite admits one writer per file and locks sqlite_master for DDL.
+    /// Wait like a lock request instead of exposing that boundary.
+    #[cold]
+    fn wait_for_storage(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+        start: usize,
+    ) -> Result<FlowSignal, SqlError> {
+        // Nested statements wait on their own. Repeating a compound statement
+        // or a procedure would run its completed statements twice. Database
+        // operations span several files and retry their catalog steps.
+        let repeatable = matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::SetVar { .. }
+                | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+                | Stmt::TruncateTable { .. })
+            || (stmt_is_ddl_like(stmt)
+                && !matches!(stmt, Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. }
+                    | Stmt::AlterDatabase { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. }));
+        let limit = u64::try_from(self.lock_timeout_ms).unwrap_or(30_000).min(30_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit);
+        let mut delay = std::time::Duration::from_millis(1);
+        while repeatable
+            && !self.transaction.doomed()
+            // A WAL snapshot older than another commit can never be upgraded.
+            && !(self.transaction.storage_active() && self.instance.is_directory_mode())
+            && std::time::Instant::now() < deadline
+        {
+            self.check_attention()?;
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(std::time::Duration::from_millis(20));
+            outputs.truncate(start);
+            match self.exec_stmt_once(stmt, outputs) {
+                Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => {}
+                result => return result,
+            }
+        }
+        Err(SqlError::lock_timeout(false))
+    }
+
+    fn exec_stmt_once(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
         use super::execution_mode::Dispatch;
         if let Some(trace) = &mut self.transaction_trace {
             trace.position = trace.base + outputs.len();
@@ -1148,6 +1202,12 @@ impl Session {
                 }
             }
             self.rowcount = count as i32;
+        }
+        // Rows read before a storage lock are discarded with the attempt.
+        if let Some(err) = &read_error
+            && err.origin == pockettsql_types::error::ErrorOrigin::StorageLock
+        {
+            return Err(err.clone());
         }
         outputs.push(ExecOutput::ResultSet(rs));
         if let Some(err) = read_error {

@@ -3093,3 +3093,22 @@ crossed with batch/RPC while a sibling reader retained 32 large rows. This
 covers autocommit. Still verify overlapping explicit transactions, queued
 cancellation, FIN/reuse, timeout diagnostics and independent bulk contexts.
 Serialized execution does not establish SQL Server interleaving parity.
+
+### Local write scope and MARS transaction cancellation
+
+A TEMP-only write previously reserved the main SQLite writer. Deferred storage
+now preserves rollback scope without that reservation. Staged persistent writes
+still require the writer. Avoid speculative catalog reads which also pin the
+shared schema. SQLite shared-cache DDL prevents compilation of even ROLLBACK,
+so retain cleanup programs on the owning connection independently of the LRU.
+
+On SQL Server 2022 and 2025, compare the 32 combinations of schema/row wait,
+batch/RPC, explicit SqlTransaction/autocommit, XACT_ABORT, and TRY/CATCH.
+Commit surviving transactions and count prior TEMP rows. An additional test
+churns 96 projections to evict cached statements. All 33 matched in memory and
+with a fresh POCKETTSQL_TEST_DATA_DIR per server (full synchronous mode).
+
+Pending: reading #prior itself instead of VALUES during churn exposed another
+shared-schema lock before the cancellation step. Investigate read-side catalog
+access. Also exercise temporary identity and rowversion retention under DDL,
+and transaction rollback during connection reset and disconnect.

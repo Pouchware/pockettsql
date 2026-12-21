@@ -599,7 +599,15 @@ pub(super) fn resolve_scope_col(
     let widths = std::iter::once(scope.len() - inherited)
         .chain(ctx.outer_widths.iter().rev().copied())
         .chain(std::iter::once(usize::MAX));
-    for width in widths {
+    for (depth, width) in widths.enumerate() {
+        let resolved = |c: &ScopeColumn| {
+            if ctx.outer_widths.len().checked_sub(depth).is_some_and(|level| ctx.limit_levels.contains(&level)) {
+                return Err(SqlError::new(4115, 15, 1, format!(
+                    "The reference to column \"{name}\" is not allowed in an argument to a TOP, OFFSET, or FETCH clause. Only references to columns at an outer scope or standalone expressions and subqueries are allowed here."
+                )));
+            }
+            Ok(c.clone())
+        };
         let (level, rest) = remaining.split_at(width.min(remaining.len()));
         remaining = rest;
         if let Some(q) = qual {
@@ -608,7 +616,7 @@ pub(super) fn resolve_scope_col(
                 if c.qualifier.as_deref().is_some_and(|cq| cq.eq_ignore_ascii_case(q)) {
                     found = true;
                     if c.display_name.eq_ignore_ascii_case(name) {
-                        return Ok(c.clone());
+                        return resolved(c);
                     }
                 }
             }
@@ -622,7 +630,7 @@ pub(super) fn resolve_scope_col(
                 if matches.any(|c| !c.qualifier.as_deref().unwrap_or("").eq_ignore_ascii_case(q)) {
                     return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
                 }
-                return Ok(first.clone());
+                return resolved(first);
             }
         }
         if remaining.is_empty() { break; }

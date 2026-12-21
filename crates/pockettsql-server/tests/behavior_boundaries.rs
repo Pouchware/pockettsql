@@ -2348,3 +2348,31 @@ fn legacy_utc_unique_upgrade_is_atomic_and_idempotent() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn explicit_schema_never_redirects_external_writes_to_dbo() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE DATABASE RemoteDb").unwrap();
+    s.execute_batch("USE RemoteDb; CREATE TABLE dbo.Target(id INT); INSERT dbo.Target VALUES (7)")
+        .unwrap();
+    for db in ["RemoteDb", "master"] {
+        s.execute_batch(&format!("USE {db}")).unwrap();
+        for stmt in [
+            "INSERT RemoteDb.absent.Target VALUES (1)",
+            "UPDATE RemoteDb.absent.Target SET id=99",
+            "DELETE FROM RemoteDb.absent.Target",
+            "SELECT * FROM RemoteDb.absent.Target",
+        ] {
+            let err = s.execute_batch(stmt).unwrap_err();
+            assert_eq!(err.number, 208, "{db}: {stmt}: {err}");
+        }
+        let result = s
+            .execute_batch("SELECT id FROM RemoteDb.dbo.Target")
+            .unwrap();
+        let ExecOutput::ResultSet(set) = &result[0] else {
+            panic!()
+        };
+        assert_eq!(set.rows, vec![vec![SqlValue::Int(7)]]);
+    }
+}

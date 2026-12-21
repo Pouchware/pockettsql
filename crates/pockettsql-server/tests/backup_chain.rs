@@ -202,7 +202,13 @@ fn active_sessions_and_attached_databases_exclude_restore() {
     assert_eq!(admin.execute_batch(restore).unwrap_err().number, 3101);
     drop(client);
     admin.execute_batch(restore).unwrap();
-    assert!(admin.execute_batch("SELECT i FROM ActiveDb.dbo.t").is_err());
+    assert_eq!(
+        admin
+            .execute_batch("SELECT i FROM ActiveDb.dbo.t")
+            .unwrap_err()
+            .number,
+        927
+    );
     assert_eq!(admin.execute_batch("USE ActiveDb").unwrap_err().number, 927);
     admin
         .execute_batch("RESTORE DATABASE ActiveDb WITH RECOVERY")

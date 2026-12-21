@@ -335,22 +335,41 @@ pub fn ensure_schema(conn: &Connection, schema_name: &str) -> Result<i64, SqlErr
     Ok(next_id)
 }
 
+// Catalog statements are static on the local path. Only the SQLite database
+// identifier changes for attached databases. Always qualify to avoid temp shadowing.
+fn catalog_sql(alias: &str, sql: &'static str) -> std::borrow::Cow<'static, str> {
+    if alias == "main" {
+        std::borrow::Cow::Borrowed(sql)
+    } else {
+        std::borrow::Cow::Owned(sql.replace("main.", &format!("{}.", pockettsql_types::sqlite_ident(alias))))
+    }
+}
+
 pub fn find_table(
     conn: &Connection,
     schema_name: &str,
     table_name: &str,
 ) -> Result<Option<TableMeta>, SqlError> {
+    find_table_in_catalog(conn, "main", schema_name, table_name)
+}
+
+pub fn find_table_in_catalog(
+    conn: &Connection,
+    alias: &str,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<Option<TableMeta>, SqlError> {
     let row: Option<(i64, i64, String, String, String, String)> = {
         let mut stmt = conn
-            .prepare_cached(
+            .prepare_cached(&catalog_sql(alias,
                 r#"
             SELECT t.object_id, t.schema_id, s.name, t.name, t.physical_name, COALESCE(t.filegroup, 'PRIMARY')
-            FROM __sys_tables t
-            JOIN __sys_schemas s ON s.schema_id = t.schema_id
+            FROM main.__sys_tables t
+            JOIN main.__sys_schemas s ON s.schema_id = t.schema_id
             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
               AND t.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
             "#,
-            )
+            ))
             .map_err(|e| SqlError::internal(e.to_string()))?;
         stmt.query_row(params![schema_name, table_name], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
@@ -363,7 +382,7 @@ pub fn find_table(
         return Ok(None);
     };
 
-    let columns = load_columns(conn, object_id)?;
+    let columns = load_catalog_columns(conn, alias, object_id)?;
     Ok(Some(TableMeta {
         object_id,
         schema_id,
@@ -376,23 +395,30 @@ pub fn find_table(
 }
 
 pub fn load_columns(conn: &Connection, object_id: i64) -> Result<Vec<ColumnCatalogMeta>, SqlError> {
+    load_catalog_columns(conn, "main", object_id)
+}
+
+fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Result<Vec<ColumnCatalogMeta>, SqlError> {
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(&catalog_sql(alias,
             r#"
             SELECT column_id, name, type_spec, is_nullable, is_identity,
                    identity_seed, identity_increment, is_primary_key,
                    is_computed, default_expr, collation_name, masking_function
-            FROM __sys_columns
+            FROM main.__sys_columns
             WHERE object_id = ?1
             ORDER BY column_id ASC
             "#,
-        )
+        ))
         .map_err(|e| SqlError::internal(e.to_string()))?;
 
     let rows = stmt
         .query_map(params![object_id], |r| {
             let type_spec: String = r.get(2)?;
-            let sql_type = SqlType::deserialize_spec(&type_spec).unwrap_or(SqlType::NVarChar(None));
+            let sql_type = SqlType::deserialize_spec(&type_spec).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text,
+                    format!("Invalid column type in catalog: {type_spec}").into())
+            })?;
             Ok(ColumnCatalogMeta {
                 column_id: r.get(0)?,
                 name: r.get(1)?,

@@ -63,7 +63,6 @@ mod udf_vm;
 
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
 use fast_path::{builtin_static_sys_var, collect_table_names_from_set_expr};
-use format_mstvf::find_table_in_attached_schema;
 
 #[derive(Debug, Clone)]
 pub(super) struct CursorState {
@@ -2000,42 +1999,16 @@ impl SessionVarsView for Session {
         Some(val)
     }
 
-    fn attach_external_db(&self, db: &str) -> Option<String> {
-        if db.eq_ignore_ascii_case(&self.current_db()) {
-            return Some("main".to_string());
+    fn attach_external_db(&self, db: &str) -> Result<Option<String>, SqlError> {
+        if db.eq_ignore_ascii_case(&self.current_db_cached) {
+            return Ok(Some("main".to_string()));
         }
-        self.attach_external_db_only(db)
-    }
-
-    fn resolve_external_table(
-        &self,
-        db: &str,
-        schema: &str,
-        table: &str,
-    ) -> Option<(String, TableMeta)> {
-        if db.eq_ignore_ascii_case(&self.current_db()) {
-            if let Ok(Some(tm)) = find_table(&self.conn, schema, table)
-                .or_else(|_| find_table(&self.conn, "dbo", table))
-            {
-                return Some(("main".to_string(), tm));
-            }
-            return None;
-        }
-        let alias = self.attach_external_db_only(db)?;
-        let tm = find_table_in_attached_schema(&self.conn, &alias, schema, table)
-            .or_else(|| find_table_in_attached_schema(&self.conn, &alias, "dbo", table))?;
-        Some((alias, tm))
-    }
-}
-
-impl Session {
-    fn attach_external_db_only(&self, db: &str) -> Option<String> {
         let db_key = db.to_ascii_lowercase();
         if let Some((a, _)) = self.attached_dbs.borrow().get(&db_key) {
-            return Some(a.clone());
+            return Ok(Some(a.clone()));
         }
-        let pin = self.instance.pin_database(db).ok()?;
-        let (canonical, dsn) = self.instance.db_attach_spec(db).ok()?;
+        let pin = self.instance.pin_database(db)?;
+        let (canonical, dsn) = self.instance.db_attach_spec(db)?;
         let alias = format!(
             "__ext_{}",
             canonical
@@ -2049,9 +2022,9 @@ impl Session {
                 &format!("ATTACH DATABASE ?1 AS {}", sqlite_ident(&alias)),
                 rusqlite::params![dsn],
             )
-            .ok()?;
+            .map_err(|e| self.map_sqlite_err(e))?;
         self.attached_dbs.borrow_mut().insert(db_key, (alias.clone(), pin));
-        Some(alias)
+        Ok(Some(alias))
     }
 }
 

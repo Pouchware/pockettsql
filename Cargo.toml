@@ -32,7 +32,7 @@ chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
 jsonwebtoken = "9"
-logos = "0.15"
+logos = "0.16"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 rcgen = "0.13"

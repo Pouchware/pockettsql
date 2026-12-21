@@ -2608,3 +2608,18 @@ A directory fixture now distinguishes an explicit unique index (2601/14/1)
 from a primary key (2627/14/1) on the same secondary filegroup table. SQL
 Server 2022 and 2025 returned these triples on equivalent temporary tables.
 The reference probe did not provision secondary files.
+
+### Nullable duplicate key diagnostics
+
+Resolve a nullable guard through its owning object and enabled logical key.
+Use the same diagnostic formatter as ordinary unique keys. The live named
+error corpus compares number, severity, state and message for nullable
+composite constraints and filtered indexes on SQL Server 2022 and 2025.
+A legacy guard with an unknown object ID or a temporary guard retains the
+error class but lacks catalog-backed detail.
+
+Open work: capture the actual conflicting row and converted key values at
+execution time. Bound SQL hints cannot reliably describe computed values,
+multi-row writes, partial updates or overlapping filtered indexes. Avoid
+reporting the first VALUES tuple for a later conflict or interpreting length
+check metadata as user input. Cover these paths with typed client tests.

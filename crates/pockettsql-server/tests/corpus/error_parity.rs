@@ -111,6 +111,15 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_nullable_keys",
+            setup: "CREATE TABLE ErrKeys(a int NULL,b int,c int NULL, CONSTRAINT UQ_Keys UNIQUE(a,b)); CREATE UNIQUE INDEX UX_Keys ON ErrKeys(c,b) WHERE b>0; INSERT ErrKeys VALUES(NULL,7,3),(1,7,NULL);",
+            query: "BEGIN TRY INSERT ErrKeys VALUES(NULL,7,4); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_SEVERITY(),ERROR_STATE(),ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT ErrKeys VALUES(2,7,NULL); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_SEVERITY(),ERROR_STATE(),ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![
+                vec!["2627", "14", "1", "Violation of UNIQUE KEY constraint 'UQ_Keys'. Cannot insert duplicate key in object 'dbo.ErrKeys'. The duplicate key value is (<NULL>, 7)."],
+                vec!["2601", "14", "1", "Cannot insert duplicate key row in object 'dbo.ErrKeys' with unique index 'UX_Keys'. The duplicate key value is (<NULL>, 7)."],
+            ],
+        },
+        Scenario {
             name: "err_parity_named_pk_uq_idx_violations",
             setup: "CREATE TABLE ErrUniq (Id INT NOT NULL, Code NVARCHAR(10) NOT NULL, Email NVARCHAR(20) NOT NULL, CONSTRAINT PK_ErrUniq PRIMARY KEY (Id), CONSTRAINT UQ_ErrUniq_Code UNIQUE (Code)); CREATE UNIQUE INDEX IX_ErrUniq_Email ON ErrUniq (Email); INSERT INTO ErrUniq VALUES (1, N'A', N'a@x');",
             query: "BEGIN TRY INSERT INTO ErrUniq VALUES (1, N'B', N'b@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT INTO ErrUniq VALUES (2, N'A', N'b@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT INTO ErrUniq VALUES (3, N'C', N'a@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",

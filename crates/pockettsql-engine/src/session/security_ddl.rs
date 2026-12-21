@@ -2,6 +2,35 @@ use super::fast_path::collect_table_names_from_set_expr;
 use super::helpers::*;
 use super::*;
 
+struct DuplicateKey {
+    schema: String,
+    table: String,
+    name: String,
+    primary: bool,
+    constraint: bool,
+    columns: Vec<String>,
+}
+
+impl DuplicateKey {
+    fn error(self, bound: Option<&pockettsql_binder::BoundWrite>) -> SqlError {
+        let object = format!("{}.{}", self.schema, self.table);
+        let name = self.name;
+        let (number, mut message) = if self.primary || self.constraint {
+            let kind = if self.primary { "PRIMARY" } else { "UNIQUE" };
+            (2627, format!("Violation of {kind} KEY constraint '{name}'. Cannot insert duplicate key in object '{object}'."))
+        } else {
+            (2601, format!("Cannot insert duplicate key row in object '{object}' with unique index '{name}'."))
+        };
+        if let Some(write) = bound {
+            let value = extract_dup_key_hint(write, &self.columns);
+            if !value.is_empty() {
+                message.push_str(&format!(" The duplicate key value is ({value})."));
+            }
+        }
+        SqlError::new(number, 14, 1, message)
+    }
+}
+
 impl Session {
     pub(crate) fn map_sqlite_err(&self, err: rusqlite::Error) -> SqlError {
         self.map_sqlite_err_inner(err, None)
@@ -75,8 +104,35 @@ impl Session {
                     );
                 }
                 if let Some(after) = d.strip_prefix("UNIQUE constraint failed:") {
-                    if after.trim_start().starts_with("index '__ix_null_") {
-                        return SqlError::new(2601, 14, 1, "Cannot insert duplicate key row with a unique index.");
+                    if let Some(index) = after.trim().strip_prefix("index '").and_then(|s| s.strip_suffix('\''))
+                        && let Some((oid, name, constraint)) = pockettsql_binder::ddl::null_guard_identity(index)
+                    {
+                        if oid >= 0 {
+                            let key = self.conn.query_row(
+                                "SELECT s.name,t.name,i.name,i.columns_json FROM __sys_indexes i
+                                 JOIN __sys_tables t ON i.object_id=t.object_id
+                                 JOIN __sys_schemas s ON t.schema_id=s.schema_id
+                                 WHERE i.object_id=?1 AND i.name=?2 COLLATE NOCASE
+                                   AND i.is_unique=1 AND i.is_disabled=0 AND i.is_unique_constraint=?3",
+                                params![oid, name, constraint], |r| Ok(DuplicateKey {
+                                    schema: r.get(0)?, table: r.get(1)?, name: r.get(2)?,
+                                    primary: false, constraint,
+                                    columns: r.get::<_, String>(3)?.split(',').map(str::to_owned).collect(),
+                                }),
+                            );
+                            match key {
+                                Ok(key) => return key.error(bound),
+                                // Legacy guards can carry an obsolete object ID. The
+                                // guard kind still determines the error number.
+                                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                                Err(e) => return SqlError::internal(format!("Cannot resolve nullable key: {e}")),
+                            }
+                        }
+                        return if constraint {
+                            SqlError::unique_violation("Violation of UNIQUE KEY constraint.".to_string())
+                        } else {
+                            SqlError::new(2601, 14, 1, "Cannot insert duplicate key row with a unique index.")
+                        };
                     }
                     let items: Vec<&str> = after.split(',').map(|s| s.trim()).collect();
                     let phys = items
@@ -108,48 +164,23 @@ impl Session {
                         }
                     }
                     if let Some((oid, schema_name, table_name)) = self.resolve_physical_table(phys) {
-                        let idx_row: Option<(String, i64, i64)> = self
+                        let idx_row: rusqlite::Result<Option<(String, i64, i64)>> = self
                             .conn
                             .query_row(
-                                "SELECT name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND columns_json = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                                "SELECT name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND is_disabled = 0 AND columns_json = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
                                 params![oid, cols_joined],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )
-                            .optional()
-                            .ok()
-                            .flatten();
-                        let dup_val = bound
-                            .map(|bw| extract_dup_key_hint(bw, &col_names))
-                            .unwrap_or_default();
-                        if let Some((idx_name, is_pk, is_uq_con)) = idx_row {
-                            if is_pk != 0 {
-                                return SqlError::new(
-                                    2627,
-                                    14,
-                                    1,
-                                    format!(
-                                        "Violation of PRIMARY KEY constraint '{idx_name}'. Cannot insert duplicate key in object '{schema_name}.{table_name}'. The duplicate key value is ({dup_val})."
-                                    ),
-                                );
-                            }
-                            if is_uq_con != 0 {
-                                return SqlError::new(
-                                    2627,
-                                    14,
-                                    1,
-                                    format!(
-                                        "Violation of UNIQUE KEY constraint '{idx_name}'. Cannot insert duplicate key in object '{schema_name}.{table_name}'. The duplicate key value is ({dup_val})."
-                                    ),
-                                );
-                            }
-                            return SqlError::new(
-                                2601,
-                                14,
-                                1,
-                                format!(
-                                    "Cannot insert duplicate key row in object '{schema_name}.{table_name}' with unique index '{idx_name}'. The duplicate key value is ({dup_val})."
-                                ),
-                            );
+                            .optional();
+                        let idx_row = match idx_row {
+                            Ok(row) => row,
+                            Err(e) => return SqlError::internal(e.to_string()),
+                        };
+                        if let Some((name, pk, constraint)) = idx_row {
+                            return DuplicateKey {
+                                schema: schema_name, table: table_name, name,
+                                primary: pk != 0, constraint: constraint != 0, columns: col_names,
+                            }.error(bound);
                         }
                     }
                     return SqlError::unique_violation(format!(

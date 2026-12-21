@@ -2654,3 +2654,17 @@ fn filegroup_constraint_errors_identify_the_catalog_object() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn duplicate_key_diagnostics_do_not_invent_values_from_other_rows_or_metadata() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE DupKeys(k NVARCHAR(30) NULL, n INT NULL,
+        CONSTRAINT UQ_DupKeys UNIQUE(k,n)); INSERT DupKeys VALUES(NULL,7)").unwrap();
+    let err = s.execute_batch("INSERT DupKeys VALUES(N'valid',8),(NULL,7)").unwrap_err();
+    assert_eq!(err.number, 2627);
+    assert!(err.message.contains("UQ_DupKeys"), "{err:?}");
+    assert!(!err.message.contains("valid"), "{err:?}");
+    let err = s.execute_batch("INSERT DupKeys VALUES(NULL,7)").unwrap_err();
+    assert!(err.message.ends_with("(<NULL>, 7)."), "{err:?}");
+}

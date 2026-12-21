@@ -1,14 +1,27 @@
 use super::*;
 
+const UQ_GUARD: &str = "__uq_null_";
+const IX_GUARD: &str = "__ix_null_";
+
 // SQLite allows repeated NULL keys. Keep the ordinary index for lookups and
 // foreign keys, and index just the rows where its uniqueness check is missing.
+pub fn null_guard_identity(index: &str) -> Option<(i64, &str, bool)> {
+    let (rest, constraint) = if let Some(rest) = index.strip_prefix(UQ_GUARD) {
+        (rest, true)
+    } else {
+        (index.strip_prefix(IX_GUARD)?, false)
+    };
+    let (oid, name) = rest.split_once('_')?;
+    Some((oid.parse().ok()?, name, constraint))
+}
+
 fn qualified(meta: &TableMeta, name: &str, constraint: bool) -> String {
     let schema = meta
         .physical_name
         .split_once('.')
         .map_or(if meta.object_id < 0 { "temp" } else { "main" }, |(s, _)| s);
-    let prefix = if constraint { "__uq_null" } else { "__ix_null" };
-    let index = format!("{prefix}_{}_{}", meta.object_id, name.to_ascii_lowercase());
+    let prefix = if constraint { UQ_GUARD } else { IX_GUARD };
+    let index = format!("{prefix}{}_{}", meta.object_id, name.to_ascii_lowercase());
     format!("{}.{}", sqlite_ident(schema), sqlite_ident(&index))
 }
 

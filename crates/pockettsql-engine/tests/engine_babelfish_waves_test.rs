@@ -2566,7 +2566,9 @@ fn failed_integer_alter_preserves_catalog_and_original_rows() {
     ).unwrap();
     for target in ["TINYINT", "SMALLINT", "INT", "BIGINT"] {
         let sql = format!("ALTER TABLE dbo.alter_values ALTER COLUMN v {target} NULL;");
-        assert_eq!(session.execute_batch(&sql).unwrap_err().number, 245);
+        let error = session.execute_batch(&sql).unwrap_err();
+        let expected = if target == "BIGINT" { (8114, 5) } else { (245, 1) };
+        assert_eq!((error.number, error.state), expected, "{target}");
         let output = session.execute_batch("SELECT v FROM dbo.alter_values ORDER BY id").unwrap();
         let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
         assert_eq!(rs.columns[0].sql_type, pockettsql_types::SqlType::NVarChar(Some(40)));
@@ -2691,8 +2693,8 @@ fn alter_width_and_temporal_conversion_validate_existing_rows() {
          INSERT dbo.resize_keys VALUES (1,N'😀X',0x010203,'2024-02-29'), (2,NULL,NULL,'xx');"
     ).unwrap();
     for (spec, number) in [
-        ("label NVARCHAR(2)", 8152),
-        ("raw VARBINARY(2)", 8152),
+        ("label NVARCHAR(2)", 2628),
+        ("raw VARBINARY(2)", 2628),
         ("day_text DATE", 241),
     ] {
         let sql = format!("ALTER TABLE dbo.resize_keys ALTER COLUMN {spec} NULL");

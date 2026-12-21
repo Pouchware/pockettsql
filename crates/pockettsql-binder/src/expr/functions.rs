@@ -1846,7 +1846,7 @@ fn lower_call_body(
             nullable: true,
         },
         "SQL_VARIANT_PROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_variant_property({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0]), arg_sqls[1]),
             sql_type: SqlType::NVarChar(Some(256)),
             nullable: true,
         },

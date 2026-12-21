@@ -210,24 +210,16 @@ impl SqlValue {
             }
         }
         let val = match &base_type {
-            SqlType::Bit => SqlValue::Bit(unesc == "1" || unesc.eq_ignore_ascii_case("true")),
-            SqlType::TinyInt => SqlValue::TinyInt(unesc.trim().parse().unwrap_or(0)),
-            SqlType::SmallInt => SqlValue::SmallInt(unesc.trim().parse().unwrap_or(0)),
-            SqlType::Int => SqlValue::Int(unesc.trim().parse().unwrap_or(0)),
-            SqlType::BigInt => SqlValue::BigInt(unesc.trim().parse().unwrap_or(0)),
-            SqlType::Real => SqlValue::Real(unesc.trim().parse().unwrap_or(0.0)),
-            SqlType::Float => SqlValue::Float(unesc.trim().parse().unwrap_or(0.0)),
-            SqlType::Decimal { scale, .. } => SqlDecimal::parse(&unesc)
-                .and_then(|d| d.rescale(*scale))
-                .map(SqlValue::Decimal)
-                .unwrap_or(SqlValue::String(unesc)),
-            SqlType::Money | SqlType::SmallMoney => SqlDecimal::parse(&unesc)
-                .and_then(|d| d.rescale(4))
-                .map(SqlValue::Decimal)
-                .unwrap_or(SqlValue::String(unesc)),
-            SqlType::UniqueIdentifier => crate::guid::parse_guid_str(&unesc)
-                .map(SqlValue::Guid)
-                .unwrap_or(SqlValue::String(unesc)),
+            SqlType::Binary(_) | SqlType::VarBinary(_) => {
+                let digits = unesc.strip_prefix("0x")?;
+                if !digits.is_ascii() || !digits.len().is_multiple_of(2) { return None; }
+                let bytes = (0..digits.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                SqlValue::Binary(bytes)
+            }
+            ty if ty.is_numeric() => SqlValue::String(unesc).coerce_numeric(ty).ok()?,
+            SqlType::UniqueIdentifier => SqlValue::Guid(crate::guid::parse_guid_str(&unesc).ok()?),
             _ => SqlValue::String(unesc),
         };
         Some((base_type, val))

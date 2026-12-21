@@ -15,6 +15,12 @@ impl Instance {
     // Rows outlive DROP. A detached SQLite handle must never share its WAL
     // or memory URI with a later incarnation of the same logical name.
     pub(super) fn load_storage_keys(&self, master: &Connection) -> Result<(), SqlError> {
+        // Only a pre-migration catalog may derive physical names. A missing
+        // row after migration could otherwise redirect a renamed database.
+        let migrated: bool = master.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__master_storage')",
+            [], |row| row.get(0),
+        ).map_err(error)?;
         master
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS __master_storage (
@@ -28,9 +34,20 @@ impl Instance {
         let mut keys = HashMap::new();
         for (id, name, stored) in rows {
             let logical = name.to_ascii_lowercase();
+            if migrated && stored.is_none() {
+                return Err(SqlError::internal(format!(
+                    "Missing storage identity for '{name}'"
+                )));
+            }
             let key = stored
                 .clone()
                 .unwrap_or_else(|| sanitize_db_filename(&logical));
+            let system = |value: &str| matches!(value, "master" | "msdb" | "model" | "tempdb");
+            if (system(&logical) || system(&key)) && logical != key {
+                return Err(SqlError::internal(format!(
+                    "Invalid system storage identity for '{name}'"
+                )));
+            }
             if !(ordinary(&key)
                 || key
                     .strip_prefix('~')

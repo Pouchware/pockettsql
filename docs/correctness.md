@@ -1338,3 +1338,9 @@ retains the WAL on contention and reports incomplete checkpoints to the server.
 The local lifetime test covers renamed storage and a pinned reader followed by
 a successful retry. Separate shard checkpoints and abrupt-process restart
 under outstanding readers still need dedicated verification.
+
+Legacy fixtures now verify preservation of ordinary data, transactional
+rollback on colliding legacy names and rejection of missing identity rows
+after migration. The first migration still assumes the master storage table
+was never created if the entire table is absent. Recovery from deletion of
+the whole table requires independent evidence of the original mapping.

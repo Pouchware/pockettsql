@@ -110,9 +110,13 @@ fn checkpoint_tracks_physical_identity_and_busy_readers() {
 
     let path = inst.parallel_read_db_path("New.Name").unwrap();
     let reader = rusqlite::Connection::open(&path).unwrap();
-    reader.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master").unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master")
+        .unwrap();
     let writer = rusqlite::Connection::open(path).unwrap();
-    writer.execute_batch("CREATE TABLE checkpoint_probe(i INTEGER)").unwrap();
+    writer
+        .execute_batch("CREATE TABLE checkpoint_probe(i INTEGER)")
+        .unwrap();
     let busy = inst.checkpoint_all_dbs();
     reader.execute_batch("ROLLBACK").unwrap();
     assert_eq!(inst.checkpoint_all_dbs(), busy + 1);
@@ -121,4 +125,44 @@ fn checkpoint_tracks_physical_identity_and_busy_readers() {
     drop(engine);
     drop(inst);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_storage_migration_is_atomic_and_never_guesses_missing_mappings() {
+    for ambiguous in [false, true] {
+        let dir =
+            std::env::temp_dir().join(format!("pql-legacy-{}-{ambiguous}", std::process::id()));
+        let master = || rusqlite::Connection::open(dir.join("master.db")).unwrap();
+        {
+            let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+            create(&engine, "a_b", 7);
+            if ambiguous {
+                create(&engine, "a.b", 8);
+            }
+        }
+        master()
+            .execute_batch("DROP TABLE __master_storage")
+            .unwrap();
+        if ambiguous {
+            assert!(Instance::open_dir(&dir).is_err());
+            let count: i64 = master()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='__master_storage'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        } else {
+            let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+            check(&engine, "a_b", 7);
+            engine.instance().rename_database("a_b", "other").unwrap();
+            drop(engine);
+            master()
+                .execute_batch("DELETE FROM __master_storage WHERE storage_key='a_b'")
+                .unwrap();
+            assert!(Instance::open_dir(&dir).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

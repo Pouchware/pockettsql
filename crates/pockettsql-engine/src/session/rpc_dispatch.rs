@@ -18,7 +18,40 @@ fn missing_handle(handle: i32) -> SqlError {
     SqlError::new(8179, 16, 1, format!("Could not find prepared statement with handle {handle}."))
 }
 
+pub(super) struct PreparedStatement {
+    database: Arc<AtomicU64>,
+    ansi_nulls: bool,
+    quoted_identifier: bool,
+    parameters: String,
+    sql: String,
+}
+
 impl Session {
+    fn prepare_sql(&self, parameters: String, sql: String) -> PreparedStatement {
+        PreparedStatement {
+            database: Arc::clone(&self.db_schema_ver),
+            ansi_nulls: self.ansi_nulls,
+            quoted_identifier: self.quoted_identifier,
+            parameters,
+            sql,
+        }
+    }
+
+    // Compare database identity, not its schema version. DDL invalidates
+    // plans, while USE only makes a handle temporarily ineligible.
+    pub(super) fn prepared_sql(&self, handle: i32) -> Result<(&str, &str), SqlError> {
+        let statement = self.prepared.get(&handle).ok_or_else(|| missing_handle(handle))?;
+        if !Arc::ptr_eq(&statement.database, &self.db_schema_ver)
+            || self.ansi_nulls != statement.ansi_nulls
+            || self.quoted_identifier != statement.quoted_identifier
+        {
+            return Err(SqlError::new(586, 16, 2, format!(
+                "The prepared statement handle {handle} is not valid in this context.  Please verify that current database, user default schema, and ANSI_NULLS and QUOTED_IDENTIFIER set options are not changed since the handle is prepared."
+            )));
+        }
+        Ok((&statement.parameters, &statement.sql))
+    }
+
     /// Preserve the secondary preparation diagnostic on the wire. Embedded
     /// callers continue to receive the primary error through Result.
     pub fn execute_rpc_wire(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
@@ -1501,7 +1534,7 @@ impl Session {
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
         let handle = reserve_handle(&mut self.next_prep_handle)?;
-        self.prepared.insert(handle, (pdef, stmt_sql));
+        self.prepared.insert(handle, self.prepare_sql(pdef, stmt_sql));
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())
@@ -1520,15 +1553,11 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let handle = prepared_handle(params)?;
-        let (pdef, stmt_sql) = self
-            .prepared
-            .get(&handle)
-            .cloned()
-            .ok_or_else(|| missing_handle(handle))?;
+        let (pdef, stmt_sql) = self.prepared_sql(handle)?;
         let mut synth = vec![
             RpcParam::simple(
                 Some("@statement".into()),
-                SqlValue::String(stmt_sql),
+                SqlValue::String(stmt_sql.to_owned()),
                 SqlType::NVarChar(None),
                 false,
             ),
@@ -1537,7 +1566,7 @@ impl Session {
                 if pdef.is_empty() {
                     SqlValue::Null
                 } else {
-                    SqlValue::String(pdef)
+                    SqlValue::String(pdef.to_owned())
                 },
                 SqlType::NVarChar(None),
                 false,
@@ -1563,19 +1592,20 @@ impl Session {
             .value
             .to_display_string();
         let handle = reserve_handle(&mut self.next_prep_handle)?;
+        let statement = self.prepare_sql(pdef, stmt_sql);
         let mut synth = vec![
             RpcParam::simple(
                 Some("@statement".into()),
-                SqlValue::String(stmt_sql.clone()),
+                SqlValue::String(statement.sql.clone()),
                 SqlType::NVarChar(None),
                 false,
             ),
             RpcParam::simple(
                 Some("@params".into()),
-                if pdef.is_empty() {
+                if statement.parameters.is_empty() {
                     SqlValue::Null
                 } else {
-                    SqlValue::String(pdef.clone())
+                    SqlValue::String(statement.parameters.clone())
                 },
                 SqlType::NVarChar(None),
                 false,
@@ -1583,7 +1613,7 @@ impl Session {
         ];
         synth.extend(params.iter().skip(3).cloned());
         self.run_sp_executesql_rpc(&synth, outputs)?;
-        self.prepared.insert(handle, (pdef, stmt_sql));
+        self.prepared.insert(handle, statement);
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())

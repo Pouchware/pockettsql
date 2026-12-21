@@ -3232,3 +3232,25 @@ DATEFIRST, weekday arithmetic, LOCK_TIMEOUT, TEXTSIZE and CONTEXT_INFO.
 All seven plus the 38 assignment cases matched both versions in memory
 and on disk. Database context, cursor state, global variables and settings
 outside this matrix require separate verification.
+
+### Database scope, local storage and prepared handles
+
+A streaming MARS batch running USE B redirected a sibling's INSERT from A
+to B before completion. Include the pinned database in the published
+environment. Restore it inside the blocking worker before dispatch. Never
+publish an environment that failed restoration. The same switch operation
+handles ordinary USE. Transfer the private SQLite TEMP schema (including
+identity state) before replacing a connection and retain session metadata.
+TEMP transfer is proportional to the size of the schema and its data.
+Large TEMP workloads still need profiling. Switching inside an active
+transaction remains explicitly unsupported.
+
+Keep a prepared handle until unprepare or session reset. Check its database
+handle, ANSI_NULLS and QUOTED_IDENTIFIER before fast or regular RPC dispatch.
+An incompatible context returns 586 state 2. A missing handle remains 8179.
+The original handle becomes usable when its context is restored. ARITHABORT
+and DATEFIRST changes did not invalidate it. Nine database cases and eight
+SET cases matched both reference versions in both storage modes, including
+independent inspection of rows in two same-named tables. Default schema
+changes, drop/recreate under the same database name, security context
+switching and cursor handles still require verification.

@@ -1221,3 +1221,29 @@ Outstanding: an SQL text journal cannot reliably capture failed batches with
 committed prefixes, generated values, cross-database changes, multiple outer
 transactions per request or nondeterministic inputs. Investigate storage-level
 commit records and crash-safe publication before claiming complete recovery.
+
+### Backup publication and durable recovery state
+
+Status is partial. Local checks cover file replacement, active storage names,
+missing earlier log backups, repeated and overlapping ranges, a forced timestamp
+tie, invalid snapshot metadata, NORECOVERY across reopen, and a replay error
+after a successful prefix. These are PocketTSQL format and restart invariants.
+
+- Stage full and log backups beside the destination. Sync the new file before
+  replacement, sync the directory on Unix and advance the log watermark last.
+  Encrypted backup scratch files have owner-only permissions on Unix.
+- Record the global archive position on the private snapshot. Retry a backup
+  if the archive advances during the copy. Apply only later sequences, using
+  STOPAT as an inclusive upper time bound. Legacy snapshots with valid time
+  metadata still allow a plain restore. Log replay and STOPAT require a new
+  snapshot with an archive position.
+- Persist waiting and applying states in master before exposing progress.
+  Waiting permits additional logs or explicit recovery. An interrupted copy
+  or failed replay requires starting again from a full backup. New connections
+  receive 927 in either state. Restore and DROP serialize per instance.
+
+Open risks include already-open connections, archive replacement or forks,
+multiple processes, clock reversal, the window from SQLite commit to archive
+publication, and non-atomic updates spanning master and user databases.
+Crash tests should inject process termination at each durable transition.
+A global position cannot identify a separate archive with reused numbers.

@@ -1,0 +1,94 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Phase {
+    Waiting = 1,
+    Applying = 2,
+}
+
+fn catalog_error(e: rusqlite::Error) -> SqlError {
+    SqlError::internal(format!("Restore state catalog: {e}"))
+}
+
+impl Instance {
+    // Exclude concurrent restores and DROP while the target is being replaced.
+    // Never wait here: archived SQL could itself attempt a catalog operation.
+    pub fn acquire_restore(&self) -> Result<parking_lot::MutexGuard<'_, ()>, SqlError> {
+        self.restore_lock
+            .try_lock()
+            .ok_or_else(|| SqlError::internal("Restore operation already active"))
+    }
+
+    pub(super) fn load_restore_state(&self, master: &Connection) -> Result<(), SqlError> {
+        let exists: bool = master.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__master_databases') WHERE name='restore_phase')",
+            [], |r| r.get(0)).map_err(catalog_error)?;
+        if !exists {
+            master.execute("ALTER TABLE __master_databases ADD COLUMN restore_phase INTEGER NOT NULL DEFAULT 0 CHECK(restore_phase IN (0,1,2))", []).map_err(catalog_error)?;
+        }
+        let mut stmt = master
+            .prepare("SELECT name, restore_phase FROM __master_databases WHERE restore_phase<>0")
+            .map_err(catalog_error)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(catalog_error)?;
+        let mut phases = self.restoring_dbs.write();
+        for row in rows {
+            let (name, phase) = row.map_err(catalog_error)?;
+            phases.insert(
+                name.to_ascii_lowercase(),
+                match phase {
+                    1 => Phase::Waiting,
+                    2 => Phase::Applying,
+                    _ => return Err(SqlError::internal("Invalid persisted restore phase")),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_database_restoring(&self, db: &str) -> bool {
+        self.restoring_dbs
+            .read()
+            .contains_key(&db.to_ascii_lowercase())
+    }
+
+    pub fn check_restore_ready(&self, db: &str) -> Result<(), SqlError> {
+        if self.restoring_dbs.read().get(&db.to_ascii_lowercase()) == Some(&Phase::Applying) {
+            return Err(SqlError::internal(
+                "Incomplete restore. Restart from a full backup.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn mark_restore_in_progress(&self, db: &str) -> Result<(), SqlError> {
+        self.record_restore_state(db, Some(Phase::Applying))
+    }
+
+    pub fn finish_restore(&self, db: &str, recover: bool) -> Result<(), SqlError> {
+        self.record_restore_state(db, (!recover).then_some(Phase::Waiting))
+    }
+
+    fn record_restore_state(&self, db: &str, phase: Option<Phase>) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let key = db.to_ascii_lowercase();
+        let mut phases = self.restoring_dbs.write();
+        let changed = master
+            .execute(
+                "UPDATE __master_databases SET restore_phase=?1 WHERE name=?2",
+                params![phase.map_or(0, |p| p as i64), db],
+            )
+            .map_err(catalog_error)?;
+        if changed != 1 {
+            return Err(SqlError::database_not_found(db));
+        }
+        if let Some(p) = phase {
+            phases.insert(key, p);
+        } else {
+            phases.remove(&key);
+        }
+        Ok(())
+    }
+}

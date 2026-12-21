@@ -2043,12 +2043,15 @@ impl Session {
                 stop_at,
                 recovery,
             } => {
+                let instance = Arc::clone(&self.instance);
+                let _restore = instance.acquire_restore()?;
                 let canonical = self
                     .instance
                     .resolve_database_name(name)?
                     .unwrap_or_else(|| name.clone());
                 if disk_path.is_empty() && *recovery {
-                    self.instance.set_database_restoring(&canonical, false);
+                    self.instance.check_restore_ready(&canonical)?;
+                    self.instance.finish_restore(&canonical, true)?;
                     outputs.push(ExecOutput::Message(format!(
                         "RESTORE DATABASE successfully recovered database '{name}'."
                     )));
@@ -2073,7 +2076,6 @@ impl Session {
                 let mut entries = replay_entries.into_iter()
                     .filter(|entry| entry.seq > position).peekable();
                 if entries.peek().is_some() {
-                    self.instance.set_database_restoring(&canonical, true);
                     let mut replay = Self::new_replay_session(
                         Arc::clone(&self.instance),
                         &canonical,
@@ -2085,7 +2087,7 @@ impl Session {
                         Instance::advance_restore_position(&replay.conn, entry.seq)?;
                     }
                 }
-                self.instance.set_database_restoring(&canonical, !*recovery);
+                self.instance.finish_restore(&canonical, *recovery)?;
                 if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
                     let (_, new_conn) = self
                         .instance
@@ -2106,6 +2108,8 @@ impl Session {
                 stop_at,
                 recovery,
             } => {
+                let instance = Arc::clone(&self.instance);
+                let _restore = instance.acquire_restore()?;
                 let canonical = self
                     .instance
                     .resolve_database_name(name)?
@@ -2118,6 +2122,7 @@ impl Session {
                     .instance
                     .read_log_backup(&canonical, disk_path, stop_ms)?;
                 if !entries.is_empty() {
+                    self.instance.mark_restore_in_progress(&canonical)?;
                     let mut replay = Self::new_replay_session(
                         Arc::clone(&self.instance),
                         &canonical,
@@ -2129,17 +2134,15 @@ impl Session {
                         Instance::advance_restore_position(&replay.conn, entry.seq)?;
                     }
                 }
-                if *recovery {
-                    self.instance.set_database_restoring(&canonical, false);
-                    if self.current_db().eq_ignore_ascii_case(&canonical) {
-                        let (_, new_conn) = self
-                            .instance
-                            .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
-                        self.fast_stmts.clear();
-                        self.conn.replace(new_conn);
-                        self.attach_scalar_udf_hook();
-                        self.refresh_db_schema_handle(&canonical);
-                    }
+                self.instance.finish_restore(&canonical, *recovery)?;
+                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                    let (_, new_conn) = self
+                        .instance
+                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                    self.fast_stmts.clear();
+                    self.conn.replace(new_conn);
+                    self.attach_scalar_udf_hook();
+                    self.refresh_db_schema_handle(&canonical);
                 }
                 outputs.push(ExecOutput::Message(format!(
                     "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."

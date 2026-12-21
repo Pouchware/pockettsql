@@ -73,3 +73,97 @@ fn full_snapshot_and_overlapping_logs_replay_each_row_once() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn norecovery_survives_restart_until_explicit_recovery() {
+    let dir = std::env::temp_dir().join(format!("pql-norecovery-{}", std::process::id()));
+    let open = || {
+        let inst = Instance::open_dir(dir.join("data")).unwrap();
+        inst.set_file_io_policy(FileIoPolicy {
+            allow_file_io: true,
+            backup_dir: Some(dir.clone()),
+            bulk_dir: None,
+        });
+        Engine::new(inst)
+    };
+    {
+        let engine = open();
+        let mut admin = engine.open_session("master", "sa").unwrap();
+        admin.execute_batch("CREATE DATABASE Pending").unwrap();
+        engine
+            .instance()
+            .backup_database("Pending", "pending.bak")
+            .unwrap();
+        admin
+            .execute_batch(
+                "RESTORE DATABASE Pending FROM DISK='pending.bak' WITH REPLACE, NORECOVERY",
+            )
+            .unwrap();
+    }
+    {
+        let engine = open();
+        assert_eq!(
+            engine.open_session("Pending", "sa").err().unwrap().number,
+            927
+        );
+        let mut admin = engine.open_session("master", "sa").unwrap();
+        admin
+            .execute_batch("RESTORE DATABASE Pending WITH RECOVERY")
+            .unwrap();
+    }
+    open().open_session("Pending", "sa").unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interrupted_log_cannot_be_exposed_by_restart_or_recovery_only() {
+    let dir = std::env::temp_dir().join(format!("pql-interrupted-{}", std::process::id()));
+    let open = || {
+        let inst = Instance::open_dir(dir.join("data")).unwrap();
+        inst.set_file_io_policy(FileIoPolicy {
+            allow_file_io: true,
+            backup_dir: Some(dir.clone()),
+            bulk_dir: None,
+        });
+        inst.set_wal_archive_dir(Some(dir.join("archive"))).unwrap();
+        Engine::new(inst)
+    };
+    let restore = "RESTORE DATABASE Broken FROM DISK='full.bak' WITH REPLACE";
+    {
+        let engine = open();
+        let mut admin = engine.open_session("master", "sa").unwrap();
+        admin.execute_batch("CREATE DATABASE Broken").unwrap();
+        let inst = engine.instance();
+        inst.backup_database("Broken", "full.bak").unwrap();
+        let wal = inst.wal_archiver();
+        wal.append("Broken", "CREATE TABLE Partial(id INT)")
+            .unwrap();
+        wal.append("Broken", "INSERT Missing VALUES(1)").unwrap();
+        inst.backup_log("Broken", "broken.trn").unwrap();
+        admin
+            .execute_batch(&format!("{restore}, NORECOVERY"))
+            .unwrap();
+        assert!(
+            admin
+                .execute_batch("RESTORE LOG Broken FROM DISK='broken.trn' WITH RECOVERY")
+                .is_err()
+        );
+    }
+    {
+        let engine = open();
+        let mut admin = engine.open_session("master", "sa").unwrap();
+        assert!(
+            admin
+                .execute_batch("RESTORE DATABASE Broken WITH RECOVERY")
+                .is_err()
+        );
+        assert_eq!(
+            engine.open_session("Broken", "sa").err().unwrap().number,
+            927
+        );
+        admin.execute_batch(restore).unwrap();
+        let mut db = engine.open_session("Broken", "sa").unwrap();
+        assert!(db.execute_batch("SELECT * FROM Partial").is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

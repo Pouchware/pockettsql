@@ -134,7 +134,7 @@ fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::Engine | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
+        ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
     }
     let num = err.number;
     matches!(
@@ -182,6 +182,11 @@ mod tests {
         let thrown = raised.with_origin(ErrorOrigin::Throw);
         assert_eq!(policy.classify(&thrown, false).disposition, Disposition::Rollback);
         let policy = Policy { xact_abort: false, ..policy };
+        let conversion = SqlError::new(8114, 16, 5, "conversion");
+        assert_eq!(policy.classify(&conversion, false).disposition, Disposition::Rollback);
+        let binding = conversion.with_origin(ErrorOrigin::ParameterBinding);
+        assert_eq!(policy.classify(&binding, false).disposition, Disposition::Continue);
+        assert!(!policy.classify(&binding, false).doom_if_caught);
         let violation = SqlError::new(547, 16, 1, "constraint");
         assert_eq!(policy.classify(&violation, true).disposition, Disposition::Continue);
         assert_eq!(policy.classify(&violation, false).disposition, Disposition::Rollback);

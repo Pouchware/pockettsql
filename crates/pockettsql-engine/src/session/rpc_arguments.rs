@@ -19,10 +19,12 @@ impl Session {
 }
 
 pub(super) fn convert_parameter(value: SqlValue, source: &SqlType, target: &SqlType, state: u8) -> Result<SqlValue, SqlError> {
+    source.validate_assignment_pair(target)?;
     coerce_value(value, target).map_err(|err| {
         if matches!(err.number, 220 | 241 | 242 | 244 | 245 | 248 | 8114 | 8115) {
             SqlError::new(8114, 16, state, format!("Error converting data type {} to {}.",
                 source.sql_server_name(), target.sql_server_name()))
+                .with_origin(pockettsql_types::error::ErrorOrigin::ParameterBinding)
         } else {
             err
         }

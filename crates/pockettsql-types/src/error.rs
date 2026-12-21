@@ -5,6 +5,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorOrigin {
     Engine,
+    ParameterBinding,
     Attention { statement_terminated: bool },
     /// Cancelled during schema resolution, before statement execution.
     SchemaAttention,

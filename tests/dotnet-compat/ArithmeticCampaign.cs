@@ -16,6 +16,12 @@ public sealed partial class TypedOracleTests
     private static async Task<string> ReadScalarSnapshot(SqlConnection conn, string sql)
     {
         await using var cmd = new SqlCommand(sql, conn);
+        return await CommandSnapshot(cmd);
+    }
+
+    private static async Task<string> CommandSnapshot(SqlCommand cmd)
+    {
+        var sql = cmd.CommandText;
         await using var reader = await cmd.ExecuteReaderAsync();
         var c = Assert.Single(reader.GetColumnSchema());
         Assert.True(await reader.ReadAsync(), sql);
@@ -186,5 +192,60 @@ public sealed partial class TypedOracleTests
             groups[key] = (1, $"seed={seed} index={i} {key} {detail}");
         }
         Assert.True(groups.Count == 0, string.Join("\n", groups.Values.Select(g => $"{g.Count}x {g.Example}")));
+    }
+
+    [Fact]
+    public async Task MixedArithmetic()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        var failures = new List<string>();
+        foreach (var type in new[] { System.Data.SqlDbType.Int, System.Data.SqlDbType.BigInt,
+                                    System.Data.SqlDbType.SmallInt, System.Data.SqlDbType.TinyInt })
+        foreach (var op in "+-*/%")
+        foreach (bool reverse in new[] { false, true })
+        {
+            string Query(string a, string b) => reverse ? $"SELECT {b} {op} {a} AS v" : $"SELECT {a} {op} {b} AS v";
+            var sql = Query("@a", "@b");
+            SqlCommand Build(SqlConnection conn)
+            {
+                var cmd = new SqlCommand(sql, conn);
+                var a = cmd.Parameters.Add("@a", System.Data.SqlDbType.Decimal);
+                a.Precision = 18;
+                a.Scale = 4;
+                cmd.Parameters.Add("@b", type);
+                return cmd;
+            }
+            await using var cmd = Build(local);
+            await using var oracle = reference == null ? null : Build(reference);
+            foreach (bool prepared in new[] { false, true })
+            {
+                if (prepared)
+                {
+                    cmd.Prepare();
+                    oracle?.Prepare();
+                }
+                foreach (var (x,y) in new[] { (1.25m, 3), (-12.5m, 7), (1234567890.1234m, 239) })
+                {
+                    var literal = Query($"CAST({x.ToString(System.Globalization.CultureInfo.InvariantCulture)} AS decimal(18,4))", $"CAST({y} AS {type})");
+                    async Task<string> RunCommand(SqlCommand c)
+                    {
+                        c.Parameters[0].Value = x;
+                        c.Parameters[1].Value = y;
+                        try { return await CommandSnapshot(c); }
+                        catch (SqlException e) { return $"error {e.Number} {e.Class} {e.State}"; }
+                    }
+                    var baseline = await ScalarSnapshot(local, literal);
+                    var actual = await RunCommand(cmd);
+                    var expected = reference == null ? baseline : await ScalarSnapshot(reference, literal);
+                    var rpc = oracle == null ? expected : await RunCommand(oracle);
+                    if (actual != rpc || baseline != expected || actual != baseline || baseline.StartsWith("error "))
+                        failures.Add($"{literal} prepared={prepared}\nexpected {expected}\nreference RPC {rpc}\nlocal {baseline}\nlocal RPC {actual}");
+                }
+            }
+        }
+        Assert.True(failures.Count == 0, $"{failures.Count} mismatches\n" + string.Join("\n", failures.Take(3)));
     }
 }

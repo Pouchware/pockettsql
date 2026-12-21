@@ -2261,3 +2261,17 @@ that diagnostic. SqlClient comparisons cover SQL and parameterized completion
 of driver transactions, prior rows read before NextResult raises 266, dynamic
 BEGIN, and implicit DML. Verify nested result ordering, cancellation races,
 bulk requests and prepared statement diagnostics against 2022 and 2025.
+
+### Implicit transaction entry
+
+With IMPLICIT_TRANSACTIONS enabled, an SQL BEGIN at depth zero starts
+an unnamed outer transaction before the explicit BEGIN. A SqlClient
+transaction manager BEGIN enters at depth one. The distinction affects
+named rollback, nested commit and the replay boundary.
+
+Inspect the query tree for table access before selecting an execution
+path. Scope CTE names, descend into expressions and assignments, and
+distinguish constant rowsets from table reads. SqlClient checked 14 query
+shapes against SQL Edge, plus explicit and driver nesting. Coverage does
+not establish parity for catalog-dependent functions, views, sequence
+access, failed name resolution or all implicit-transaction DDL.

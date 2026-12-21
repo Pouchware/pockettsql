@@ -529,6 +529,14 @@ fn check_boundary(requests: &[&str]) {
 fn replay_includes_implicit_begin() {
     check_boundary(&[
         "SET IMPLICIT_TRANSACTIONS ON",
+        "BEGIN TRAN",
+        "INSERT t VALUES(1)",
+        "COMMIT",
+        "INSERT t VALUES(2)",
+        "COMMIT",
+    ]);
+    check_boundary(&[
+        "SET IMPLICIT_TRANSACTIONS ON",
         "INSERT t VALUES(1)",
         "INSERT t VALUES(2)",
         "COMMIT",

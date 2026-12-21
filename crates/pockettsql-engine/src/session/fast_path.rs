@@ -55,8 +55,13 @@ impl Session {
         let result = self.compiled_select_inner(sql, pdef, rpc_args, client_ce, sink);
         // A failed read cannot lend a stale snapshot to a retry. The inner
         // statement guard has reset the statement before the snapshot ends.
-        if result.is_err() {
-            self.release_read_snapshot();
+        match &result {
+            Err(error) => {
+                self.release_read_snapshot();
+                self.record_statement_error(error);
+            }
+            Ok(Some(_)) => self.last_error = 0,
+            Ok(None) => {}
         }
         result
     }
@@ -567,6 +572,22 @@ impl Session {
     /// Returns `Ok(None)` when the statement requires the general execution pipeline (triggers, RLS,
     /// temporal, CDC/CT, OUTPUT, multi-statement, active transaction, non-sysadmin RBAC, etc.).
     pub fn execute_compiled_dml_fast(
+        &mut self,
+        sql: &str,
+        pdef: &str,
+        rpc_args: &[(&str, FastRpcVal<'_>)],
+    ) -> Result<Option<CompiledDmlOutcome>, SqlError> {
+        let result = self.try_compiled_dml(sql, pdef, rpc_args);
+        match &result {
+            Err(error) => self.record_statement_error(error),
+            Ok(Some(CompiledDmlOutcome::Done { .. })) => self.last_error = 0,
+            // A fallback or a pending group commit is not a completed statement.
+            _ => {}
+        }
+        result
+    }
+
+    fn try_compiled_dml(
         &mut self,
         sql: &str,
         pdef: &str,
@@ -1172,6 +1193,18 @@ impl Session {
 
     /// Await a queued write before recovering diagnostics from its actual bindings.
     pub async fn complete_compiled_dml(
+        &mut self,
+        outcome: CompiledDmlOutcome,
+    ) -> Result<(u64, u16), SqlError> {
+        let result = self.finish_compiled_dml(outcome).await;
+        match &result {
+            Err(error) => self.record_statement_error(error),
+            Ok(_) => self.last_error = 0,
+        }
+        result
+    }
+
+    async fn finish_compiled_dml(
         &mut self,
         outcome: CompiledDmlOutcome,
     ) -> Result<(u64, u16), SqlError> {

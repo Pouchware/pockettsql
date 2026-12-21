@@ -91,7 +91,8 @@ impl SqlError {
     }
 
     pub fn invalid_object(name: &str) -> Self {
-        Self::new(208, 16, 1, format!("Invalid object name '{name}'."))
+        let state = if name.starts_with('#') { 0 } else { 1 };
+        Self::new(208, 16, state, format!("Invalid object name '{name}'."))
     }
 
     pub fn conversion_failed(value: &str, target: &str) -> Self {

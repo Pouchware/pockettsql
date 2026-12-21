@@ -111,6 +111,18 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_filter_membership",
+            setup: "CREATE TABLE ErrFilter(id INT PRIMARY KEY, k INT NULL, active INT); CREATE UNIQUE INDEX UX_Current ON ErrFilter(k) WHERE active=1; INSERT ErrFilter VALUES(1,NULL,1),(2,NULL,0),(3,7,1),(4,7,0);",
+            query: "BEGIN TRY UPDATE ErrFilter SET active=1 WHERE id=2; END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(); END CATCH;
+                BEGIN TRY UPDATE ErrFilter SET active=1 WHERE id=4; END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(); END CATCH;
+                SELECT SUM(active) FROM ErrFilter;",
+            expected_rows: vec![
+                vec!["2601","Cannot insert duplicate key row in object 'dbo.ErrFilter' with unique index 'UX_Current'. The duplicate key value is (<NULL>)."],
+                vec!["2601","Cannot insert duplicate key row in object 'dbo.ErrFilter' with unique index 'UX_Current'. The duplicate key value is (7)."],
+                vec!["2"],
+            ],
+        },
+        Scenario {
             name: "err_parity_named_identity_initial_collision",
             setup: "CREATE TABLE ErrDown(id INT IDENTITY(20,-3) PRIMARY KEY, k INT UNIQUE); CREATE TABLE ErrUp(id INT IDENTITY PRIMARY KEY, k INT UNIQUE);",
             query: "BEGIN TRY INSERT ErrDown(k) VALUES(1),(1),(2); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;

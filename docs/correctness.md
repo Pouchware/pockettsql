@@ -2662,3 +2662,11 @@ not exercise a process crash between the conflict and counter persistence.
 A prototype retaining the TEMP trigger reduced the short batch sample to
 61 microseconds but risks stale column references across DDL and affects
 unrelated writes on the same connection. Keep statement-local lifetime.
+
+Filtered index membership updates now observe NEW keys even when assignments
+only change predicate columns. Both NULL and non-NULL conflicts, diagnostics
+and final row state passed in the seven named scenarios on 2022 and 2025.
+Computed keys conservatively take the same path and need separate probes.
+Skip candidate setup for implicit native AUTOINCREMENT when the catalog
+proves there is no other enabled unique key and no user trigger. This
+does not remove setup cost for short batches with secondary unique keys.

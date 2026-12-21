@@ -13,6 +13,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
+        let mut capture = local;
         let retain = if let Some(table) = local
             && !matches!(ins.source, InsertSource::Exec(_))
             && ins.output.as_ref().is_none_or(|o| o.into_table.is_none())
@@ -26,7 +27,14 @@ impl Session {
             let secondary: bool = self.conn.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM main.__sys_indexes WHERE object_id=?1 AND is_unique=1 AND is_disabled=0 AND is_primary_key=0)"
             ).and_then(|mut st| st.query_row([table.object_id], |r| r.get(0))).map_err(|e| self.map_sqlite_err(e))?;
-            (secondary || table.custom_identity().is_some()).then_some(table)
+            if !secondary && table.custom_identity().is_none() {
+                // Native AUTOINCREMENT supplies the only unique key. No
+                // user key is checked, even for a multi-row source.
+                capture = None;
+                None
+            } else {
+                Some(table)
+            }
         } else {
             None
         };
@@ -38,7 +46,7 @@ impl Session {
             // Hold the writer across the failed statement and the counter update.
             // Return the original error only after the counter has been committed.
             let insert = |s: &mut Self, out: &mut Vec<ExecOutput>, attempts: &mut i64| {
-                if let Some(table) = local.filter(|_| !single) {
+                if let Some(table) = capture.filter(|_| !single) {
                     s.with_write_candidate(table, None, attempts, out, |s, o| {
                         s.exec_insert_with_triggers(ins, o)
                     })
@@ -75,29 +83,41 @@ impl Session {
         let keys = self
             .conn
             .prepare_cached(
-                "SELECT DISTINCT k.column_id FROM main.__sys_index_columns k
+                "SELECT k.column_id, MAX(i.has_filter) FROM main.__sys_index_columns k
              JOIN main.__sys_indexes i ON i.object_id=k.object_id AND i.index_id=k.index_id
              JOIN main.__sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
              WHERE i.object_id=?1 AND i.is_unique=1 AND i.is_disabled=0
-               AND k.key_ordinal>0 AND c.encryption_type IS NULL",
+               AND k.key_ordinal>0 AND c.encryption_type IS NULL GROUP BY k.column_id",
             )
             .and_then(|mut stmt| {
-                stmt.query_map([table.object_id], |r| r.get::<_, i32>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
+                stmt.query_map([table.object_id], |r| {
+                    Ok((r.get::<_, i32>(0)?, r.get::<_, bool>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|e| self.map_sqlite_err(e))?;
         let columns: Vec<_> = table
             .columns
             .iter()
-            .filter(|c| keys.contains(&c.column_id) && c.masking_function.is_none())
+            .filter(|c| {
+                keys.iter().any(|(id, _)| *id == c.column_id) && c.masking_function.is_none()
+            })
             .map(|c| (c.name.clone(), c.sql_type.clone()))
             .collect();
         if columns.is_empty()
             || columns.len() > 126
             || update.is_some_and(|u| {
-                !u.assignments
-                    .iter()
-                    .any(|(name, _)| columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))
+                // A changed predicate can admit a row even when the key
+                // itself is untouched. Computed keys also depend on other fields.
+                !keys.iter().any(|(_, filtered)| *filtered)
+                    && !table
+                        .columns
+                        .iter()
+                        .any(|c| c.is_computed && keys.iter().any(|(id, _)| *id == c.column_id))
+                    && !u
+                        .assignments
+                        .iter()
+                        .any(|(name, _)| columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))
             })
         {
             return execute(self, outputs);

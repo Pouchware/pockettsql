@@ -704,7 +704,7 @@ impl Session {
             let value = self.eval_expr_typed(&top.expr, None)?;
             keep = value.top_count(top.percent.then_some(total))?;
         }
-        if self.rowcount_limit > 0 {
+        if ins.top.is_none() && self.rowcount_limit > 0 {
             keep = keep.min(self.rowcount_limit);
         }
         Ok(len.min(usize::try_from(keep).map_err(|_| SqlError::internal("Invalid TOP count."))?))

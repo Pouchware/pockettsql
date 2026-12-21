@@ -2374,3 +2374,10 @@ nullable in result metadata. ABS preserves decimal precision and scale.
 MixedTemporalKeys now passes. OrderedWorkloads still differs starting at
 the missing result metadata before a caught overflow. Treat state and row
 differences as CI risks even when client code reports success.
+
+Both live engines inserted 3, 3 and 2 rows with SET ROWCOUNT 2 and
+successive INSERT TOP(3), TOP(75) PERCENT and unrestricted four-row
+VALUES sources. Explicit TOP owns the limit for that statement only.
+Apply this in ordinary inserts and trigger transition row selection.
+OrderedWorkloads now agrees on [10,3,126] for INSERT SELECT on both
+versions. Overflow event order and identity behavior remain open.

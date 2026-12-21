@@ -66,7 +66,8 @@ fn insert_limit(
     } else {
         format!("tsql_top_limit({raw})")
     };
-    Ok(Some(if rc > 0 { format!("MIN({count}, {rc})") } else { count }))
+    // Explicit INSERT TOP supersedes SET ROWCOUNT, including PERCENT.
+    Ok(Some(count))
 }
 
 pub fn validate_insert_output(stmt: &InsertStmt) -> Result<(), SqlError> {

@@ -1,6 +1,6 @@
 pub mod temporal;
 mod numeric;
-pub use numeric::IdentityRange;
+pub use numeric::{IdentityRange, arithmetic_returns_null, integer_div_rem};
 pub mod collation;
 pub mod decimal;
 pub mod error;

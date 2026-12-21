@@ -3656,3 +3656,16 @@ INT, BIGINT, MONEY and NUMERIC(38,0) on 2022 and 2025. Only the ordered window
 has a specified input order. The scalar case records observed behavior for
 this indexed fixture. Investigate eager join preaggregation, alternate scan
 orders, removal from sliding frames and arithmetic session settings separately.
+
+### Arithmetic session policy
+
+SQL Server 2022 and 2025 agreed on all eight combinations of ANSI_WARNINGS,
+ARITHABORT and ARITHIGNORE for the ArithmeticSettings projection matrix.
+Only when both ANSI_WARNINGS and ARITHABORT were off did arithmetic faults
+yield NULL. ARITHIGNORE alone did not suppress 8134 for SELECT 10 / 0.
+Conversion error 245 remained an error. Division and modulo both require
+a representable signed quotient, including INT and BIGINT minima divided
+by negative one. The native planner and bound integer operators share this
+check. A cumulative SUM stayed NULL on subsequent cancellation, while a
+moving frame recovered. Further verify warning tokens, DML rollback and
+multi-row frame recovery at full precision beyond i128.

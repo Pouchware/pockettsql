@@ -15,6 +15,13 @@ pub(super) enum ExactAggregate {
 pub(super) struct Accumulator {
     sum: SqlDecimal,
     count: i64,
+    null_on_error: bool,
+    overflowed: bool,
+}
+
+pub(super) struct SessionAggregate {
+    kind: ExactAggregate,
+    runtime: Arc<RwLock<SessionRuntimeInfo>>,
 }
 
 fn overflow() -> rusqlite::Error {
@@ -22,6 +29,10 @@ fn overflow() -> rusqlite::Error {
 }
 
 impl ExactAggregate {
+    pub(super) fn with_runtime(self, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> SessionAggregate {
+        SessionAggregate { kind: self, runtime }
+    }
+
     fn update(
         &self,
         ctx: &FnContext<'_>,
@@ -45,16 +56,19 @@ impl ExactAggregate {
             Self::MoneySum | Self::MoneyAverage => SqlType::Money.checked_decimal(sum).is_ok(),
             _ => sum.unscaled.unsigned_abs() < 10_u128.pow(38),
         };
-        if !fits {
+        if !fits && !state.null_on_error {
             return Err(overflow());
         }
+        // A cumulative frame stays NULL after overflow. A moving frame
+        // can recover when the offending prefix leaves the frame.
+        state.overflowed = !fits || (!remove && state.overflowed);
         state.sum = sum;
         state.count += if remove { -1 } else { 1 };
         Ok(())
     }
 
     fn result(&self, state: Option<&Accumulator>) -> rusqlite::Result<Value> {
-        let Some(s) = state.filter(|s| s.count > 0) else {
+        let Some(s) = state.filter(|s| s.count > 0 && !s.overflowed) else {
             return Ok(Value::Null);
         };
         Ok(match self {
@@ -70,9 +84,12 @@ impl ExactAggregate {
                 let avg = s
                     .sum
                     .sql_quotient(SqlDecimal::from_i64(s.count), precision, scale)
-                    .and_then(|d| domain.checked_decimal(d))
-                    .map_err(|_| overflow())?;
-                Value::Text(avg.to_string())
+                    .and_then(|d| domain.checked_decimal(d));
+                match avg {
+                    Ok(d) => Value::Text(d.to_string()),
+                    Err(_) if s.null_on_error => Value::Null,
+                    Err(_) => return Err(overflow()),
+                }
             }
             Self::IntSum | Self::BigIntSum | Self::IntAverage | Self::BigIntAverage => {
                 let sum = i64::try_from(s.sum.unscaled).map_err(|_| overflow())?;
@@ -86,30 +103,32 @@ impl ExactAggregate {
     }
 }
 
-impl Aggregate<Accumulator, Value> for ExactAggregate {
+impl Aggregate<Accumulator, Value> for SessionAggregate {
     fn init(&self, _: &mut FnContext<'_>) -> rusqlite::Result<Accumulator> {
         Ok(Accumulator {
             sum: SqlDecimal::zero(0),
             count: 0,
+            null_on_error: self.runtime.read().arithmetic_returns_null(),
+            overflowed: false,
         })
     }
     fn step(&self, ctx: &mut FnContext<'_>, state: &mut Accumulator) -> rusqlite::Result<()> {
-        self.update(ctx, state, false)
+        self.kind.update(ctx, state, false)
     }
     fn finalize(
         &self,
         _: &mut FnContext<'_>,
         state: Option<Accumulator>,
     ) -> rusqlite::Result<Value> {
-        self.result(state.as_ref())
+        self.kind.result(state.as_ref())
     }
 }
 
-impl WindowAggregate<Accumulator, Value> for ExactAggregate {
+impl WindowAggregate<Accumulator, Value> for SessionAggregate {
     fn value(&self, state: Option<&mut Accumulator>) -> rusqlite::Result<Value> {
-        self.result(state.as_deref())
+        self.kind.result(state.as_deref())
     }
     fn inverse(&self, ctx: &mut FnContext<'_>, state: &mut Accumulator) -> rusqlite::Result<()> {
-        self.update(ctx, state, true)
+        self.kind.update(ctx, state, true)
     }
 }

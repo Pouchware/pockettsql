@@ -1,4 +1,3 @@
-use super::crypto_agg::register_batch3_udfs;
 use super::string_convert::*;
 use super::*;
 
@@ -848,7 +847,7 @@ pub(super) fn register_system_udfs(
         match ctx.get_raw(0) {
             ValueRef::Integer(i) if i32::try_from(i).is_err() => {
                 let g = options.read();
-                if !g.arithabort && !g.ansi_warnings {
+                if g.arithmetic_returns_null() {
                     return Ok(Value::Null);
                 }
                 Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."))
@@ -864,7 +863,7 @@ pub(super) fn register_system_udfs(
         let Some(value) = ctx.get::<Option<i64>>(0)? else { return Ok(Value::Null) };
         if let Some(n) = value.checked_abs() { return Ok(Value::Integer(n)); }
         let g = options.read();
-        if !g.arithabort && !g.ansi_warnings { return Ok(Value::Null); }
+        if g.arithmetic_returns_null() { return Ok(Value::Null); }
         Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."))
     })?;
 
@@ -874,7 +873,7 @@ pub(super) fn register_system_udfs(
     reg_det(conn, "tsql_checked_bigint", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Real(_)) {
             let g = options.read();
-            if !g.arithabort && !g.ansi_warnings {
+            if g.arithmetic_returns_null() {
                 return Ok(Value::Null);
             }
             return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."));
@@ -882,26 +881,24 @@ pub(super) fn register_system_udfs(
         ctx.get::<Value>(0)
     })?;
 
-    // 9. Exact integer division guard
-    let rt_idiv = Arc::clone(&runtime);
-    reg_det(conn, "tsql_idiv", 2, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let a: i64 = ctx.get(0)?;
-        let b: i64 = ctx.get(1)?;
-        if b == 0 {
-            let g = rt_idiv.read();
-            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
+    for (name, remainder) in [("tsql_idiv", false), ("tsql_imod", true)] {
+        let options = Arc::clone(&runtime);
+        reg_det(conn, name, -1, move |ctx| {
+            let wide = match ctx.len() {
+                2 => true, // Legacy plans omit operand width.
+                3 => ctx.get::<bool>(2)?,
+                _ => return Err(rusqlite::Error::InvalidParameterCount(ctx.len(), 3)),
+            };
+            let (Some(a), Some(b)) = (ctx.get::<Option<i64>>(0)?, ctx.get::<Option<i64>>(1)?) else {
                 return Ok(Value::Null);
+            };
+            match pockettsql_types::integer_div_rem(a, b, wide, remainder) {
+                Ok(value) => Ok(Value::Integer(value)),
+                Err(_) if options.read().arithmetic_returns_null() => Ok(Value::Null),
+                Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
             }
-            return Err(rusqlite::Error::UserFunctionError("TSQL_ERR_8134:Divide by zero error encountered.".into()));
-        }
-        a.checked_div(b).map(Value::Integer).ok_or_else(|| {
-            tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint.")
-        })
-    })?;
-
+        })?;
+    }
 
     Ok(())
 }
@@ -986,7 +983,7 @@ pub(super) fn register_ddm_udf(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
-    register_batch3_udfs(conn)
+    Ok(())
 }
 
 pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {

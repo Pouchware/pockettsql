@@ -19,6 +19,28 @@ fn missing_handle(handle: i32) -> SqlError {
 }
 
 impl Session {
+    /// Preserve the secondary preparation diagnostic on the wire. Embedded
+    /// callers continue to receive the primary error through Result.
+    pub fn execute_rpc_wire(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        let preparing = call.proc_id == Some(13)
+            || call.proc_name.eq_ignore_ascii_case("sp_prepexec")
+            || call.proc_name.eq_ignore_ascii_case("dbo.sp_prepexec");
+        match self.execute_rpc(call) {
+            Err(e) if preparing && matches!(e.number, 102 | 156 | 207 | 208 | 402 | 4104) => {
+                Ok(vec![
+                    ExecOutput::Error(e),
+                    ExecOutput::Error(SqlError::new(8180, 16, 1, "Statement(s) could not be prepared.")),
+                    ExecOutput::ReturnValue {
+                        name: "@handle".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(-1),
+                    },
+                ])
+            }
+            other => other,
+        }
+    }
+
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
         self.cancel_pending_bulk();
         self.reset_clean = false;

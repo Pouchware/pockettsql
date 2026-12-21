@@ -454,6 +454,29 @@ fn lower_value(
                 };
                 convert(&mut l, &r.sql_type);
                 convert(&mut r, &l.sql_type);
+                if l.sql_type.is_numeric() && r.sql_type.is_numeric() {
+                    let ty = widen_numeric(&l.sql_type, &r.sql_type);
+                    if matches!(ty, SqlType::Float | SqlType::Real) {
+                        let symbol = match op {
+                            BinaryOp::Add => "+",
+                            BinaryOp::Sub => "-",
+                            BinaryOp::Mul => "*",
+                            BinaryOp::Div => "/",
+                            BinaryOp::Mod => {
+                                return Err(SqlError::new(402, 16, 1, format!(
+                                    "The data types {} and {} are incompatible in the modulo operator.",
+                                    l.sql_type.sql_server_name(), r.sql_type.sql_server_name())));
+                            }
+                            _ => return Err(SqlError::internal("Invalid approximate operation")),
+                        };
+                        let single = u8::from(ty == SqlType::Real);
+                        return Ok(BoundExpr {
+                            sql: format!("tsql_approx({}, {}, '{symbol}', {single})", l.sql, r.sql),
+                            sql_type: ty,
+                            nullable: true,
+                        });
+                    }
+                }
             }
             let arithmetic = |sql: String| {
                 let sql_type = widen_numeric(&l.sql_type, &r.sql_type);

@@ -2083,3 +2083,21 @@ for ±1 plus ∓0.5 at scale zero. The minimized 65537/529 case now returns
 -20.890 at scale 23. All 3,000 direct and CTE pairs matched Edge after
 this change. Stored two-argument UDFs, mixed approximate operands and
 prepared statement reuse still require dedicated differential coverage.
+
+### Mixed numeric precedence and failed RPC preparation
+
+MixedArithmetic compares decimal(18,4) against four integer types, REAL and
+FLOAT in both operand orders with five operators, three parameter sets and
+two preparation modes. SQL Edge matched all 240 integer cases. All 120
+approximate cases initially differed because the binder selected decimal
+before approximate precedence. The approximate operator now converts both
+operands and the result at the chosen width. Modulo is rejected at binding.
+The UDF reads session settings and must not be marked deterministic.
+
+After correcting precedence, eight reuses of failed prepared commands still
+differed. Edge emits the primary error and 8180, then SqlClient attempts
+handle -1 and receives 8179. Preserve the error sequence and invalid output
+handle across inline, worker and reset RPC paths. All 360 comparisons now
+match Edge. The preparation classification is partial. Verify additional
+syntax, deferred compilation and execution failures on SQL Server. Check
+subnormal values, non-default settings and float overflow separately.

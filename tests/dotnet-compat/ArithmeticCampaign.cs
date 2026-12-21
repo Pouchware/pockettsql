@@ -203,10 +203,12 @@ public sealed partial class TypedOracleTests
         await OpenArithmeticReference(reference);
         var failures = new List<string>();
         foreach (var type in new[] { System.Data.SqlDbType.Int, System.Data.SqlDbType.BigInt,
-                                    System.Data.SqlDbType.SmallInt, System.Data.SqlDbType.TinyInt })
+                                    System.Data.SqlDbType.SmallInt, System.Data.SqlDbType.TinyInt,
+                                    System.Data.SqlDbType.Real, System.Data.SqlDbType.Float })
         foreach (var op in "+-*/%")
         foreach (bool reverse in new[] { false, true })
         {
+            bool approximate = type is System.Data.SqlDbType.Real or System.Data.SqlDbType.Float;
             string Query(string a, string b) => reverse ? $"SELECT {b} {op} {a} AS v" : $"SELECT {a} {op} {b} AS v";
             var sql = Query("@a", "@b");
             SqlCommand Build(SqlConnection conn)
@@ -227,6 +229,7 @@ public sealed partial class TypedOracleTests
                     cmd.Prepare();
                     oracle?.Prepare();
                 }
+                int execution = 0;
                 foreach (var (x,y) in new[] { (1.25m, 3), (-12.5m, 7), (1234567890.1234m, 239) })
                 {
                     var literal = Query($"CAST({x.ToString(System.Globalization.CultureInfo.InvariantCulture)} AS decimal(18,4))", $"CAST({y} AS {type})");
@@ -235,17 +238,23 @@ public sealed partial class TypedOracleTests
                         c.Parameters[0].Value = x;
                         c.Parameters[1].Value = y;
                         try { return await CommandSnapshot(c); }
-                        catch (SqlException e) { return $"error {e.Number} {e.Class} {e.State}"; }
+                        catch (SqlException e) { return string.Join(" / ", e.Errors.Cast<SqlError>().Select(err => $"error {err.Number} {err.Class} {err.State}")); }
                     }
                     var baseline = await ScalarSnapshot(local, literal);
                     var actual = await RunCommand(cmd);
                     var expected = reference == null ? baseline : await ScalarSnapshot(reference, literal);
-                    var rpc = oracle == null ? expected : await RunCommand(oracle);
-                    if (actual != rpc || baseline != expected || actual != baseline || baseline.StartsWith("error "))
+                    var invalid = approximate && op == '%';
+                    var contract = invalid && prepared
+                        ? execution == 0 ? "error 402 16 1 / error 8180 16 1" : "error 8179 16 1"
+                        : expected;
+                    execution++;
+                    var rpc = oracle == null ? contract : await RunCommand(oracle);
+                    if (actual != rpc || baseline != expected || rpc != contract ||
+                        (invalid ? baseline != "error 402 16 1" : baseline.StartsWith("error ")))
                         failures.Add($"{literal} prepared={prepared}\nexpected {expected}\nreference RPC {rpc}\nlocal {baseline}\nlocal RPC {actual}");
                 }
             }
         }
-        Assert.True(failures.Count == 0, $"{failures.Count} mismatches\n" + string.Join("\n", failures.Take(3)));
+        Assert.True(failures.Count == 0, $"{failures.Count} mismatches\n" + string.Join("\n", failures.Take(6)));
     }
 }

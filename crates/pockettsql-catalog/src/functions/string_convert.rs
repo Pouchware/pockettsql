@@ -840,6 +840,35 @@ pub(super) fn register_string_and_convert_udfs(
         }
     })?;
 
+    let approx_runtime = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_approx", 4, move |ctx| {
+        let Some((a, b)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
+            return Ok(Value::Null);
+        };
+        let single = ctx.get::<bool>(3)?;
+        let narrow = |x: f64| if single { f64::from(x as f32) } else { x };
+        let (a, b) = (narrow(a), narrow(b));
+        let result = match ctx.get_raw(2) {
+            ValueRef::Text(b"+") => a + b,
+            ValueRef::Text(b"-") => a - b,
+            ValueRef::Text(b"*") => a * b,
+            ValueRef::Text(b"/") => a / b,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        let value = narrow(result);
+        if !value.is_finite() {
+            let g = approx_runtime.read();
+            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
+                return Ok(Value::Null);
+            }
+            if b == 0.0 && matches!(ctx.get_raw(2), ValueRef::Text(b"/")) {
+                return Err(tsql_udf_err(8134, 16, 1, "Divide by zero error encountered."));
+            }
+            return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow in floating point expression."));
+        }
+        Ok(Value::Real(value))
+    })?;
+
     // 6. Exact Decimal UDFs (tsql_dec_div omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
     reg_det(conn, "tsql_dec_add", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_add(b))

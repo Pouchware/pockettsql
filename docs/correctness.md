@@ -3511,3 +3511,11 @@ BackfillTransactions now includes full result traversal and column names,
 types, sizes, precision, scale and nullability. Raw command tags, NOCOUNT
 in nested calls, scalar return values and mixed client behavior need more
 coverage. The encoder test compares the two local paths, not oracle bytes.
+
+### Scalar execution counts
+
+RoutineCounts reproduced the spurious zero on EXEC of a scalar function.
+Use the same uncounted completion as DDL. Direct and parameterized paths
+now match both references across the scalar call, a NOCOUNT procedure,
+outer writes, explicit NOCOUNT changes, a zero-row delete and final count.
+This does not yet test return status binding on a native RPC.

@@ -333,10 +333,7 @@ impl Session {
             sql_type: eff_ret_ty,
             value: ret_val,
         });
-        outputs.push(ExecOutput::RowCount {
-            count: 0,
-            is_select: false,
-        });
+        outputs.push(ExecOutput::Done);
         Ok(())
     }
 

@@ -522,28 +522,28 @@ impl<'a> Parser<'a> {
                 constraint,
             });
         } else if self.eat_kw("ADD") {
-            if self.check_kw("CONSTRAINT")
-                || self.check_kw("PRIMARY")
-                || self.check_kw("UNIQUE")
-                || self.check_kw("FOREIGN")
-                || self.check_kw("CHECK")
-                || self.check_kw("DEFAULT")
-            {
-                let c = self.parse_table_constraint()?;
-                if let Some(wc) = with_check {
-                    actions.push(AlterTableAction::AddConstraintWithCheck {
-                        constraint: c,
-                        with_check: wc,
-                    });
-                } else {
-                    actions.push(AlterTableAction::AddConstraint(c));
-                }
-            } else {
-                loop {
-                    actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
+            loop {
+                if self.check_kw("CONSTRAINT")
+                    || self.check_kw("PRIMARY")
+                    || self.check_kw("UNIQUE")
+                    || self.check_kw("FOREIGN")
+                    || self.check_kw("CHECK")
+                    || self.check_kw("DEFAULT")
+                {
+                    let c = self.parse_table_constraint()?;
+                    if let Some(wc) = with_check {
+                        actions.push(AlterTableAction::AddConstraintWithCheck {
+                            constraint: c,
+                            with_check: wc,
+                        });
+                    } else {
+                        actions.push(AlterTableAction::AddConstraint(c));
                     }
+                } else {
+                    actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
                 }
             }
         } else if self.eat_kw("ALTER") {

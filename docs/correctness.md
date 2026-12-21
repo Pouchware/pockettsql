@@ -3395,3 +3395,19 @@ and rollback of DROP with an unrelated quoted default.
 Pending checks include CREATE-time duplicate constraint names, multiple
 actions targeting one column, stored procedures, embedded diagnostic
 chains, and safe removal on tables with incoming foreign keys.
+
+### Constraint declarations share a statement namespace
+
+CREATE TABLE and ALTER TABLE now collect explicit constraint names before
+publishing DDL, check for duplicates within the statement, and resolve
+external conflicts in the target schema. Repeated inline DEFAULT clauses
+are retained as invalid declarations for binding. Each ALTER ADD item is
+parsed independently. Later changes see earlier default bindings inside
+the DDL savepoint.
+
+DefaultCreation matched both 2022 and 2025 across 26 cases in memory and
+on disk. The suite compares ordered diagnostic numbers, severity and
+state, surviving columns, and both target and pre-existing defaults. Cases
+include mixed constraint kinds, case variants, separate schemas and mixed
+column/constraint additions. Nondefault database collations and the
+precedence of simultaneous unrelated binding errors remain unverified.

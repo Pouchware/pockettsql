@@ -261,3 +261,30 @@ fn single_file_snapshots_never_publish_or_restore_partial_filegroups() {
     drop(inst);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn replication_snapshots_respect_restore_exclusivity_and_storage_boundaries() {
+    let dir = std::env::temp_dir().join(format!("pql-replica-{}", std::process::id()));
+    let source = Instance::open_dir(&dir).unwrap();
+    source.create_database("Data").unwrap();
+    let engine = Engine::new(source.clone());
+    let mut writer = engine.open_session("Data", "sa").unwrap();
+    writer.execute_batch("CREATE TABLE t(i INT); INSERT t VALUES(7)").unwrap();
+    let snapshots = source.export_user_db_snapshots().unwrap();
+    let bytes = &snapshots[0].1;
+    let target = Instance::in_memory().unwrap();
+    assert!(target.restore_user_db_snapshot_bytes("master", bytes).is_err());
+    target.restore_user_db_snapshot_bytes("Copy", bytes).unwrap();
+    let replica = Engine::new(target.clone());
+    let mut reader = replica.open_session("Copy", "sa").unwrap();
+    assert_eq!(target.restore_user_db_snapshot_bytes("Copy", bytes).unwrap_err().number, 3101);
+    let results = reader.execute_batch("SELECT i FROM t").unwrap();
+    let ExecOutput::ResultSet(rows) = &results[0] else { panic!() };
+    assert_eq!(rows.rows, vec![vec![SqlValue::Int(7)]]);
+    writer.execute_batch("CREATE TABLE More(i INT) ON Archive").unwrap();
+    assert!(source.export_user_db_snapshots().is_err());
+    drop(writer);
+    drop(engine);
+    drop(source);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -107,7 +107,11 @@ impl SqlType {
             return Ok(SqlValue::Bit(v != 0));
         }
         if !self.accepts_integer_storage(v) {
-            return Err(overflow(self));
+            return Err(match self {
+                Self::TinyInt | Self::SmallInt => SqlError::new(220, 16, if *self == Self::TinyInt { 2 } else { 1 }, format!(
+                    "Arithmetic overflow error for data type {}, value = {v}.", self.sql_server_name())),
+                _ => overflow(self),
+            });
         }
         Ok(match self {
             Self::TinyInt => SqlValue::TinyInt(v as u8),
@@ -281,7 +285,7 @@ impl SqlValue {
     /// means unlimited. A supplied cardinality denotes TOP PERCENT.
     pub fn top_count(&self, cardinality: Option<i64>) -> Result<i64, SqlError> {
         let invalid = || SqlError::new(1014, 15, 1, "A TOP or FETCH clause contains an invalid value.");
-        let non_integer = || SqlError::new(1060, 15, 1, "The TOP or FETCH row count must be an integer.");
+        let non_integer = || SqlError::new(1060, 15, 1, "The number of rows provided for a TOP or FETCH clauses row count parameter must be an integer.");
         if self.is_null() {
             return Err(invalid());
         }

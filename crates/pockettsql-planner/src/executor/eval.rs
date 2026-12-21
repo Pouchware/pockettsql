@@ -113,6 +113,7 @@ pub fn eval_expr(
     match expr {
         Expr::Null => Ok(SqlValue::Null),
         Expr::Bool(b) => Ok(SqlValue::Bit(*b)),
+        Expr::Money(value) => Ok(SqlValue::Decimal(*value)),
         Expr::Int(s) | Expr::Float(s) => SqlValue::numeric_literal(s).map(|(_, value)| value),
         Expr::String { value, .. } => Ok(SqlValue::String(value.clone())),
         Expr::Binary(b) => Ok(SqlValue::Binary(b.clone())),

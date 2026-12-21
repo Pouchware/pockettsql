@@ -734,6 +734,32 @@ pub(super) fn expr_needs_from_scope(expr: &Expr) -> bool {
     }
 }
 
+/// Bind a scalar whose value goes into a variable or a parameter. The value
+/// takes the declared type by the same rules as CAST.
+pub(super) fn bind_with_target(
+    expr: &Expr,
+    target: Option<&SqlType>,
+    bind: impl Fn(&Expr) -> Result<pockettsql_binder::BoundQuery, SqlError>,
+) -> Result<pockettsql_binder::BoundQuery, SqlError> {
+    let bound = bind(expr)?;
+    let Some(target) = target else { return Ok(bound) };
+    let source = &bound.columns[0].sql_type;
+    let unchanged = source == target
+        || matches!(source, SqlType::Null | SqlType::SqlVariant)
+        || *target == SqlType::SqlVariant
+        || source.widens_integer_to(target);
+    if unchanged {
+        return Ok(bound);
+    }
+    source.validate_assignment_pair(target)?;
+    bind(&Expr::Cast { expr: Box::new(expr.clone()), sql_type: target.clone(), is_try: false })
+}
+
+/// Error 137 has state 1 when the variable is the target of an assignment.
+pub(super) fn undeclared_target(name: &str) -> SqlError {
+    SqlError::new(137, 15, 1, format!("Must declare the scalar variable \"@{name}\"."))
+}
+
 pub(super) fn extract_col_exprs_for_select_assign(
     expr: &Expr,
     assigned: &[String],

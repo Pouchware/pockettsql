@@ -29,7 +29,7 @@ impl<'a> Access<'a> {
     pub fn assignment(mut self, s: &'a SelectAssignStmt) -> bool {
         self.declarations(&s.ctes)
             || self.sources(&s.from)
-            || s.assignments.iter().any(|(_, _, e)| self.expr(e))
+            || s.assignments.iter().any(|(_, e)| self.expr(e))
             || self.optional(s.where_clause.as_ref())
             || self.optional(s.having.as_ref())
             || s.top.as_ref().is_some_and(|top| self.expr(&top.expr))
@@ -180,7 +180,7 @@ impl<'a> Access<'a> {
                         }
                         if matches!(
                             value,
-                            Bool(_) | Int(_) | Float(_) | String { .. } | Binary(_)
+                            Bool(_) | Int(_) | Float(_) | Money(_) | String { .. } | Binary(_)
                         ) {
                             break;
                         }
@@ -223,7 +223,7 @@ impl<'a> Access<'a> {
             Null
             | Bool(_)
             | Int(_)
-            | Float(_)
+            | Float(_) | Money(_)
             | String { .. }
             | Binary(_)
             | Var(_)

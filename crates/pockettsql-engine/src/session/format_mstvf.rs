@@ -768,59 +768,6 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
     }
 }
 
-pub(super) fn apply_assign_op(
-    op: AssignOp,
-    cur: SqlValue,
-    rhs: SqlValue,
-    ty: &SqlType,
-) -> Result<SqlValue, SqlError> {
-    if matches!(op, AssignOp::Assign) {
-        return Ok(rhs);
-    }
-    if cur.is_null() || rhs.is_null() {
-        return Ok(SqlValue::Null);
-    }
-    if ty.is_string()
-        && matches!(op, AssignOp::AddAssign) {
-            return Ok(SqlValue::String(format!(
-                "{}{}",
-                cur.to_display_string(),
-                rhs.to_display_string()
-            )));
-        }
-    if let (SqlValue::Decimal(a), SqlValue::Decimal(b)) = (&cur, &rhs) {
-        let res = match op {
-            AssignOp::AddAssign => a.checked_add(*b)?,
-            AssignOp::SubAssign => a.checked_sub(*b)?,
-            AssignOp::MulAssign => a.checked_mul(*b)?,
-            AssignOp::DivAssign => a.checked_div(*b)?,
-            _ => *b,
-        };
-        return Ok(SqlValue::Decimal(res));
-    }
-    let a = cur.as_i64()?.unwrap_or(0);
-    let b = rhs.as_i64()?.unwrap_or(0);
-    let out = match op {
-        AssignOp::AddAssign => a.wrapping_add(b),
-        AssignOp::SubAssign => a.wrapping_sub(b),
-        AssignOp::MulAssign => a.wrapping_mul(b),
-        AssignOp::DivAssign => {
-            if b == 0 {
-                return Err(SqlError::divide_by_zero());
-            }
-            a / b
-        }
-        AssignOp::ModAssign => {
-            if b == 0 {
-                return Err(SqlError::divide_by_zero());
-            }
-            a % b
-        }
-        AssignOp::Assign => b,
-    };
-    coerce_value(SqlValue::BigInt(out), ty)
-}
-
 pub(crate) fn split_two_part_name(raw: &str) -> (Option<&str>, &str) {
     let parts: Vec<&str> = raw
         .split('.')

@@ -419,6 +419,15 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Float(s))
             }
             Some(Token {
+                kind: TokenKind::MoneyLit(s),
+                ..
+            }) => {
+                self.advance();
+                let value = pockettsql_types::SqlDecimal::parse_money(&s, false)
+                    .map_err(|_| SqlError::new(151, 15, 1, format!("'{s}' is an invalid money value.")))?;
+                Ok(Expr::Money(value))
+            }
+            Some(Token {
                 kind: TokenKind::StringLit { value, is_unicode },
                 ..
             }) => {

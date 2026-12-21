@@ -597,33 +597,35 @@ impl ScalarUdfVm<'_> {
         } else {
             rewrite_expr_for_tv(expr, &self.table_vars)
         };
-        let sel = SelectStmt {
-            ctes: Vec::new(),
-            xml_namespaces: Vec::new(),
-            body: SetExpr::Query(QuerySpec {
-                distinct: false,
-                top: None,
-                projection: vec![SelectItem::Expr {
-                    expr: eff_expr,
-                    alias: None,
-                }],
-                into: None,
-                from: Vec::new(),
-                where_clause: None,
-                group_by: Vec::new(),
-                group_by_sets: None,
-                having: None,
-                window_defs: Vec::new(),
-            }),
-            order_by: Vec::new(),
-            offset: None,
-            fetch: None,
-            for_json: None,
-            for_xml: None,
-            max_recursion: None,
-            query_hints: Default::default(),
-        };
-        let bound = bind_select(&sel, self.conn, self)?;
+        let bound = bind_with_target(&eff_expr, expected, |e| {
+            let sel = SelectStmt {
+                ctes: Vec::new(),
+                xml_namespaces: Vec::new(),
+                body: SetExpr::Query(QuerySpec {
+                    distinct: false,
+                    top: None,
+                    projection: vec![SelectItem::Expr {
+                        expr: e.clone(),
+                        alias: None,
+                    }],
+                    into: None,
+                    from: Vec::new(),
+                    where_clause: None,
+                    group_by: Vec::new(),
+                    group_by_sets: None,
+                    having: None,
+                    window_defs: Vec::new(),
+                }),
+                order_by: Vec::new(),
+                offset: None,
+                fetch: None,
+                for_json: None,
+                for_xml: None,
+                max_recursion: None,
+                query_hints: Default::default(),
+            };
+            bind_select(&sel, self.conn, self)
+        })?;
         let mut stmt = self
             .conn
             .prepare(&bound.sql)
@@ -751,13 +753,12 @@ impl ScalarUdfVm<'_> {
                 }
                 Ok(FlowSignal::None)
             }
-            Stmt::SetVar { name, op, value } => {
+            Stmt::SetVar { name, value } => {
                 let key = name.to_ascii_lowercase();
-                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                    return Err(SqlError::undeclared_variable(&format!("@{name}")));
+                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                    return Err(undeclared_target(name));
                 };
-                let rhs = self.eval_expr(value, Some(&ty))?;
-                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                let next = self.eval_expr(value, Some(&ty))?;
                 self.vars.insert(key, (ty, next));
                 Ok(FlowSignal::None)
             }
@@ -765,24 +766,24 @@ impl ScalarUdfVm<'_> {
                 let assigned_names: Vec<String> = sa
                     .assignments
                     .iter()
-                    .map(|(n, _, _)| n.to_ascii_lowercase())
+                    .map(|(n, _)| n.to_ascii_lowercase())
                     .collect();
-                let is_self_ref = !sa.from.is_empty()
+                let is_self_ref = (!sa.from.is_empty() || sa.assignments.len() > 1)
                     && sa
                         .assignments
                         .iter()
-                        .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+                        .any(|(_, e)| expr_references_any_var(e, &assigned_names));
                 if is_self_ref {
-                    for (var_name, _, _) in &sa.assignments {
+                    for (var_name, _) in &sa.assignments {
                         if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
-                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                            return Err(undeclared_target(var_name));
                         }
                     }
                     let mut col_proj: Vec<Expr> = Vec::new();
                     let rewritten_rhs: Vec<Expr> = sa
                         .assignments
                         .iter()
-                        .map(|(_, _, e)| {
+                        .map(|(_, e)| {
                             extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
                         })
                         .collect();
@@ -828,17 +829,14 @@ impl ScalarUdfVm<'_> {
                                 let tk = format!("__sa_{idx}");
                                 self.vars.insert(tk, (val.default_type(), val));
                             }
-                            for ((var_name, op, _), rw_e) in
+                            for ((var_name, _), rw_e) in
                                 sa.assignments.iter().zip(rewritten_rhs.iter())
                             {
                                 let key = var_name.to_ascii_lowercase();
-                                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                                    return Err(SqlError::undeclared_variable(&format!(
-                                        "@{var_name}"
-                                    )));
+                                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                                    return Err(undeclared_target(var_name));
                                 };
-                                let rhs = self.eval_expr(rw_e, Some(&ty))?;
-                                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                                let next = self.eval_expr(rw_e, Some(&ty))?;
                                 self.vars.insert(key, (ty, next));
                             }
                         }
@@ -854,7 +852,7 @@ impl ScalarUdfVm<'_> {
                 let projection: Vec<SelectItem> = sa
                     .assignments
                     .iter()
-                    .map(|(_, _, e)| SelectItem::Expr {
+                    .map(|(_, e)| SelectItem::Expr {
                         expr: e.clone(),
                         alias: None,
                     })
@@ -885,13 +883,12 @@ impl ScalarUdfVm<'_> {
                 let rs = self.run_query(&sel)?;
                 self.rowcount = rs.rows.len() as i32;
                 for row in rs.rows {
-                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row) {
+                    for ((var_name, _), val) in sa.assignments.iter().zip(row) {
                         let key = var_name.to_ascii_lowercase();
-                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                            return Err(undeclared_target(var_name));
                         };
-                        let coerced = coerce_value(val, &ty)?;
-                        let next = apply_assign_op(*op, cur, coerced, &ty)?;
+                        let next = coerce_value(val, &ty)?;
                         self.vars.insert(key, (ty, next));
                     }
                 }

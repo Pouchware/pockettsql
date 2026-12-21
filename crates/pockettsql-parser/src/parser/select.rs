@@ -26,7 +26,10 @@ impl<'a> Parser<'a> {
                         | TokenKind::MinusEq
                         | TokenKind::StarEq
                         | TokenKind::SlashEq
-                        | TokenKind::PercentEq,
+                        | TokenKind::PercentEq
+                        | TokenKind::AmpEq
+                        | TokenKind::PipeEq
+                        | TokenKind::CaretEq,
                     ..
                 })
             ) {
@@ -41,7 +44,8 @@ impl<'a> Parser<'a> {
                     };
                     let op = self.parse_assign_op()?;
                     let expr = self.parse_expr()?;
-                    assignments.push((var_name, op, expr));
+                    let value = Self::assigned_value(op, Expr::Var(var_name.clone()), expr);
+                    assignments.push((var_name, value));
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }
@@ -102,17 +106,30 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?))
     }
 
-    pub(super) fn parse_assign_op(&mut self) -> Result<AssignOp, SqlError> {
-        let op = match self.advance().map(|t| &t.kind) {
-            Some(TokenKind::Eq) => AssignOp::Assign,
-            Some(TokenKind::PlusEq) => AssignOp::AddAssign,
-            Some(TokenKind::MinusEq) => AssignOp::SubAssign,
-            Some(TokenKind::StarEq) => AssignOp::MulAssign,
-            Some(TokenKind::SlashEq) => AssignOp::DivAssign,
-            Some(TokenKind::PercentEq) => AssignOp::ModAssign,
+    /// Operator of a compound assignment, or `None` for a plain `=`.
+    pub(super) fn parse_assign_op(&mut self) -> Result<Option<BinaryOp>, SqlError> {
+        let op = match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::Eq) => None,
+            Some(TokenKind::PlusEq) => Some(BinaryOp::Add),
+            Some(TokenKind::MinusEq) => Some(BinaryOp::Sub),
+            Some(TokenKind::StarEq) => Some(BinaryOp::Mul),
+            Some(TokenKind::SlashEq) => Some(BinaryOp::Div),
+            Some(TokenKind::PercentEq) => Some(BinaryOp::Mod),
+            Some(TokenKind::AmpEq) => Some(BinaryOp::BitAnd),
+            Some(TokenKind::PipeEq) => Some(BinaryOp::BitOr),
+            Some(TokenKind::CaretEq) => Some(BinaryOp::BitXor),
             _ => return Err(self.unexpected()),
         };
+        self.advance();
         Ok(op)
+    }
+
+    /// `target op= value` has exactly the type rules of `target op value`.
+    pub(super) fn assigned_value(op: Option<BinaryOp>, target: Expr, value: Expr) -> Expr {
+        match op {
+            Some(op) => Expr::BinaryOp { op, left: Box::new(target), right: Box::new(value) },
+            None => value,
+        }
     }
 
     pub(super) fn parse_subquery(&mut self) -> Result<SelectStmt, SqlError> {
@@ -606,7 +623,10 @@ impl<'a> Parser<'a> {
                     | TokenKind::MinusEq
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
-                    | TokenKind::PercentEq,
+                    | TokenKind::PercentEq
+                    | TokenKind::AmpEq
+                    | TokenKind::PipeEq
+                    | TokenKind::CaretEq,
                 ..
             })
         ) {

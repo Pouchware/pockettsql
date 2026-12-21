@@ -319,7 +319,7 @@ pub(super) fn expr_is_anti_null_check(expr: &Expr, rel_idx: usize, rels: &[RelSc
 pub(super) fn can_expr_be_null(expr: &Expr, rels: &[RelScanSpec], extra_conjs: &[Expr]) -> bool {
     match expr {
         Expr::Null => true,
-        Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) => false,
+        Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) => false,
         Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => {
             let Some((qual, col)) = extract_col_ref(expr) else {
                 return true;
@@ -556,6 +556,7 @@ pub(super) fn resolve_subquery_expr(
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)
+        | Expr::Money(_)
         | Expr::String { .. }
         | Expr::Binary(_)
         | Expr::Var(_)

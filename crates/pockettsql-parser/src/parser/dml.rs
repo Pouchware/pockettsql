@@ -144,8 +144,9 @@ impl<'a> Parser<'a> {
             }) = self.peek().cloned()
             {
                 self.advance();
-                self.expect_tok(&TokenKind::Eq)?;
+                let op = self.parse_assign_op()?;
                 let val = self.parse_expr()?;
+                let val = Self::assigned_value(op, Expr::Var(v.clone()), val);
                 var_assignments.push((v, val));
                 if !self.eat_tok(&TokenKind::Comma) {
                     break;
@@ -211,40 +212,13 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            let compound_op = if self.eat_tok(&TokenKind::PlusEq) {
-                Some(BinaryOp::Add)
-            } else if self.eat_tok(&TokenKind::MinusEq) {
-                Some(BinaryOp::Sub)
-            } else if self.eat_tok(&TokenKind::StarEq) {
-                Some(BinaryOp::Mul)
-            } else if self.eat_tok(&TokenKind::SlashEq) {
-                Some(BinaryOp::Div)
-            } else if self.eat_tok(&TokenKind::PercentEq) {
-                Some(BinaryOp::Mod)
-            } else if self.eat_tok(&TokenKind::AmpEq) {
-                Some(BinaryOp::BitAnd)
-            } else if self.eat_tok(&TokenKind::PipeEq) {
-                Some(BinaryOp::BitOr)
-            } else if self.eat_tok(&TokenKind::CaretEq) {
-                Some(BinaryOp::BitXor)
-            } else {
-                self.expect_tok(&TokenKind::Eq)?;
-                None
-            };
+            let compound_op = self.parse_assign_op()?;
             let rhs = if compound_op.is_none() && self.eat_kw("DEFAULT") {
                 Expr::Default
             } else {
                 self.parse_expr()?
             };
-            let val = if let Some(op) = compound_op {
-                Expr::BinaryOp {
-                    left: Box::new(Expr::Ident(col.clone())),
-                    op,
-                    right: Box::new(rhs),
-                }
-            } else {
-                rhs
-            };
+            let val = Self::assigned_value(compound_op, Expr::Ident(col.clone()), rhs);
             assignments.push((col, val));
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;

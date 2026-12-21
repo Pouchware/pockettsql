@@ -28,6 +28,8 @@ pub enum TokenKind {
     StringLit { value: String, is_unicode: bool },
     HexLit(Vec<u8>),
     IntLit(String),
+    /// Includes the currency symbol.
+    MoneyLit(String),
     FloatLit(String),
     // Punctuation & Operators
     LParen,
@@ -99,7 +101,7 @@ enum RawToken {
     #[regex(r"\$[\p{L}_][\p{L}0-9_$]*")]
     DollarIdent,
 
-    #[regex(r"[$€£¥]([0-9]+(\.[0-9]+)?|\.[0-9]+)")]
+    #[regex(r"[$¢£¤¥\u{09F2}\u{09F3}\u{0E3F}\u{17DB}\u{20A0}-\u{20B1}\u{FDFC}\u{FE69}\u{FF04}\u{FFE0}\u{FFE1}\u{FFE5}\u{FFE6}]( *[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+))?")]
     CurrencyLit,
 
     #[regex(r"0[xX]", lex_hex)]
@@ -315,13 +317,7 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                 RawToken::Temp => TokenKind::TempTable(slice.to_string()),
                 RawToken::DollarIdent => TokenKind::DollarIdent(slice.to_string()),
                 RawToken::CurrencyLit => {
-                    let sym_len = slice.chars().next().map_or(1, char::len_utf8);
-                    let num = &slice[sym_len..];
-                    if num.contains('.') {
-                        TokenKind::FloatLit(num.to_string())
-                    } else {
-                        TokenKind::IntLit(num.to_string())
-                    }
+                    TokenKind::MoneyLit(slice.to_string())
                 }
                 RawToken::Hex => {
                     let hex = &slice[2..];

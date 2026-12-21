@@ -245,6 +245,7 @@ fn rewrite_expr_for_derived(
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)
+        | Expr::Money(_)
         | Expr::String { .. }
         | Expr::Binary(_)
         | Expr::Var(_)

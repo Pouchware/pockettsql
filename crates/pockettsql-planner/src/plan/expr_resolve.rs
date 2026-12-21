@@ -6,6 +6,7 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)
+        | Expr::Money(_)
         | Expr::String { .. }
         | Expr::Binary(_)
         | Expr::Var(_)
@@ -531,6 +532,7 @@ fn resolve_expr_node(
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)
+        | Expr::Money(_)
         | Expr::String { .. }
         | Expr::Binary(_)
         | Expr::Var(_)
@@ -806,7 +808,7 @@ pub(super) fn collect_expr_rel_indices(expr: &Expr, rels: &[RelScanSpec], out: &
 
 pub(super) fn is_const_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Var(_) => true,
+        Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Var(_) => true,
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => {
             is_const_literal(expr)
         }
@@ -828,6 +830,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
     match expr {
         Expr::Null => (SqlType::Int, true),
         Expr::Bool(_) => (SqlType::Bit, false),
+        Expr::Money(_) => (SqlType::Money, false),
         Expr::Int(s) | Expr::Float(s) => pockettsql_types::SqlValue::numeric_literal(s)
             .map(|(ty, _)| (ty, false)).unwrap_or((SqlType::Null, true)),
         Expr::String { is_unicode, .. } => (

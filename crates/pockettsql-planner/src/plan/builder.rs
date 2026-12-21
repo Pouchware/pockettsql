@@ -681,7 +681,7 @@ pub(super) fn build_plan_internal(
     // PG 19 `clauses.c` #5: `NOT NULL` constant folding (`IS DISTINCT FROM`, `IS NULL`, `COALESCE`)
     let non_null_checker = |e: &Expr| -> bool {
         match e {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) => true,
+            Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) => true,
             Expr::CompoundIdent(parts) if parts.len() == 2 => rels
                 .iter()
                 .position(|r| r.alias_lower == parts[0])

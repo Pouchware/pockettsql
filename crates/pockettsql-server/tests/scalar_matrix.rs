@@ -46,11 +46,11 @@ fn check(cases: Vec<(String, String)>) {
 
 #[test]
 fn datetime_millisecond_ticks() {
-    // DATETIME has 300 ticks per second. Round to a tick, then back to milliseconds.
+    // DATETIME has 300 ticks per second. DATEDIFF truncates the tick to milliseconds.
     check((0..1000).map(|ms| {
         let ticks = (ms * 300 + 500) / 1000;
-        let rounded = (ticks * 1000 + 150) / 300;
-        (format!("DATEDIFF(ms, CAST('20240101' AS DATETIME), CAST('2024-01-01T00:00:00.{ms:03}' AS DATETIME))"), rounded.to_string())
+        let whole = ticks * 1000 / 300;
+        (format!("DATEDIFF(ms, CAST('20240101' AS DATETIME), CAST('2024-01-01T00:00:00.{ms:03}' AS DATETIME))"), whole.to_string())
     }).collect());
 }
 

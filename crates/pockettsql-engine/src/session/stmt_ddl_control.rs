@@ -790,13 +790,12 @@ impl Session {
                 }
                 Ok(FlowSignal::None)
             }
-            Stmt::SetVar { name, op, value } => {
+            Stmt::SetVar { name, value } => {
                 let key = name.to_ascii_lowercase();
-                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                    return Err(SqlError::undeclared_variable(&format!("@{name}")));
+                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                    return Err(undeclared_target(name));
                 };
-                let rhs = self.eval_expr_typed(value, Some(&ty))?;
-                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                let next = self.eval_expr_typed(value, Some(&ty))?;
                 self.vars.insert(key, (ty, next));
                 Ok(FlowSignal::None)
             }
@@ -804,7 +803,7 @@ impl Session {
                 // A storage lock repeats the statement, so earlier assignments
                 // of the failed attempt must not accumulate.
                 let before: Vec<_> = sa.assignments.iter()
-                    .filter_map(|(name, _, _)| self.vars.get_key_value(&name.to_ascii_lowercase()))
+                    .filter_map(|(name, _)| self.vars.get_key_value(&name.to_ascii_lowercase()))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
                 let result = self.exec_select_assign_stmt(sa);
@@ -1421,7 +1420,7 @@ impl Session {
         expr: &Expr,
         expected: Option<&SqlType>,
     ) -> Result<SqlValue, SqlError> {
-        let bound = self.bind_scalar_expression(expr)?;
+        let bound = bind_with_target(expr, expected, |e| self.bind_scalar_expression(e))?;
         self.eval_bound_scalar(&bound, expected)
     }
 
@@ -1564,24 +1563,25 @@ impl Session {
         let assigned_names: Vec<String> = sa
             .assignments
             .iter()
-            .map(|(n, _, _)| n.to_ascii_lowercase())
+            .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
-        let is_self_ref = !sa.from.is_empty()
+        // Later assignments see the values of earlier ones.
+        let is_self_ref = (!sa.from.is_empty() || sa.assignments.len() > 1)
             && sa
                 .assignments
                 .iter()
-                .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+                .any(|(_, e)| expr_references_any_var(e, &assigned_names));
         if is_self_ref {
-            for (var_name, _, _) in &sa.assignments {
+            for (var_name, _) in &sa.assignments {
                 if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
-                    return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                    return Err(undeclared_target(var_name));
                 }
             }
             let mut col_proj: Vec<Expr> = Vec::new();
             let rewritten_rhs: Vec<Expr> = sa
                 .assignments
                 .iter()
-                .map(|(_, _, e)| {
+                .map(|(_, e)| {
                     extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
                 })
                 .collect();
@@ -1632,17 +1632,14 @@ impl Session {
                         let tk = format!("__sa_{idx}");
                         self.vars.insert(tk, (val.default_type(), val));
                     }
-                    for ((var_name, op, _), rw_e) in
+                    for ((var_name, _), rw_e) in
                         sa.assignments.iter().zip(rewritten_rhs.iter())
                     {
                         let key = var_name.to_ascii_lowercase();
-                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                            return Err(SqlError::undeclared_variable(&format!(
-                                "@{var_name}"
-                            )));
+                        let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                            return Err(undeclared_target(var_name));
                         };
-                        let rhs = self.eval_expr_typed(rw_e, Some(&ty))?;
-                        let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                        let next = self.eval_expr_typed(rw_e, Some(&ty))?;
                         self.vars.insert(key, (ty, next));
                     }
                 }
@@ -1658,7 +1655,7 @@ impl Session {
         let projection: Vec<SelectItem> = sa
             .assignments
             .iter()
-            .map(|(_, _, e)| SelectItem::Expr {
+            .map(|(_, e)| SelectItem::Expr {
                 expr: e.clone(),
                 alias: None,
             })
@@ -1694,13 +1691,12 @@ impl Session {
         let rs = rs_res?;
         self.rowcount = rs.rows.len() as i32;
         for row in rs.rows {
-            for ((var_name, op, _), val) in sa.assignments.iter().zip(row) {
+            for ((var_name, _), val) in sa.assignments.iter().zip(row) {
                 let key = var_name.to_ascii_lowercase();
-                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                    return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                    return Err(undeclared_target(var_name));
                 };
-                let coerced = coerce_value(val, &ty)?;
-                let next = apply_assign_op(*op, cur, coerced, &ty)?;
+                let next = coerce_value(val, &ty)?;
                 self.vars.insert(key, (ty, next));
             }
         }

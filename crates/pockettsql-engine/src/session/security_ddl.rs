@@ -436,7 +436,7 @@ impl Session {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
-        let ddl = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
+        let (ddl, types) = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
         let mut pk_cols: Vec<String> = Vec::new();
         for c in constraints {
             if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
@@ -455,8 +455,12 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(i, col)| {
-                let (eff_ty, alias_null) = resolve_sql_type_alias(&self.conn, &col.sql_type)
-                    .unwrap_or_else(|_| (col.sql_type.clone(), None));
+                let (eff_ty, alias_null) = if col.computed_expr.is_some() {
+                    (types[i].clone(), None)
+                } else {
+                    resolve_sql_type_alias(&self.conn, &col.sql_type)
+                        .unwrap_or_else(|_| (col.sql_type.clone(), None))
+                };
                 let eff_nullable = col.nullable.or(alias_null);
                 let is_pk = col.is_primary_key || pk_cols.contains(&col.name.to_ascii_lowercase());
                 let col_collation = if eff_ty.is_string() {

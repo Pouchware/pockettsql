@@ -518,7 +518,6 @@ pub enum Stmt {
     },
     SetVar {
         name: String,
-        op: AssignOp,
         value: Expr,
     },
     SelectAssign(SelectAssignStmt),
@@ -603,16 +602,6 @@ pub enum FetchOrientation {
     Relative(Box<Expr>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssignOp {
-    Assign,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    ModAssign,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct VarDecl {
     pub name: String,
@@ -689,7 +678,7 @@ pub struct SelectAssignStmt {
     pub ctes: Vec<Cte>,
     pub distinct: bool,
     pub top: Option<TopClause>,
-    pub assignments: Vec<(String, AssignOp, Expr)>,
+    pub assignments: Vec<(String, Expr)>,
     pub from: Vec<TableRef>,
     pub where_clause: Option<Expr>,
     pub group_by: Vec<Expr>,
@@ -1257,6 +1246,8 @@ pub enum Expr {
     Bool(bool),
     Int(String),
     Float(String),
+    /// A literal with a currency symbol. The scale is always four.
+    Money(pockettsql_types::SqlDecimal),
     String { value: String, is_unicode: bool },
     Binary(Vec<u8>),
     Var(String),

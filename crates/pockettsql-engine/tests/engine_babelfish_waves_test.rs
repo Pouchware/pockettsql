@@ -1344,8 +1344,8 @@ fn wave15_babelfish_tsql_compat() {
     ] {
         assert_eq!(
             sess.execute_batch(bad_sql).unwrap_err().number,
-            293,
-            "expected Msg 293 for {bad_sql}"
+            235,
+            "expected Msg 235 for {bad_sql}"
         );
     }
 
@@ -2382,7 +2382,7 @@ fn wave23_p1_tsql_wire_parity() {
                     CURRENT_TIMEZONE_ID(),
                     ORIGINAL_DB_NAME(),
                     DATABASE_PRINCIPAL_ID('no_such_principal_xyz'),
-                    CAST('1.25e2' AS DECIMAL(10, 2)),
+                    CAST('125' AS DECIMAL(10, 2)),
                     CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 102),
                     CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 106),
                     CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 107);",

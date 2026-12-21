@@ -192,6 +192,23 @@ pub(super) fn register_datetime_udfs(
         Ok(Value::Integer(val))
     })?;
     let rt_dn = Arc::clone(&runtime);
+    reg_det(conn, "tsql_datetime_instant", 1, |ctx| {
+        let v = ctx.get_raw(0);
+        if matches!(v, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let Some((dt, ..)) = parse_datetime_val(v) else {
+            return Err(tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
+        };
+        let exact = pockettsql_types::convert::datetime_tick(dt);
+        let nanos = exact.and_utc().timestamp_subsec_nanos();
+        let whole = exact.format("%Y-%m-%d %H:%M:%S");
+        Ok(Value::Text(if nanos.is_multiple_of(1_000_000) {
+            format!("{whole}.{:03}", nanos / 1_000_000)
+        } else {
+            format!("{whole}.{nanos:09}")
+        }))
+    })?;
     reg_det(conn, "tsql_datename", 2, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
@@ -1269,6 +1286,13 @@ pub(super) fn apply_datediff_big(part: &str, d1: NaiveDateTime, d2: NaiveDateTim
 }
 
 pub(super) fn apply_datediff(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -> Option<i64> {
+    // Count the crossed boundaries, not the elapsed time.
+    let boundaries = |unit: i64| {
+        let since_midnight = |t: NaiveDateTime|
+            (i64::from(t.time().num_seconds_from_midnight()) * 1_000_000_000 + i64::from(t.time().nanosecond())) / unit;
+        (d2.date() - d1.date()).num_days().checked_mul(86_400_000_000_000 / unit)?
+            .checked_add(since_midnight(d2) - since_midnight(d1))
+    };
     match part.trim().to_ascii_lowercase().as_str() {
         "year" | "yy" | "yyyy" => Some((d2.year() - d1.year()) as i64),
         "quarter" | "qq" | "q" => {
@@ -1303,9 +1327,9 @@ pub(super) fn apply_datediff(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -
             let t2 = d2.date().and_hms_opt(d2.time().hour(), d2.time().minute(), d2.time().second()).unwrap();
             Some((t2 - t1).num_seconds())
         }
-        "millisecond" | "ms" => Some((d2 - d1).num_milliseconds()),
-        "microsecond" | "mcs" => (d2 - d1).num_microseconds(),
-        "nanosecond" | "ns" => (d2 - d1).num_nanoseconds(),
+        "millisecond" | "ms" => boundaries(1_000_000),
+        "microsecond" | "mcs" => boundaries(1_000),
+        "nanosecond" | "ns" => boundaries(1),
         _ => None,
     }
 }

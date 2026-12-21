@@ -836,6 +836,20 @@ pub(super) fn register_string_and_convert_udfs(
         // `=TYPE` carries an explicit style, `~TYPE` none and `^TYPE` asks for
         // the FOR XML and FOR JSON form.
         if let Some(spec) = source.strip_prefix(['=', '~', '^']) {
+            let text_target = matches!(target.split('(').next(),
+                Some("NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT"));
+            if !text_target {
+                let (dateformat, round_abort) = {
+                    let guard = rt_conv.read();
+                    (guard.dateformat.clone(), guard.numeric_roundabort)
+                };
+                return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
+                    Ok(value) => Ok(value),
+                    Err(_) if is_try => Ok(Value::Null),
+                    Err(e) if matches!(e.number, 220 | 232 | 237 | 248 | 294 | 8115) && rt_conv.write().suppress_arithmetic(8115) => Ok(Value::Null),
+                    Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
+                };
+            }
             let style = match source.as_bytes()[0] {
                 b'=' => Some(style),
                 b'~' => Some(pockettsql_types::text::NO_STYLE),
@@ -917,6 +931,23 @@ pub(super) fn register_string_and_convert_udfs(
             })
         })?;
     }
+    let options = Arc::clone(&runtime);
+    reg_det(conn, "tsql_money", 5, move |ctx| {
+        let op = ctx.get::<String>(2)?.chars().next().unwrap_or(' ');
+        let small = ctx.get::<bool>(3)?;
+        let wide = ctx.get::<bool>(4)?;
+        // An integer operand takes the money type before the operation.
+        for i in 0..2 {
+            if small && !wide && let ValueRef::Integer(n) = ctx.get_raw(i) && !(-214_748..=214_748).contains(&n) {
+                if options.write().suppress_arithmetic(8115) {
+                    return Ok(Value::Null);
+                }
+                return Err(tsql_udf_err(220, 16, 3, format!(
+                    "Arithmetic overflow error for data type smallmoney, value = {n}.")));
+            }
+        }
+        dec_bin_op(&options, ctx.get_raw(0), ctx.get_raw(1), |a, b| a.money_op(b, op, small))
+    })?;
     reg_det(conn, "tsql_dec_neg", 1, |ctx| {
         let v = ctx.get_raw(0);
         if matches!(v, ValueRef::Null) {
@@ -1026,22 +1057,11 @@ pub(super) fn register_string_and_convert_udfs(
 }
 
 /// Character conversion of a value whose T-SQL type is `spec`.
-fn typed_text(target: &str, val: ValueRef<'_>, spec: &str, style: Option<i64>) -> Result<String, pockettsql_types::SqlError> {
+/// Read a storage value by its declared type.
+fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Result<pockettsql_types::SqlValue, pockettsql_types::SqlError> {
     use pockettsql_types::{SqlError, SqlValue};
-    let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
-    let target = SqlType::deserialize_spec(target).ok_or_else(invalid)?;
-    let source = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
-    let style_or_none = style.unwrap_or(pockettsql_types::text::NO_STYLE);
-    if source == SqlType::SqlVariant {
-        let packed = value_ref_to_string(val);
-        let (base, value) = SqlValue::decode_variant_json(&packed).ok_or_else(invalid)?;
-        if base.renders_as_text() {
-            return pockettsql_types::text::convert(&value, &base, style_or_none, &target);
-        }
-        let text = SqlValue::String(value.to_display_string());
-        return pockettsql_types::text::convert(&text, &SqlType::VarChar(None), style_or_none, &target);
-    }
-    let value = match (&source, val) {
+    let invalid = || pockettsql_types::SqlError::internal(format!("Invalid {spec} storage value."));
+    Ok(match (source, val) {
         (ty, _) if ty.is_datetime() => {
             let (dt, offset, _, _) = parse_datetime_val(val).ok_or_else(invalid)?;
             if matches!(ty, SqlType::DateTimeOffset(_)) {
@@ -1064,8 +1084,67 @@ fn typed_text(target: &str, val: ValueRef<'_>, spec: &str, style: Option<i64>) -
             }
         }
         (_, ValueRef::Integer(i)) => SqlValue::BigInt(i),
+        (SqlType::Binary(_) | SqlType::VarBinary(_), ValueRef::Blob(b)) => SqlValue::Binary(b.to_vec()),
         _ => SqlValue::String(value_ref_to_string(val)),
+    })
+}
+
+/// Conversion whose error or rounding depends on the declared source type.
+fn typed_convert(
+    target: &str, val: ValueRef<'_>, spec: &str, style: i64, dateformat: &str, round_abort: bool,
+) -> Result<Value, pockettsql_types::SqlError> {
+    use pockettsql_types::{SqlError, SqlValue, convert};
+    let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
+    let to = SqlType::deserialize_spec(target).ok_or_else(invalid)?;
+    let source = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
+    if convert::applies(&source, &to) {
+        let value = convert::convert(&typed_value(val, &source, spec)?, &source, &to, round_abort)?;
+        return Ok(match value {
+            SqlValue::Null => Value::Null,
+            SqlValue::Float(f) => Value::Real(f),
+            SqlValue::Real(f) => Value::Real(f64::from(f)),
+            SqlValue::Decimal(d) => Value::Text(d.to_string()),
+            SqlValue::DateTime2(dt) => Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+            other => Value::Integer(other.as_i64()?.ok_or_else(invalid)?),
+        });
+    }
+    let instant = if source == SqlType::DateTime && !matches!(to, SqlType::DateTime | SqlType::SmallDateTime | SqlType::Date) {
+        let (dt, ..) = parse_datetime_val(val).ok_or_else(invalid)?;
+        Some(pockettsql_types::temporal::format_timestamp(convert::datetime_instant(dt)))
+    } else {
+        None
     };
+    let input = instant.as_ref().map_or(val, |s| ValueRef::Text(s.as_bytes()));
+    convert_value_with_style_fmt(target, input, style, dateformat, round_abort, "").map_err(|text| {
+        let Some(mut e) = SqlError::from_storage_function(&text) else { return SqlError::internal(text) };
+        let legacy = matches!(to, SqlType::DateTime | SqlType::SmallDateTime);
+        if legacy && e.number == 241 && source.is_string() && convert::looks_like_date(&value_ref_to_string(val)) {
+            e = SqlError::new(242, 16, 3, format!(
+                "The conversion of a varchar data type to a {} data type resulted in an out-of-range value.", to.sql_server_name()));
+        }
+        if e.number == 242 {
+            e.message = e.message.replacen("a varchar data type", &format!("a {} data type", convert::source_name(&source)), 1);
+        }
+        e
+    })
+}
+
+fn typed_text(target: &str, val: ValueRef<'_>, spec: &str, style: Option<i64>) -> Result<String, pockettsql_types::SqlError> {
+    use pockettsql_types::{SqlError, SqlValue};
+    let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
+    let target = SqlType::deserialize_spec(target).ok_or_else(invalid)?;
+    let source = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
+    let style_or_none = style.unwrap_or(pockettsql_types::text::NO_STYLE);
+    if source == SqlType::SqlVariant {
+        let packed = value_ref_to_string(val);
+        let (base, value) = SqlValue::decode_variant_json(&packed).ok_or_else(invalid)?;
+        if base.renders_as_text() {
+            return pockettsql_types::text::convert(&value, &base, style_or_none, &target);
+        }
+        let text = SqlValue::String(value.to_display_string());
+        return pockettsql_types::text::convert(&text, &SqlType::VarChar(None), style_or_none, &target);
+    }
+    let value = typed_value(val, &source, spec)?;
     match style {
         Some(style) => pockettsql_types::text::convert(&value, &source, style, &target),
         None => pockettsql_types::text::serialized(&value, &source),

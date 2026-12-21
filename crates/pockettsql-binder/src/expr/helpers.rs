@@ -531,7 +531,6 @@ pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<Stri
             }
             Stmt::SetVar {
                 name,
-                op: AssignOp::Assign,
                 value,
             } => {
                 let e = subst_expr(value, subst);
@@ -705,7 +704,7 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
         if matches!(cur, SqlType::Money | SqlType::SmallMoney)
             || matches!(next, SqlType::Money | SqlType::SmallMoney)
         {
-            return SqlType::Money;
+            return if cur == SqlType::Money || *next == SqlType::Money { SqlType::Money } else { SqlType::SmallMoney };
         }
         return widen_numeric(&cur, next);
     }
@@ -745,10 +744,34 @@ fn decimal_operand(expr: &Expr, ty: &SqlType, parameterized: bool) -> (i32, i32)
     ty.precision_and_scale()
 }
 
+/// Money keeps its scale unless a decimal operand widens the result.
+fn money_result(l: &SqlType, r: &SqlType) -> Option<SqlType> {
+    let money = |ty: &SqlType| matches!(ty, SqlType::Money | SqlType::SmallMoney);
+    let joins = |ty: &SqlType| money(ty) || ty.is_integer() || matches!(ty, SqlType::Bit | SqlType::Null);
+    if !(money(l) || money(r)) || !joins(l) || !joins(r) {
+        return None;
+    }
+    Some(if *l == SqlType::Money || *r == SqlType::Money { SqlType::Money } else { SqlType::SmallMoney })
+}
+
 pub(super) fn decimal_arithmetic(
     op: BinaryOp, left: &Expr, right: &Expr, l: &BoundExpr, r: &BoundExpr,
     parameterized: bool,
 ) -> Result<BoundExpr, SqlError> {
+    if let Some(sql_type) = money_result(&l.sql_type, &r.sql_type) {
+        let symbol = match op {
+            BinaryOp::Add => '+',
+            BinaryOp::Sub => '-',
+            BinaryOp::Mul => '*',
+            BinaryOp::Div => '/',
+            BinaryOp::Mod => '%',
+            _ => return Err(SqlError::internal("Invalid money operation")),
+        };
+        let small = u8::from(sql_type == SqlType::SmallMoney);
+        let wide = u8::from(l.sql_type == SqlType::BigInt || r.sql_type == SqlType::BigInt);
+        let sql = format!("tsql_money({}, {}, '{symbol}', {small}, {wide})", l.sql, r.sql);
+        return Ok(BoundExpr { sql, sql_type, nullable: true });
+    }
     let (p1, s1) = decimal_operand(left, &l.sql_type, parameterized);
     let (p2, s2) = decimal_operand(right, &r.sql_type, parameterized);
     let (a, b) = (p1 - s1, p2 - s2);
@@ -841,17 +864,14 @@ pub fn normalize_literal_for_column(
     if target_col.is_decimal()
         && let Expr::String { value, .. } = expr
     {
-        let d = if matches!(target_col, SqlType::Money | SqlType::SmallMoney) {
-            SqlDecimal::parse_money(value, matches!(target_col, SqlType::SmallMoney))?
-        } else {
-            SqlDecimal::parse(value)?
-        };
-        let idx = ctx.push_param(SqlValue::Decimal(d));
-        return Ok(BoundExpr {
-            sql: format!("?{idx}"),
-            sql_type: target_col.clone(),
-            nullable: false,
-        });
+        // An invalid literal only fails for a row that needs it.
+        let bound = lower_expr(expr, ctx, scope)?;
+        let text = SqlValue::String(value.clone());
+        if let Ok(number) = pockettsql_types::convert::convert(&text, &bound.sql_type, target_col, false) {
+            let idx = ctx.push_param(number);
+            return Ok(BoundExpr { sql: format!("?{idx}"), sql_type: target_col.clone(), nullable: false });
+        }
+        return Ok(bound);
     }
     if matches!(target_col, SqlType::Json) {
         let be = lower_expr(expr, ctx, scope)?;
@@ -888,9 +908,17 @@ pub fn normalize_literal_for_column(
         if matches!(expr, Expr::Null) || be.sql_type == SqlType::Null {
             return Ok(be);
         }
+        if be.sql_type == *target_col {
+            return Ok(be);
+        }
+        if be.sql_type == SqlType::SqlVariant {
+            return Err(SqlError::implicit_variant(target_col.sql_server_name()));
+        }
+        be.sql_type.validate_assignment_pair(target_col)?;
+        let hint = conversion_source(&be.sql_type, target_col);
         let spec_idx = ctx.push_param(SqlValue::String(target_col.serialize_spec()));
         return Ok(BoundExpr {
-            sql: format!("tsql_convert(?{spec_idx}, {}, 0, 0)", be.sql),
+            sql: format!("tsql_convert(?{spec_idx}, {}, 0, 0{hint})", be.sql),
             sql_type: target_col.clone(),
             nullable: be.nullable,
         });

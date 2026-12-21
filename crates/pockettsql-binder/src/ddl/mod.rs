@@ -745,23 +745,27 @@ pub(super) fn create_temporal_triggers(
     Ok(())
 }
 
+/// Column types include the ones that computed expressions produce.
 pub fn build_temp_table_ddl(
     phys: &str,
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
     conn: &Connection,
-) -> Result<String, SqlError> {
+) -> Result<(String, Vec<SqlType>), SqlError> {
     validate_identity_count(phys, columns.iter().filter(|c| c.identity.is_some()).count())?;
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     let scope = DdlScope::definitions(columns);
     let mut parts = Vec::with_capacity(columns.len() + 1);
+    let mut types = Vec::with_capacity(columns.len());
     for col in columns {
         let is_pk_col = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
-        parts.push(build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?.sql);
+        let bound = build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?;
+        parts.push(bound.sql);
+        types.push(bound.ty);
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
         c.name.eq_ignore_ascii_case(&table_pk_cols[0])
@@ -777,11 +781,11 @@ pub fn build_temp_table_ddl(
             parts.push(format!("UNIQUE ({})", keys.join(", ")));
         }
     }
-    Ok(format!(
+    Ok((format!(
         "CREATE TEMP TABLE {} ({})",
         sqlite_ident(phys),
         parts.join(", ")
-    ))
+    ), types))
 }
 
 fn foreign_target(

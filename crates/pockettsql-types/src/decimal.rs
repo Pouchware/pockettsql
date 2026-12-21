@@ -146,6 +146,33 @@ impl SqlDecimal {
         Ok(Self { unscaled, scale })
     }
 
+    /// Fixed-scale arithmetic of money and smallmoney. Products round and
+    /// quotients drop the remaining digits.
+    pub fn money_op(self, rhs: Self, op: char, small: bool) -> Result<Self, SqlError> {
+        let (name, limit) = if small { ("smallmoney", i128::from(i32::MAX)) } else { ("money", i128::from(i64::MAX)) };
+        let overflow = || SqlError::new(8115, 16, 2, format!(
+            "Arithmetic overflow error converting expression to data type {name}."));
+        let (a, b) = (self.rescale(4)?.unscaled, rhs.rescale(4)?.unscaled);
+        if matches!(op, '/' | '%') && b == 0 {
+            return Err(SqlError::divide_by_zero());
+        }
+        let unscaled = match op {
+            '+' => a + b,
+            '-' => a - b,
+            '*' => {
+                let product = a.checked_mul(b).ok_or_else(overflow)?;
+                (product + product.signum() * 5_000) / 10_000
+            }
+            '/' => a.checked_mul(10_000).ok_or_else(overflow)? / b,
+            '%' => a % b,
+            _ => return Err(SqlError::internal("Invalid money operation.")),
+        };
+        if unscaled > limit || unscaled < -limit - 1 {
+            return Err(overflow());
+        }
+        Ok(Self { unscaled, scale: 4 })
+    }
+
     pub fn parse_money(input: &str, is_smallmoney: bool) -> Result<Self, SqlError> {
         let s = input.trim();
         if s.is_empty() {
@@ -158,12 +185,19 @@ impl SqlDecimal {
         let mut saw_digit = false;
 
         let syntax_err = || {
-            SqlError::new(
-                293,
-                16,
-                0,
-                "Cannot convert a char value to money. The char value has incorrect syntax.",
-            )
+            if is_smallmoney {
+                SqlError::new(293, 16, 0, "Cannot convert char value to smallmoney. The char value has incorrect syntax.")
+            } else {
+                SqlError::new(235, 16, 0, "Cannot convert a char value to money. The char value has incorrect syntax.")
+            }
+        };
+        let overflow = || {
+            if is_smallmoney {
+                SqlError::new(294, 16, 0,
+                    "The conversion from char data type to smallmoney data type resulted in a smallmoney overflow error.")
+            } else {
+                SqlError::new(8115, 16, 2, "Arithmetic overflow error converting expression to data type money.")
+            }
         };
 
         for ch in s.chars() {
@@ -213,27 +247,23 @@ impl SqlDecimal {
 
         let parsed = Self::parse(&cleaned).map_err(|e| {
             if e.number == 8115 {
-                e
+                overflow()
             } else {
                 syntax_err()
             }
         })?;
-        let d4 = parsed.rescale(4)?;
+        let d4 = parsed.rescale(4).map_err(|_| overflow())?;
         if is_smallmoney {
             const SM_MIN: i128 = -2_147_483_648;
             const SM_MAX: i128 = 2_147_483_647;
             if d4.unscaled < SM_MIN || d4.unscaled > SM_MAX {
-                return Err(SqlError::arithmetic_overflow(
-                    "Arithmetic overflow error converting expression to data type smallmoney.",
-                ));
+                return Err(overflow());
             }
         } else {
             const M_MIN: i128 = -9_223_372_036_854_775_808;
             const M_MAX: i128 = 9_223_372_036_854_775_807;
             if d4.unscaled < M_MIN || d4.unscaled > M_MAX {
-                return Err(SqlError::arithmetic_overflow(
-                    "Arithmetic overflow error converting expression to data type money.",
-                ));
+                return Err(overflow());
             }
         }
         Ok(d4)

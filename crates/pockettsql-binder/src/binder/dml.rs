@@ -9,7 +9,7 @@ pub fn simple_insert_operands(stmt: &InsertStmt) -> bool {
     let [row] = rows.as_slice() else { return false };
     stmt.top.is_none() && stmt.output.is_none()
         && row.iter().all(|e| matches!(e, Expr::Null | Expr::Int(_) | Expr::Bool(_)
-            | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_)))
+            | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_)))
 }
 
 /// SQLite silently chooses between duplicate targets. Reject them at
@@ -1544,6 +1544,7 @@ pub fn checked_assignment(
     if *source == SqlType::SqlVariant {
         return Err(SqlError::implicit_variant(col_type.sql_server_name()));
     }
+    source.validate_assignment_pair(col_type)?;
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
         || (*col_type == SqlType::UniqueIdentifier && source != col_type)
         || (col_type.is_string() && source.renders_as_text())

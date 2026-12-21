@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use pockettsql_catalog::find_fulltext_index;
 use pockettsql_parser::{
-    AssignOp, BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
+    BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
 };
-use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, parse_guid_str};
+use pockettsql_types::{SqlError, SqlType, SqlValue, parse_guid_str};
 
 use crate::binder::{BindContext, ScopeColumn};
 use crate::lower::{sql_value_to_sqlite_param, sqlite_ident};
@@ -110,7 +110,12 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
         if ty.is_datetime() {
             for v in values.iter_mut() {
-                if ty.common_temporal(&v.sql_type).is_some() && v.sql_type != ty {
+                if v.sql_type == SqlType::DateTime && matches!(ty, SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)) {
+                    // Compare the exact tick, which seven digits cannot hold.
+                    let zone = if matches!(ty, SqlType::DateTimeOffset(_)) { " || ' +00:00'" } else { "" };
+                    v.sql = format!("(tsql_datetime_instant({}){zone})", v.sql);
+                    v.sql_type = ty.clone();
+                } else if ty.common_temporal(&v.sql_type).is_some() && v.sql_type != ty {
                     v.sql = branch_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
                     v.sql_type = ty.clone();
                 }
@@ -141,7 +146,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
         if ty.is_decimal() {
             for v in values {
                 if v.sql_type.is_string() {
-                    v.sql = format!("tsql_convert('{}', {}, 0, 0, 'text')", ty.serialize_spec(), v.sql);
+                    v.sql = format!("tsql_convert('{}', {}, 0, 0{})", ty.serialize_spec(), v.sql, conversion_source(&v.sql_type, &ty));
                     v.sql_type = ty.clone();
                 }
                 v.sql = format!("CAST(({}) AS TEXT) COLLATE TSQL_DECIMAL", v.sql);
@@ -149,7 +154,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
             return Ok(());
         }
         for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
-            v.sql = format!("tsql_convert('{}', {}, 0, 0, 'text')", ty.serialize_spec(), v.sql);
+            v.sql = format!("tsql_convert('{}', {}, 0, 0{})", ty.serialize_spec(), v.sql, conversion_source(&v.sql_type, &ty));
             v.sql_type = ty.clone();
         }
     } else if let Some(lhs) = values.first_mut() && lhs.sql_type.is_string() {
@@ -163,6 +168,47 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
 pub(crate) fn invalid_variant_argument(position: usize, function: &str) -> SqlError {
     SqlError::new(8116, 16, 1, format!(
         "Argument data type sql_variant is invalid for argument {} of {function} function.", position + 1))
+}
+
+fn is_bitwise(ty: &SqlType) -> bool {
+    ty.is_integer() || matches!(ty, SqlType::Bit | SqlType::Null)
+}
+
+/// Bitwise operators work on integers. One operand may be a string or a
+/// binary value, which takes the integer type of the other.
+fn bitwise_operands(op: BinaryOp, l: &mut BoundExpr, r: &mut BoundExpr) -> Result<(), SqlError> {
+    let symbol = match op {
+        BinaryOp::BitAnd => '&',
+        BinaryOp::BitOr => '|',
+        BinaryOp::BitXor => '^',
+        _ => return Ok(()),
+    };
+    let convertible = |ty: &SqlType| matches!(ty,
+        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
+        | SqlType::Binary(_) | SqlType::VarBinary(_));
+    match (is_bitwise(&l.sql_type), is_bitwise(&r.sql_type)) {
+        (true, true) => Ok(()),
+        (true, false) if convertible(&r.sql_type) => {
+            bitwise_value(r, &l.sql_type);
+            Ok(())
+        }
+        (false, true) if convertible(&l.sql_type) => {
+            bitwise_value(l, &r.sql_type);
+            Ok(())
+        }
+        (false, false) if l.sql_type.is_numeric() => Err(SqlError::new(8117, 16, 1, format!(
+            "Operand data type {} is invalid for '{symbol}' operator.", l.sql_type.sql_server_name()))),
+        _ => Err(SqlError::new(402, 16, 1, format!(
+            "The data types {} and {} are incompatible in the '{symbol}' operator.",
+            l.sql_type.sql_server_name(), r.sql_type.sql_server_name()))),
+    }
+}
+
+fn bitwise_value(value: &mut BoundExpr, ty: &SqlType) {
+    let ty = if *ty == SqlType::Null { &SqlType::Int } else { ty };
+    value.sql = format!("tsql_convert('{}', {}, 0, 0{})", ty.serialize_spec(), value.sql, conversion_source(&value.sql_type, ty));
+    value.sql_type = ty.clone();
+    value.nullable = true;
 }
 
 /// Reject operand pairs that have no arithmetic or string meaning.
@@ -264,7 +310,12 @@ impl BoundExpr {
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
 pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
-    if target.is_string() && (source.renders_as_text() || *source == SqlType::SqlVariant) {
+    // Integers of any width share one storage form.
+    let plain = source == target || (source.is_integer() && target.is_integer());
+    if (target.is_string() && (source.renders_as_text() || *source == SqlType::SqlVariant))
+        || (!plain && pockettsql_types::convert::applies(source, target))
+        || (!plain && target.is_datetime() && !(*source == SqlType::Date && matches!(target, SqlType::DateTime2(_))) && (source.is_datetime() || source.is_string()))
+    {
         // The marker says that no style was given.
         return format!(", '~{}'", source.serialize_spec());
     }
@@ -426,6 +477,10 @@ fn lower_value(
                 nullable: false,
             })
         }
+        Expr::Money(value) => {
+            let idx = ctx.push_param(SqlValue::Decimal(*value));
+            Ok(BoundExpr { sql: format!("?{idx}"), sql_type: SqlType::Money, nullable: false })
+        }
         Expr::Int(s) | Expr::Float(s) => {
             let (sql_type, value) = SqlValue::numeric_literal(s)?;
             let idx = ctx.push_param(value);
@@ -533,7 +588,7 @@ fn lower_value(
             match op {
                 UnaryOp::Plus => Ok(inner),
                 UnaryOp::Minus => {
-                    let nullable = inner.nullable || !matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_));
+                    let nullable = inner.nullable || !matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_) | Expr::Money(_));
                     if inner.sql_type.is_decimal() {
                         Ok(BoundExpr {
                             sql: format!("tsql_dec_neg({})", inner.sql),
@@ -557,6 +612,10 @@ fn lower_value(
                     sql_type: SqlType::Bit,
                     nullable: inner.nullable,
                 }),
+                UnaryOp::BitNot if inner.sql_type.is_numeric() && !is_bitwise(&inner.sql_type) => {
+                    Err(SqlError::new(8117, 16, 1, format!(
+                        "Operand data type {} is invalid for '~' operator.", inner.sql_type.sql_server_name())))
+                }
                 UnaryOp::BitNot => Ok(BoundExpr {
                     sql: match inner.sql_type {
                         SqlType::TinyInt => format!("((~({})) & 255)", inner.sql),
@@ -573,6 +632,7 @@ fn lower_value(
             let mut r = lower_expr(right, ctx, scope)?;
             // Numeric operators can produce NULL on arithmetic failure.
             // The metadata is independent of the current ARITHABORT mode.
+            bitwise_operands(*op, &mut l, &mut r)?;
             let nullable = l.nullable || r.nullable ||
                 (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
                     && l.sql_type.is_numeric() && r.sql_type.is_numeric());
@@ -612,7 +672,7 @@ fn lower_value(
                     let legacy = matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
                     if text.sql_type.is_string() && (legacy || ty.is_numeric() && *ty != SqlType::Bit) {
                         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
-                        text.sql = format!("tsql_convert(?{idx}, {}, 0, 0, 'text')", text.sql);
+                        text.sql = format!("tsql_convert(?{idx}, {}, 0, 0{})", text.sql, conversion_source(&text.sql_type, ty));
                         text.sql_type = ty.clone();
                     }
                 };
@@ -869,11 +929,11 @@ fn lower_value(
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
-                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", l.sql);
+                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0{})", l.sql, conversion_source(&l.sql_type, &r.sql_type));
                         format!("(({conv_l}) {eff_sym} ({}))", r.sql)
                     } else if r.sql_type.is_string() && l.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(l.sql_type.serialize_spec()));
-                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", r.sql);
+                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0{})", r.sql, conversion_source(&r.sql_type, &l.sql_type));
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;

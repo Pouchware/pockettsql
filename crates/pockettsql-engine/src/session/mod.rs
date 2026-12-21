@@ -27,7 +27,7 @@ use pockettsql_catalog::{
     sync_syslogins_cache, upsert_module, upsert_module_parameters, upsert_trigger_with_scope,
 };
 use pockettsql_parser::{
-    AlterIndexAction, AssignOp, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr,
+    AlterIndexAction, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr,
     FetchOrientation, ForJsonSpec, ForXmlSpec, FunctionKind, InsertStmt, ObjectName,
     ProcParam, QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint,
     TableFactor, TableRef, TriggerEvent, TriggerScope, UpdateStmt, parse_batch, parse_batches,

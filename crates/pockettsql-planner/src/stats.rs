@@ -604,6 +604,7 @@ pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, collation: Col
     match expr {
         Expr::Null => Some(SqlKey::Null),
         Expr::Bool(b) => Some(SqlKey::from_sql_value(&SqlValue::Bit(*b), collation)),
+        Expr::Money(value) => Some(SqlKey::from_sql_value(&SqlValue::Decimal(*value), collation)),
         Expr::Int(s) | Expr::Float(s) => SqlValue::numeric_literal(s).ok()
             .map(|(_, value)| SqlKey::from_sql_value(&value, collation)),
         Expr::String { value, .. } => {

@@ -1227,8 +1227,10 @@ impl<'a> Parser<'a> {
             match expr {
                 Expr::Null => Some("NULL".into()),
                 Expr::Int(n) | Expr::Float(n) => Some(format!("({n})")),
+                Expr::Money(n) => Some(format!("(${n})")),
                 Expr::Unary { op: UnaryOp::Minus, expr } => match expr.as_ref() {
                     Expr::Int(n) | Expr::Float(n) => Some(format!("(-{n})")),
+                    Expr::Money(n) => Some(format!("($-{n})")),
                     _ => None,
                 },
                 Expr::String { value, is_unicode } => {
@@ -1265,7 +1267,14 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             Ok(e)
         } else {
-            self.parse_primary()
+            let op = if self.eat_tok(&TokenKind::Minus) {
+                UnaryOp::Minus
+            } else if self.eat_tok(&TokenKind::Plus) {
+                UnaryOp::Plus
+            } else {
+                return self.parse_primary();
+            };
+            Ok(Expr::Unary { op, expr: Box::new(self.parse_primary()?) })
         }
     }
 

@@ -3975,3 +3975,21 @@ markup and ignored aliases, DISTINCT and TOP.
 
 The 47 dedicated FOR XML probe batches match SQL Server 2022 and 2025, including
 column types. AUTO assigns an unqualified column of a join to the preceding table.
+
+## Money, assignment and numeric conversion
+
+- `$1/3` was integer division. A currency literal now has type `money`, and money
+  arithmetic keeps four decimals, rounds products and truncates quotients.
+- `SET @x op= value` had its own arithmetic, which turned float operands into
+  integers. The parser now lowers it to `@x op value`. `&=`, `|=` and `^=` work.
+- Variables take their declared type by the rules of CAST. Before, a `varchar(5)`
+  variable could hold a longer string.
+- `pockettsql-types/src/convert.rs` converts to numeric types, and from numbers to
+  datetime, by source type. It selects rounding, overflow checks and the error.
+- A datetime counts ticks of 1/300 second. Its sub-second parts, differences and
+  comparisons with datetime2 use the tick. DATEDIFF counts crossed boundaries.
+
+The 183 conversion batches differ from SQL Server 2022 only in one missing error
+3621. Known differences: an UPDATE does not carry a variable from row to row and
+reads `SET @x = column = value` as a comparison, and temporal tables use the
+statement time in milliseconds instead of the transaction start.

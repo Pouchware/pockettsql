@@ -902,7 +902,7 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax_err(format!("Unsupported variable method '.{m}'.")));
             }
             let op = self.parse_assign_op()?;
-            if matches!(op, AssignOp::Assign) && self.eat_kw("CURSOR") {
+            if op.is_none() && self.eat_kw("CURSOR") {
                 let (is_global, scrollable, query) =
                     self.parse_cursor_options_and_query(false, false)?;
                 return Ok(Stmt::SetCursorVar {
@@ -913,11 +913,8 @@ impl<'a> Parser<'a> {
                 });
             }
             let value = self.parse_expr()?;
-            return Ok(Stmt::SetVar {
-                name: v,
-                op,
-                value,
-            });
+            let value = Self::assigned_value(op, Expr::Var(v.clone()), value);
+            return Ok(Stmt::SetVar { name: v, value });
         }
 
         // Session options: SET NOCOUNT ON, SET TRANSACTION ISOLATION LEVEL ..., etc.

@@ -2394,7 +2394,11 @@ fn lower_datepart_fn(
             FunctionArg::Expr(e) => {
                 let b = lower_expr(e, ctx, scope)?;
                 arg_types.push(b.sql_type.clone());
-                lowered_args.push(b.sql);
+                // Three digits only print a datetime. Its value is a tick.
+                let exact = b.sql_type == SqlType::DateTime
+                    && matches!(fn_upper, "DATEPART" | "DATENAME" | "DATEDIFF" | "DATEDIFF_BIG")
+                    && matches!(part, Some("millisecond" | "microsecond" | "nanosecond"));
+                lowered_args.push(if exact { format!("tsql_datetime_instant({})", b.sql) } else { b.sql });
             }
             FunctionArg::Star => lowered_args.push("*".into()),
         }

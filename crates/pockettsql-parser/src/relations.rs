@@ -217,6 +217,7 @@ impl<'a> Relations<'a> {
             | Bool(_)
             | Int(_)
             | Float(_)
+            | Money(_)
             | String { .. }
             | Binary(_)
             | Var(_)

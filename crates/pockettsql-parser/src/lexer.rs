@@ -67,7 +67,7 @@ pub enum TokenKind {
 
 #[derive(Logos, Debug, PartialEq)]
 #[logos(skip r"[ \t\r\n\u{00A0}\u{FEFF}]+")]
-#[logos(skip r"--[^\r\n]*")]
+#[logos(skip(r"--[^\r\n]*", allow_greedy = true))]
 enum RawToken {
     #[regex(r"/\*", skip_block_comment)]
     BlockComment,

@@ -408,7 +408,7 @@ async fn live_tds_wave2_bulk_into_temp_and_end_to_end() {
     // 1. Live MS-TDS BulkLoad into #BulkTmp
     let prep = exec_tds(
         &mut stream,
-        "CREATE TABLE #BulkTmp (Id INT NOT NULL, Name NVARCHAR(30) NULL);
+        "CREATE TABLE #BulkTmp (Id INT NOT NULL PRIMARY KEY, Name NVARCHAR(30) NULL);
          INSERT BULK #BulkTmp (Id INT, Name NVARCHAR(30));",
     )
     .await;
@@ -445,6 +445,16 @@ async fn live_tds_wave2_bulk_into_temp_and_end_to_end() {
     bulk.extend_from_slice(&0_u32.to_le_bytes());
     bulk.push(0xFD);
     bulk.extend_from_slice(&[0u8; 12]);
+
+    // Neither an incomplete stream nor a subsequent unsolicited retry
+    // may publish the decoded row or retain the old target.
+    for payload in [&bulk[..bulk.len() - 1], &bulk[..]] {
+        write_tds_message(&mut stream, PacketType::BulkLoad, 0, 4096, payload).await.unwrap();
+        let (_, _, rejected) = read_tds_message(&mut stream).await.unwrap().unwrap();
+        assert!(!extract_errors(&rejected).is_empty());
+    }
+    let retry = exec_tds(&mut stream, "INSERT BULK #BulkTmp (Id INT, Name NVARCHAR(30));").await;
+    assert!(extract_errors(&retry).is_empty());
 
     write_tds_message(&mut stream, PacketType::BulkLoad, 0, 4096, &bulk)
         .await

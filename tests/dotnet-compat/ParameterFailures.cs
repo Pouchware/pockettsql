@@ -20,12 +20,13 @@ public sealed partial class TypedOracleTests
             await Execute(client, $"CREATE TABLE {table}(id INT PRIMARY KEY); INSERT {table} VALUES (0),(1),(2)");
             try
             {
-                foreach (var value in new object[] { 1, "bad", 256, 1.9m, 2 })
+                foreach (var value in new object[] { 1, "bad", 256, 1.9m, 2, (short)-1, (long)256, 256f, "ansi" })
                 {
                     await using var cmd = new SqlCommand("sp_executesql",client) { CommandType=System.Data.CommandType.StoredProcedure };
                     cmd.Parameters.AddWithValue("@stmt",$"SELECT id FROM {table} WHERE id=@p");
                     cmd.Parameters.AddWithValue("@params","@p TINYINT");
-                    cmd.Parameters.AddWithValue("@p",value);
+                    if (value is "ansi") cmd.Parameters.Add("@p",System.Data.SqlDbType.VarChar,10).Value = value;
+                    else cmd.Parameters.AddWithValue("@p",value);
                     try { events.Add(await cmd.ExecuteScalarAsync() ?? "unset"); }
                     catch (SqlException ex)
                     {

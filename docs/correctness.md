@@ -3574,3 +3574,12 @@ The signature cache is an approximation of SQL Server plan residency.
 Exact eviction, long signatures, transactional DDL, mixed fast/general plan
 reuse, and source widths erased by the compact fast RPC representation
 still need investigation. The fast path uses its actual compilation stage.
+
+### Source type retention in the compact RPC decoder
+
+The extended CachedPredicateConversions test reproduced four wrong source
+names after an initial valid SELECT. The decoder and borrowed argument
+representation now distinguish small and large integer families, REAL
+and ANSI strings. Both SQL Server profiles agreed with the revised errors.
+Borrowed ANSI text must arm the same statement cleanup as Unicode text.
+Fixed-width character and binary source tags still require separate probes.

@@ -485,7 +485,7 @@ impl Session {
                     sql_type,
                 } => {
                     let fv = bindings.value(rpc_args, *param_pos)?;
-                    if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
+                    if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::VarChar(_) | FastRpcVal::Bin(_)) {
                         guard.1 = true;
                     }
                     bind_fast_rpc_param_raw(raw_stmt, bind_idx, fv, sql_type)?
@@ -1113,7 +1113,7 @@ impl Session {
                     sql_type,
                 } => {
                     let fv = bindings.value(rpc_args, *param_pos)?;
-                    if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
+                    if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::VarChar(_) | FastRpcVal::Bin(_)) {
                         guard.1 = true;
                     }
                     bind_fast_rpc_param_raw(raw_stmt, bind_idx, fv, sql_type)?
@@ -1398,6 +1398,10 @@ fn convert_fast_parameter(fv: FastRpcVal<'_>, target: &SqlType, state: u8) -> Re
     let raw = match fv {
         FastRpcVal::Null => return Ok(SqlValue::Null),
         FastRpcVal::Bit(b) => SqlValue::Bit(b),
+        FastRpcVal::TinyInt(v) => SqlValue::TinyInt(v),
+        FastRpcVal::SmallInt(v) => SqlValue::SmallInt(v),
+        FastRpcVal::BigInt(v) => SqlValue::BigInt(v),
+        FastRpcVal::Real(v) => SqlValue::Real(v),
         FastRpcVal::Int(i) => {
             if let Ok(v) = i32::try_from(i) {
                 SqlValue::Int(v)
@@ -1410,10 +1414,13 @@ fn convert_fast_parameter(fv: FastRpcVal<'_>, target: &SqlType, state: u8) -> Re
         FastRpcVal::Guid(g) => SqlValue::Guid(g),
         FastRpcVal::Date(d) => SqlValue::Date(d),
         FastRpcVal::DateTime2(dt) => SqlValue::DateTime2(dt),
-        FastRpcVal::Str(s) => SqlValue::String(s.to_string()),
+        FastRpcVal::Str(s) | FastRpcVal::VarChar(s) => SqlValue::String(s.to_string()),
         FastRpcVal::Bin(b) => SqlValue::Binary(b.to_vec()),
     };
-    let source = raw.default_type();
+    let source = match fv {
+        FastRpcVal::VarChar(_) => SqlType::VarChar(None),
+        _ => raw.default_type(),
+    };
     super::rpc_arguments::convert_parameter(raw, &source, target, state)
 }
 
@@ -1511,10 +1518,10 @@ pub(super) fn bind_fast_rpc_param_raw(
     // Only borrow prefixes also selected by typed assignment.
     match fv {
         FastRpcVal::Null => return Ok(unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) }),
-        FastRpcVal::Int(i) if sql_type.accepts_integer_storage(i) => {
+        FastRpcVal::Int(i) | FastRpcVal::BigInt(i) if sql_type.accepts_integer_storage(i) => {
             return Ok(unsafe { rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, i) });
         }
-        FastRpcVal::Str(s) => {
+        FastRpcVal::Str(s) | FastRpcVal::VarChar(s) => {
             if let Some(prefix) = sql_type.variable_text_prefix(s) {
                 return Ok(bind_raw_text(stmt, bind_idx, prefix, false));
             }

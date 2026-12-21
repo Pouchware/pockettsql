@@ -6,13 +6,18 @@ use pockettsql_types::{ColumnMeta, SqlDecimal, SqlType, SqlValue};
 pub enum FastRpcVal<'a> {
     Null,
     Bit(bool),
+    TinyInt(u8),
+    SmallInt(i16),
     Int(i64),
+    BigInt(i64),
+    Real(f32),
     Float(f64),
     Decimal(SqlDecimal),
     Guid([u8; 16]),
     Date(NaiveDate),
     DateTime2(NaiveDateTime),
     Str(&'a str),
+    VarChar(&'a str),
     Bin(&'a [u8]),
 }
 

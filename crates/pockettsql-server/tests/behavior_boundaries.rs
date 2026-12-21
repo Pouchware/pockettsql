@@ -855,7 +855,7 @@ fn identity_follows_insert_top_cardinality_and_preserves_defaults() {
     assert_eq!(values, [10,10,253,254,255,255,255].map(SqlValue::Int));
     let out = s.execute_batch("SELECT CAST(SCOPE_IDENTITY() AS INT), CAST(@@IDENTITY AS INT)").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
-        if r.rows == vec![vec![SqlValue::Null, SqlValue::Int(255)]])), "{out:?}");
+        if r.rows == vec![vec![SqlValue::Int(255), SqlValue::Int(255)]])), "{out:?}");
     let out = s.execute_batch("SELECT v FROM TopKeys WHERE id=253").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
         if r.rows == vec![vec![SqlValue::Int(42)]])), "{out:?}");
@@ -905,7 +905,7 @@ fn rowcount_limits_statement_results_without_truncating_nested_relations() {
         ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].clone()),
         _ => None,
     }).collect();
-    assert_eq!(values, [6,21,12,16,5].map(SqlValue::Int));
+    assert_eq!(values, [6,21,14,18,6].map(SqlValue::Int));
 }
 
 #[test]

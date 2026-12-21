@@ -853,9 +853,7 @@ impl Session {
                         // error chain. Uncaught failures retain the entire chain.
                         let err = err.constraint_summary().unwrap_or(err);
                         self.last_error = err.number;
-                        if self.transaction.depth() > 0 && self.statement_failure(&err, err.origin == ErrorOrigin::Dml).doom_if_caught {
-                            self.transaction.doom();
-                        }
+                        self.apply_caught_failure(&err);
                         let caught_proc = self
                             .error_origin_proc
                             .take()

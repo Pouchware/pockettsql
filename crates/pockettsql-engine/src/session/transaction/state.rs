@@ -77,7 +77,7 @@ impl State {
         self.ddl = false;
     }
 
-    pub(in crate::session) fn doom(&mut self) {
+    pub(super) fn doom(&mut self) {
         if let Phase::Active { doomed, .. } = &mut self.phase {
             *doomed = true;
         }

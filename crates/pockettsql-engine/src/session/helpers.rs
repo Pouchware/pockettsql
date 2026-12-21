@@ -964,39 +964,6 @@ pub(super) fn finalize_outputs_or_error(outputs: Vec<ExecOutput>) -> Result<Vec<
     Ok(outputs)
 }
 
-/// Matches Babelfish `err_handler.c::is_xact_abort_txn_compilation_error`:
-/// compile-time errors that roll back an open transaction when `SET XACT_ABORT ON`.
-pub(super) fn is_xact_abort_txn_compilation_error(num: i32) -> bool {
-    matches!(num, 2747 | 8159 | 11717 | 16948)
-}
-
-pub(super) fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Insert(_)
-        | Stmt::Update(_)
-        | Stmt::Delete(_)
-        | Stmt::Merge(_)
-        | Stmt::TruncateTable { .. } => true,
-        // An explicit SQL BEGIN nests inside the unnamed implicit transaction.
-        // Driver BEGIN is a separate protocol request, not an SQL statement.
-        Stmt::BeginTran { .. } => true,
-        Stmt::Select(sel) => table_access::Access::default().select(sel),
-        Stmt::SelectAssign(sel) => table_access::Access::default().assignment(sel),
-        Stmt::SetVar { value, .. } => table_access::Access::default().expr(value),
-        Stmt::Declare(vars) => vars.iter().filter_map(|v| v.init.as_ref())
-            .any(|e| table_access::Access::default().expr(e)),
-        _ => {
-            stmt_is_ddl_like(stmt)
-                && !matches!(
-                    stmt,
-                    Stmt::CreateDatabase { .. }
-                        | Stmt::DropDatabase { .. }
-                        | Stmt::AlterDatabase { .. }
-                )
-        }
-    }
-}
-
 pub(super) fn sql_value_as_i64(v: &SqlValue) -> Option<i64> {
     match v {
         SqlValue::Bit(b) => Some(i64::from(*b)),

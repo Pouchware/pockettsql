@@ -88,7 +88,7 @@ impl Instance {
         {
             return Err(invalid());
         }
-        if name == "wal_archive.jsonl"
+        if crate::replication::reserved_archive_file(&name)
             && let Some(path) = self.wal_archiver().dir()
             && dir == fs::canonicalize(path).map_err(io_error)?
         {

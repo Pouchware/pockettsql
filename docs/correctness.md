@@ -3845,3 +3845,19 @@ Pending cases include dependencies across separate client requests,
 failed identity allocations, assignments, compound control
 flow and multiple GO batches. A SQL text log alone cannot generally
 reconstruct session state or nondeterministic values.
+
+### Archive directory ownership
+
+A storage commit and its archive publication hold an exclusive, nonblocking
+file lock across the decision. Recovery must acquire that same lock before
+checking the pending decision. A second instance cannot mistake an in-flight
+transaction for an aborted one. The lock file must stay in place across
+uses. Backup destinations reserve it alongside the pending decision and
+archive log. A stale archive handle refuses a snapshot position when the
+log length has changed.
+
+The catalog regression attempts recovery, backup position reads and a
+competing append from inside a live commit callback. Subprocess crash
+tests also exercise lock release on exit. This does not provide fencing
+against removal of the lock file by an external actor, filesystems without
+reliable local locks, or switching to another directory during a request.

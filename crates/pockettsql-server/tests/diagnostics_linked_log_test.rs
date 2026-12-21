@@ -423,7 +423,7 @@ fn backup_never_replaces_a_live_database_or_its_archive() {
     });
     inst.set_wal_archive_dir(Some(dir.clone())).unwrap();
     inst.wal_archiver().append("master", "SELECT 1").unwrap();
-    for name in ["master.db", "master.db-wal", "master.db-shm", "wal_archive.jsonl"] {
+    for name in ["master.db", "master.db-wal", "master.db-shm", "wal_archive.jsonl", "wal_archive.pending", "wal_archive.lock"] {
         assert!(inst.backup_database("master", name).is_err(), "{name}");
         assert!(inst.backup_log("master", name).is_err(), "{name}");
     }

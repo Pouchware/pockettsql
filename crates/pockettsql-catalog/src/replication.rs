@@ -1,4 +1,13 @@
 mod commit;
+
+const ARCHIVE: &str = "wal_archive.jsonl";
+const PENDING: &str = "wal_archive.pending";
+const LOCK_FILE: &str = "wal_archive.lock";
+
+pub(crate) fn reserved_archive_file(name: &str) -> bool {
+    matches!(name, ARCHIVE | PENDING | LOCK_FILE)
+}
+
 pub use commit::Publication;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -62,7 +71,7 @@ fn archive_error(e: impl std::fmt::Display) -> SqlError {
 }
 
 fn scan(dir: &Path, visit: impl FnMut(WalEntry)) -> Result<ArchiveState, SqlError> {
-    let file = match File::open(dir.join("wal_archive.jsonl")) {
+    let file = match File::open(dir.join(ARCHIVE)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ArchiveState::default()),
         Err(e) => return Err(archive_error(e)),
@@ -94,14 +103,24 @@ fn scan_reader(file: impl std::io::Read, mut visit: impl FnMut(WalEntry)) -> Res
     }
 }
 
+// Instance-local mutexes do not exclude another instance or process
+// recovering this directory. Never wait here while holding SQLite locks.
+// Keep the inode in place across uses, including process termination.
+fn lock_directory(dir: &Path) -> Result<File, SqlError> {
+    let lock = OpenOptions::new()
+        .create(true).truncate(false).read(true).write(true)
+        .open(dir.join(LOCK_FILE)).map_err(archive_error)?;
+    lock.try_lock().map_err(archive_error)?;
+    Ok(lock)
+}
+
 impl WalArchiver {
     pub fn new(dir: Option<PathBuf>) -> Result<Self, SqlError> {
         let mut state = ArchiveState::default();
         if let Some(path) = &dir {
             fs::create_dir_all(path).map_err(archive_error)?;
-            if path.join("wal_archive.pending").try_exists().map_err(archive_error)? {
-                return Err(archive_error("pending SQLite commit requires instance recovery"));
-            }
+            let _lease = lock_directory(path)?;
+            Self::require_resolved(path)?;
             state = scan(path, |_| {})?;
         }
         Ok(Self {
@@ -123,6 +142,18 @@ impl WalArchiver {
         if state.poisoned {
             return Err(archive_error("previous write failed"));
         }
+        if let Some(dir) = &self.dir {
+            let _lease = lock_directory(dir)?;
+            Self::require_resolved(dir)?;
+            let bytes = match fs::metadata(dir.join(ARCHIVE)) {
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && state.seq == 0 => 0,
+                Err(e) => return Err(archive_error(e)),
+            };
+            if bytes != state.bytes {
+                return Err(archive_error("archive changed during snapshot"));
+            }
+        }
         Ok(state.seq)
     }
 
@@ -136,6 +167,7 @@ impl WalArchiver {
         }
         let mut state = self.state.lock();
         let (entry, line) = Self::encode(&state, db, trimmed)?;
+        let _lease = lock_directory(dir)?;
         let mut file = Self::open_append(dir, &state)?;
         Self::publish(&mut state, &mut file, &entry, &line)?;
         Ok(entry.seq)
@@ -161,11 +193,19 @@ impl WalArchiver {
         Ok((entry, line))
     }
 
+    fn require_resolved(dir: &Path) -> Result<(), SqlError> {
+        if dir.join(PENDING).try_exists().map_err(archive_error)? {
+            return Err(archive_error("unresolved archive decision"));
+        }
+        Ok(())
+    }
+
     fn open_append(dir: &Path, state: &ArchiveState) -> Result<File, SqlError> {
+        Self::require_resolved(dir)?;
         let file = OpenOptions::new()
             .create(state.seq == 0)
             .append(true)
-            .open(dir.join("wal_archive.jsonl"))
+            .open(dir.join(ARCHIVE))
             .map_err(archive_error)?;
         if file.metadata().map_err(archive_error)?.len() != state.bytes {
             return Err(archive_error("archive size changed"));
@@ -192,6 +232,8 @@ impl WalArchiver {
             return Ok(Vec::new());
         };
         let state = self.state.lock();
+        let _lease = lock_directory(dir)?;
+        Self::require_resolved(dir)?;
         let mut entries = Vec::new();
         let observed = scan(dir, |entry| {
             if entry.db.eq_ignore_ascii_case(db) && include(&entry) {
@@ -306,7 +348,7 @@ mod tests {
                 scope.spawn(|| wal.append("db", "INSERT INTO t VALUES (1)").unwrap());
             }
         });
-        let path = dir.join("wal_archive.jsonl");
+        let path = dir.join(ARCHIVE);
         let original = fs::read(&path).unwrap();
         assert_eq!(wal.entries_after_seq("db", 0).unwrap().len(), 8);
         for tail in [&b"{}\n"[..], b"\xff\n", b"{", original.as_slice()] {
@@ -317,6 +359,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(wal.entries_after_seq("db", 0).is_err());
         assert!(wal.append("db", "UPDATE t SET v=2").is_err());
+        fs::remove_file(dir.join(LOCK_FILE)).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

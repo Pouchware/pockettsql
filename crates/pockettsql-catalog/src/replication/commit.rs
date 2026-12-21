@@ -5,9 +5,6 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension};
 use std::io::{Read, Seek, SeekFrom};
 
-const PENDING: &str = "wal_archive.pending";
-const ARCHIVE: &str = "wal_archive.jsonl";
-
 #[derive(Serialize, Deserialize)]
 struct Intent {
     db: String,
@@ -86,6 +83,8 @@ impl WalArchiver {
         dir: &Path,
         open: impl FnOnce(&str) -> Result<Connection, SqlError>,
     ) -> Result<(), SqlError> {
+        fs::create_dir_all(dir).map_err(archive_error)?;
+        let _lease = lock_directory(dir)?;
         let file = match File::open(dir.join(PENDING)) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -160,6 +159,7 @@ impl WalArchiver {
         }
         let mut state = self.state.lock();
         let (entry, line) = Self::encode(&state, db, sql.trim())?;
+        let _lease = lock_directory(dir)?;
         let mut file = Self::open_append(dir, &state)?;
         let durable = conn.path().filter(|p| !p.is_empty());
         if let Some(path) = durable {
@@ -222,6 +222,36 @@ impl WalArchiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_cannot_discard_a_live_decision() {
+        let dir = std::env::temp_dir().join(format!("pql-live-{}", uuid::Uuid::new_v4()));
+        let archive = WalArchiver::new(Some(dir.clone())).unwrap();
+        let competing = WalArchiver::new(Some(dir.clone())).unwrap();
+        let conn = Connection::open(dir.join("test.db")).unwrap();
+        conn.execute_batch("CREATE TABLE t(i int); BEGIN; INSERT INTO t VALUES(1)")
+            .unwrap();
+        let open = |_: &str| Connection::open(dir.join("test.db")).map_err(archive_error);
+        let outcome = archive
+            .commit_with_archive(&conn, "db", "INSERT INTO t VALUES(1)", || {
+                assert!(dir.join(PENDING).exists());
+                assert!(competing.position().is_err());
+                assert!(competing.entries_after_seq("db", 0).is_err());
+                assert!(WalArchiver::recover_pending(&dir, open).is_err());
+                assert!(dir.join(PENDING).exists());
+                assert!(competing.append("db", "INSERT INTO t VALUES(2)").is_err());
+                conn.execute_batch("COMMIT").map_err(archive_error)
+            })
+            .unwrap();
+        assert!(matches!(outcome, Publication::Complete));
+        assert!(!dir.join(PENDING).exists());
+        assert!(competing.position().is_err());
+        assert!(competing.append("db", "INSERT INTO t VALUES(3)").is_err());
+        WalArchiver::recover_pending(&dir, open).unwrap();
+        assert_eq!(archive.entries_after_seq("db", 0).unwrap().len(), 1);
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unfinished_storage_commit_cannot_publish() {

@@ -53,7 +53,7 @@ impl Session {
                     "TABLE",
                     &cmd_txt,
                     outputs,
-                    |s| execute_alter_table(&s.conn, at),
+                    |s| execute_alter_table_in_database(&s.conn, at, &s.current_db(), s.compat_level()),
                 )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,

@@ -11,7 +11,7 @@ pub use binder::{
     infer_param_type_from_expr,
 };
 pub use ddl::{
-    build_temp_table_ddl, execute_alter_table, execute_create_index,
+    build_temp_table_ddl, execute_alter_table, execute_alter_table_in_database, execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
     execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_schema,
     execute_drop_statistics, execute_drop_table, validate_table_constraints_in_conn,

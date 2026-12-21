@@ -2482,3 +2482,13 @@ Both servers report 468 severity 16 state 9 for conflicting comparison
 collations. Expanded the existing write checks with equality, inequality,
 ordering, LIKE, IN and BETWEEN. The targeted rerun leaves eight positions
 in OrderedWorkloads, five ALTER diagnostic chains and three ordering cases.
+
+### Conversion failures and statement termination
+
+The binder now receives database and compatibility context for column
+rewrites. DML and DDL share truncation diagnostics. SQL Server 2022 and
+2025 return 8114 state 5 for invalid NVARCHAR to BIGINT, DECIMAL and
+FLOAT during ALTER, and 245 state 1 for INT, SMALLINT and TINYINT.
+Compiled and coordinated write failures must retain their DML origin so
+the wire encoder can report statement termination. The five previously
+different error chains now match. Three ORDER BY differences remain.

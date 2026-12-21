@@ -1001,18 +1001,11 @@ pub(super) fn register_string_and_convert_udfs(
         let assigned = match SqlType::checked_text_width(&s, limit, unicode, fixed) {
             Ok(text) => text,
             Err(trunc) => {
-                if ctx.get::<i64>(4)? < 150 {
-                    return Err(tsql_udf_err(8152, 16, 30, "String or binary data would be truncated."));
-                }
                 let db = rt_width.read().db_name.clone();
-                let stbl = value_ref_to_string(ctx.get_raw(2));
+                let table = value_ref_to_string(ctx.get_raw(2));
                 let col = value_ref_to_string(ctx.get_raw(3));
-                return Err(tsql_udf_err(
-                    2628, 16, 1,
-                    format!(
-                        "String or binary data would be truncated in table '{db}.{stbl}', column '{col}'. Truncated value: '{trunc}'."
-                    ),
-                ));
+                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(4)?, &format!("{db}.{table}"), &col, trunc);
+                return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
         };
         if fixed || assigned.len() != s.len() {
@@ -1048,25 +1041,11 @@ pub(super) fn register_string_and_convert_udfs(
             };
 
             if bytes.len() > max_len {
-                if ctx.get::<i64>(5)? >= 150 {
-                    let db = runtime.read().db_name.clone();
-                    let stbl = value_ref_to_string(ctx.get_raw(3));
-                    let col = value_ref_to_string(ctx.get_raw(4));
-                    return Err(tsql_udf_err(
-                        2628,
-                        16,
-                        1,
-                        format!(
-                            "String or binary data would be truncated in table '{db}.{stbl}', column '{col}'. Truncated value: ''."
-                        ),
-                    ));
-                }
-                return Err(tsql_udf_err(
-                    8152,
-                    16,
-                    30,
-                    "String or binary data would be truncated.",
-                ));
+                let db = runtime.read().db_name.clone();
+                let table = value_ref_to_string(ctx.get_raw(3));
+                let col = value_ref_to_string(ctx.get_raw(4));
+                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(5)?, &format!("{db}.{table}"), &col, "");
+                return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
             if is_fixed && bytes.len() < max_len {
                 if is_int {

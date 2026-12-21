@@ -10,6 +10,7 @@ pub enum ErrorOrigin {
     SchemaAttention,
     ConstraintCreation { summary_state: u8, local_binding: bool },
     Dml,
+    ColumnRewrite,
     Projection,
     RaiseError,
     Throw,

@@ -3411,3 +3411,20 @@ state, surviving columns, and both target and pre-existing defaults. Cases
 include mixed constraint kinds, case variants, separate schemas and mixed
 column/constraint additions. Nondefault database collations and the
 precedence of simultaneous unrelated binding errors remain unverified.
+
+### Character-to-integer conversion and write diagnostics
+
+Character operands use one integer parser for storage functions and typed
+numeric coercion. SQL spaces are accepted around the value and after a
+sign. A sign alone yields zero. Narrow targets check signed INT bounds
+while consuming digits, then validate the target range after syntax.
+This distinguishes malformed suffixes from accumulator overflow. Numeric
+operands retain their separate arithmetic diagnostics.
+
+A column rewrite has its own diagnostic origin. Error 241, 245 or 8114
+on a rewrite includes termination INFO even when the same assignment in
+INSERT or UPDATE does not. Overflow and division by zero report INFO on
+the tested writes. TextIntegers compares 368 scalar expressions and
+WriteDiagnostics compares 12 INSERT SELECT, UPDATE and ALTER sequences
+against both versions. Exact message wording, alternate collations and
+session-specific arithmetic settings remain open.

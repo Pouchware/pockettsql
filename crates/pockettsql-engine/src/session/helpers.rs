@@ -973,7 +973,7 @@ pub(super) fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
     }
     matches!(
         num,
-        155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 245 | 266 | 296 | 306 | 477 | 512 | 515
+        155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
             | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 3701 | 3902 | 3903 | 3914 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
             | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 16915 | 16950
@@ -1002,7 +1002,7 @@ pub(super) fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::Engine | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::Projection => {}
+        ErrorOrigin::Engine | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
     }
     let num = err.number;
     matches!(

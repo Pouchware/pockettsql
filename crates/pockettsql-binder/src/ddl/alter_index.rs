@@ -321,7 +321,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         nullable: eff_nullable.unwrap_or(existing.nullable),
                     };
                     rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)
-                        .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::Dml))?;
+                        .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))?;
                 }
                 let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {

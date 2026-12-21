@@ -98,12 +98,15 @@ impl<'a> Parser<'a> {
         }
         let mut keep_identity = false;
         let mut check_constraints = false;
+        let mut keep_nulls = false;
         if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
             while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
                 if self.check_kw("KEEP_IDENTITY") {
                     keep_identity = true;
                 } else if self.check_kw("CHECK_CONSTRAINTS") {
                     check_constraints = true;
+                } else if self.check_kw("KEEP_NULLS") {
+                    keep_nulls = true;
                 }
                 if self.eat_tok(&TokenKind::Comma) {
                     continue;
@@ -120,6 +123,7 @@ impl<'a> Parser<'a> {
             columns,
             keep_identity,
             check_constraints,
+            keep_nulls,
         })
     }
 

@@ -5,7 +5,7 @@ use pockettsql_catalog::{
 };
 use pockettsql_parser::{
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
-    ObjectName, ReferentialAction, TableConstraint, UnaryOp,
+    ObjectName, ReferentialAction, TableConstraint,
 };
 use pockettsql_types::{SqlError, SqlType, SqlValue, canonical_collation_name};
 use rusqlite::{Connection, params};
@@ -371,15 +371,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             None => (0i64, 1, 1),
         };
         let collation = resolved[idx].collation;
-        let default_str = match col.default.as_ref() {
-            Some(Expr::NextValueFor(obj)) => Some(format!(
-                "NEXT VALUE FOR {}.{}",
-                obj.schema_name().unwrap_or("dbo"),
-                obj.table_name()
-            )),
-            Some(e) => Some(format!("{e:?}")),
-            None => None,
-        };
+        let default_str = catalog_default(col.default.as_ref(), col_ty, conn)?;
         let (prec, scale) = col_ty.precision_and_scale();
 
         let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
@@ -1223,6 +1215,17 @@ fn replace_param_placeholder(sql: &str, needle: &str, replacement: &str) -> Stri
     res
 }
 
+fn catalog_default(expr: Option<&Expr>, ty: &SqlType, conn: &Connection) -> Result<Option<String>, SqlError> {
+    match expr {
+        None => Ok(None),
+        Some(Expr::NextValueFor(obj)) => Ok(Some(format!("NEXT VALUE FOR {}.{}",
+            obj.schema_name().unwrap_or("dbo"), obj.table_name()))),
+        Some(expr) => lower_default_expr(expr, ty, conn)?
+            .map(|sql| Some(format!("__SQL__:{sql}")))
+            .ok_or_else(|| SqlError::internal("Unsupported column default expression.")),
+    }
+}
+
 pub(super) fn lower_default_expr(
     expr: &Expr,
     target_ty: &SqlType,
@@ -1245,31 +1248,7 @@ pub(super) fn lower_default_expr(
             Ok(Some(format!("'{esc}'")))
         }
         Expr::Null => Ok(Some("NULL".into())),
-        Expr::Unary { op, expr: inner } => match (op, inner.as_ref()) {
-            (UnaryOp::Minus, Expr::Int(s)) => Ok(Some(if target_ty.is_decimal() {
-                format!("'-{s}'")
-            } else {
-                format!("-{s}")
-            })),
-            (UnaryOp::Minus, Expr::Float(s)) => Ok(Some(if target_ty.is_decimal() {
-                format!("'-{s}'")
-            } else {
-                format!("-{s}")
-            })),
-            (UnaryOp::Plus, _) => lower_default_expr(inner, target_ty, conn),
-            _ => Ok(None),
-        },
-        Expr::Cast {
-            expr: inner,
-            sql_type,
-            is_try: false,
-        }
-        | Expr::Convert {
-            expr: inner,
-            sql_type,
-            is_try: false,
-            ..
-        } => lower_default_expr(inner, sql_type, conn),
+        Expr::NextValueFor(_) => Ok(None),
         Expr::FunctionCall { name, .. } => {
             let up = name.table_name().to_ascii_uppercase();
             match up.as_str() {
@@ -1277,16 +1256,7 @@ pub(super) fn lower_default_expr(
                 "GETUTCDATE" | "SYSUTCDATETIME" => Ok(Some("tsql_getutcdate()".into())),
                 "SYSDATETIMEOFFSET" => Ok(Some("tsql_sysdatetimeoffset()".into())),
                 "NEWID" | "NEWSEQUENTIALID" => Ok(Some("tsql_newid()".into())),
-                _ => {
-                    let vars = EmptySessionVars;
-                    let mut ctx = BindContext::new(conn, &vars);
-                    if let Ok(be) = lower_expr(expr, &mut ctx, &[])
-                        && ctx.params.is_empty()
-                    {
-                        return Ok(Some(be.sql));
-                    }
-                    Ok(None)
-                }
+                _ => lower_ddl_expr(expr, conn, &DdlScope::default()).map(Some),
             }
         }
         Expr::Ident(id)
@@ -1299,16 +1269,7 @@ pub(super) fn lower_default_expr(
         Expr::Ident(id) if id.eq_ignore_ascii_case("SYSTEM_USER") => {
             Ok(Some("tsql_suser_sname()".into()))
         }
-        _ => {
-            let vars = EmptySessionVars;
-            let mut ctx = BindContext::new(conn, &vars);
-            if let Ok(be) = lower_expr(expr, &mut ctx, &[])
-                && ctx.params.is_empty()
-            {
-                return Ok(Some(be.sql));
-            }
-            Ok(None)
-        }
+        _ => lower_ddl_expr(expr, conn, &DdlScope::default()).map(Some),
     }
 }
 

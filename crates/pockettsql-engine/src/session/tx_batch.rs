@@ -485,7 +485,7 @@ impl Session {
                 )?;
             }
             let target = pockettsql_binder::binder::bind_bulk_rows(
-                &obj, &target_cols, &source, tm, &session.conn, session,
+                &obj, &target_cols, &source, tm, &session.conn, session, pending.keep_nulls,
             )?;
             let explicit_id = tm.custom_identity().filter(|id| {
                 target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
@@ -577,13 +577,24 @@ impl Session {
                     replay_sql.push_str(&default);
                 }
             }
+            // Preserve the distinction between a bulk NULL requesting the
+            // column default and an explicit SQL NULL in the replay journal.
+            let substitute: Vec<_> = target_cols.iter().map(|name| {
+                !pending.keep_nulls && tm.columns.iter().any(|c|
+                    c.name.eq_ignore_ascii_case(name) && c.default_expr.is_some())
+            }).collect();
             for chunk in rows.chunks(200).filter(|_| !target_cols.is_empty()) {
                 let row_tuples: Vec<String> = chunk
                     .iter()
                     .map(|row| {
                         let vals: Vec<String> = row
                             .iter()
-                            .map(render_tsql_literal)
+                            .zip(&substitute)
+                            .map(|(value, default)| if *default && matches!(value, SqlValue::Null) {
+                                "DEFAULT".into()
+                            } else {
+                                render_tsql_literal(value)
+                            })
                             .collect();
                         format!("({})", vals.join(", "))
                     })

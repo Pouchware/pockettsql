@@ -103,15 +103,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 ))
                 .map_err(|e| SqlError::internal(e.to_string()))?;
                 let (prec, scale) = &resolved_ty.precision_and_scale();
-                let default_str = match col.default.as_ref() {
-                    Some(Expr::NextValueFor(obj)) => Some(format!(
-                        "NEXT VALUE FOR {}.{}",
-                        obj.schema_name().unwrap_or("dbo"),
-                        obj.table_name()
-                    )),
-                    Some(e) => Some(format!("{e:?}")),
-                    None => None,
-                };
+                let default_str = catalog_default(col.default.as_ref(), &resolved_ty, conn)?;
                 let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
                     Some((cek, etype, alg)) => {
                         let cek_id =

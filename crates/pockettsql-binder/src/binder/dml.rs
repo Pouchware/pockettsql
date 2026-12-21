@@ -112,7 +112,7 @@ pub fn bind_insert_with_identity(
     let temporal_opt = ctx.find_temporal_meta_cached(meta.object_id)?;
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id)?;
 
-    let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
+    let (source, target_cols) = lower_insert_source(stmt, &cols, meta, temporal_opt.as_ref(), &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
     // Only primitive operands are safe to project again on a failed write.
     // Assignment casts belong to this projection, not to the error formatter.
@@ -202,18 +202,41 @@ pub fn bind_insert_with_identity(
     })
 }
 
+// Explicit DEFAULT, missing columns and bulk NULL substitution must
+// resolve the same expression. Older catalogs stored Debug text, which is
+// never executable. Recover the physical default or fail explicitly.
+fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
+    let Some(def) = &col.default_expr else { return Ok(None) };
+    if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
+        let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
+        let si = ctx.push_param(SqlValue::String(schema.to_owned()));
+        let ni = ctx.push_param(SqlValue::String(name.to_owned()));
+        return Ok(Some(format!("tsql_next_seq(?{si}, ?{ni})")));
+    }
+    if let Some(sql) = def.strip_prefix("__SQL__:") {
+        return Ok(Some(sql.to_owned()));
+    }
+    let sql: Option<String> = ctx.conn.query_row(
+        "SELECT dflt_value FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE",
+        [&meta.physical_name, &col.name], |row| row.get(0),
+    ).map_err(|e| SqlError::internal(e.to_string()))?;
+    sql.map(Some).ok_or_else(|| SqlError::internal("Cannot recover legacy column default."))
+}
+
 // Build the relation before choosing physical storage or INSTEAD OF
 // transition rows. Both paths share inference, defaults and checked casts.
 fn lower_insert_source(
     stmt: &InsertStmt,
     cols: &[ColumnCatalogMeta],
+    meta: &TableMeta,
     temporal_opt: Option<&TemporalMeta>,
     enc_cols: &HashMap<String, ColumnCryptoMeta>,
     project_defaults: bool,
     ctx: &mut BindContext<'_>,
 ) -> Result<(Option<String>, Vec<ColumnCatalogMeta>), SqlError> {
-    let mut omitted_defaults: Vec<Result<(String, String), String>> = Vec::new();
-    let generated_default = project_defaults && matches!(stmt.source, InsertSource::DefaultValues);
+    let mut omitted_defaults = Vec::new();
+    let generated_default = matches!(stmt.source, InsertSource::DefaultValues)
+        && (project_defaults || cols.iter().any(|c| c.default_expr.is_some() && !c.is_identity && !c.is_computed));
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() && !generated_default {
         cols.iter()
             .filter(|c| {
@@ -240,18 +263,10 @@ fn lower_insert_source(
             if !c.is_identity
                 && !c.is_computed
                 && !resolved.iter().any(|r| r.name.eq_ignore_ascii_case(&c.name))
-                && let Some(def) = &c.default_expr
+                && let Some(sql) = column_default(c, meta, ctx)?
             {
-                if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
-                    let mut parts = seq_ref.splitn(2, '.');
-                    let s = parts.next().unwrap_or("dbo").to_string();
-                    let n = parts.next().unwrap_or(seq_ref).to_string();
-                    omitted_defaults.push(Ok((s, n)));
-                    resolved.push(c.clone());
-                } else if let Some(raw_sql) = def.strip_prefix("__SQL__:") {
-                    omitted_defaults.push(Err(raw_sql.to_string()));
-                    resolved.push(c.clone());
-                }
+                omitted_defaults.push(sql);
+                resolved.push(c.clone());
             }
         }
         resolved
@@ -287,22 +302,8 @@ fn lower_insert_source(
                     if col.sql_type == SqlType::RowVersion {
                         vals.push(Field::Ready("zeroblob(8)".into()));
                     } else if matches!(expr, Expr::Default) {
-                        if let Some(def) = &col.default_expr {
-                            if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
-                                let mut parts = seq_ref.splitn(2, '.');
-                                let s = parts.next().unwrap_or("dbo").to_string();
-                                let n = parts.next().unwrap_or(seq_ref).to_string();
-                                let si = ctx.push_param(SqlValue::String(s));
-                                let ni = ctx.push_param(SqlValue::String(n));
-                                vals.push(Field::Ready(format!("tsql_next_seq(?{si}, ?{ni})")));
-                            } else if let Some(raw_sql) = def.strip_prefix("__SQL__:") {
-                                vals.push(Field::Ready(raw_sql.to_string()));
-                            } else {
-                                vals.push(Field::Ready("NULL".into()));
-                            }
-                        } else {
-                            vals.push(Field::Ready("NULL".into()));
-                        }
+                        let sql = column_default(col, meta, ctx)?.unwrap_or_else(|| "NULL".into());
+                        vals.push(Field::Ready(sql));
                     } else {
                         let is_enc = enc_cols.contains_key(&col.name.to_ascii_lowercase());
                         if is_enc {
@@ -334,16 +335,7 @@ fn lower_insert_source(
                         }
                     }
                 }
-                for od in &omitted_defaults {
-                    match od {
-                        Ok((s, n)) => {
-                            let si = ctx.push_param(SqlValue::String(s.clone()));
-                            let ni = ctx.push_param(SqlValue::String(n.clone()));
-                            vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
-                        }
-                        Err(raw_sql) => vals.push(raw_sql.clone()),
-                    }
-                }
+                vals.extend(omitted_defaults.iter().cloned());
                 if generated_default && vals.is_empty() {
                     // One row with no user-supplied fields. The projection drops this sentinel.
                     vals.push("NULL".into());
@@ -395,19 +387,7 @@ fn lower_insert_source(
                 )?);
             }
 
-            let mut def_exprs = Vec::new();
-            for od in &omitted_defaults {
-                match od {
-                    Ok((s, n)) => {
-                        let si = ctx.push_param(SqlValue::String(s.clone()));
-                        let ni = ctx.push_param(SqlValue::String(n.clone()));
-                        def_exprs.push(format!("tsql_next_seq(?{si}, ?{ni})"));
-                    }
-                    Err(raw_sql) => def_exprs.push(raw_sql.clone()),
-                }
-            }
-
-            proj.extend(def_exprs);
+            proj.extend(omitted_defaults);
             let name = private_cte_name("__pql_insert", &sub.sql);
             let limit = insert_limit(stmt, ctx, InsertCardinality::Relation(&name))?;
             // Count the same source rows we insert. Evaluate defaults and
@@ -442,7 +422,7 @@ pub fn bind_insert_transition(
     ctx.mark_storage_statement();
     let temporal = ctx.find_temporal_meta_cached(meta.object_id)?;
     let encrypted = ctx.table_crypto_map_cached(0, meta.object_id)?;
-    let (source, targets) = lower_insert_source(stmt, &meta.columns, temporal.as_ref(), &encrypted, true, &mut ctx)?;
+    let (source, targets) = lower_insert_source(stmt, &meta.columns, meta, temporal.as_ref(), &encrypted, true, &mut ctx)?;
     let source = source.ok_or_else(|| SqlError::internal("Missing INSERT transition source."))?;
     let names = (0..targets.len().max(1)).map(|i| format!("c{i}")).collect::<Vec<_>>();
     let mut projection = Vec::new();
@@ -1660,11 +1640,11 @@ pub fn bind_row_insert(
 /// an ignored identity means DEFAULT VALUES, not all writable columns.
 pub fn bind_bulk_rows(
     obj: &ObjectName, names: &[String], source: &[ColumnMeta], meta: &TableMeta,
-    conn: &Connection, vars: &dyn SessionVarsView,
+    conn: &Connection, vars: &dyn SessionVarsView, keep_nulls: bool,
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(names.iter())?;
     let physical = crate::lower::sqlite_table_ref(&meta.physical_name);
-    bind_row_assignment(obj, names, source, meta, Some(&physical), BindContext::new(conn, vars), RowSource::Bulk)
+    bind_row_assignment(obj, names, source, meta, Some(&physical), BindContext::new(conn, vars), RowSource::Bulk { keep_nulls })
 }
 
 pub fn bind_row_transition(
@@ -1678,7 +1658,7 @@ pub fn bind_row_transition(
 enum RowSource {
     Output,
     Procedure,
-    Bulk,
+    Bulk { keep_nulls: bool },
 }
 
 fn bind_row_assignment(
@@ -1686,7 +1666,7 @@ fn bind_row_assignment(
     physical: Option<&str>, mut ctx: BindContext<'_>, origin: RowSource,
 ) -> Result<BoundOutputInto, SqlError> {
     let columns = &meta.columns;
-    let targets: Vec<_> = if names.is_empty() && origin != RowSource::Bulk {
+    let targets: Vec<_> = if names.is_empty() && !matches!(origin, RowSource::Bulk { .. }) {
         columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
     } else {
         names.iter().map(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
@@ -1708,11 +1688,28 @@ fn bind_row_assignment(
             sql_type: src.sql_type.clone(),
             nullable: src.nullable,
         };
-        values.push(checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
-            obj.table_name(), &col.name, &mut ctx)?);
+        let assigned = checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
+            obj.table_name(), &col.name, &mut ctx)?;
+        if matches!(origin, RowSource::Bulk { keep_nulls: false })
+            && let Some(default) = column_default(col, meta, &mut ctx)?
+        {
+            values.push(format!("CASE WHEN ?{} IS NULL THEN {default} ELSE {assigned} END", i + 1));
+        } else {
+            values.push(assigned);
+        }
+    }
+    let mut projected = targets;
+    for col in columns {
+        if !col.is_identity && !col.is_computed && !projected.iter().any(|t| t.name == col.name)
+            && let Some(default) = column_default(col, meta, &mut ctx)?
+        {
+            fields.push(sqlite_ident(&col.name));
+            values.push(default);
+            projected.push(col);
+        }
     }
     let generated_identity = physical.and_then(|_| meta.custom_identity())
-        .filter(|_| !targets.iter().any(|col| col.is_identity))
+        .filter(|_| !projected.iter().any(|col| col.is_identity))
         .map(|id| Box::new((meta.object_id, id.clone())));
     // Generated values follow all diagnostics so source and length-check
     // parameters keep their original positions.
@@ -1731,7 +1728,7 @@ fn bind_row_assignment(
         }
     } else {
         let projection = columns.iter().map(|c| {
-            targets.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
+            projected.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
                 .map_or("NULL", |i| values[i].as_str())
         }).collect::<Vec<_>>();
         format!("SELECT {}", projection.join(", "))
@@ -1739,10 +1736,13 @@ fn bind_row_assignment(
     // Reuse the typed assignment projection only on constraint failure.
     // Values here are parameter references, never the source expressions.
     let diagnostic_input = if physical.is_some() && !values.is_empty()
-        && targets.iter().all(|c| c.masking_function.is_none())
+        && projected.iter().all(|c| c.masking_function.is_none())
+        && projected.len() == width
+        && (!matches!(origin, RowSource::Bulk { keep_nulls: false })
+            || projected.iter().all(|c| c.default_expr.is_none()))
         && ctx.table_crypto_map_cached(0, meta.object_id)?.is_empty()
     {
-        let columns = targets.iter().copied().chain(generated_identity.as_deref().map(|(_, c)| c))
+        let columns = projected.iter().copied().chain(generated_identity.as_deref().map(|(_, c)| c))
             .map(|c| (c.name.clone(), c.sql_type.clone())).collect();
         Some(Box::new(SingleInsertInput {
             object_id: meta.object_id, columns, sql: format!("SELECT {}", values.join(", ")),
@@ -1752,7 +1752,7 @@ fn bind_row_assignment(
         diagnostic_input,
         insert_flow: None,
         generates_identity: physical.is_some() && columns.iter().any(|c| c.is_identity)
-            && !targets.iter().any(|c| c.is_identity),
+            && !projected.iter().any(|c| c.is_identity),
         generated_identity,
         sql,
         width,

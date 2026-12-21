@@ -436,17 +436,18 @@ pub(super) fn register_string_and_convert_udfs(
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let digits: i64 = ctx.get(1)?;
-        let trunc = ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) && ctx.get::<i64>(2).unwrap_or(0) != 0;
+        let position = |i| i32::try_from(ctx.get::<i64>(i)?).map_err(|_| round_overflow());
+        let digits = position(1)?;
+        let trunc = ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) && position(2)? != 0;
         match ctx.get_raw(0) {
             ValueRef::Integer(i) => {
-                let rounded = round_exact(SqlDecimal::from_i64(i), digits, trunc)?;
+                let rounded = round_exact(SqlDecimal::from_i64(i), i64::from(digits), trunc)?;
                 Ok(Value::Integer(i64::try_from(rounded.unscaled).map_err(|_| round_overflow())?))
             }
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("").trim();
                 if let Ok(d) = SqlDecimal::parse(s) {
-                    Ok(Value::Text(round_exact(d, digits, trunc)?.to_string()))
+                    Ok(Value::Text(round_exact(d, i64::from(digits), trunc)?.to_string()))
                 } else {
                     let f: f64 = s.parse().map_err(|_| rusqlite::Error::UserFunctionError("Invalid number in ROUND".into()))?;
                     Ok(Value::Real(round_f64(f, digits, trunc)))
@@ -1767,22 +1768,18 @@ fn round_exact(mut d: SqlDecimal, digits: i64, truncate: bool) -> rusqlite::Resu
     Ok(d)
 }
 
-pub(super) fn round_f64(f: f64, digits: i64, trunc: bool) -> f64 {
-    let scale = 10_f64.powi(digits as i32);
+pub(super) fn round_f64(f: f64, digits: i32, trunc: bool) -> f64 {
+    let scale = 10_f64.powi(digits);
     if !scale.is_finite() || scale == 0.0 {
         return if digits < 0 { 0.0 } else { f };
     }
-    if trunc {
-        (f * scale).trunc() / scale
-    } else {
-        let shifted = f * scale;
-        let rounded = if shifted >= 0.0 {
-            (shifted + 0.5).floor()
-        } else {
-            (shifted - 0.5).ceil()
-        };
-        rounded / scale
+    let shifted = f * scale;
+    if !shifted.is_finite() || shifted.abs() >= 4503599627370496.0 {
+        // The requested quantum is already below a representable increment.
+        return f;
     }
+    let rounded = if trunc { shifted.trunc() } else { shifted.round() };
+    rounded / scale
 }
 
 /// The binder supplies the comparison domain. Never infer numeric

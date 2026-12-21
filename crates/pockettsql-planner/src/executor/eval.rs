@@ -956,54 +956,6 @@ pub(super) fn eval_scalar_function(
             };
             schema.cols[slot].sql_type.length_value(pos)
         }
-        "ABS" => match vals.first() {
-            Some(SqlValue::Int(x)) => Ok(SqlValue::Int(x.abs())),
-            Some(SqlValue::BigInt(x)) => Ok(SqlValue::BigInt(x.abs())),
-            Some(SqlValue::Decimal(d)) => Ok(SqlValue::Decimal(SqlDecimal {
-                unscaled: d.unscaled.abs(),
-                scale: d.scale,
-            })),
-            Some(v) if !v.is_null() => Ok(SqlValue::Float(sql_as_f64(v).unwrap_or(0.0).abs())),
-            _ => Ok(SqlValue::Null),
-        },
-        "FLOOR" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::Float(sql_as_f64(v).unwrap_or(0.0).floor())),
-            _ => Ok(SqlValue::Null),
-        },
-        "CEILING" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::Float(sql_as_f64(v).unwrap_or(0.0).ceil())),
-            _ => Ok(SqlValue::Null),
-        },
-        "ROUND" => {
-            if vals.len() >= 2 && !vals[0].is_null() && !vals[1].is_null() {
-                let x = sql_as_f64(&vals[0]).unwrap_or(0.0);
-                let digits = sql_as_i128(&vals[1]).unwrap_or(0) as i32;
-                let factor = 10f64.powi(digits);
-                Ok(SqlValue::Float((x * factor).round() / factor))
-            } else {
-                Ok(SqlValue::Null)
-            }
-        }
-        "SIGN" => match vals.first() {
-            Some(v) if !v.is_null() => {
-                let f = sql_as_f64(v).unwrap_or(0.0);
-                Ok(SqlValue::Int(if f > 0.0 { 1 } else if f < 0.0 { -1 } else { 0 }))
-            }
-            _ => Ok(SqlValue::Null),
-        },
-        "POWER" => {
-            if vals.len() >= 2 && !vals[0].is_null() && !vals[1].is_null() {
-                let a = sql_as_f64(&vals[0]).unwrap_or(0.0);
-                let b = sql_as_f64(&vals[1]).unwrap_or(0.0);
-                Ok(SqlValue::Float(a.powf(b)))
-            } else {
-                Ok(SqlValue::Null)
-            }
-        }
-        "SQRT" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::Float(sql_as_f64(v).unwrap_or(0.0).sqrt())),
-            _ => Ok(SqlValue::Null),
-        },
         "YEAR" => match vals.first() {
             Some(SqlValue::Date(d)) => Ok(SqlValue::Int(d.year())),
             Some(SqlValue::DateTime2(dt)) => Ok(SqlValue::Int(dt.year())),

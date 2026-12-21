@@ -857,6 +857,17 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
+    // SQLite ABS fails on i64::MIN before the outer result guard can
+    // apply SQL Server's session policy. Check the original operand once.
+    let options = Arc::clone(&runtime);
+    reg_det(conn, "tsql_abs_bigint", 1, move |ctx| {
+        let Some(value) = ctx.get::<Option<i64>>(0)? else { return Ok(Value::Null) };
+        if let Some(n) = value.checked_abs() { return Ok(Value::Integer(n)); }
+        let g = options.read();
+        if !g.arithabort && !g.ansi_warnings { return Ok(Value::Null); }
+        Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."))
+    })?;
+
     // SQLite promotes overflowing integer arithmetic to REAL. Converting that
     // back to i64 would silently clamp the result at an endpoint.
     let options = Arc::clone(&runtime);

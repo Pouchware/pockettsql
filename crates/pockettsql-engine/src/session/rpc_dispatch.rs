@@ -2,6 +2,22 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+pub(super) fn reserve_handle(next: &mut i32) -> Result<i32, SqlError> {
+    let handle = *next;
+    *next = handle.checked_add(1).ok_or_else(|| SqlError::arithmetic_overflow("int"))?;
+    Ok(handle)
+}
+
+fn prepared_handle(params: &[RpcParam]) -> Result<i32, SqlError> {
+    let value = params.first().ok_or_else(|| SqlError::syntax("Missing prepared handle.", 1))?;
+    let raw = value.value.as_i64()?.ok_or_else(|| SqlError::syntax("NULL prepared handle.", 1))?;
+    i32::try_from(raw).map_err(|_| SqlError::arithmetic_overflow("int"))
+}
+
+fn missing_handle(handle: i32) -> SqlError {
+    SqlError::new(8179, 16, 1, format!("Could not find prepared statement with handle {handle}."))
+}
+
 impl Session {
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
         self.reset_clean = false;
@@ -1413,8 +1429,7 @@ impl Session {
             .value
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
-        let handle = self.next_prep_handle;
-        self.next_prep_handle += 1;
+        let handle = reserve_handle(&mut self.next_prep_handle)?;
         self.prepared.insert(handle, (pdef, stmt_sql));
         let out_name = params
             .first()
@@ -1433,16 +1448,12 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let handle = params
-            .first()
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .ok_or_else(|| SqlError::syntax("sp_execute requires handle.", 1))?
-            as i32;
+        let handle = prepared_handle(params)?;
         let (pdef, stmt_sql) = self
             .prepared
             .get(&handle)
             .cloned()
-            .ok_or_else(|| SqlError::internal(format!("Prepared handle {handle} not found.")))?;
+            .ok_or_else(|| missing_handle(handle))?;
         let mut synth = vec![
             RpcParam::simple(
                 Some("@statement".into()),
@@ -1480,13 +1491,11 @@ impl Session {
             .ok_or_else(|| SqlError::syntax("sp_prepexec requires @stmt.", 1))?
             .value
             .to_display_string();
-        let handle = self.next_prep_handle;
-        self.next_prep_handle += 1;
-        self.prepared.insert(handle, (pdef.clone(), stmt_sql.clone()));
+        let handle = reserve_handle(&mut self.next_prep_handle)?;
         let mut synth = vec![
             RpcParam::simple(
                 Some("@statement".into()),
-                SqlValue::String(stmt_sql),
+                SqlValue::String(stmt_sql.clone()),
                 SqlType::NVarChar(None),
                 false,
             ),
@@ -1495,7 +1504,7 @@ impl Session {
                 if pdef.is_empty() {
                     SqlValue::Null
                 } else {
-                    SqlValue::String(pdef)
+                    SqlValue::String(pdef.clone())
                 },
                 SqlType::NVarChar(None),
                 false,
@@ -1503,6 +1512,7 @@ impl Session {
         ];
         synth.extend(params.iter().skip(3).cloned());
         self.run_sp_executesql_rpc(&synth, outputs)?;
+        self.prepared.insert(handle, (pdef, stmt_sql));
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())
@@ -1516,12 +1526,8 @@ impl Session {
     }
 
     pub(super) fn run_sp_unprepare(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
-        if let Some(handle) = params
-            .first()
-            .and_then(|p| p.value.as_i64().ok().flatten())
-        {
-            self.prepared.remove(&(handle as i32));
-        }
+        let handle = prepared_handle(params)?;
+        self.prepared.remove(&handle).ok_or_else(|| missing_handle(handle))?;
         Ok(())
     }
 

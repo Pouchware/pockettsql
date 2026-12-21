@@ -2703,3 +2703,14 @@ went from 3.28 ms to 2.28 ms and custom identity from 9.27 ms to 3.09 ms
 compared with preparing the destination once per row. This does not measure
 release throughput. Separate coverage is pending for mixed explicit and
 automatic identities on the same object and for rowversion projections.
+
+### RPC admission for candidate-dependent errors
+
+Compiled multi-row INSERT and key-affecting UPDATE previously returned
+2627 and 3621 without the duplicate key value. The compiled plan admission
+check now shares candidate selection with the dispatcher and falls back
+before execution when the write needs observation. Reusing one SqlCommand
+with different inputs now matches all messages, error triples and persisted
+count on both versions. All 73 SqlClient groups and seven performance tests
+passed. Single-row RPC key text, cached plans under concurrent schema
+changes and the cost of falling back for successful key updates need probes.

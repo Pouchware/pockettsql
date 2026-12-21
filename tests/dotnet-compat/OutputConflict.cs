@@ -6,6 +6,54 @@ namespace DotnetCompat;
 public sealed partial class TypedOracleTests
 {
     [Fact]
+    public async Task ReusedParameterizedConflictKeys()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        string name = $"Batch{Guid.NewGuid():N}";
+        async Task<List<string>> Run(SqlConnection conn)
+        {
+            var events = new List<string>();
+            await Execute(conn,$"CREATE TABLE dbo.{name}(k int NOT NULL,n int NOT NULL, CONSTRAINT U_{name} UNIQUE(k,n))");
+            try
+            {
+                await Execute(conn,$"INSERT dbo.{name} VALUES(1,7),(2,7)");
+                await using var cmd = new SqlCommand($"INSERT dbo.{name} VALUES(10,7),(@v,7),(20,7)",conn);
+                var v = cmd.Parameters.Add("@v",System.Data.SqlDbType.Int);
+                foreach (int value in new[] { 1,2,1 })
+                {
+                    v.Value = value;
+                    var ex = await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteNonQueryAsync());
+                    foreach (SqlError error in ex.Errors)
+                        events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
+                }
+                await using var update = new SqlCommand($"UPDATE dbo.{name} SET k=@v WHERE k=2",conn);
+                update.Parameters.Add("@v",System.Data.SqlDbType.Int).Value = 1;
+                var updateError = await Assert.ThrowsAsync<SqlException>(() => update.ExecuteNonQueryAsync());
+                foreach (SqlError error in updateError.Errors)
+                    events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
+                await using var query = new SqlCommand($"SELECT COUNT(*) FROM dbo.{name}",conn);
+                events.Add($"count={await query.ExecuteScalarAsync()}");
+                return events;
+            }
+            finally
+            {
+                await Execute(conn,$"DROP TABLE dbo.{name}");
+            }
+        }
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        var expected = await Run(reference);
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        var actual = await Run(local);
+        log.WriteLine(string.Join(Environment.NewLine,expected));
+        log.WriteLine(string.Join(Environment.NewLine,actual));
+        Assert.Equal(expected,actual);
+    }
+
+    [Fact]
     public async Task OutputConflictOrderAndAllocation()
     {
         var cs = ReferenceConnection();

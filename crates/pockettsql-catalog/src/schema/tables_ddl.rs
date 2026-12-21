@@ -40,6 +40,11 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
     // A missing source expression on old databases is unknown. Do not
     // present a Rust Debug dump or an SQLite expression as the original SQL.
     let storage = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    // Legacy catalogs discarded clustering clauses. Keep old ids and
+    // references intact and use the previous PK convention for NULL.
+    if !conn.column_exists(Some("main"), "__sys_indexes", "is_clustered").map_err(storage)? {
+        conn.execute("ALTER TABLE __sys_indexes ADD COLUMN is_clustered INTEGER", []).map_err(storage)?;
+    }
     if !conn.column_exists(Some("main"), "__sys_columns", "computed_definition").map_err(storage)? {
         conn.execute("ALTER TABLE __sys_columns ADD COLUMN computed_definition TEXT", [])
             .map_err(storage)?;

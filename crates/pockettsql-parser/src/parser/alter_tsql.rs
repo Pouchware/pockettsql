@@ -587,6 +587,8 @@ impl<'a> Parser<'a> {
                     encrypted_with: None,
                     fk_constraint_name: None,
                     check_constraint_name: None,
+                    pk_clustered: None,
+                    uq_clustered: false,
                     pk_constraint_name: None,
                     uq_constraint_name: None,
                 };

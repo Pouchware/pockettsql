@@ -523,6 +523,17 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
     Ok(())
 }
 
+fn allocate_index_id(conn: &Connection, oid: i64, clustered: bool) -> Result<i32, SqlError> {
+    let (occupied, next): (bool, i32) = conn.query_row(
+        "SELECT COALESCE(MAX(index_id=1),0), COALESCE(MAX(index_id),1)+1 FROM __sys_indexes WHERE object_id=?1",
+        [oid], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(storage_error)?;
+    if clustered && occupied {
+        return Err(SqlError::new(1902, 16, 3, "Cannot create more than one clustered index on a table."));
+    }
+    Ok(if clustered { 1 } else { next })
+}
+
 fn execute_add_constraint(
     conn: &Connection,
     table: &str,
@@ -532,7 +543,8 @@ fn execute_add_constraint(
     check_column_id: i32,
 ) -> Result<(), SqlError> {
     match constraint {
-        TableConstraint::Unique { name, columns } => {
+        TableConstraint::Unique { name, columns, clustered, descending } => {
+            let next_idx = allocate_index_id(conn, meta.object_id, clustered.unwrap_or(false))?;
             let idx_name = name
                 .clone()
                 .unwrap_or_else(|| format!("UQ_{}_{}", table, columns.join("_")));
@@ -549,15 +561,8 @@ fn execute_add_constraint(
                 let _ = conn.execute_batch(&format!("DROP INDEX {}", sqlite_ident(&idx_phys)));
                 return Err(e);
             }
-            let next_idx: i32 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
-                    params![meta.object_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(2);
             conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
                 params![meta.object_id, next_idx, idx_name, columns.join(",")],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -568,8 +573,8 @@ fn execute_add_constraint(
                     .find(|c| c.name.eq_ignore_ascii_case(uq_col))
                 {
                     conn.execute(
-                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
-                        params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id],
+                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+                        params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id, descending[ord]],
                     )
                     .map_err(|e| SqlError::internal(e.to_string()))?;
                 }
@@ -790,6 +795,7 @@ fn create_index_inner(
     stmt: &CreateIndexStmt,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
+    let next_idx = if record_catalog { allocate_index_id(conn, meta.object_id, stmt.clustered)? } else { 0 };
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
     for o in &stmt.columns {
@@ -864,15 +870,8 @@ fn create_index_inner(
     if !record_catalog {
         return Ok(());
     }
-    let next_idx: i32 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
-            params![meta.object_id],
-            |r| r.get(0),
-        )
-        .map_err(storage_error)?;
     conn.execute(
-        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7)",
+        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json, is_clustered) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7, ?2=1)",
         params![
             meta.object_id,
             next_idx,

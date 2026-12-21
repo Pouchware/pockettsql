@@ -39,7 +39,7 @@ pub fn bind_select_into(
 pub(super) fn validate_relation_names(
     relation: &str, names: &[String], width: usize,
 ) -> Result<(), SqlError> {
-    check_column_list(relation, names, width, false)
+    check_column_list(relation, names, width, RelationKind::Derived)
 }
 
 pub fn validate_view_projection(view: &CreateViewStmt, source: &[ColumnMeta]) -> Result<(), SqlError> {
@@ -50,13 +50,31 @@ pub fn validate_view_projection(view: &CreateViewStmt, source: &[ColumnMeta]) ->
     } else {
         &view.columns
     };
-    check_column_list(&view.name.display(), names, source.len(), true)
+    check_column_list(&view.name.display(), names, source.len(), RelationKind::View)
 }
 
-fn check_column_list(
-    relation: &str, names: &[String], width: usize, view: bool,
+/// Bind before touching the module catalog. Parameter types are available
+/// but caller variables must not leak into the stored definition.
+pub fn validate_inline_function(
+    function: &pockettsql_parser::CreateFunctionStmt,
+    query: &SelectStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
 ) -> Result<(), SqlError> {
-    if view && names.len() > width {
+    let mut ctx = BindContext::new(conn, vars);
+    ctx.module_params = Some(&function.params);
+    let source = lower_select(query, &mut ctx, 0)?;
+    let names = source.columns.into_iter().map(|c| c.name).collect::<Vec<_>>();
+    check_column_list(function.name.table_name(), &names, names.len(), RelationKind::Function)
+}
+
+enum RelationKind { Derived, View, Function }
+
+fn check_column_list(
+    relation: &str, names: &[String], width: usize, kind: RelationKind,
+) -> Result<(), SqlError> {
+    let stored = !matches!(kind, RelationKind::Derived);
+    if stored && names.len() > width {
         return Err(SqlError::new(4502, 16, 1, format!(
             "View or function '{relation}' has more column names specified than columns defined."
         )));
@@ -70,7 +88,12 @@ fn check_column_list(
     let mut seen = std::collections::HashSet::with_capacity(width);
     for (i, name) in names.iter().enumerate() {
         if name.is_empty() {
-            if view {
+            if matches!(kind, RelationKind::Function) {
+                return Err(SqlError::new(4514, 16, 1, format!(
+                    "CREATE FUNCTION failed because a column name is not specified for column {}.", i + 1
+                )));
+            }
+            if stored {
                 return Err(SqlError::new(4511, 16, 1, format!(
                     "Create View or Function failed because no column name was specified for column {}.", i + 1
                 )));
@@ -80,7 +103,7 @@ fn check_column_list(
             )));
         }
         if !seen.insert(name.to_ascii_lowercase()) {
-            if view {
+            if stored {
                 return Err(SqlError::new(4506, 16, 1, format!(
                     "Column names in each view or function must be unique. Column name '{name}' in view or function '{relation}' is specified more than once."
                 )));

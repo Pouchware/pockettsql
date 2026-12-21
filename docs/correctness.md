@@ -1507,3 +1507,17 @@ metadata under different compatibility levels and the cost of rescanning
 large inputs per group. Independent structural limits on SQLite statement
 size, expression depth and parameter count can still reject large queries.
 The local models do not prove SQL Server parity.
+
+### Ranked TOP after projection
+
+Two local failures exposed an ordering error in the binder. Adding ROW_NUMBER
+before DISTINCT preserved duplicates, and sorting on a projected window nested
+one window inside another. Rank ordinary queries and expanded grouping sets
+over completed rows using positional keys. Keep hidden sort expressions out of
+the public result, reject unprojected DISTINCT keys, and restore duplicate
+labels only after filtering. Unordered TOP has no guaranteed row order.
+
+Pending live verification includes typed metadata, explicit collations,
+correlated queries, set operands and parameterized plans. Measure temporary
+storage and latency for large ranked inputs. The analytics corpus now includes
+a duplicate-heavy WITH TIES query with deterministic outer ordering.

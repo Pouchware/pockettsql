@@ -74,6 +74,9 @@ impl Session {
                     );
                     let is_raiserror = matches!(cur_stmt, Stmt::RaisError { .. });
                     if self.try_depth == 0
+                        // Replay must stop before a subsequent COMMIT can
+                        // expose a prefix of a failed journal entry.
+                        && !(self.archiving_suppressed && self.replication_suppressed)
                         && (!self.xact_abort || ignore_xact_abort_error(e.number))
                         && (is_raiserror || is_statement_terminating_error(e.number, is_dml))
                     {

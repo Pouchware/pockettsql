@@ -529,3 +529,28 @@ fn replay_preserves_mode_across_transaction_requests() {
         "COMMIT",
     ]);
 }
+
+#[test]
+fn failed_replay_cannot_leave_a_prefix_or_an_open_transaction() {
+    for sql in [
+        "INSERT t VALUES(1); INSERT t VALUES(1); SELECT 2",
+        "BEGIN TRAN; INSERT t VALUES(1); INSERT t VALUES(1); COMMIT",
+        "BEGIN TRAN; INSERT t VALUES(1)",
+        "INSERT t VALUES(1)\nGO\nINSERT t VALUES(1)",
+    ] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE t(i INT PRIMARY KEY)")
+            .unwrap();
+        s.set_replay_mode(true);
+        for _ in 0..2 {
+            assert!(s.apply_replay_unit(sql).is_err(), "{sql}");
+            let out = s.execute_batch("SELECT i FROM t").unwrap();
+            assert!(
+                matches!(&out[0],ExecOutput::ResultSet(rows) if rows.rows.is_empty()),
+                "{sql}: {out:?}"
+            );
+        }
+        s.apply_replay_unit("INSERT t VALUES(1)").unwrap();
+    }
+}

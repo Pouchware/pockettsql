@@ -47,6 +47,18 @@ public sealed partial class TypedOracleTests
                 }
                 Assert.Equal(inputs.Length,row);
             }
+            foreach (var hint in new[] { "HASH", "MERGE", "LOOP" })
+            {
+                await using var joined = new SqlCommand($"""
+                    SELECT a.g FROM dbo.GuidKeys a JOIN dbo.GuidKeys b ON a.id=b.id
+                    ORDER BY a.g OPTION ({hint} JOIN)
+                    """,conn);
+                await using var reader = await joined.ExecuteReaderAsync();
+                var actual = new List<Guid>();
+                while (await reader.ReadAsync()) actual.Add(reader.GetGuid(0));
+                events.Add(JsonSerializer.Serialize(new { seed, hint, actual }));
+                Assert.Equal(ordered,actual);
+            }
             await using var range = new SqlCommand(
                 "SELECT g FROM dbo.GuidKeys WHERE g>=@lo AND g<@hi ORDER BY g DESC",conn);
             range.Parameters.Add("@lo",SqlDbType.UniqueIdentifier).Value = ordered[7];

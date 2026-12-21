@@ -454,7 +454,10 @@ pub(super) fn resolve_and_canonicalize_expr(
     let compatible = |a: &Expr, b: &Expr| {
         let l = infer_expr_type(a, rels).0;
         let r = infer_expr_type(b, rels).0;
-        l == r || (l.is_integer() && r.is_integer()) ||
+        // All exact numeric keys share SqlDecimal ordering and normalize
+        // integral decimal coefficients to the same hash as integers.
+        let exact = |t: &SqlType| t.is_integer() || t.is_decimal();
+        l == r || (exact(&l) && exact(&r)) ||
             (l.is_string() && r.is_string()) || matches!(a, Expr::Null) || matches!(b, Expr::Null)
     };
     let supported = match &resolved {

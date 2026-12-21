@@ -2283,3 +2283,13 @@ All 104 now match for that pair of observables. Structural analysis prunes
 only proven constant branches, with integer comparisons restricted to
 representable int literals. Broader constant folding, conversions, UDF
 bodies and collation-dependent branches still need differential coverage.
+
+### Savepoint ownership in an uncommittable transaction
+
+Keep the ordered names in the session and use opaque numeric slots in
+deferred operations and SQLite. Resolve the name before deciding whether
+rollback is legal. A missing mark gives 6401 and a present mark gives
+3931. An exact outer transaction name permits full rollback unless a mark
+shadows it. SQL Edge matched seven post-failure operations including error
+state, depth, XACT_STATE, visible sum and post-rollback row count. The
+embedded controls exercise deferred and materialized storage separately.

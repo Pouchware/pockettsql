@@ -175,7 +175,6 @@ impl Session {
                     | Stmt::Merge(_)
                     | Stmt::TruncateTable { .. }
                     | Stmt::BulkInsert { .. }
-                    | Stmt::SaveTran { .. }
                     | Stmt::CreateTable(_)
                     | Stmt::DropTable { .. }
                     | Stmt::DropTables { .. }
@@ -198,12 +197,7 @@ impl Session {
                     | Stmt::DropSequence { .. }
             ) || into.is_some();
             if writes_log {
-                return Err(SqlError::new(
-                    3930,
-                    16,
-                    1,
-                    "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
-                ));
+                self.require_committable()?;
             }
         }
         self.validate_catalog_scope(stmt)?;

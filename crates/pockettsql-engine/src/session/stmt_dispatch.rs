@@ -145,25 +145,11 @@ impl Session {
     }
 
     fn check_schema_access(&self, stmt: &Stmt) -> Result<(), SqlError> {
-        let check = |name: &ObjectName| {
-            if is_temp_or_var_obj(name) { return Ok(()); }
-            self.instance.lock_manager.acquire(self.session_id, self.schema_key(name),
-                LockMode::SchemaProbe, self.lock_timeout_ms)
-        };
-        match stmt {
-            Stmt::Insert(i) => check(&i.table)?,
-            Stmt::Update(u) => check(&u.target)?,
-            Stmt::Delete(d) => check(&d.target)?,
-            Stmt::Select(sel) => {
-                if let SetExpr::Query(q) = &sel.body {
-                    for t in &q.from {
-                        for f in std::iter::once(&t.factor).chain(t.joins.iter().map(|j| &j.right)) {
-                            if let TableFactor::Table { name, .. } = f { check(name)?; }
-                        }
-                    }
-                }
+        for name in stmt.query_table_references() {
+            if !is_temp_or_var_obj(name) {
+                self.instance.lock_manager.acquire(self.session_id, self.schema_key(name),
+                    LockMode::SchemaProbe, self.lock_timeout_ms)?;
             }
-            _ => {}
         }
         Ok(())
     }

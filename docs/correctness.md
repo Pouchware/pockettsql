@@ -2776,3 +2776,19 @@ a stability lock for an entire running statement. Nested sources, views,
 aliases, cross-database operations, unrelated tables under SQLite shared
 cache, cancellation during a wait and the reverse race (DDL starting
 during an active read) still require investigation.
+
+### Nested relation discovery
+
+CTEs, derived tables, set operations and scalar, EXISTS and IN subqueries
+escaped the direct-target schema probe. The parser now enumerates relation
+references, tracking CTE scopes and DML aliases and walking nested expressions,
+joins, windows, DML sources and OUTPUT destinations. The schema probe,
+disabled clustered index checks and compiled SELECT admission use this
+traversal. Unknown table or policy metadata disqualifies a compiled SELECT.
+
+The two-session schedule failed on both reference comparisons before the
+change. All 76 SqlClient groups passed on 2022 and 2025 with six nested
+reads and three writes sourcing a locked table at 0 and 100 ms. This
+checks schema contention only. Alias resolution under case-sensitive
+collations, unused CTEs, view and synonym expansion and the lifetime
+of locks during streaming remain open.

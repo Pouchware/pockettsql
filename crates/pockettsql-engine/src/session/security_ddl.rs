@@ -1,4 +1,3 @@
-use super::fast_path::collect_table_names_from_set_expr;
 use super::*;
 
 use pockettsql_binder::binder::SingleInsertInput;
@@ -1192,12 +1191,7 @@ impl Session {
         if !self.has_any_disabled_clustered_cached() {
             return Ok(());
         }
-        let mut tables: Vec<&ObjectName> = Vec::new();
-        collect_table_names_from_set_expr(&sel.body, &mut tables);
-        for cte in &sel.ctes {
-            collect_table_names_from_set_expr(&cte.query.body, &mut tables);
-        }
-        for name in tables {
+        for name in sel.table_references() {
             if is_temp_or_var_obj(name) {
                 continue;
             }

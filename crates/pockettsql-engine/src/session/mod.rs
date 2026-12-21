@@ -69,7 +69,7 @@ mod insert_flow;
 mod udf_vm;
 
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
-use fast_path::{builtin_static_sys_var, collect_table_names_from_set_expr};
+use fast_path::builtin_static_sys_var;
 
 #[derive(Debug, Clone)]
 pub(super) struct CursorState {
@@ -1363,36 +1363,24 @@ impl Session {
 
 
     pub(super) fn select_has_rls_ddm_crypto_or_temporal(&self, sel: &SelectStmt) -> Result<bool, SqlError> {
-        let mut tables: Vec<&ObjectName> = Vec::new();
-        collect_table_names_from_set_expr(&sel.body, &mut tables);
-        for cte in &sel.ctes {
-            collect_table_names_from_set_expr(&cte.query.body, &mut tables);
-        }
-        for name in tables {
+        for name in sel.table_references() {
+            // Admit only resolved local tables with known metadata. An absent
+            // cache result can mean a catalog error, not an empty policy list.
+            if name.db_name().is_some() || is_temp_or_var_obj(name) {
+                return Ok(true);
+            }
             let schema = name.schema_name().unwrap_or("dbo");
-            let tname = name.table_name();
-            if let Some(tm) = self.find_table_cached(schema, tname)? {
-                if tm.columns.iter().any(|c| c.masking_function.is_some()) {
-                    return Ok(true);
-                }
-                if !self.cached_rls_policies(tm.object_id).unwrap_or_default().is_empty() {
-                    return Ok(true);
-                }
-                if !self
-                    .cached_table_crypto_map(tm.object_id)
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    return Ok(true);
-                }
-                if self.cached_temporal_meta(tm.object_id).flatten().is_some() {
-                    return Ok(true);
-                }
-                if self.has_any_disabled_clustered_cached()
-                    && self.has_disabled_clustered_index(tm.object_id)
-                {
-                    return Ok(true);
-                }
+            let Some(tm) = self.find_table_cached(schema, name.table_name())? else {
+                return Ok(true);
+            };
+            if tm.columns.iter().any(|c| c.masking_function.is_some())
+                || self.cached_rls_policies(tm.object_id).is_none_or(|p| !p.is_empty())
+                || self.cached_table_crypto_map(tm.object_id).is_none_or(|m| !m.is_empty())
+                || !matches!(self.cached_temporal_meta(tm.object_id), Some(None))
+                || (self.has_any_disabled_clustered_cached()
+                    && self.has_disabled_clustered_index(tm.object_id))
+            {
+                return Ok(true);
             }
         }
         Ok(false)

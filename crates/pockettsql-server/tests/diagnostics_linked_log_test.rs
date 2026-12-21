@@ -411,3 +411,23 @@ async fn linked_server_sp_addlinkedserver_and_4part_query_e2e() {
     .await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn backup_never_replaces_a_live_database_or_its_archive() {
+    let dir = std::env::temp_dir().join(format!("pql_reserved_backup_{}", std::process::id()));
+    let inst = Instance::open_dir(&dir).unwrap();
+    inst.set_file_io_policy(FileIoPolicy {
+        allow_file_io: true,
+        backup_dir: Some(dir.clone()),
+        bulk_dir: None,
+    });
+    inst.set_wal_archive_dir(Some(dir.clone())).unwrap();
+    inst.wal_archiver().append("master", "SELECT 1").unwrap();
+    for name in ["master.db", "master.db-wal", "master.db-shm", "wal_archive.jsonl"] {
+        assert!(inst.backup_database("master", name).is_err(), "{name}");
+        assert!(inst.backup_log("master", name).is_err(), "{name}");
+    }
+    assert_eq!(inst.backup_log("master", "ok.trn").unwrap(), 1);
+    drop(inst);
+    std::fs::remove_dir_all(dir).unwrap();
+}

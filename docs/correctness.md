@@ -3754,3 +3754,13 @@ physical transaction while a logical owner still exists. The failure
 previously left XACT_STATE at 1. Until full rollback the owner is now
 uncommittable. The test checks that a later insert cannot escape into
 autocommit, then repeats the same insert after explicit cleanup.
+
+### Abrupt process exit
+
+The crash_restore child exits without destructors after a nested commit,
+after rollback to a savepoint followed by another write, after a full
+rollback and after a full commit. A fresh process opens the files and
+compares ordered ledger rows with an independent replay of the SQL archive
+into an empty engine. The recovered database must admit a new write.
+These four boundaries do not simulate power loss or a stop between SQLite
+commit and publication of the archive record.

@@ -429,14 +429,15 @@ impl Session {
                 let schema = table.schema_name().unwrap_or("dbo").to_string();
                 let tname = table.table_name().to_string();
                 let is_temp = tname.starts_with('#') && !tname.starts_with("##");
-                if is_temp {
-                    if !self.temp_tables.contains_key(&tname.to_ascii_lowercase()) {
-                        return Err(SqlError::invalid_object(&table.display()));
-                    }
-                } else if find_table(&self.conn, &schema, &tname)?.is_none() {
-                    return Err(SqlError::invalid_object(&table.display()));
-                }
+                let object_id = if is_temp {
+                    self.temp_tables.get(&tname.to_ascii_lowercase()).map(|t| t.object_id)
+                } else {
+                    find_table(&self.conn, &schema, &tname)?.map(|t| t.object_id)
+                }.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
                 self.pending_bulk = Some(PendingBulkInsert {
+                    database: self.current_db(),
+                    object_id,
+                    source_types: columns.iter().map(|(_, ty)| ty.clone()).collect(),
                     table_schema: schema,
                     table_name: tname,
                     columns: columns.iter().map(|(c, _)| c.clone()).collect(),

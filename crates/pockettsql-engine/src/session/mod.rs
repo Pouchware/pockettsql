@@ -85,6 +85,9 @@ pub(super) struct ApiCursorState {
 
 #[derive(Debug, Clone)]
 pub struct PendingBulkInsert {
+    pub source_types: Vec<SqlType>,
+    pub database: String,
+    pub object_id: i64,
     pub table_schema: String,
     pub table_name: String,
     pub columns: Vec<String>,
@@ -1481,21 +1484,31 @@ impl Session {
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],
     ) -> Result<(), SqlError> {
+        self.insert_bound_rows(target, rows).map(|_| ())
+    }
+
+    fn insert_bound_rows(
+        &self,
+        target: &pockettsql_binder::binder::BoundOutputInto,
+        rows: &[Vec<SqlValue>],
+    ) -> Result<Option<i64>, SqlError> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let range = target.generated_identity.as_ref()
             .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
         let mut stmt = self.conn.prepare(&target.sql).map_err(|e| self.map_sqlite_err(e))?;
+        let mut last = None;
         for (offset, row) in (0_i64..).zip(rows) {
             if row.len() != target.width {
                 return Err(SqlError::internal("Unexpected OUTPUT row width."));
             }
-            let generated = range.as_ref().map(|r| r.at(offset).map(SqlValue::BigInt)).transpose()?;
+            last = range.as_ref().map(|r| r.at(offset)).transpose()?;
+            let generated = last.map(SqlValue::BigInt);
             let values = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
             stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
         }
-        Ok(())
+        Ok(last)
     }
 
     pub(crate) fn insert_rows_into_physical(

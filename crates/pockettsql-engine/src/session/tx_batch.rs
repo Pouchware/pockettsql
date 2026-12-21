@@ -211,7 +211,7 @@ impl Session {
     pub fn execute_bulk_rows(
         &mut self,
         wire_col_names: &[String],
-        rows: Vec<Vec<SqlValue>>,
+        mut rows: Vec<Vec<SqlValue>>,
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
@@ -252,7 +252,10 @@ impl Session {
             t
         };
 
-        let target_cols: Vec<String> = if !pending.columns.is_empty() {
+        if pending.database != self.current_db_cached || pending.object_id != tm.object_id {
+            return Err(SqlError::invalid_object(&pending.table_name));
+        }
+        let mut target_cols: Vec<String> = if !pending.columns.is_empty() {
             pending.columns
         } else if !wire_col_names.is_empty() {
             wire_col_names.to_vec()
@@ -267,14 +270,34 @@ impl Session {
         }
         let rowcount = i32::try_from(rows.len()).map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
         let count = rows.len() as u64;
-        let col_sql: Vec<String> = target_cols.iter().map(|c| sqlite_ident(c)).collect();
-        let placeholders: Vec<String> = (1..=target_cols.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            sqlite_table_ref(&tm.physical_name),
-            col_sql.join(", "),
-            placeholders.join(", ")
-        );
+        pockettsql_binder::binder::validate_write_columns(target_cols.iter())?;
+        let mut source = Vec::with_capacity(target_cols.len());
+        let mut ignored_identity = None;
+        for (index, name) in target_cols.iter().enumerate() {
+            let column = tm.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| SqlError::invalid_column(name))?;
+            if column.is_identity && !pending.keep_identity {
+                ignored_identity = Some(index);
+            }
+            let ty = pending.source_types.get(index).unwrap_or(&column.sql_type);
+            let (ty, _) = resolve_sql_type_alias(&self.conn, ty)?;
+            source.push(ColumnMeta::new(name, ty, true, false));
+        }
+        if let Some(i) = ignored_identity {
+            target_cols.remove(i);
+            source.remove(i);
+            for row in &mut rows {
+                row.remove(i);
+            }
+        }
+        let obj = ObjectName { parts: if pending.is_temp {
+            vec![pending.table_name]
+        } else {
+            vec![pending.table_schema, pending.table_name]
+        }};
+        let target = pockettsql_binder::binder::bind_row_insert(
+            &obj, &target_cols, &source, &self.conn, self,
+        )?;
 
         let need_replay_sql = !pending.is_temp
             && !self.in_execute_batch
@@ -307,12 +330,9 @@ impl Session {
             }
         }
 
+        let mut generated = None;
         self.with_write_scope(true, &mut Vec::new(), |session, _| {
-            let mut stmt = session.conn.prepare(&sql).map_err(|e| session.map_sqlite_err(e))?;
-            for row in &rows {
-                let params = row.iter().map(sql_value_to_sqlite_param);
-                stmt.execute(rusqlite::params_from_iter(params)).map_err(|e| session.map_sqlite_err(e))?;
-            }
+            generated = session.insert_bound_rows(&target, &rows)?;
             Ok(())
         })?;
         if self.trancount == 0 && count > 0 {
@@ -333,7 +353,7 @@ impl Session {
             .fetch_add(count, Ordering::Relaxed);
         self.rowcount = rowcount;
         if count > 0 && tm.columns.iter().any(|c| c.is_identity) {
-            self.set_last_identity(self.conn.last_insert_rowid());
+            self.set_last_identity(generated.unwrap_or_else(|| self.conn.last_insert_rowid()));
         }
         Ok(count)
     }

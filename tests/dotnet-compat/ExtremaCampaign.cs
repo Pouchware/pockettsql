@@ -109,14 +109,18 @@ public sealed partial class TypedOracleTests
             await using var cmd = new SqlCommand(sql,conn);
             await using var reader = await cmd.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
-            Assert.Equal(2.22m,reader.GetDecimal(0));
-            Assert.Equal(1.11m,reader.GetDecimal(1));
+            Assert.Equal(2.2m,reader.GetDecimal(0));
+            Assert.Equal(1.1m,reader.GetDecimal(1));
+            Assert.Equal(2.2000m,reader.GetDecimal(2));
             var schema = reader.GetColumnSchema().Select(c=>new {
                 c.ColumnName,c.DataTypeName,c.NumericPrecision,c.NumericScale
             }).ToArray();
-            Assert.Equal(2,schema[0].NumericScale);
-            Assert.Equal(2,schema[1].NumericScale);
-            Assert.Equal(1,schema[2].NumericScale);
+            Assert.Equal(1,schema[0].NumericScale);
+            Assert.Equal(38,schema[0].NumericPrecision);
+            Assert.Equal(1,schema[1].NumericScale);
+            Assert.Equal(38,schema[1].NumericPrecision);
+            Assert.Equal(4,schema[2].NumericScale);
+            Assert.Equal(23,schema[2].NumericPrecision);
             return JsonSerializer.Serialize(new {schema, values=Enumerable.Range(0,3).Select(i=>Cell(reader,i))});
         }
         await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));

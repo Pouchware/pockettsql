@@ -349,6 +349,7 @@ fn lower_call_body(
     let mut arg_sqls = Vec::with_capacity(args.len());
     let mut arg_types = Vec::with_capacity(args.len());
     let mut arg_is_raw = Vec::with_capacity(args.len());
+    let mut nullable_argument = false;
     for a in args {
         match a {
             FunctionArg::Star => {
@@ -367,6 +368,7 @@ fn lower_call_body(
             FunctionArg::Expr(e) => {
                 ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
+                nullable_argument |= be.nullable;
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
                 let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
@@ -978,15 +980,17 @@ fn lower_call_body(
             sql_type: SqlType::Int,
             nullable: true,
         },
+        // SQL Server advertises nullable result metadata for COUNT and
+        // ranking functions even when a particular result cannot be NULL.
         "COUNT" => BoundExpr {
             sql: format!("COUNT({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,
-            nullable: false,
+            nullable: true,
         },
         "COUNT_BIG" => BoundExpr {
             sql: format!("COUNT({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::BigInt,
-            nullable: false,
+            nullable: true,
         },
         "SUM" | "AVG" | "MIN" | "MAX" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
@@ -1010,12 +1014,12 @@ fn lower_call_body(
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" => BoundExpr {
             sql: format!("{fn_upper}()"),
             sql_type: SqlType::BigInt,
-            nullable: false,
+            nullable: true,
         },
         "NTILE" => BoundExpr {
             sql: format!("NTILE({})", arg_sqls.join(", ")),
             sql_type: SqlType::BigInt,
-            nullable: false,
+            nullable: true,
         },
         "PERCENT_RANK" | "CUME_DIST" => BoundExpr {
             sql: format!("{fn_upper}()"),
@@ -1427,7 +1431,7 @@ fn lower_call_body(
             BoundExpr {
                 sql: if ret_ty == SqlType::UniqueIdentifier { format!("tsql_guid_value({sql})") } else { sql },
                 sql_type: ret_ty,
-                nullable: true,
+                nullable: nullable_argument,
             }
         }
         "DATE_BUCKET" => {
@@ -2000,22 +2004,6 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
             }
             _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
         };
-    }
-    // Unlike UNION, extrema keep the highest-precedence operand scale.
-    // Recompute from the full list so an intermediate precision cap cannot
-    // discard fractional digits or let MONEY impose its scale on DECIMAL.
-    if matches!(ty, SqlType::Decimal { .. }) {
-        let scale = types.iter().filter_map(|t| match t {
-            SqlType::Decimal { scale, .. } => Some(*scale),
-            _ => None,
-        }).max().unwrap_or(0);
-        let whole = types.iter().filter(|t| t.is_numeric()).map(|t| {
-            let (p, s) = t.precision_and_scale();
-            p - s
-        }).max().unwrap_or(0);
-        let precision = u8::try_from((whole + i32::from(scale)).min(38))
-            .map_err(|_| SqlError::internal("Invalid decimal precision for extrema."))?;
-        return Ok(SqlType::Decimal { precision, scale });
     }
     if ty == SqlType::Null { return Ok(SqlType::Int); }
     if ty.is_numeric() || ty.is_string() || ty.is_binary() || ty.is_datetime() || ty == SqlType::UniqueIdentifier {

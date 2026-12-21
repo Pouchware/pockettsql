@@ -1104,6 +1104,8 @@ fn lower_value(
             parts.push("END".into());
             Ok(conditional_result(ctx, parts.join(" "), &branch_types, true))
         }
+        // Explicit conversion is nullable in SQL Server result metadata.
+        // Eliding an identity or widening conversion must retain this flag.
         Expr::Cast { expr: input, sql_type, is_try }
         | Expr::Convert { expr: input, sql_type, is_try, .. } => {
             let style = match expr {
@@ -1118,14 +1120,14 @@ fn lower_value(
                 return Ok(BoundExpr {
                     sql: format!("tsql_variant_pack(?{src_spec}, {})", inner.sql),
                     sql_type: SqlType::SqlVariant,
-                    nullable: inner.nullable,
+                    nullable: true,
                 });
             }
             if style.is_none() && inner.sql_type.widens_integer_to(sql_type) {
                 return Ok(BoundExpr {
                     sql: inner.sql,
                     sql_type: sql_type.clone(),
-                    nullable: inner.nullable,
+                    nullable: true,
                 });
             }
             let inner_sql = if inner.sql_type == SqlType::SqlVariant {
@@ -1133,7 +1135,7 @@ fn lower_value(
             } else {
                 inner.sql
             };
-            let (style_sql, style_nullable) = match style {
+            let style_sql = match style {
                 Some(s) => {
                     let bound = lower_expr(s, ctx, scope)?;
                     if !matches!(bound.sql_type, SqlType::Null | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt) {
@@ -1142,9 +1144,9 @@ fn lower_value(
                             bound.sql_type.sql_server_name()
                         )));
                     }
-                    (bound.sql, bound.nullable)
+                    bound.sql
                 }
-                None => ("0".into(), false),
+                None => "0".into(),
             };
             let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
             let try_flag = if *is_try { 1 } else { 0 };
@@ -1160,7 +1162,7 @@ fn lower_value(
                     "tsql_convert(?{spec_idx}, {inner_sql}, {style_sql}, {try_flag}{source})"
                 ),
                 sql_type: sql_type.clone(),
-                nullable: inner.nullable || style_nullable || *is_try,
+                nullable: true,
             })
         }
         Expr::FunctionCall {

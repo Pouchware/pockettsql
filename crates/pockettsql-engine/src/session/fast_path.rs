@@ -232,7 +232,8 @@ impl Session {
                 if !select_is_compiled_cacheable(sel) {
                     return Ok(None);
                 }
-                if self.select_has_rls_ddm_crypto_or_temporal(sel)? {
+                let tables = sel.table_references();
+                if self.requires_catalog_execution(&tables)? {
                     return Ok(None);
                 }
 
@@ -326,7 +327,15 @@ impl Session {
                         &bound.columns,
                         bound.params.is_empty(),
                     );
+                    let mut read_gates = Vec::new();
+                    for name in tables {
+                        let gate = self.instance.lock_manager.read_gate(self.schema_key(name));
+                        if !read_gates.iter().any(|g| Arc::ptr_eq(g, &gate)) {
+                            read_gates.push(gate);
+                        }
+                    }
                     Ok(Some(Arc::new(CompiledSelectPlan {
+                        read_gates: read_gates.into_boxed_slice(),
                         unused_params: unused_parameters(pdef_decls.as_deref(), &slots),
                         declarations: pdef_decls.clone(),
                         sqlite_sql: Box::from(bound.sql.as_str()),
@@ -371,7 +380,27 @@ impl Session {
             }
         };
 
-        let cached = &self.local_plan_l1[l1_idx].plan;
+        // Hold stability through parallel scans, row delivery, error and
+        // sink abort. The common single-table plan allocates nothing here.
+        let cached = Arc::clone(&self.local_plan_l1[l1_idx].plan);
+        let mut gates = cached.read_gates.iter();
+        let _first = if let Some(gate) = gates.next() {
+            let Some(guard) = gate.try_read() else { return Ok(None) };
+            Some(guard)
+        } else {
+            None
+        };
+        let mut remaining = Vec::with_capacity(gates.len());
+        for gate in gates {
+            let Some(guard) = gate.try_read() else { return Ok(None) };
+            remaining.push(guard);
+        }
+        // DDL can win between initial admission and gate acquisition.
+        if self.instance.lock_manager.has_holders()
+            || self.db_schema_ver.load(Ordering::Acquire) != cur_ver
+        {
+            return Ok(None);
+        }
         let Some(bindings) = compiled_arguments(
             cached.declarations.as_deref(), &cached.unused_params, rpc_args, pdef_trimmed, sql,
         )? else {

@@ -2809,3 +2809,30 @@ and a successful DDL retry. This covers retained transaction locks, not
 a read with no retained lock. The latter needs an execution lifetime guard
 and a deterministic in-flight comparison, including cancellation and sink
 abort. Object replacement between lookup and grant remains a race to test.
+
+### Stability for compiled read execution
+
+A second session attempted ALTER TABLE at the first delivered row. With
+LOCK_TIMEOUT 0 both reference servers returned 1222/16/56 and permitted
+the change after cancellation. The compiled engine initially leaked
+50000 from sqlite_master. The reference probe uses a backpressured
+SqlDataReader. The local probe pauses in CompiledRowSink and checks
+normal completion and early abort. These probes do not establish TDS
+cancellation parity.
+
+A plan retains gates for its distinct table names. Readers acquire them
+before executing and recheck lock ownership and catalog generation.
+Schema changes publish ownership before draining active readers and
+reuse the remaining timeout budget. Gate lifetime includes parallel
+execution and delivery to the sink. The registry retains weak references.
+Buffered execution, the bind phase, concurrent object replacement and
+cancellation while waiting for a gate are not verified by this probe.
+
+The same debug profile before and after the streaming guard, four runs
+per build in alternating ABBA order, gave median point-read rates of
+509,993 to 479,345 RPC QPS (one thread), 363,683 to 347,866 ad hoc QPS
+(one thread), and 2,452,120 to 2,275,826 RPC QPS (eight threads).
+The SQLite snapshot control also fell from 4,222,133 to 4,046,402 QPS.
+These are local diagnostic measurements, not release estimates. Measure
+optimized builds, reduce shared reader contention, and verify memory and
+latency for multi-table plans. The single-table allocation suite passed.

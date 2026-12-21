@@ -444,6 +444,7 @@ pub struct ParallelGroupByPlan {
 
 #[derive(Debug)]
 pub struct CompiledSelectPlan {
+    pub(crate) read_gates: Box<[Arc<RwLock<()>>]>,
     pub declarations: Option<Arc<[CachedVarDecl]>>,
     pub unused_params: Box<[usize]>,
     pub sqlite_sql: Box<str>,

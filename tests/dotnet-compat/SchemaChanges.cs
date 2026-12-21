@@ -6,6 +6,43 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
+    // The Rust streaming sink pauses on its first row. On the reference
+    // server, use backpressure to leave a statement executing at the same point.
+    [Fact]
+    public async Task InFlightSchemaReference()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        await using var source = new SqlConnection(cs);
+        await using var ddl = new SqlConnection(cs);
+        await source.OpenAsync();
+        await ddl.OpenAsync();
+        await VerifyReference(source);
+        var name = $"Stream{Guid.NewGuid():N}";
+        await Execute(ddl, $"SET LOCK_TIMEOUT 0; CREATE TABLE dbo.{name}(k int); INSERT dbo.{name} VALUES(1),(2)");
+        try
+        {
+            var alter = $"ALTER TABLE dbo.{name} ADD extra int NULL";
+            var joins = string.Concat(Enumerable.Range(1, 14).Select(i => $" CROSS JOIN dbo.{name} t{i}"));
+            await using (var cmd = new SqlCommand($"SELECT t0.k, REPLICATE('x',4000) FROM dbo.{name} t0{joins}", source))
+            await using (var rows = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess))
+            {
+                try
+                {
+                    Assert.True(await rows.ReadAsync());
+                    var ex = await Assert.ThrowsAsync<SqlException>(() => Execute(ddl, alter));
+                    Assert.Equal((1222, 16, 56), (ex.Number, (int)ex.Class, (int)ex.State));
+                }
+                finally { cmd.Cancel(); }
+            }
+            await Execute(ddl, alter);
+        }
+        finally
+        {
+            await Execute(ddl, $"SET LOCK_TIMEOUT -1; DROP TABLE dbo.{name}");
+        }
+    }
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(100, false)]

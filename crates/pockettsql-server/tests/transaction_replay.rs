@@ -95,3 +95,118 @@ fn savepoint_replay_preserves_batch_scope_and_commit_boundary() {
         }
     }
 }
+
+struct RejectWrites(std::sync::atomic::AtomicUsize);
+
+impl pockettsql_catalog::ReplicationHook for RejectWrites {
+    fn is_leader(&self) -> bool {
+        true
+    }
+    fn replicate_write(&self, _: &str, _: &str) -> Result<(), pockettsql_types::SqlError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(pockettsql_types::SqlError::internal("quorum unavailable"))
+    }
+}
+
+#[test]
+fn rejected_replication_keeps_dml_private() {
+    for rpc in [false, true] {
+        let dir = std::env::temp_dir().join(format!("pql-reject-{}-{rpc}", std::process::id()));
+        let instance = Instance::open_dir(dir.join("data")).unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut writer = engine.open_session("master", "sa").unwrap();
+        writer
+            .execute_batch("CREATE TABLE t(i INT PRIMARY KEY); INSERT t VALUES(1)")
+            .unwrap();
+        let mut observer = engine.open_session("master", "sa").unwrap();
+        let hook = std::sync::Arc::new(RejectWrites(Default::default()));
+        instance.set_replication_hook(Some(hook.clone()));
+        instance.set_wal_archive_dir(Some(dir.join("wal"))).unwrap();
+        for sql in ["INSERT t VALUES(2)", "UPDATE t SET i=3", "DELETE FROM t"] {
+            let result = if rpc {
+                writer.execute_rpc(RpcCall {
+                    proc_name: "sp_executesql".into(),
+                    proc_id: Some(10),
+                    params: vec![RpcParam::simple(
+                        None,
+                        SqlValue::String(sql.into()),
+                        SqlType::NVarChar(None),
+                        false,
+                    )],
+                })
+            } else {
+                writer.execute_batch(sql)
+            };
+            let error = result.unwrap_err();
+            assert!(error.message.contains("quorum unavailable"), "{error}");
+            for s in [&mut writer, &mut observer] {
+                let result = s.execute_batch("SELECT i FROM t").unwrap();
+                let ExecOutput::ResultSet(rows) = &result[0] else {
+                    panic!()
+                };
+                assert_eq!(rows.rows, vec![vec![SqlValue::Int(1)]], "{sql}, rpc={rpc}");
+            }
+            assert!(
+                instance
+                    .wal_archiver()
+                    .entries_after_seq("master", 0)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+        drop((writer, observer, engine, instance));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn skipped_writes_never_reach_a_replica() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(instance.clone());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE t(i INT)").unwrap();
+    let hook = std::sync::Arc::new(RejectWrites(Default::default()));
+    instance.set_replication_hook(Some(hook.clone()));
+    for mode in [
+        "NOEXEC",
+        "PARSEONLY",
+        "SHOWPLAN_TEXT",
+        "SHOWPLAN_XML",
+        "SHOWPLAN_ALL",
+    ] {
+        s.execute_batch(&format!("SET {mode} ON")).unwrap();
+        s.execute_batch("INSERT t VALUES(1)").unwrap();
+        s.execute_batch(&format!("SET {mode} OFF")).unwrap();
+        let result = s.execute_batch("SELECT i FROM t").unwrap();
+        let ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert!(rows.rows.is_empty(), "{mode}");
+    }
+    assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn rejected_bulk_payload_is_rolled_back_as_one_write() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(instance.clone());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE t(i INT)").unwrap();
+    let hook = std::sync::Arc::new(RejectWrites(Default::default()));
+    instance.set_replication_hook(Some(hook.clone()));
+    s.execute_batch("INSERT BULK t(i INT)").unwrap();
+    let err = s
+        .execute_bulk_rows(
+            &["i".into()],
+            vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]],
+        )
+        .unwrap_err();
+    assert!(err.message.contains("quorum unavailable"), "{err}");
+    assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let result = s.execute_batch("SELECT i FROM t").unwrap();
+    let ExecOutput::ResultSet(rows) = &result[0] else {
+        panic!()
+    };
+    assert!(rows.rows.is_empty());
+}

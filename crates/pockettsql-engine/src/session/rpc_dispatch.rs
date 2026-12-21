@@ -1273,9 +1273,23 @@ impl Session {
         let stmt_sql = stmt_param.value.to_display_string();
 
         let parsed = self.parse_cached(&stmt_sql)?;
+        if self.needs_replica_boundary(&parsed) {
+            let start = outputs.len();
+            let result = self.with_replica_boundary(|session| {
+                session.run_parsed_rpc(params, outputs, stmt_sql, &parsed)
+            });
+            if result.is_err() { outputs.truncate(start); }
+            return result;
+        }
+        self.run_parsed_rpc(params, outputs, stmt_sql, &parsed)
+    }
+
+    fn run_parsed_rpc(&mut self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>, stmt_sql: String, parsed: &ParsedBatchEntry) -> Result<(), SqlError> {
+        let start = outputs.len();
         let batches = &parsed.batches;
         let has_write = parsed.has_write;
         if has_write
+            && !self.skips_request(parsed)
             && !self.in_execute_batch
             && !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
@@ -1292,7 +1306,7 @@ impl Session {
             ));
         }
 
-        let needs_wal_sql = self.replay_request(&parsed);
+        let needs_wal_sql = self.replay_request(parsed);
         let mut child_vars = HashMap::new();
         let mut decl_inits: Vec<String> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
@@ -1382,6 +1396,11 @@ impl Session {
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         last_res?;
+        if needs_wal_sql && self.trancount == 0 && !self.conn.is_autocommit()
+            && let Some(ExecOutput::Error(err)) = outputs[start..].iter().find(|out| matches!(out, ExecOutput::Error(_)))
+        {
+            return Err(err.clone());
+        }
 
         if needs_wal_sql {
             let replay_sql = if decl_inits.is_empty() {

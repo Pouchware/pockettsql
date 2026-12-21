@@ -217,10 +217,25 @@ impl Session {
     pub fn execute_bulk_rows(
         &mut self,
         wire_col_names: &[String],
-        mut rows: Vec<Vec<SqlValue>>,
+        rows: Vec<Vec<SqlValue>>,
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
+        if self.trancount == 0 && !self.in_execute_batch && !self.replication_suppressed
+            && self.instance.has_replication_hook() && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
+        {
+            let result = self.with_replica_boundary(|s| s.apply_bulk_rows(wire_col_names, rows));
+            self.cancel_pending_bulk();
+            return result;
+        }
+        self.apply_bulk_rows(wire_col_names, rows)
+    }
+
+    fn apply_bulk_rows(
+        &mut self,
+        wire_col_names: &[String],
+        mut rows: Vec<Vec<SqlValue>>,
+    ) -> Result<u64, SqlError> {
         let pending = self.pending_bulk.take().ok_or_else(|| {
             SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
         })?;
@@ -757,13 +772,13 @@ impl Session {
     }
 
     pub(super) fn publish_write(&self, db: &str, sql: &str) -> Result<(), SqlError> {
-        if !self.archiving_suppressed {
-            self.instance.wal_archiver().append(db, sql)?;
-        }
         if !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
         {
             hook.replicate_write(db, sql)?;
+        }
+        if !self.archiving_suppressed {
+            self.instance.wal_archiver().append(db, sql)?;
         }
         Ok(())
     }
@@ -817,9 +832,42 @@ impl Session {
                 return (vec![ExecOutput::Error(e.clone())], Some(e));
             }
         };
+        if self.needs_replica_boundary(&parsed) {
+            let result = self.with_replica_boundary(|session| {
+                let (out, fatal) = session.execute_parsed_batch(sql, &parsed, started);
+                match fatal {
+                    Some(error) => Err(error),
+                    None => Ok(out),
+                }
+            });
+            return match result {
+                Ok(out) => (out, None),
+                Err(error) => (vec![ExecOutput::Error(error.clone())], Some(error)),
+            };
+        }
+        self.execute_parsed_batch(sql, &parsed, started)
+    }
+
+    // Keep the SQLite transaction private through the replication vote.
+    // This internal boundary must not affect @@TRANCOUNT or batch scope.
+    pub(super) fn with_replica_boundary<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T, SqlError>) -> Result<T, SqlError> {
+        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(true))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let result = action(self).and_then(|value| {
+            retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))?;
+            Ok(value)
+        });
+        if result.is_err() && !self.conn.is_autocommit() {
+            self.rollback_storage()?;
+        }
+        result
+    }
+
+    fn execute_parsed_batch(&mut self, sql: &str, parsed: &ParsedBatchEntry, started: std::time::Instant) -> (Vec<ExecOutput>, Option<SqlError>) {
         let batches = &parsed.batches;
         let has_write = parsed.has_write;
         if has_write
+            && !self.skips_request(parsed)
             && !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
             && !hook.is_leader()
@@ -841,6 +889,7 @@ impl Session {
             let _ = self.flush_query_store_for_current_db();
         }
         let db_at_start = self.current_db();
+        let should_replay = self.replay_request(parsed);
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
@@ -891,7 +940,12 @@ impl Session {
             }
         }
         self.in_execute_batch = prev_in_batch;
-        if self.replay_request(&parsed)
+        if should_replay && self.trancount == 0 && !self.conn.is_autocommit()
+            && let Some(ExecOutput::Error(err)) = outputs.iter().find(|out| matches!(out, ExecOutput::Error(_)))
+        {
+            return (vec![ExecOutput::Error(err.clone())], Some(err.clone()));
+        }
+        if should_replay
             && let Err(e) = self.journal_request(&db_at_start, sql, has_write)
         {
             outputs.push(ExecOutput::Error(e.clone()));

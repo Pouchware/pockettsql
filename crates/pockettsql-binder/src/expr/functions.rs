@@ -836,6 +836,26 @@ fn lower_call_body(
                 nullable: true,
             }
         }
+        "CONCAT" | "CONCAT_WS" => {
+            let separated = fn_upper == "CONCAT_WS";
+            let min = if separated { 3 } else { 2 };
+            if !(min..=254).contains(&args.len()) {
+                return Err(SqlError::new(189, 15, 1, format!(
+                    "The {} function requires {min} to 254 arguments.", fn_upper.to_ascii_lowercase()
+                )));
+            }
+            let operands = args.iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e), _ => None,
+            });
+            let coll = comparison_collation(operands, ctx)?;
+            let sql_type = SqlType::concat_result(&arg_types, separated);
+            let binary: String = arg_types.iter().map(|t| if t.is_binary() { '1' } else { '0' }).collect();
+            BoundExpr {
+                sql: format!("tsql_concat_typed({}, '{sql_type}', '{coll}', '{binary}', {})",
+                    u8::from(separated), arg_sqls.join(", ")),
+                sql_type, nullable: false,
+            }
+        }
         "STUFF" => {
             let [FunctionArg::Expr(source), FunctionArg::Expr(start), FunctionArg::Expr(len), FunctionArg::Expr(_)] = args else {
                 return Err(SqlError::new(174, 15, 1, "STUFF requires 4 arguments."));
@@ -2019,8 +2039,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
         ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
-        ("CONCAT", 0, false, "tsql_concat", SqlType::NVarChar(None), false),
-        ("CONCAT_WS", 0, false, "tsql_concat_ws", SqlType::NVarChar(None), false),
         ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(4)), true),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
         ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),

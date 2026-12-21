@@ -177,6 +177,28 @@ impl SqlType {
         Self::VarChar(Some(width))
     }
 
+    pub fn concat_result(args: &[Self], separated: bool) -> Self {
+        let mut unicode = false;
+        let mut capacity = Some(0usize);
+        for (i, arg) in args.iter().enumerate() {
+            if *arg == Self::Null { continue; }
+            let ty = arg.implicit_text_input();
+            unicode |= matches!(ty, Self::NChar(_) | Self::NVarChar(_));
+            let width = match ty {
+                Self::Char(n) | Self::NChar(n) => Some(n),
+                Self::VarChar(n) | Self::NVarChar(n) => n,
+                _ => None,
+            };
+            let copies = if separated && i == 0 { args.len().saturating_sub(2) } else { 1 };
+            capacity = capacity.zip(width).map(|(total, n)| {
+                total.saturating_add(usize::from(n).saturating_mul(copies))
+            });
+        }
+        let limit = if unicode { 4000 } else { 8000 };
+        let n = capacity.map(|n| u16::try_from(n).unwrap_or(limit).clamp(1, limit));
+        if unicode { Self::NVarChar(n) } else { Self::VarChar(n) }
+    }
+
     /// Literal counts narrow metadata. Runtime counts need the whole bounded
     /// domain, while MAX is inherited regardless of the number of copies.
     pub fn replicate_result(&self, copies: Option<u64>) -> Self {

@@ -74,6 +74,25 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { columns, values }));
             Assert.False(await reader.ReadAsync());
         }
+        await using (var cmd = new SqlCommand("""
+            SELECT CONCAT('a','b'),CONCAT(N'a',2),CONCAT(NULL,NULL),
+                   CONCAT_WS('--','a',NULL,'b'),CONCAT_WS(NULL,'a','b'),
+                   CONCAT(0x4142,'x'),CONCAT_WS(',',NULL,'','x'),
+                   CONCAT('x',CAST(1 AS DECIMAL(8,2)))
+            """, conn))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.ColumnSize, c.AllowDBNull }).ToArray();
+            Assert.Equal(new int?[] { 2,13,1,6,2,3,4,42 }, columns.Select(c => c.ColumnSize));
+            Assert.All(columns, c => Assert.False(c.AllowDBNull));
+            Assert.Equal("nvarchar", columns[1].DataTypeName);
+            Assert.All(columns.Where((_, i) => i != 1), c => Assert.Equal("varchar", c.DataTypeName));
+            Assert.True(await reader.ReadAsync());
+            var values = Enumerable.Range(0,reader.FieldCount).Select(reader.GetString).ToArray();
+            Assert.Equal(new[] { "ab","a2","","a--b","ab","ABx",",x","x1.00" }, values);
+            events.Add(JsonSerializer.Serialize(new { columns, values }));
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var (collation, first, equivalent, other, pattern) in new[] {
             ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab", "A%"),
             ("Latin1_General_BIN2", "Ab", "Ab  ", "ab", "A%"),

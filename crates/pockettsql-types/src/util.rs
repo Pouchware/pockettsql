@@ -361,6 +361,16 @@ fn collect_text(
     output
 }
 
+pub fn concat_text<'a>(
+    pieces: impl Iterator<Item = &'a str>, separator: &str, coll: crate::Collation, result: &crate::SqlType,
+) -> String {
+    collect_text(0, coll, result, |emit| {
+        for (i, piece) in pieces.enumerate() {
+            if (i != 0 && !emit(separator)) || !emit(piece) { break; }
+        }
+    })
+}
+
 pub fn splice_text(
     prefix: &str, replacement: &str, suffix: &str, coll: crate::Collation, result: &crate::SqlType,
 ) -> String {

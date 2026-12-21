@@ -875,6 +875,12 @@ pub fn text_source(mut expr: &Expr) -> &Expr {
 
 pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binder::ProjectionSemantics {
     match text_source(expr) {
+        Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
+            && ["CONCAT", "CONCAT_WS"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
+            args.iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(text_semantics(e, ctx)), _ => None,
+            }).max_by_key(|info| (info.explicit_collation, info.collation.is_some())).unwrap_or_default()
+        }
         Expr::Collate { collation, .. } => crate::binder::ProjectionSemantics {
             collation: pockettsql_types::canonical_collation_name(collation),
             explicit_collation: true,

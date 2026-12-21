@@ -534,7 +534,7 @@ fn lower_call_body(
                     return Err(SqlError::new(8116, 16, 1,
                         "Argument data type uniqueidentifier is invalid for argument 1 of string_agg function."));
                 }
-                let be = if text { be.implicit_text() } else { be };
+                let be = if text { be.text_argument() } else { be };
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
             }
@@ -928,15 +928,21 @@ fn lower_call_body(
                 nullable: first_nullable && replacement_nullable(&args[1], target, nullable_iif_branch),
             }
         }
-        "COALESCE" => conditional_result(
-            ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
-        ),
-        "IIF" if arg_sqls.len() >= 3 => conditional_result(
-            ctx,
-            format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
-            &arg_types[1..3],
-            nullable_iif_branch,
-        ),
+        "COALESCE" => {
+            super::convert_binary_branches(&mut arg_sqls, &mut arg_types)?;
+            conditional_result(
+                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
+            )
+        }
+        "IIF" if arg_sqls.len() >= 3 => {
+            super::convert_binary_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
+            conditional_result(
+                ctx,
+                format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
+                &arg_types[1..3],
+                nullable_iif_branch,
+            )
+        }
         "CHOOSE" => BoundExpr {
             sql: format!("tsql_choose({})", arg_sqls.join(", ")),
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
@@ -1523,6 +1529,9 @@ fn lower_call_body(
         },
         "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" | "SIGN" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Float);
+            if super::is_binary_value(&input) {
+                input.validate_assignment_pair(&SqlType::Float)?;
+            }
             let ty = match (&input, fn_upper.as_str()) {
                 (SqlType::TinyInt | SqlType::SmallInt, _) => SqlType::Int,
                 (SqlType::Bit | SqlType::Real, _) => SqlType::Float,
@@ -2220,7 +2229,7 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
             (a,b) if a == b => a.clone(),
             (a,b) if a.is_string() && *b == SqlType::UniqueIdentifier => b.clone(),
             (a,b) if b.is_string() && *a == SqlType::UniqueIdentifier => a.clone(),
-            (a,b) if a.is_datetime() || b.is_datetime() => a.common_temporal(b)
+            (a,b) if (a.is_datetime() || b.is_datetime()) && !super::is_binary_value(a) && !super::is_binary_value(b) => a.common_temporal(b)
                 .ok_or_else(|| SqlError::internal("Unsupported temporal comparison."))?,
             (a,b) if (a.is_string() || a.is_numeric()) && (b.is_string() || b.is_numeric()) =>
                 widen_branch_type(ty, next),
@@ -2229,6 +2238,11 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
                 SqlType::VarBinary(if a.max_length_bytes() < 0 || b.max_length_bytes() < 0 {
                     None
                 } else { u16::try_from(size).ok() })
+            }
+            (a,b) if super::is_binary_value(a) != super::is_binary_value(b) => {
+                let (binary, other) = if super::is_binary_value(a) { (a, b) } else { (b, a) };
+                binary.validate_assignment_pair(other)?;
+                widen_branch_type(ty, next)
             }
             _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
         };

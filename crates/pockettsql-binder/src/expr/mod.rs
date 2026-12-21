@@ -86,6 +86,58 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
+/// A binary operand takes the type of the other operands.
+fn convert_binary_operands(values: &mut [BoundExpr]) -> Result<(), SqlError> {
+    if !values.iter().any(|v| is_binary_value(&v.sql_type)) {
+        return Ok(());
+    }
+    let ty = values.iter().map(|v| &v.sql_type).filter(|ty| !is_binary_value(ty)).fold(SqlType::Null, widen_branch_type);
+    for value in values.iter_mut().filter(|v| is_binary_value(&v.sql_type)) {
+        let source = if value.sql_type == SqlType::RowVersion { SqlType::Binary(8) } else { value.sql_type.clone() };
+        if matches!(ty, SqlType::Float | SqlType::Real) {
+            source.validate_assignment_pair(&ty)?;
+        }
+        if is_modern_temporal(&ty) {
+            return Err(incompatible_types(&ty, &source, "equal to"));
+        }
+        if ty.is_string() || pockettsql_types::convert::applies(&source, &ty) {
+            value.sql = branch_sql(std::mem::take(&mut value.sql), &source, &ty);
+            value.sql_type = ty.clone();
+            value.nullable = true;
+        }
+    }
+    Ok(())
+}
+
+fn incompatible_types(l: &SqlType, r: &SqlType, operator: &str) -> SqlError {
+    SqlError::new(402, 16, 1, format!("The data types {} and {} are incompatible in the {operator} operator.",
+        l.sql_server_name(), r.sql_server_name()))
+}
+
+fn is_modern_temporal(ty: &SqlType) -> bool {
+    ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime)
+}
+
+/// Give the binary branches of a conditional the type of the other branches.
+fn convert_binary_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
+    let ty = types.iter().fold(SqlType::Null, widen_branch_type);
+    let mut converted = false;
+    if ty == SqlType::Null || is_binary_value(&ty) {
+        return Ok(converted);
+    }
+    for (sql, source) in sqls.iter_mut().zip(types).filter(|(_, source)| is_binary_value(source)) {
+        source.validate_assignment_pair(&ty)?;
+        *sql = branch_sql(std::mem::take(sql), source, &ty);
+        *source = ty.clone();
+        converted = true;
+    }
+    Ok(converted)
+}
+
+pub(crate) fn is_binary_value(ty: &SqlType) -> bool {
+    matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion)
+}
+
 fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr]) -> Result<(), SqlError> {
     if values.iter().any(|v| v.sql_type == SqlType::SqlVariant) {
         for value in values {
@@ -94,6 +146,7 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         }
         return Ok(());
     }
+    convert_binary_operands(values)?;
     // Approximate numerics outrank exact numerics. SQLite compares INTEGER
     // and REAL without rounding the integer and stores DECIMAL as text.
     // Apply the common type before any predicate chooses its comparison key.
@@ -234,6 +287,13 @@ fn check_operand_pair(op: BinaryOp, l: &SqlType, r: &SqlType) -> Result<(), SqlE
         return Err(SqlError::new(206, 16, 2, format!("Operand type clash: {} is incompatible with {}",
             date.sql_server_name(), number.sql_server_name())));
     }
+    if op != BinaryOp::Add && is_binary_value(l) && is_binary_value(r) {
+        if op == BinaryOp::Sub && *l != SqlType::RowVersion {
+            return Err(incompatible_types(l, r, name));
+        }
+        return Err(SqlError::new(8117, 16, 1, format!(
+            "Operand data type {} is invalid for {name} operator.", l.sql_server_name())));
+    }
     if modern(l) && l.sql_server_name() == r.sql_server_name() {
         return Err(SqlError::new(8117, 16, 1, format!(
             "Operand data type {} is invalid for {name} operator.", l.sql_server_name())));
@@ -292,6 +352,18 @@ fn binary_sum(l: &SqlType, r: &SqlType) -> SqlType {
 impl BoundExpr {
     /// Character functions and LIKE accept typed input. Give them the text
     /// that SQL Server converts it to rather than the storage string.
+    /// Text for a function or LIKE, which also read the bytes of a binary
+    /// value as characters.
+    fn text_argument(self) -> Self {
+        let width = match self.sql_type {
+            SqlType::Binary(n) => Some(n),
+            SqlType::VarBinary(n) => n,
+            _ => return self.implicit_text(),
+        };
+        let ty = SqlType::VarChar(width);
+        Self { sql: branch_sql(self.sql, &self.sql_type, &ty), sql_type: ty, nullable: self.nullable }
+    }
+
     pub(crate) fn implicit_text(self) -> Self {
         if !self.sql_type.renders_as_text() {
             return self;
@@ -356,6 +428,12 @@ fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
 pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> String {
     if source == target || *source == SqlType::Null {
         return sql;
+    }
+    if is_binary_value(source) && !is_binary_value(target)
+        && (target.is_string() || pockettsql_types::convert::applies(source, target))
+    {
+        let hint = conversion_source(source, target);
+        return format!("tsql_convert('{}', {sql}, 0, 0{hint})", target.serialize_spec());
     }
     if target.is_datetime() && (source.is_datetime() || source.is_string()) {
         let hint = conversion_source(source, target);
@@ -589,6 +667,15 @@ fn lower_value(
             let inner = lower_expr(expr, ctx, scope)?;
             match op {
                 UnaryOp::Plus => Ok(inner),
+                UnaryOp::Minus | UnaryOp::BitNot if is_binary_value(&inner.sql_type)
+                    && !(*op == UnaryOp::Minus && matches!(inner.sql_type, SqlType::VarBinary(_))) =>
+                {
+                    let operator = if *op == UnaryOp::Minus { "minus" } else { "'~'" };
+                    Err(SqlError::new(8117, 16, 1, format!(
+                        "Operand data type {} is invalid for {operator} operator.", inner.sql_type.sql_server_name())))
+                }
+                UnaryOp::Minus if is_binary_value(&inner.sql_type) => Err(SqlError::new(403, 16, 1, format!(
+                    "Invalid operator for data type. Operator equals minus, type equals {}.", inner.sql_type.sql_server_name()))),
                 UnaryOp::Minus => {
                     let nullable = inner.nullable || !matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_) | Expr::Money(_));
                     if inner.sql_type.is_decimal() {
@@ -632,6 +719,15 @@ fn lower_value(
         Expr::BinaryOp { op, left, right } => {
             let mut l = lower_expr(left, ctx, scope)?;
             let mut r = lower_expr(right, ctx, scope)?;
+            let numeric = |ty: &SqlType| ty.is_numeric() || matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
+                && (numeric(&l.sql_type) || numeric(&r.sql_type))
+            {
+                let mut operands = [l, r];
+                convert_binary_operands(&mut operands)?;
+                [l, r] = operands;
+            }
             // Numeric operators can produce NULL on arithmetic failure.
             // The metadata is independent of the current ARITHABORT mode.
             bitwise_operands(*op, &mut l, &mut r)?;
@@ -870,6 +966,18 @@ fn lower_value(
                     };
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
+                    if (is_binary_value(&l.sql_type) && is_modern_temporal(&r.sql_type))
+                        || (is_modern_temporal(&l.sql_type) && is_binary_value(&r.sql_type))
+                    {
+                        return Err(incompatible_types(&l.sql_type, &r.sql_type, match op {
+                            BinaryOp::Eq => "equal to",
+                            BinaryOp::Neq => "not equal to",
+                            BinaryOp::Lt => "less than",
+                            BinaryOp::Le => "less than or equal to",
+                            BinaryOp::Gt => "greater than",
+                            _ => "greater than or equal to",
+                        }));
+                    }
                     let mut operands = [l, r];
                     normalize_typed_operands(ctx, &mut operands)?;
                     let [l, r] = operands;
@@ -1169,6 +1277,13 @@ fn lower_value(
             let v = lower_expr(expr, ctx, scope)?;
             let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
+            for (bound, operator) in [(&lo, "greater than or equal to"), (&hi, "less than or equal to")] {
+                if (is_binary_value(&v.sql_type) && is_modern_temporal(&bound.sql_type))
+                    || (is_modern_temporal(&v.sql_type) && is_binary_value(&bound.sql_type))
+                {
+                    return Err(incompatible_types(&v.sql_type, &bound.sql_type, operator));
+                }
+            }
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
             comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
@@ -1188,8 +1303,8 @@ fn lower_value(
             escape,
             negated,
         } => {
-            let lhs = lower_expr(expr, ctx, scope)?.implicit_text();
-            let pat = lower_expr(pattern, ctx, scope)?.implicit_text();
+            let lhs = lower_expr(expr, ctx, scope)?.text_argument();
+            let pat = lower_expr(pattern, ctx, scope)?.text_argument();
             for (position, side) in [&lhs, &pat].into_iter().enumerate() {
                 if side.sql_type == SqlType::SqlVariant {
                     return Err(invalid_variant_argument(position, "like"));
@@ -1312,6 +1427,8 @@ fn lower_value(
             let mut parts = vec!["CASE".to_string()];
             let mut nullable = else_clause.is_none();
             let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);
+            let mut branches = Vec::with_capacity(when_clauses.len() + 1);
+            let mut conditions = Vec::with_capacity(when_clauses.len());
             let mut keys = Vec::with_capacity(when_clauses.len() + 1);
             if let Some(op) = operand {
                 keys.push(lower_expr(op, ctx, scope)?);
@@ -1331,13 +1448,21 @@ fn lower_value(
                 let bt = lower_expr(t, ctx, scope)?;
                 nullable |= bt.nullable;
                 branch_types.push(bt.sql_type);
-                parts.push(format!("WHEN {when} THEN {}", bt.sql));
+                conditions.push(when);
+                branches.push(bt.sql);
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;
                 nullable |= bel.nullable;
                 branch_types.push(bel.sql_type);
-                parts.push(format!("ELSE {}", bel.sql));
+                branches.push(bel.sql);
+            }
+            nullable |= convert_binary_branches(&mut branches, &mut branch_types)?;
+            for (when, value) in conditions.iter().zip(&branches) {
+                parts.push(format!("WHEN {when} THEN {value}"));
+            }
+            if let Some(value) = branches.get(conditions.len()) {
+                parts.push(format!("ELSE {value}"));
             }
             parts.push("END".into());
             Ok(conditional_result(ctx, parts.join(" "), &branch_types, nullable))
@@ -1368,7 +1493,10 @@ fn lower_value(
                     nullable: true,
                 });
             }
-            let inner_sql = if inner.sql_type == SqlType::SqlVariant && !sql_type.is_string() {
+            // The bytes depend on the base type, so keep the variant packed.
+            let variant_bytes = inner.sql_type == SqlType::SqlVariant
+                && matches!(sql_type, SqlType::Binary(_) | SqlType::VarBinary(_));
+            let inner_sql = if inner.sql_type == SqlType::SqlVariant && !sql_type.is_string() && !variant_bytes {
                 format!("tsql_variant_unwrap({})", inner.sql)
             } else {
                 inner.sql
@@ -1392,6 +1520,8 @@ fn lower_value(
                 && projected_collation(input, ctx) == Some("Latin1_General_100_CI_AS_SC_UTF8")
                 && matches!(inner.sql_type, SqlType::Char(_) | SqlType::VarChar(_)) {
                 ", 'utf8'".into()
+            } else if variant_bytes {
+                format!(", '~{}'", inner.sql_type.serialize_spec())
             } else {
                 let source = conversion_source(&inner.sql_type, sql_type);
                 if style.is_some() { source.replacen('~', "=", 1) } else { source }

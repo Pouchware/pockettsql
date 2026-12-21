@@ -4033,3 +4033,18 @@ reads `SET @x = column = value` as a comparison.
 - Known differences: the server can choose a nonclustered index for the row order;
   after a constraint error the variable has the value of the last row, not of the
   failed row; an INSTEAD OF trigger sees column values from the old variable value.
+
+## Binary values of typed data
+
+- `CAST(x AS varbinary)` returned the bytes of the text form for decimal, money,
+  float, temporal and uniqueidentifier values. `pockettsql-types/src/binary.rs` now
+  writes and reads the layout of the server for each type.
+- Numbers keep their last bytes when the target is short; decimals, dates and
+  uniqueidentifier keep the first bytes; time, datetime2 and datetimeoffset report
+  error 8152. A binary value that has no valid layout reports 210, 241 or 8114.
+- Comparisons, arithmetic, CASE, COALESCE, IIF, UNION and VALUES give a binary operand
+  the type of the other operand. Before, `WHERE varbinary_column = 6` found no row.
+- Type pairs without a conversion report 206, 257, 402, 403, 529 or 8117.
+
+Known differences: `CHECKSUM`; the comparison of a `tinyint` constant with a longer
+binary constant; the nullable flag of COALESCE and GREATEST with a binary argument.

@@ -55,6 +55,26 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
         },
         Scenario {
+            name: "binary_values_follow_the_source_type",
+            setup: "",
+            query: "SELECT CONVERT(VARCHAR(40), CAST(CAST(1.5 AS DECIMAL(2,1)) AS VARBINARY(20)), 1),
+                           CONVERT(VARCHAR(40), CAST(CAST(1 AS MONEY) AS VARBINARY(20)), 1),
+                           CONVERT(VARCHAR(40), CAST(CAST(70000 AS INT) AS VARBINARY(2)), 1),
+                           CONVERT(VARCHAR(40), CAST(CAST('2024-01-01 12:00' AS DATETIME) AS BINARY(10)), 1),
+                           CONVERT(VARCHAR(40), CAST(CAST('2024-01-01 12:34:56.7' AS DATETIME2) AS VARBINARY(20)), 1),
+                           CONVERT(VARCHAR(40), CAST(CAST(1.5 AS SQL_VARIANT) AS VARBINARY(20)), 1);
+                    SELECT CONVERT(VARCHAR(30), CAST(0x07C0E7EF766945460B AS DATETIME2(3)), 126),
+                           CAST(CAST(0x020100010F000000 AS DECIMAL(9,2)) AS VARCHAR(20));
+                    CREATE TABLE #b (b VARBINARY(8), n INT, v VARCHAR(9));
+                    INSERT INTO #b SELECT 6, 6, 'A';
+                    SELECT COUNT(*) FROM #b WHERE b = n AND n = 0x06 AND v = 0x41 AND b IN (6, 7) AND b + 1 = 7;
+                    SELECT 0x01 UNION ALL SELECT 2;
+                    SELECT CASE WHEN 1 = 1 THEN 0x05 ELSE 1 END;",
+            expected_rows: vec![vec!["0x020100010F000000", "0x0000000000002710", "0x1170", "0x00000000B0EA00C5C100",
+                "0x07C0E7EF766945460B", "0x020100010F000000"], vec!["2024-01-01T12:34:56.700", "1.50"], vec!["1"],
+                vec!["1"], vec!["2"], vec!["5"]],
+        },
+        Scenario {
             name: "update_assigns_variables_row_by_row",
             setup: "",
             query: "CREATE TABLE #r (id VARCHAR(3) PRIMARY KEY, a INT DEFAULT 7, total INT);

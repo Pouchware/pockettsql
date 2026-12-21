@@ -10,6 +10,13 @@ const TICKS_PER_DAY: i64 = 25_920_000;
 
 pub fn applies(source: &SqlType, target: &SqlType) -> bool {
     let legacy = |ty: &SqlType| matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+    let binary = |ty: &SqlType| matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_));
+    if binary(target) {
+        return source.is_numeric() || source.is_datetime() || *source == SqlType::UniqueIdentifier;
+    }
+    if binary(source) && (target.is_datetime() || *target == SqlType::UniqueIdentifier) {
+        return true;
+    }
     if target.is_numeric() {
         source.is_numeric() || legacy(source) || is_text(source)
             || matches!(source, SqlType::Binary(_) | SqlType::VarBinary(_))
@@ -77,10 +84,20 @@ pub fn convert(value: &SqlValue, source: &SqlType, target: &SqlType, round_abort
     if value.is_null() {
         return Ok(SqlValue::Null);
     }
+    if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
+        return crate::binary::to_binary(value, source, target);
+    }
     if let SqlValue::String(text) = value {
         return from_text(text, source, target, round_abort);
     }
     if let SqlValue::Binary(bytes) = value {
+        if !target.is_numeric() {
+            return crate::binary::from_binary(bytes, target);
+        }
+        if matches!(target, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
+            let number = crate::binary::decimal(bytes).ok_or_else(|| unreadable(source, target))?;
+            return to_decimal(&Number::Exact(number), source, target, round_abort);
+        }
         return from_binary(bytes, source, target);
     }
     let number = match value {
@@ -229,7 +246,7 @@ fn epoch() -> NaiveDateTime {
 }
 
 /// Ticks of 1/300 second since 1900-01-01.
-fn datetime_ticks(value: NaiveDateTime) -> i64 {
+pub(crate) fn datetime_ticks(value: NaiveDateTime) -> i64 {
     let ms = (value - epoch()).num_milliseconds();
     (ms * 3 + 5).div_euclid(10)
 }

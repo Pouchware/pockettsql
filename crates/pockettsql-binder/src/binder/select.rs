@@ -579,6 +579,7 @@ fn normalize_set_operand(
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
         src.sql_type != dst.sql_type && (
             dst.sql_type.common_temporal(&src.sql_type).is_some()
+            || (crate::expr::is_binary_value(&src.sql_type) && !crate::expr::is_binary_value(&dst.sql_type))
             || (dst.sql_type.is_numeric()
                 && (src.sql_type.is_string() || src.sql_type.is_numeric())
                 && !(src.sql_type.is_integer() && dst.sql_type.is_integer()))
@@ -661,7 +662,13 @@ fn lower_set_expr(
             }
             let mut lcols = left_cols.clone();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
-                lc.sql_type = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
+                let ty = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
+                for source in [&lc.sql_type, &rc.sql_type] {
+                    if crate::expr::is_binary_value(source) && !crate::expr::is_binary_value(&ty) {
+                        source.validate_assignment_pair(&ty)?;
+                    }
+                }
+                lc.sql_type = ty;
                 if *op == SetOp::Union {
                     lc.is_identity = false;
                     lc.nullable |= rc.nullable;

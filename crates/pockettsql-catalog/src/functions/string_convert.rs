@@ -1128,10 +1128,48 @@ fn typed_convert(
     let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
     let to = SqlType::deserialize_spec(target).ok_or_else(invalid)?;
     let source = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
+    if source == SqlType::SqlVariant {
+        let (base, value) = SqlValue::decode_variant_json(&value_ref_to_string(val)).ok_or_else(invalid)?;
+        if matches!(value, SqlValue::Null) {
+            return Ok(Value::Null);
+        }
+        if convert::applies(&base, &to)
+            && let SqlValue::Binary(bytes) = convert::convert(&value, &base, &to, round_abort)?
+        {
+            return Ok(Value::Blob(bytes));
+        }
+        let (stored, hint) = match value {
+            SqlValue::Binary(bytes) => (Value::Blob(bytes), ""),
+            value => (Value::Text(value.to_display_string()),
+                if matches!(base, SqlType::NChar(_) | SqlType::NVarChar(_)) { "unicode" } else { "ansi" }),
+        };
+        return convert_value_with_style_fmt(target, ValueRef::from(&stored), style, dateformat, round_abort, hint)
+            .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)));
+    }
     if convert::applies(&source, &to) {
         let value = convert::convert(&typed_value(val, &source, spec)?, &source, &to, round_abort)?;
+        // Store these types in the same way as a conversion from text.
+        let digits = |dt: &chrono::NaiveDateTime, format: &str|
+            format!("{}.{:07}", dt.format(format), chrono::Timelike::nanosecond(dt) / 100);
+        let text = match &value {
+            SqlValue::DateTime2(dt) if matches!(to, SqlType::Time(_)) => Some(digits(dt, "%H:%M:%S")),
+            SqlValue::DateTime2(dt) if matches!(to, SqlType::Date | SqlType::DateTime2(_)) =>
+                Some(digits(dt, "%Y-%m-%d %H:%M:%S")),
+            SqlValue::DateTimeOffset { dt, offset_minutes } => {
+                let sign = if *offset_minutes < 0 { '-' } else { '+' };
+                let offset = offset_minutes.unsigned_abs();
+                Some(format!("{} {sign}{:02}:{:02}", digits(dt, "%Y-%m-%d %H:%M:%S"), offset / 60, offset % 60))
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            return convert_value_with_style_fmt(target, ValueRef::Text(text.as_bytes()), 0, "ymd", round_abort, "")
+                .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)));
+        }
         return Ok(match value {
             SqlValue::Null => Value::Null,
+            SqlValue::Binary(bytes) => Value::Blob(bytes),
+            SqlValue::Guid(bytes) => Value::Blob(bytes.to_vec()),
             SqlValue::Float(f) => Value::Real(f),
             SqlValue::Real(f) => Value::Real(f64::from(f)),
             SqlValue::Decimal(d) => Value::Text(d.to_string()),

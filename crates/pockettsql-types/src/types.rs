@@ -147,6 +147,7 @@ impl SqlType {
             || (*self == UniqueIdentifier && target.is_numeric())
             || (self.is_numeric() && *target == Xml)
             || matches!((self, target), (Date, Time(_)) | (Time(_), Date))
+            || (self.is_binary() && matches!(target, Float | Real))
         {
             return Err(crate::SqlError::new(206, 16, 2, format!(
                 "Operand type clash: {} is incompatible with {}",
@@ -154,7 +155,8 @@ impl SqlType {
         }
         let text = matches!(self, Char(_) | VarChar(_) | NChar(_) | NVarChar(_));
         if (matches!(self, DateTime | SmallDateTime) && target.is_numeric())
-            || (text && matches!(target, Binary(_) | VarBinary(_)))
+            || ((text || self.is_datetime()) && matches!(target, Binary(_) | VarBinary(_)))
+            || (matches!(self, Binary(_) | VarBinary(_)) && matches!(target, Date | Time(_) | DateTime2(_) | DateTimeOffset(_)))
         {
             return Err(crate::SqlError::new(257, 16, 3, format!(
                 "Implicit conversion from data type {} to {} is not allowed. Use the CONVERT function to run this query.",

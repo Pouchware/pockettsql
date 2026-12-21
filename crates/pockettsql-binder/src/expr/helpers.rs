@@ -649,12 +649,32 @@ pub(crate) fn widen_set_type(cur: SqlType, next: &SqlType) -> SqlType {
     widen_result_type(cur, next, true)
 }
 
+/// The type of a string that also holds the characters of a binary value.
+fn text_wide_enough(ty: &SqlType, bytes: Option<u16>) -> SqlType {
+    match ty {
+        SqlType::Char(n) | SqlType::VarChar(Some(n)) => SqlType::VarChar(bytes.map(|b| b.max(*n))),
+        SqlType::NChar(n) | SqlType::NVarChar(Some(n)) => SqlType::NVarChar(bytes.map(|b| b.div_ceil(2).max(*n))),
+        ty => ty.clone(),
+    }
+}
+
 fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlType {
     if cur == SqlType::Null {
         return next.clone();
     }
     if *next == SqlType::Null || cur == *next {
         return cur;
+    }
+    // A binary value has the lowest precedence.
+    let binary = |ty: &SqlType| match ty {
+        SqlType::Binary(n) => Some(Some(*n)),
+        SqlType::VarBinary(n) => Some(*n),
+        _ => None,
+    };
+    match (binary(&cur), binary(next)) {
+        (Some(width), None) => return text_wide_enough(next, width),
+        (None, Some(width)) => return text_wide_enough(&cur, width),
+        _ => {}
     }
     if let Some(ty) = cur.common_temporal(next) {
         return ty;

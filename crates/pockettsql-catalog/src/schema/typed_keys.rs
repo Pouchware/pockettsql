@@ -219,3 +219,64 @@ fn upgrade_null_guards(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functions::{SessionRuntimeInfo, register_sqlite_extensions};
+    use parking_lot::RwLock;
+    use std::sync::Arc;
+
+    #[test]
+    fn guard_only_upgrade_preserves_filters_and_quoted_names() {
+        let db = Connection::open_in_memory().unwrap();
+        register_sqlite_extensions(
+            &db,
+            Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa"))),
+        )
+        .unwrap();
+        let table = "ledger";
+        let col = "amt), \"gross\"";
+        let name = sqlite_ident(col);
+        let filter = "WHERE (k IS NULL) AND note = 'IFNULL(v, 0), )'";
+        db.execute_batch(&format!(r#"
+            CREATE TABLE "ledger" (k INTEGER, {name} TEXT COLLATE TSQL_DECIMAL, v TEXT COLLATE TSQL_VARIANT, note TEXT);
+            CREATE UNIQUE INDEX "__ix_null_1_ledger" ON "ledger" (IFNULL({name}, 0), IFNULL("v", 0)) {filter};
+            INSERT INTO ledger VALUES(NULL,'1.0','{{"t":"INT","v":"2"}}','IFNULL(v, 0), )');
+        "#)).unwrap();
+        let cols = vec![
+            (
+                col.to_owned(),
+                SqlType::Decimal {
+                    precision: 8,
+                    scale: 2,
+                },
+            ),
+            ("v".to_owned(), SqlType::SqlVariant),
+        ];
+        let schema_version = || {
+            db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        super::super::catalog_transaction(&db, |c| upgrade_null_guards(c, table, &cols)).unwrap();
+        let version = schema_version();
+        super::super::catalog_transaction(&db, |c| upgrade_null_guards(c, table, &cols)).unwrap();
+        assert_eq!(version, schema_version());
+        let sql: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='__ix_null_1_ledger'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.ends_with(filter));
+        let insert = r#"INSERT INTO ledger VALUES(NULL,'1.00','{"t":"BIGINT","v":"2"}',?1)"#;
+        assert_eq!(
+            db.execute(insert, ["IFNULL(v, 0), )"])
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        db.execute(insert, ["other"]).unwrap();
+    }
+}

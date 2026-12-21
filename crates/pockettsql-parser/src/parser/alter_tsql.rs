@@ -540,7 +540,14 @@ impl<'a> Parser<'a> {
                         actions.push(AlterTableAction::AddConstraint(c));
                     }
                 } else {
-                    actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
+                    let mut column = self.parse_column_def()?;
+                    if let Some(default) = &mut column.default_metadata
+                        && self.check_kw("WITH") && self.check_kw_at(1, "VALUES")
+                    {
+                        self.pos += 2;
+                        default.with_values = true;
+                    }
+                    actions.push(AlterTableAction::AddColumn(column));
                 }
                 if !self.eat_tok(&TokenKind::Comma) {
                     break;

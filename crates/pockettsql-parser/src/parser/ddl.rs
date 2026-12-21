@@ -1216,7 +1216,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let expr = self.parse_default_expr()?;
         let definition = self.default_definition(start, &expr);
-        col.default_metadata = Some(Box::new(DefaultMetadata { name, definition, repeated: col.default.is_some() }));
+        col.default_metadata = Some(Box::new(DefaultMetadata { with_values: false, name, definition, repeated: col.default.is_some() }));
         col.default = Some(expr);
         Ok(())
     }

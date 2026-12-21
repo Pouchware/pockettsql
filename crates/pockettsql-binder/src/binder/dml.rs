@@ -207,6 +207,12 @@ pub fn bind_insert_with_identity(
 // never executable. Recover the physical default or fail explicitly.
 fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
     let Some(def) = &col.default_expr else { return Ok(None) };
+    bind_default_assignment(def, &col.name, &col.sql_type, meta, ctx).map(Some)
+}
+
+pub(crate) fn bind_default_assignment(
+    def: &str, name: &str, ty: &SqlType, meta: &TableMeta, ctx: &mut BindContext<'_>,
+) -> Result<String, SqlError> {
     let (sql_type, sql) = if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
         let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
         let si = ctx.push_param(SqlValue::String(schema.to_owned()));
@@ -221,12 +227,12 @@ fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindConte
     } else {
         let sql: Option<String> = ctx.conn.query_row(
             "SELECT dflt_value FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE",
-            [&meta.physical_name, &col.name], |row| row.get(0),
+            [meta.physical_name.as_str(), name], |row| row.get(0),
         ).map_err(|e| SqlError::internal(e.to_string()))?;
         (SqlType::Null, sql.ok_or_else(|| SqlError::internal("Cannot recover legacy column default."))?)
     };
     let input = crate::expr::BoundExpr { sql, sql_type, nullable: true };
-    checked_assignment(input, &col.sql_type, &meta.schema_name, &meta.table_name, &col.name, ctx).map(Some)
+    checked_assignment(input, ty, &meta.schema_name, &meta.table_name, name, ctx)
 }
 
 // Build the relation before choosing physical storage or INSTEAD OF

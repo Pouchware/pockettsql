@@ -1121,6 +1121,7 @@ pub struct CreateTableStmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DefaultMetadata {
+    pub with_values: bool,
     pub repeated: bool,
     pub name: Option<String>,
     pub definition: String,

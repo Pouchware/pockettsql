@@ -1,3 +1,4 @@
+use pockettsql_types::Collation;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
@@ -73,10 +74,25 @@ impl RowSchema {
         }
     }
 
-    pub fn col_ci_as(&self, expr: &Expr) -> bool {
+    pub fn comparison_collation(&self, left: &Expr, right: &Expr) -> Collation {
+        self.resolve_slot(left).or_else(|| self.resolve_slot(right))
+            .map(|i| self.cols[i].collation).unwrap_or_default()
+    }
+
+    pub fn aggregate_collation(&self, kind: &AggFuncKind) -> Collation {
+        match kind {
+            AggFuncKind::CountExpr(e) | AggFuncKind::CountDistinct(e)
+            | AggFuncKind::Sum(e) | AggFuncKind::Avg(e)
+            | AggFuncKind::Min(e) | AggFuncKind::Max(e) => self.col_collation(e),
+            AggFuncKind::CombineAvg { sum_expr, .. } => self.col_collation(sum_expr),
+            AggFuncKind::CountStar => Collation::default(),
+        }
+    }
+
+    pub fn col_collation(&self, expr: &Expr) -> Collation {
         self.resolve_slot(expr)
-            .map(|i| self.cols[i].ci_as)
-            .unwrap_or(true)
+            .map(|i| self.cols[i].collation)
+            .unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -554,8 +570,8 @@ pub(super) fn execute_node(
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        let ci = schema.cols.get(i).map(|c| c.ci_as).unwrap_or(true);
-                        SqlKey::from_sql_value(v, ci)
+                        let collation = schema.cols.get(i).map(|c| c.collation).unwrap_or_default();
+                        SqlKey::from_sql_value(v, collation)
                     })
                     .collect();
                 if seen.insert(key) {

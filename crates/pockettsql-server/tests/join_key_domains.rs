@@ -162,3 +162,59 @@ fn decimal_alignment_overflow_cannot_match_a_write_target() {
         vec![vec![I(2)]]
     );
 }
+
+#[test]
+fn text_join_uses_column_collation() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (coll, a, b, c) in [
+        ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab"),
+        ("Latin1_General_BIN2", "Ab", "Ab  ", "ab"),
+        ("Turkish_CI_AS", "I", "ı ", "i"),
+        ("SQL_Latin1_General_CP1_CI_AI", "café", "CAFE ", "caff"),
+        ("SQL_Latin1_General_CP1_CI_AS", "Ab", "ab  ", "áB"),
+    ] {
+        s.execute_batch(&format!(
+            "CREATE TABLE Names(id INT PRIMARY KEY, k NVARCHAR(20) COLLATE {coll});
+            INSERT Names VALUES (1,N'{a}'),(2,N'{b}'),(3,N'{c}'),(4,NULL)"
+        ))
+        .unwrap();
+        for hint in [
+            "",
+            " OPTION (HASH JOIN)",
+            " OPTION (MERGE JOIN)",
+            " OPTION (LOOP JOIN)",
+        ] {
+            let sql = format!(
+                "SELECT a.id,b.id FROM Names a JOIN Names b ON a.k=b.k ORDER BY a.id,b.id{hint}"
+            );
+            assert_eq!(
+                rows(&mut s, &sql),
+                vec![
+                    vec![I(1), I(1)],
+                    vec![I(1), I(2)],
+                    vec![I(2), I(1)],
+                    vec![I(2), I(2)],
+                    vec![I(3), I(3)]
+                ],
+                "{coll}: {sql}"
+            );
+        }
+        let groups = rows(
+            &mut s,
+            "SELECT MIN(a.id),COUNT(*) FROM Names a JOIN Names b ON a.id=b.id GROUP BY a.k ORDER BY MIN(a.id) OPTION (HASH JOIN)",
+        );
+        assert_eq!(
+            groups,
+            vec![vec![I(1), I(2)], vec![I(3), I(1)], vec![I(4), I(1)]],
+            "{coll}"
+        );
+        let distinct = rows(
+            &mut s,
+            "SELECT DISTINCT a.k FROM Names a JOIN Names b ON a.id=b.id OPTION (HASH JOIN)",
+        );
+        assert_eq!(distinct.len(), 3, "{coll}: {distinct:?}");
+        s.execute_batch("DROP TABLE Names").unwrap();
+    }
+}

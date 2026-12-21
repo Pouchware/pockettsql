@@ -75,7 +75,7 @@ impl PartialAccum {
         }
     }
 
-    fn update(&mut self, val: &SqlValue, ci_as: bool) {
+    fn update(&mut self, val: &SqlValue, collation: Collation) {
         match self {
             PartialAccum::Count(c) => {
                 if !val.is_null() {
@@ -84,7 +84,7 @@ impl PartialAccum {
             }
             PartialAccum::CountDistinct(set) => {
                 if !val.is_null() {
-                    set.insert(SqlKey::from_sql_value(val, ci_as));
+                    set.insert(SqlKey::from_sql_value(val, collation));
                 }
             }
             PartialAccum::Sum(f_opt, is_int, i_acc) => {
@@ -122,7 +122,7 @@ impl PartialAccum {
                 if val.is_null() {
                     return;
                 }
-                let k = SqlKey::from_sql_value(val, ci_as);
+                let k = SqlKey::from_sql_value(val, collation);
                 if cur.as_ref().is_none_or(|(ck, _)| &k < ck) {
                     *cur = Some((k, val.clone()));
                 }
@@ -131,7 +131,7 @@ impl PartialAccum {
                 if val.is_null() {
                     return;
                 }
-                let k = SqlKey::from_sql_value(val, ci_as);
+                let k = SqlKey::from_sql_value(val, collation);
                 if cur.as_ref().is_none_or(|(ck, _)| &k > ck) {
                     *cur = Some((k, val.clone()));
                 }
@@ -282,28 +282,19 @@ pub(super) fn exec_parallel_hash_agg(
     let in_schema = RowSchema::from_vec(child.output_schema());
     let rows = execute_node(child, conn, vars, cfg, None)?;
 
-    let gb_ci: Vec<bool> = group_by
+    let gb_collations: Vec<Collation> = group_by
         .iter()
         .map(|(ex, m)| {
             if let Some(slot) = in_schema.resolve_slot(ex) {
-                in_schema.cols[slot].ci_as
+                in_schema.cols[slot].collation
             } else {
-                m.ci_as
+                m.collation
             }
         })
         .collect();
-    let agg_ci: Vec<bool> = aggs
+    let agg_collations: Vec<Collation> = aggs
         .iter()
-        .map(|a| match &a.kind {
-            AggFuncKind::CountExpr(e)
-            | AggFuncKind::CountDistinct(e)
-            | AggFuncKind::Sum(e)
-            | AggFuncKind::Avg(e)
-            | AggFuncKind::Min(e)
-            | AggFuncKind::Max(e) => in_schema.col_ci_as(e),
-            AggFuncKind::CombineAvg { sum_expr, .. } => in_schema.col_ci_as(sum_expr),
-            AggFuncKind::CountStar => true,
-        })
+        .map(|a| in_schema.aggregate_collation(&a.kind))
         .collect();
 
     type AggMap = HashMap<Vec<SqlKey>, (Vec<SqlValue>, Vec<PartialAccum>)>;
@@ -315,7 +306,7 @@ pub(super) fn exec_parallel_hash_agg(
             let mut gb_vals = Vec::with_capacity(group_by.len());
             for (gi, (ex, _)) in group_by.iter().enumerate() {
                 let v = eval_expr(ex, row, &in_schema, vars)?;
-                key.push(SqlKey::from_sql_value(&v, gb_ci[gi]));
+                key.push(SqlKey::from_sql_value(&v, gb_collations[gi]));
                 gb_vals.push(v);
             }
             let entry = map.entry(key).or_insert_with(|| {
@@ -366,7 +357,7 @@ pub(super) fn exec_parallel_hash_agg(
                     | AggFuncKind::Min(e)
                     | AggFuncKind::Max(e) => {
                         let v = eval_expr(e, row, &in_schema, vars)?;
-                        entry.1[ai].update(&v, agg_ci[ai]);
+                        entry.1[ai].update(&v, agg_collations[ai]);
                     }
                 }
             }
@@ -419,7 +410,7 @@ pub(super) fn exec_parallel_hash_agg(
     }
 
     let mut out_schema_cols: Vec<RowColMeta> = group_by.iter().map(|(_, m)| m.clone()).collect();
-    for a in aggs {
+    for (a, &collation) in aggs.iter().zip(&agg_collations) {
         out_schema_cols.push(RowColMeta {
             rel_idx: usize::MAX,
             alias_lower: String::new(),
@@ -427,7 +418,7 @@ pub(super) fn exec_parallel_hash_agg(
             col_lower: a.key.to_ascii_lowercase(),
             sql_type: a.sql_type.clone(),
             nullable: a.nullable,
-            ci_as: true,
+            collation,
         });
     }
     let out_schema = RowSchema::from_vec(out_schema_cols);
@@ -454,13 +445,13 @@ pub(super) fn extract_sort_keys(
     schema: &RowSchema,
     vars: &dyn SessionVarsView,
 ) -> Result<Vec<Vec<SqlKey>>, SqlError> {
-    let ci_flags: Vec<bool> = order_by.iter().map(|ob| schema.col_ci_as(&ob.expr)).collect();
+    let collations: Vec<Collation> = order_by.iter().map(|ob| schema.col_collation(&ob.expr)).collect();
     let mut keys = Vec::with_capacity(rows.len());
     for row in rows {
         let mut ks = Vec::with_capacity(order_by.len());
         for (i, ob) in order_by.iter().enumerate() {
             let v = eval_expr(&ob.expr, row, schema, vars)?;
-            ks.push(SqlKey::from_sql_value(&v, ci_flags[i]));
+            ks.push(SqlKey::from_sql_value(&v, collations[i]));
         }
         keys.push(ks);
     }
@@ -525,9 +516,9 @@ pub(super) fn exec_incremental_sort(
     }
     let prefix_exprs = &order_by[..p];
     let suffix_exprs = &order_by[p..];
-    let prefix_ci: Vec<bool> = prefix_exprs
+    let prefix_collations: Vec<Collation> = prefix_exprs
         .iter()
-        .map(|ob| schema.col_ci_as(&ob.expr))
+        .map(|ob| schema.col_collation(&ob.expr))
         .collect();
 
     let mut out = Vec::new();
@@ -559,7 +550,7 @@ pub(super) fn exec_incremental_sort(
         let mut pkey = Vec::with_capacity(p);
         for (i, ob) in prefix_exprs.iter().enumerate() {
             let v = eval_expr(&ob.expr, &row, schema, vars)?;
-            pkey.push(SqlKey::from_sql_value(&v, prefix_ci[i]));
+            pkey.push(SqlKey::from_sql_value(&v, prefix_collations[i]));
         }
         if cur_key.as_ref().is_some_and(|ck| ck != &pkey) {
             let stop = flush_group(std::mem::take(&mut group_buf))?;
@@ -618,14 +609,14 @@ pub(super) fn exec_top_n_sort(
         return Ok(sorted.into_iter().skip(offset).take(limit).collect());
     }
 
-    let ci_flags: Vec<bool> = order_by.iter().map(|ob| schema.col_ci_as(&ob.expr)).collect();
+    let collations: Vec<Collation> = order_by.iter().map(|ob| schema.col_collation(&ob.expr)).collect();
     let mut heap: BinaryHeap<TopNItem<'_>> = BinaryHeap::with_capacity(keep + 1);
 
     for (seq, row) in rows.into_iter().enumerate() {
         let mut keys = Vec::with_capacity(order_by.len());
         for (i, ob) in order_by.iter().enumerate() {
             let v = eval_expr(&ob.expr, &row, schema, vars)?;
-            keys.push(SqlKey::from_sql_value(&v, ci_flags[i]));
+            keys.push(SqlKey::from_sql_value(&v, collations[i]));
         }
         let item = TopNItem {
             seq,

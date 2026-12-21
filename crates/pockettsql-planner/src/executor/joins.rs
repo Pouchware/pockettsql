@@ -309,7 +309,7 @@ pub(super) type EvalJoinKeys = Option<(Vec<SqlKey>, Option<SqlValue>)>;
 pub(super) fn eval_join_keys_for_row(
     row: &[SqlValue],
     exprs: &[&Expr],
-    ci_flags: &[bool],
+    collations: &[Collation],
     schema: &RowSchema,
     vars: &VarsSnapshot,
 ) -> Result<EvalJoinKeys, SqlError> {
@@ -317,7 +317,7 @@ pub(super) fn eval_join_keys_for_row(
     let mut first_val = None;
     for (ki, ex) in exprs.iter().enumerate() {
         let val = eval_expr(ex, row, schema, vars)?;
-        let k = SqlKey::from_sql_value(&val, ci_flags[ki]);
+        let k = SqlKey::from_sql_value(&val, collations[ki]);
         if k.is_null() {
             return Ok(None);
         }
@@ -377,8 +377,8 @@ pub(super) fn exec_hash_join(
         .iter()
         .map(|(le, re)| if build_right { le } else { re })
         .collect();
-    let build_ci: Vec<bool> = build_exprs.iter().map(|e| build_schema.col_ci_as(e)).collect();
-    let probe_ci: Vec<bool> = probe_exprs.iter().map(|e| probe_schema.col_ci_as(e)).collect();
+    let build_collations: Vec<Collation> = build_exprs.iter().map(|e| build_schema.col_collation(e)).collect();
+    let probe_collations: Vec<Collation> = probe_exprs.iter().map(|e| probe_schema.col_collation(e)).collect();
 
     let is_semi = join_type == JoinOp::Semi;
     let is_anti = matches!(join_type, JoinOp::Anti | JoinOp::AntiNullPad);
@@ -420,7 +420,7 @@ pub(super) fn exec_hash_join(
 
         for b_row in build_rows {
             let Some((keys, first_val)) =
-                eval_join_keys_for_row(&b_row, &build_exprs, &build_ci, build_schema, vars)?
+                eval_join_keys_for_row(&b_row, &build_exprs, &build_collations, build_schema, vars)?
             else {
                 if build_unmatched_emits {
                     null_build_rows.push(b_row);
@@ -484,7 +484,7 @@ pub(super) fn exec_hash_join(
 
         for p_row in probe_rows {
             let Some((p_keys, _)) =
-                eval_join_keys_for_row(&p_row, &probe_exprs, &probe_ci, probe_schema, vars)?
+                eval_join_keys_for_row(&p_row, &probe_exprs, &probe_collations, probe_schema, vars)?
             else {
                 if probe_unmatched_emits {
                     out.push(make_unmatched_probe_row(
@@ -593,7 +593,7 @@ pub(super) fn exec_hash_join(
             let mut b_map: HashMap<Vec<SqlKey>, Vec<usize>> = HashMap::with_capacity(b_rows.len());
             for (idx, br) in b_rows.iter().enumerate() {
                 if let Some((keys, _)) =
-                    eval_join_keys_for_row(br, &build_exprs, &build_ci, build_schema, vars)?
+                    eval_join_keys_for_row(br, &build_exprs, &build_collations, build_schema, vars)?
                 {
                     b_map.entry(keys).or_default().push(idx);
                 }
@@ -610,7 +610,7 @@ pub(super) fn exec_hash_join(
             while let Some(p_row) = read_row_bin_opt(&mut p_reader)? {
                 let mut matched_any = false;
                 if let Some((p_keys, _)) =
-                    eval_join_keys_for_row(&p_row, &probe_exprs, &probe_ci, probe_schema, vars)?
+                    eval_join_keys_for_row(&p_row, &probe_exprs, &probe_collations, probe_schema, vars)?
                     && let Some(b_indices) = b_map.get(&p_keys)
                 {
                     for &b_idx in b_indices {
@@ -681,7 +681,7 @@ pub(super) fn exec_hash_join(
 
     for (idx, row) in build_rows.iter().enumerate() {
         let Some((keys, first_val)) =
-            eval_join_keys_for_row(row, &build_exprs, &build_ci, build_schema, vars)?
+            eval_join_keys_for_row(row, &build_exprs, &build_collations, build_schema, vars)?
         else {
             continue;
         };
@@ -724,7 +724,7 @@ pub(super) fn exec_hash_join(
         for p_row in chunk {
             let mut matched_any = false;
             if let Some((p_keys, _)) =
-                eval_join_keys_for_row(p_row, &probe_exprs, &probe_ci, probe_schema, vars)?
+                eval_join_keys_for_row(p_row, &probe_exprs, &probe_collations, probe_schema, vars)?
                 && let Some(b_indices) = map.get(&p_keys)
             {
                 for &b_idx in b_indices {
@@ -834,9 +834,9 @@ pub(super) fn exec_merge_join(
             let mut has_null = false;
             for (le, re, _) in eq_keys {
                 let ex = if is_left { le } else { re };
-                let ci = schema.col_ci_as(ex);
+                let collation = schema.col_collation(ex);
                 let val = eval_expr(ex, row, schema, vars)?;
-                let k = SqlKey::from_sql_value(&val, ci);
+                let k = SqlKey::from_sql_value(&val, collation);
                 if k.is_null() {
                     has_null = true;
                     break;
@@ -1075,7 +1075,7 @@ pub(super) fn exec_nested_loop_memoize(
     let out_schema = RowSchema::from_vec(out_meta);
 
     let l_rows = execute_node(left, conn, vars, cfg, None)?;
-    let key_ci: Vec<bool> = cache_keys.iter().map(|e| l_schema.col_ci_as(e)).collect();
+    let key_collations: Vec<Collation> = cache_keys.iter().map(|e| l_schema.col_collation(e)).collect();
 
     // Check if inner can be probed directly via parameterized SQLite point lookup (exact integer keys)
     let int_scan_spec: Option<(&RelScanSpec, String, Vec<rusqlite::types::Value>)> = match memo_child {
@@ -1140,7 +1140,7 @@ pub(super) fn exec_nested_loop_memoize(
         let mut has_null = false;
         for (ki, ex) in cache_keys.iter().enumerate() {
             let v = eval_expr(ex, l_row, &l_schema, vars)?;
-            let k = SqlKey::from_sql_value(&v, key_ci[ki]);
+            let k = SqlKey::from_sql_value(&v, key_collations[ki]);
             if k.is_null() {
                 has_null = true;
                 break;
@@ -1176,7 +1176,7 @@ pub(super) fn exec_nested_loop_memoize(
                     Some(m) => m,
                     None => {
                         let all_r = execute_node(memo_child, conn, vars, cfg, None)?;
-                        let r_key_slots: Vec<(usize, bool)> = inner_keys
+                        let r_key_slots: Vec<(usize, Collation)> = inner_keys
                             .iter()
                             .filter_map(|ik| {
                                 let low = ik.to_ascii_lowercase();
@@ -1184,15 +1184,15 @@ pub(super) fn exec_nested_loop_memoize(
                                     .cols
                                     .iter()
                                     .position(|m| m.col_lower == low)
-                                    .map(|s| (s, r_schema.cols[s].ci_as))
+                                    .map(|s| (s, r_schema.cols[s].collation))
                             })
                             .collect();
                         let mut built: HashMap<Vec<SqlKey>, Vec<ExecRow>> = HashMap::new();
                         for r in all_r {
                             let mut rk = Vec::with_capacity(r_key_slots.len());
                             let mut ok = r_key_slots.len() == inner_keys.len();
-                            for &(slot, ci) in &r_key_slots {
-                                let k = SqlKey::from_sql_value(&r[slot], ci);
+                            for &(slot, collation) in &r_key_slots {
+                                let k = SqlKey::from_sql_value(&r[slot], collation);
                                 if k.is_null() {
                                     ok = false;
                                     break;

@@ -99,3 +99,103 @@ fn kill_during_log_replay_keeps_the_target_offline() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn abrupt_exit_preserves_only_completed_transaction_boundaries() {
+    use pockettsql_types::{ExecOutput, SqlValue};
+    const ROOT: &str = "POCKETTSQL_TX_EXIT_CHILD_DIR";
+    const PHASE: &str = "POCKETTSQL_TX_EXIT_PHASE";
+    const EXIT: i32 = 83;
+    if let Some(root) = std::env::var_os(ROOT) {
+        let engine = open(Path::new(&root));
+        let mut admin = engine.open_session("master", "sa").unwrap();
+        admin.execute_batch("CREATE DATABASE ExitDb").unwrap();
+        let mut s = engine.open_session("ExitDb", "sa").unwrap();
+        s.execute_batch("CREATE TABLE ledger(id int PRIMARY KEY); INSERT ledger VALUES(1)")
+            .unwrap();
+        s.begin_tx().unwrap();
+        s.execute_batch("INSERT ledger VALUES(2)").unwrap();
+        s.save_tx("before_nested").unwrap();
+        s.begin_tx().unwrap();
+        s.execute_batch("INSERT ledger VALUES(3)").unwrap();
+        s.commit_tx().unwrap();
+        let phase = std::env::var(PHASE).unwrap();
+        if phase != "nested" {
+            s.rollback_tx(Some("before_nested")).unwrap();
+            s.execute_batch("INSERT ledger VALUES(4)").unwrap();
+            match phase.as_str() {
+                "commit" => s.commit_tx().unwrap(),
+                "rollback" => s.rollback_tx(None).unwrap(),
+                "savepoint" => (),
+                _ => unreachable!(),
+            }
+        }
+        // Bypass Session::drop, the connection destructor and the normal
+        // shutdown checkpoint. The parent must recover the on-disk state.
+        std::process::exit(EXIT);
+    }
+
+    for phase in ["nested", "savepoint", "rollback", "commit"] {
+        let root = std::env::temp_dir().join(format!("pql-tx-exit-{}-{phase}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "abrupt_exit_preserves_only_completed_transaction_boundaries",
+            ])
+            .env(ROOT, &root)
+            .env(PHASE, phase)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT), "{phase}");
+        {
+            let engine = open(&root);
+            let mut s = engine.open_session("ExitDb", "sa").unwrap();
+            let result = s
+                .execute_batch("SELECT id FROM ledger ORDER BY id")
+                .unwrap();
+            let ExecOutput::ResultSet(rows) = &result[0] else {
+                panic!("missing ledger")
+            };
+            let expected = if phase == "commit" {
+                vec![1, 2, 4]
+            } else {
+                vec![1]
+            };
+            assert_eq!(
+                rows.rows,
+                expected
+                    .into_iter()
+                    .map(|id| vec![SqlValue::Int(id)])
+                    .collect::<Vec<_>>(),
+                "{phase}"
+            );
+            let archive = engine
+                .instance()
+                .wal_archiver()
+                .entries_after_seq("ExitDb", 0)
+                .unwrap();
+            assert_eq!(
+                archive.len(),
+                if phase == "commit" { 2 } else { 1 },
+                "{phase}: {archive:?}"
+            );
+            let follower = Engine::new(Instance::in_memory().unwrap());
+            let mut replay = follower.open_session("master", "sa").unwrap();
+            replay.set_replay_mode(true);
+            for entry in archive {
+                replay.apply_replay_unit(&entry.sql).unwrap();
+            }
+            assert_eq!(replay.trancount(), 0);
+            let restored = replay
+                .execute_batch("SELECT id FROM ledger ORDER BY id")
+                .unwrap();
+            let ExecOutput::ResultSet(copy) = &restored[0] else {
+                panic!("missing replay ledger")
+            };
+            assert_eq!(copy.rows, rows.rows, "{phase}");
+            s.execute_batch("INSERT ledger VALUES(3)").unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

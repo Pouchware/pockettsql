@@ -35,7 +35,7 @@ pub fn sync_databases_cache(
         }
     }
 
-    catalog_transaction(conn, |conn| {
+    let refresh = |conn: &Connection| {
         conn.execute("DELETE FROM __sys_databases_cache", [])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for (id, name, created, compat) in dbs {
@@ -46,7 +46,12 @@ pub fn sync_databases_cache(
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
         Ok(())
-    })
+    };
+    if conn.is_autocommit() {
+        catalog_transaction(conn, refresh)
+    } else {
+        refresh(conn)
+    }
 }
 
 pub fn sync_server_principals_cache(

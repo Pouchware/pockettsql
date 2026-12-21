@@ -903,19 +903,12 @@ async fn handle_rpc_conn(
                     json!({ "term": reply_term, "success": true, "match_index": last_inc_idx })
                 } else {
                     let inst = Arc::clone(&node.instance);
-                    let snaps_for_restore = decoded_snaps.clone();
-                    let restore_ok =
-                        tokio::task::spawn_blocking(move || -> Result<(), SqlError> {
-                            for (db, bytes) in snaps_for_restore {
-                                inst.restore_user_db_snapshot_bytes(&db, &bytes)?;
-                            }
-                            Ok(())
-                        })
-                        .await
-                        .map(|r| r.is_ok())
-                        .unwrap_or(false);
+                    let restored = tokio::task::spawn_blocking(move || {
+                        inst.restore_user_db_snapshots(&decoded_snaps)?;
+                        Ok::<_, SqlError>(decoded_snaps)
+                    }).await;
 
-                    if restore_ok {
+                    if let Ok(Ok(decoded_snaps)) = restored {
                         let mut s = node.state.lock().unwrap();
                         if last_inc_idx > s.snapshot_index {
                             if s.entry_term(last_inc_idx) != last_inc_term {

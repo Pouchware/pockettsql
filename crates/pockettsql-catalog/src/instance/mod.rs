@@ -33,6 +33,7 @@ mod backup_file;
 mod databases;
 mod security;
 mod recovery;
+mod replica_images;
 mod storage_keys;
 mod storage;
 

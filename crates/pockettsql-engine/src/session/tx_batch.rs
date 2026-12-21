@@ -755,7 +755,8 @@ impl Session {
         }
         if !self.temp_tables.is_empty() || !self.dropped_temps.is_empty() {
             let mut identities = Vec::new();
-            if self.has_temp_storage("__pql_temp_identity_state")? {
+            let storage = self.temp_storage_names()?;
+            if storage.contains("__pql_temp_identity_state") {
                 let mut temp = self.conn.prepare_cached(
                     "SELECT object_id,physical_name,last_value,increment FROM temp.__pql_temp_identity_state WHERE last_value IS NOT NULL"
                 )?;
@@ -763,7 +764,7 @@ impl Session {
                     identities.push(row?);
                 }
             }
-            let rowversion = if self.has_temp_storage("__pql_temp_stamps")? {
+            let rowversion = if storage.contains("__pql_temp_stamps") {
                 self.conn.query_row("SELECT val FROM temp.__pql_temp_stamps WHERE id=1", [], |r| r.get(0))?
             } else { 0 };
             if rowversion > 0 || !identities.is_empty() {
@@ -773,9 +774,24 @@ impl Session {
         Ok(snapshots)
     }
 
+    pub(super) fn temp_storage_names(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        if let Some(cleanup) = &self.conn.cleanup {
+            return cleanup.tables(&self.conn);
+        }
+        let mut stmt = self.conn.prepare("SELECT name FROM sqlite_temp_master WHERE type='table'")?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+
     fn has_temp_storage(&self, name: &str) -> rusqlite::Result<bool> {
         self.conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=?1)",
             [name], |r| r.get(0))
+    }
+
+    fn rollback_root(&self) -> rusqlite::Result<()> {
+        match &self.conn.cleanup {
+            Some(cleanup) => cleanup.rollback(&self.conn),
+            None => self.conn.execute_batch("ROLLBACK"),
+        }
     }
 
     fn retain_allocation_counters(&self, counters: Vec<AllocationSnapshot>, mut replay: Option<&mut String>) -> Result<(), SqlError> {
@@ -849,7 +865,7 @@ impl Session {
         let result = (|| {
             let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
             if snapshot.is_empty() {
-                return self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e));
+                return self.rollback_root().map_err(|e| self.map_sqlite_err(e));
             };
             self.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
             // A transaction rollback discards the ordinary journal. Only
@@ -869,7 +885,7 @@ impl Session {
             self.finish_replica_vote(result.is_ok())
         } else { Ok(()) };
         if result.is_err() && !self.conn.is_autocommit() {
-            self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+            self.rollback_root().map_err(|e| self.map_sqlite_err(e))?;
         }
         completion?;
         result
@@ -1856,10 +1872,20 @@ impl Session {
     }
 
     pub(super) fn materialize_tx_to_sqlite(&mut self) -> Result<(), SqlError> {
+        self.materialize_storage(true)
+    }
+
+    pub(super) fn materialize_storage(&mut self, reserve_writer: bool) -> Result<(), SqlError> {
         if self.tx_sqlite_active {
             return Ok(());
         }
-        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(true))
+        // Shared-cache DDL prevents preparing even ROLLBACK while another
+        // connection owns sqlite_master. Compile cleanup before admitting writes.
+        if !reserve_writer && self.conn.cleanup.is_none() {
+            self.conn.cleanup = Some(cleanup::Cleanup::new(&self.conn).map_err(|e| self.map_sqlite_err(e))?);
+        }
+        let immediate = reserve_writer || self.tx_staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
+        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(immediate))
             .map_err(|e| self.map_sqlite_err(e))?;
         self.tx_sqlite_active = true;
         // The SQLite transaction is fresh. On replay failure discard the entire

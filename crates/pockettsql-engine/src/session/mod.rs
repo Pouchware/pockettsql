@@ -184,32 +184,39 @@ pub enum CompiledDmlOutcome {
     },
 }
 
-pub(crate) struct SessionConn(Option<Connection>);
+mod cleanup;
+
+pub(crate) struct SessionConn {
+    cleanup: Option<cleanup::Cleanup>,
+    raw: Option<Connection>,
+}
 
 impl SessionConn {
     #[inline]
     pub(crate) fn new(conn: Connection) -> Self {
-        Self(Some(conn))
+        Self { cleanup: None, raw: Some(conn) }
     }
 
     #[inline]
     pub(crate) fn detached() -> Self {
-        Self(None)
+        Self { cleanup: None, raw: None }
     }
 
     #[inline]
     pub(crate) fn is_attached(&self) -> bool {
-        self.0.is_some()
+        self.raw.is_some()
     }
 
     #[inline]
     pub(crate) fn take(&mut self) -> Option<Connection> {
-        self.0.take()
+        self.cleanup = None;
+        self.raw.take()
     }
 
     #[inline]
     pub(crate) fn replace(&mut self, conn: Connection) {
-        self.0 = Some(conn);
+        self.cleanup = None;
+        self.raw = Some(conn);
     }
 }
 
@@ -218,14 +225,14 @@ impl std::ops::Deref for SessionConn {
 
     #[inline]
     fn deref(&self) -> &Connection {
-        self.0.as_ref().expect("Session SQLite connection is detached")
+        self.raw.as_ref().expect("Session SQLite connection is detached")
     }
 }
 
 impl std::ops::DerefMut for SessionConn {
     #[inline]
     fn deref_mut(&mut self) -> &mut Connection {
-        self.0.as_mut().expect("Session SQLite connection is detached")
+        self.raw.as_mut().expect("Session SQLite connection is detached")
     }
 }
 

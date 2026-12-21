@@ -812,14 +812,7 @@ impl Session {
         if self.dropped_temps.is_empty() && self.temp_tables.is_empty() {
             return Ok(());
         }
-        let physical = {
-            let mut stmt = self.conn.prepare("SELECT name FROM sqlite_temp_master WHERE type='table'")
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| self.map_sqlite_err(e))?;
-            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
-                .map_err(|e| self.map_sqlite_err(e))?
-        };
+        let physical = self.temp_storage_names().map_err(|e| self.map_sqlite_err(e))?;
         self.temp_tables.retain(|key, meta| key.starts_with('@') || physical.contains(&meta.physical_name));
         for (phys, meta) in &self.dropped_temps {
             if physical.contains(phys) {

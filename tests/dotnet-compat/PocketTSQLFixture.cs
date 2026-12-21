@@ -14,7 +14,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
     public string ConnectionString(string db = "master", bool encrypt = true, bool pooling = true)
         => $"Server=127.0.0.1,{Port};Database={db};User Id=sa;Password=TestPass123!;Encrypt={encrypt};TrustServerCertificate=True;Pooling={pooling};Connect Timeout=10;";
 
-    public Task InitializeAsync() => StartAsync(null);
+    public Task InitializeAsync() => StartAsync(Environment.GetEnvironmentVariable("POCKETTSQL_TEST_DATA_DIR"));
 
     internal async Task CrashAsync()
     {

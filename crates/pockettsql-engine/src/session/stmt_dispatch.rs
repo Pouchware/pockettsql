@@ -301,6 +301,20 @@ impl Session {
                 self.journal_request(&self.current_db(), "BEGIN TRANSACTION;", false)?;
             }
         }
+        // SQLite TEMP writes need rollback scope, but reserving the main
+        // writer here would block unrelated DDL on every other connection.
+        if self.trancount > 0 && !self.tx_sqlite_active {
+            let target = match stmt {
+                Stmt::Insert(i) => Some(&i.table),
+                Stmt::Update(u) => Some(&u.target),
+                Stmt::Delete(d) => Some(&d.target),
+                _ => None,
+            };
+            if target.is_some_and(|name| name.parts.len() == 1
+                && name.table_name().starts_with('#') && !name.table_name().starts_with("##")) {
+                self.materialize_storage(false)?;
+            }
+        }
         if self.trancount > 0
             && !self.tx_sqlite_active
             && !matches!(

@@ -22,14 +22,15 @@ public sealed partial class TypedOracleTests
         => await CheckCancellation(schema, rpc, transaction, abort, caught, false);
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task MarsCancelBlockedWrite(bool schema, bool rpc)
-        => await CheckCancellation(schema, rpc, false, false, false, true);
+    [MemberData(nameof(CancellationCases))]
+    public async Task MarsCancelBlockedWriteMatrix(bool schema, bool rpc, bool transaction, bool abort, bool caught)
+        => await CheckCancellation(schema, rpc, transaction, abort, caught, true);
 
-    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars)
+    [Fact]
+    public async Task MarsCancelBlockedWriteAfterCachePressure()
+        => await CheckCancellation(true, false, true, true, false, true, true);
+
+    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -46,17 +47,35 @@ public sealed partial class TypedOracleTests
             try
             {
                 await Execute(writer, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
-                if (transaction) await Execute(writer, "BEGIN TRANSACTION");
+                if (transaction && mars) await Execute(writer, "CREATE TABLE #prior(v int)");
+                await using var tx = transaction && mars ? writer.BeginTransaction() : null;
+                if (tx != null)
+                {
+                    await using var prior = new SqlCommand("INSERT #prior VALUES(7)", writer, tx);
+                    events.Add(await prior.ExecuteNonQueryAsync());
+                    if (pressure)
+                    {
+                        var projections = Enumerable.Range(0, 96).Select(i => $"SELECT v AS c{i} FROM (VALUES (7)) AS data(v)");
+                        await using var churn = new SqlCommand(string.Join(";", projections), writer, tx);
+                        await using var reader = await churn.ExecuteReaderAsync();
+                        do
+                        {
+                            Assert.True(await reader.ReadAsync());
+                            events.Add(reader.GetInt32(0));
+                        } while (await reader.NextResultAsync());
+                    }
+                }
+                else if (transaction) await Execute(writer, "BEGIN TRANSACTION");
                 else if (!rpc) await Execute(writer, "SET LOCK_TIMEOUT 5000");
                 var update = $"UPDATE dbo.{name} SET v=v+{(rpc ? "@v" : "100")} WHERE k=1";
                 if (caught)
                     update = $"BEGIN TRY {update}; END TRY BEGIN CATCH THROW 50001, 'Attention reached CATCH', 1; END CATCH";
-                await using var cmd = new SqlCommand(update, writer);
+                await using var cmd = new SqlCommand(update, writer, tx);
                 if (rpc) cmd.Parameters.Add("@v", System.Data.SqlDbType.Int).Value = 100;
                 // Leave more than one SMP window unread while cancelling a different SID.
                 var siblingRows = string.Join(",", Enumerable.Range(1, 32).Select(n => $"({n})"));
                 await using var sibling = new SqlCommand(
-                    $"SELECT n, REPLICATE(N'x', 3900) FROM (VALUES {siblingRows}) AS v(n) ORDER BY n", writer);
+                    $"SELECT n, REPLICATE(N'x', 3900) FROM (VALUES {siblingRows}) AS v(n) ORDER BY n", writer, tx);
                 await using var cursor = mars ? await sibling.ExecuteReaderAsync() : null;
                 if (cursor != null) Assert.True(await cursor.ReadAsync());
                 await Execute(owner, "BEGIN TRANSACTION");
@@ -94,7 +113,7 @@ public sealed partial class TypedOracleTests
                     Assert.False(await cursor.ReadAsync());
                     await cursor.CloseAsync();
                 }
-                await using (var state = new SqlCommand($"SELECT @@TRANCOUNT, XACT_STATE(), v FROM dbo.{name} WHERE k=1", writer))
+                await using (var state = new SqlCommand($"SELECT @@TRANCOUNT, XACT_STATE(), v FROM dbo.{name} WHERE k=1", writer, tx?.Connection == null ? null : tx))
                 await using (var result = await state.ExecuteReaderAsync())
                 {
                     Assert.True(await result.ReadAsync());
@@ -102,7 +121,14 @@ public sealed partial class TypedOracleTests
                 }
                 // Committing a surviving transaction exposes a write that a
                 // cleanup rollback could otherwise hide from the final check.
-                await Execute(writer, "IF @@TRANCOUNT > 0 COMMIT");
+                if (tx != null)
+                {
+                    events.Add(tx.Connection != null);
+                    if (tx.Connection != null) tx.Commit();
+                    await using var persisted = new SqlCommand("SELECT COUNT(*) FROM #prior", writer);
+                    events.Add((int)(await persisted.ExecuteScalarAsync())!);
+                }
+                else await Execute(writer, "IF @@TRANCOUNT > 0 COMMIT");
                 events.Add(await Execute(writer, $"UPDATE dbo.{name} SET v=v+1 WHERE k=1"));
                 await using var check = new SqlCommand($"SELECT v,@@TRANCOUNT,XACT_STATE() FROM dbo.{name} WHERE k=1", writer);
                 await using var rows = await check.ExecuteReaderAsync();

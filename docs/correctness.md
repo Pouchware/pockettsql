@@ -2174,3 +2174,14 @@ APPLY variants and optional FETCH. Eight additional controls cover branch
 ownership, CTEs, scalar subqueries and errors. These matched SQL Edge.
 Check SQL Server 2022 and 2025, explicit parenthesized operands, INSERT
 sources, view definitions and FOR XML/JSON ordering independently.
+
+### Stored compound queries and writes
+
+Views and inline table-valued function bodies use the subquery grammar,
+including WITH prefixes. INSERT SELECT retains statement-level ordering.
+StoredSetCampaign compares four set operators through direct INSERT, view
+and function reads and writes. Each write checks row count, ordered target
+contents and rollback. Transactional ALTER VIEW checks repeated query
+text before ALTER, after ALTER and after rollback. All matched SQL Edge.
+Reference objects have unique names in tempdb. Check invalid module
+replacement, prepared client handles, schema refresh and real releases.

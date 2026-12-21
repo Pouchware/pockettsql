@@ -107,3 +107,57 @@ fn unused_arguments_still_convert_on_cache_hits() {
     let out = s.execute_batch("SELECT a FROM Received").unwrap();
     assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(1)]]));
 }
+
+#[test]
+fn declaration_aliases_follow_catalog_changes_and_never_default_to_text() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Received(a INT); CREATE TYPE dbo.PacketCode FROM TINYINT")
+        .unwrap();
+    let sql = "INSERT Received VALUES (@a)";
+    let call = |def: &str| RpcCall {
+        proc_name: "sp_executesql".into(),
+        proc_id: None,
+        params: vec![
+            text(sql),
+            text(def),
+            RpcParam::simple(None, SqlValue::Int(256), SqlType::Int, false),
+        ],
+    };
+    let def = "@a dbo.PacketCode";
+    assert_eq!(s.execute_rpc(call(def)).unwrap_err().number, 220);
+    assert_eq!(
+        s.execute_rpc(call("@a wrongschema.PacketCode"))
+            .unwrap_err()
+            .number,
+        2715
+    );
+    s.execute_batch("DROP TYPE dbo.PacketCode; CREATE TYPE dbo.PacketCode FROM INT")
+        .unwrap();
+    s.execute_rpc(call(def)).unwrap();
+    s.execute_batch("DROP TYPE dbo.PacketCode").unwrap();
+    assert_eq!(s.execute_rpc(call(def)).unwrap_err().number, 2715);
+    let out = s.execute_batch("SELECT a FROM Received").unwrap();
+    assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(256)]]));
+}
+
+#[test]
+fn invalid_declaration_lists_cannot_execute_a_prefix() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Received(a INT)").unwrap();
+    for def in ["@a INT; SELECT 1", "@a INT,@A INT"] {
+        let mut params = vec![text("INSERT Received VALUES(@a)"), text(def)];
+        params.extend(args(if def.contains(';') { &[""] } else { &["", ""] }));
+        assert!(
+            s.execute_rpc(RpcCall {
+                proc_name: "sp_executesql".into(),
+                proc_id: None,
+                params
+            })
+            .is_err()
+        );
+    }
+    let out = s.execute_batch("SELECT a FROM Received").unwrap();
+    assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows.is_empty()));
+}

@@ -1053,11 +1053,6 @@ pub fn resolve_sql_type_alias(
     if let Some(meta) = find_alias_type(conn, schema, tname)? {
         return Ok((meta.base_type, Some(meta.nullable)));
     }
-    if schema != "dbo"
-        && let Some(meta) = find_alias_type(conn, "dbo", tname)?
-    {
-        return Ok((meta.base_type, Some(meta.nullable)));
-    }
     Err(SqlError::new(
         2715,
         16,

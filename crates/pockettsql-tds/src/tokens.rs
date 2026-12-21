@@ -818,11 +818,12 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             data.extend_from_slice(&guid_to_bytes_le(bytes));
         }
         SqlType::Binary(_) | SqlType::VarBinary(_) => {
-            base_type_id = 0xA5;
-            props.extend_from_slice(&8000_u16.to_le_bytes());
-            if let SqlValue::Binary(b) = val {
-                data.extend_from_slice(&b[..b.len().min(8000)]);
-            }
+            base_type_id = if matches!(base_ty, SqlType::Binary(_)) { 0xAD } else { 0xA5 };
+            props.extend_from_slice(&base_ty.max_length_bytes().to_le_bytes());
+            let SqlValue::Binary(b) = val else {
+                return Err(SqlError::internal("Invalid binary variant."));
+            };
+            data.extend_from_slice(b);
         }
         SqlType::Date => {
             base_type_id = 0x28;
@@ -853,15 +854,30 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             };
             crate::temporal::encode(&mut data, base_ty, dt, offset, true)?;
         }
-        _ => {
-            base_type_id = 0xE7;
-            let s = val.to_display_string();
-            let raw = encode_utf16le(&s);
-            let len = raw.len().min(8000);
+        SqlType::Char(_) | SqlType::VarChar(Some(_)) | SqlType::NChar(_) | SqlType::NVarChar(Some(_)) => {
+            base_type_id = match base_ty {
+                SqlType::Char(_) => 0xAF,
+                SqlType::VarChar(_) => 0xA7,
+                SqlType::NChar(_) => 0xEF,
+                _ => 0xE7,
+            };
+            let SqlValue::String(s) = val else {
+                return Err(SqlError::internal("Invalid character variant."));
+            };
             props.extend_from_slice(&DEFAULT_COLLATION);
-            props.extend_from_slice(&8000_u16.to_le_bytes());
-            data.extend_from_slice(&raw[..len]);
+            props.extend_from_slice(&base_ty.max_length_bytes().to_le_bytes());
+            if matches!(base_ty, SqlType::Char(_) | SqlType::VarChar(_)) {
+                data.extend_from_slice(&crate::ansi::encode(s));
+            } else {
+                data = encode_utf16le(s);
+            }
         }
+        _ => return Err(SqlError::internal("Unsupported sql_variant base type.")),
+    }
+    if (base_ty.is_string() || base_ty.is_binary())
+        && !usize::try_from(base_ty.max_length_bytes()).is_ok_and(|limit| data.len() <= limit)
+    {
+        return Err(SqlError::internal("Invalid sql_variant payload length."));
     }
 
     let total_len = (2 + props.len() + data.len()) as u32;

@@ -58,3 +58,26 @@ pub fn compare(a: &str, b: &str) -> Ordering {
         _ => left.cmp(&right),
     }
 }
+
+/// Admission depends on the declared source type even for NULL and TRY_CAST.
+pub fn validate_source(ty: &SqlType, explicit: bool) -> Result<(), crate::SqlError> {
+    let source = match ty {
+        SqlType::VarChar(None) => "varchar(max)",
+        SqlType::NVarChar(None) => "nvarchar(max)",
+        SqlType::VarBinary(None) => "varbinary(max)",
+        SqlType::Xml => "xml",
+        SqlType::HierarchyId => "master.sys.hierarchyid",
+        SqlType::Geography => "master.sys.geography",
+        SqlType::Geometry => "master.sys.geometry",
+        _ => return Ok(()),
+    };
+    Err(if explicit {
+        crate::SqlError::new(529, 16, 1, format!(
+            "Explicit conversion from data type {source} to sql_variant is not allowed."
+        ))
+    } else {
+        crate::SqlError::new(206, 16, 2, format!(
+            "Operand type clash: {source} is incompatible with sql_variant"
+        ))
+    })
+}

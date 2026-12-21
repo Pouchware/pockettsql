@@ -837,17 +837,6 @@ pub fn normalize_literal_for_column(
             nullable: false,
         });
     }
-    if matches!(target_col, SqlType::SqlVariant) {
-        let be = lower_expr(expr, ctx, scope)?;
-        if !matches!(be.sql_type, SqlType::SqlVariant | SqlType::Null) {
-            return Ok(BoundExpr {
-                sql: super::pack_variant(ctx, &be.sql_type, &be.sql),
-                sql_type: SqlType::SqlVariant,
-                nullable: be.nullable,
-            });
-        }
-        return Ok(be);
-    }
     if matches!(target_col, SqlType::Json) {
         let be = lower_expr(expr, ctx, scope)?;
         if matches!(expr, Expr::Null) {

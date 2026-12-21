@@ -564,7 +564,7 @@ fn evaluate_merge_update(
         let col = &tgt_meta.columns[cidx];
         let be = lower_expr(expr, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
-            &tgt_meta.table_name, &col.name, &mut ctx));
+            &tgt_meta.table_name, &col.name, &mut ctx)?);
         target_col_indices.push(cidx);
     }
 
@@ -695,7 +695,7 @@ fn evaluate_merge_insert(
         }
         let be = lower_expr(v, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
-            &tgt_meta.table_name, &col.name, &mut ctx));
+            &tgt_meta.table_name, &col.name, &mut ctx)?);
     }
 
     let eval_sql = format!(

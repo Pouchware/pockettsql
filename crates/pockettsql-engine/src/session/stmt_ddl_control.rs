@@ -1490,6 +1490,9 @@ impl Session {
         };
         self.maybe_sync_dynamic_sys_views(&sel)?;
         let bound = bind_select(&sel, &self.conn, self)?;
+        if matches!(expected, Some(SqlType::SqlVariant)) {
+            pockettsql_types::variant::validate_source(&bound.columns[0].sql_type, false)?;
+        }
         let mut stmt = self
             .conn
             .prepare_cached(&bound.sql)

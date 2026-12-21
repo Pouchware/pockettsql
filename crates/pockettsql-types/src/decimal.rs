@@ -296,6 +296,27 @@ impl SqlDecimal {
         Ok(Self { unscaled, scale })
     }
 
+    /// Bound SQL addition. At least one operand fits the output scale:
+    /// the operand contributing the widest integral part. Keep any excess
+    /// digits of the other operand as a signed remainder until after addition.
+    pub fn checked_add_to(self, rhs: Self, precision: u8, scale: u8) -> Result<Self, SqlError> {
+        let domain = crate::SqlType::Decimal { precision, scale };
+        let (coarse, fine) = if self.scale <= rhs.scale { (self, rhs) } else { (rhs, self) };
+        if fine.scale <= scale || coarse.scale > scale {
+            return domain.checked_decimal(self.checked_add(rhs)?);
+        }
+        let overflow = || SqlError::arithmetic_overflow("Decimal addition overflow");
+        let factor = 10_i128.checked_pow(u32::from(fine.scale - scale)).ok_or_else(overflow)?;
+        let whole = coarse.rescale(scale)?.unscaled
+            .checked_add(fine.unscaled / factor).ok_or_else(overflow)?;
+        let tail = fine.unscaled % factor;
+        // At a tie the sign of the total determines the direction.
+        let adjust = tail.abs() > factor / 2 || (tail.abs() == factor / 2
+            && (whole == 0 || whole.signum() == tail.signum()));
+        let unscaled = if adjust { whole.checked_add(tail.signum()).ok_or_else(overflow)? } else { whole };
+        domain.checked_decimal(Self { unscaled, scale })
+    }
+
     pub fn checked_mul(self, rhs: Self) -> Result<Self, SqlError> {
         self.multiply(rhs, None)
     }
@@ -554,6 +575,23 @@ fn div_u256_by_10(hi: u128, lo: u128) -> (u128, u128, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_addition_preserves_ties_across_scale_and_sign_changes() {
+        let dec = |s| SqlDecimal::parse(s).unwrap();
+        for (whole, fraction, expected) in [
+            ("1", "-0.5", "1"), ("-1", "0.5", "-1"), ("1", "0.5", "2"),
+            ("1", "-0.6", "0"), ("0", "-0.5", "-1"),
+        ] {
+            let a = dec(whole);
+            let b = dec(fraction).rescale(37).unwrap();
+            assert_eq!(a.checked_add_to(b, 38, 0).unwrap().to_string(), expected);
+            assert_eq!(b.checked_add_to(a, 38, 0).unwrap().to_string(), expected);
+        }
+        let a = dec("0.125").rescale(37).unwrap();
+        let b = dec("-21.015").rescale(17).unwrap();
+        assert_eq!(a.checked_add_to(b, 38, 23).unwrap(), dec("-20.890").rescale(23).unwrap());
+    }
 
     #[test]
     fn decimal_exponent_boundaries() {

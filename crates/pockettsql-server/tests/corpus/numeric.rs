@@ -15,9 +15,16 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["32768","260","32770","-255","254","0","2","4","4"]],
         },
         Scenario {
+            name: "numeric_nullif_intermediate_width",
+            setup: "",
+            query: "SELECT DATALENGTH(NULLIF(1,2)), DATALENGTH(NULLIF(CAST(1 AS INT),2)), DATALENGTH(NULLIF(1+0,2)), DATALENGTH(NULLIF(255,1)), DATALENGTH(NULLIF(256,1)), DATALENGTH(NULLIF(32768,1))",
+            expected_rows: vec![vec!["1","4","4","1","2","4"]],
+        },
+        Scenario {
             name: "numeric_comparison_precedence",
             setup: "",
-            query: "SELECT NULLIF(1,'1'), NULLIF('01',1), NULLIF('02',1), NULLIF('a' COLLATE SQL_Latin1_General_CP1_CI_AS,'A'), NULLIF('a','a '), NULLIF('1','01'); SELECT CASE WHEN 1 IN ('1','2') THEN 1 ELSE 0 END, CASE WHEN '02' IN (1,2) THEN 1 ELSE 0 END, CASE WHEN 2 BETWEEN '1' AND '3' THEN 1 ELSE 0 END, CASE '01' WHEN 1 THEN 1 ELSE 0 END",
+            // sqlcmd clips NULL to the display width. NullTransport.cs checks native fields.
+            query: "SELECT CAST(NULLIF(1,'1') AS INT), CAST(NULLIF('01',1) AS VARCHAR(4)), NULLIF('02',1), CAST(NULLIF('a' COLLATE SQL_Latin1_General_CP1_CI_AS,'A') AS VARCHAR(4)), CAST(NULLIF('a','a ') AS VARCHAR(4)), NULLIF('1','01'); SELECT CASE WHEN 1 IN ('1','2') THEN 1 ELSE 0 END, CASE WHEN '02' IN (1,2) THEN 1 ELSE 0 END, CASE WHEN 2 BETWEEN '1' AND '3' THEN 1 ELSE 0 END, CASE '01' WHEN 1 THEN 1 ELSE 0 END",
             expected_rows: vec![vec!["NULL","NULL","02","NULL","NULL","1"],vec!["1","1","1","1"]],
         },
         Scenario {
@@ -35,7 +42,8 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "numeric_binary_width_and_style",
             setup: "",
-            query: "SELECT CONVERT(VARCHAR(20), CAST('abc' AS BINARY(5)),2), CONVERT(VARCHAR(20),CAST(N'A' AS VARBINARY(5)),2), CONVERT(VARCHAR(20),CAST(258 AS BINARY(1)),2),CONVERT(VARCHAR(20),CAST(258 AS VARBINARY(8)),2), CONVERT(VARCHAR(20), CONVERT(BINARY(4),'0x41FF',1),2), CONVERT(VARCHAR(20),CONVERT(VARBINARY(3),'41424344',2),2), TRY_CONVERT(VARBINARY(8),'bad',2), TRY_CONVERT(VARBINARY(8),'0xFF',2)",
+            // sqlcmd prefixes binary NULL with 0x. NullTransport.cs checks the raw result.
+            query: "SELECT CONVERT(VARCHAR(20), CAST('abc' AS BINARY(5)),2), CONVERT(VARCHAR(20),CAST(N'A' AS VARBINARY(5)),2), CONVERT(VARCHAR(20),CAST(258 AS BINARY(1)),2),CONVERT(VARCHAR(20),CAST(258 AS VARBINARY(8)),2), CONVERT(VARCHAR(20), CONVERT(BINARY(4),'0x41FF',1),2), CONVERT(VARCHAR(20),CONVERT(VARBINARY(3),'41424344',2),2), CONVERT(VARCHAR(16),TRY_CONVERT(VARBINARY(8),'bad',2),2), CONVERT(VARCHAR(16),TRY_CONVERT(VARBINARY(8),'0xFF',2),2)",
             expected_rows: vec![vec!["6162630000","4100","02","00000102","41FF0000","414243","NULL","NULL"]],
         },
         Scenario {

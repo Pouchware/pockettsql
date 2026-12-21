@@ -1,6 +1,74 @@
 use pockettsql_parser::{OrderByExpr, WindowSpec};
 use super::*;
 
+// NULLIF exposes the first literal's narrow integer type. Compare in
+// the ordinary promoted domain first, including mixed text and numbers.
+fn integer_constant(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Int(n) => n.parse().ok(),
+        Expr::Unary { op: UnaryOp::Minus, expr } => integer_constant(expr)?.checked_neg(),
+        Expr::Unary { op: UnaryOp::Plus, expr } => integer_constant(expr),
+        _ => None,
+    }
+}
+
+// A proof for metadata only. Do not rewrite the expression or move failures
+// out of their original evaluation scope. Only use INT intermediates here.
+fn known_int(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::BinaryOp { op, left, right } => {
+            let a = known_int(left)?;
+            let b = known_int(right)?;
+            match op {
+                BinaryOp::Add => a.checked_add(b),
+                BinaryOp::Sub => a.checked_sub(b),
+                BinaryOp::Mul => a.checked_mul(b),
+                BinaryOp::Div => a.checked_div(b),
+                BinaryOp::Mod => a.checked_rem(b),
+                _ => None,
+            }
+        }
+        Expr::Cast { expr, sql_type: SqlType::Int, .. } => known_int(expr),
+        _ => i32::try_from(integer_constant(expr)?).ok(),
+    }
+}
+
+fn nullif_metadata(args: &[FunctionArg], ty: &SqlType, coll: &str) -> (SqlType, bool) {
+    let [FunctionArg::Expr(first), FunctionArg::Expr(second)] = args else {
+        return (ty.clone(), true);
+    };
+    let result = if *ty == SqlType::Int && let Some(n) = integer_constant(first) {
+        if SqlType::TinyInt.accepts_integer_storage(n) { SqlType::TinyInt }
+        else if SqlType::SmallInt.accepts_integer_storage(n) { SqlType::SmallInt }
+        else { SqlType::Int }
+    } else { ty.clone() };
+    let nullable = match (first, second) {
+        (Expr::String { value: a, .. }, Expr::String { value: b, .. }) => {
+            pockettsql_types::Collation::from_name(coll).is_none_or(|c| c.key(a) == c.key(b))
+        }
+        (Expr::String { .. }, Expr::Null) => false,
+        (_, Expr::Null) if integer_constant(first).is_some() => false,
+        _ => {
+            // Only fold exact integer constants. A failed conversion must
+            // still be evaluated in the statement's runtime error scope.
+            let number = |expr: &Expr| match expr {
+                Expr::String { value, .. } => match SqlValue::String(value.clone()).coerce_numeric(&SqlType::Int) {
+                    Ok(SqlValue::Int(n)) => Some(i64::from(n)),
+                    _ => None,
+                },
+                _ => known_int(expr).map(i64::from),
+            };
+            // An explicit cast or arithmetic on the first operand keeps
+            // its declared metadata even if the value is constant.
+            if !matches!(first, Expr::String { .. }) && integer_constant(first).is_none() {
+                return (result, true);
+            }
+            number(first).zip(number(second)).is_none_or(|(a, b)| a == b)
+        }
+    };
+    (result, nullable)
+}
+
 fn string_position(sql: &str, ty: &SqlType) -> String {
     if ty.is_integer() || *ty == SqlType::Null { sql.to_owned() }
     else { format!("tsql_convert('bigint', {sql}, 0, 0)") }
@@ -432,6 +500,8 @@ fn lower_call_body(
                 FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
                 _ => None,
             });
+            let (sql_type, nullable) = nullif_metadata(args, &arg_types[0],
+                coll.as_deref().unwrap_or("SQL_Latin1_General_CP1_CI_AS"));
             let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
                 sql: sql.clone(), sql_type: ty.clone(), nullable: true,
             }).collect::<Vec<_>>();
@@ -442,7 +512,7 @@ fn lower_call_body(
             } else {
                 format!("NULLIF({}, {})", keys[0].sql, keys[1].sql)
             };
-            BoundExpr { sql, sql_type: arg_types[0].clone(), nullable: true }
+            BoundExpr { sql, sql_type, nullable }
         }
         "CURRENT_DATE" => {
             if ctx.vars.compat_level() < 170 {

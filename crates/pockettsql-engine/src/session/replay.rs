@@ -50,14 +50,71 @@ fn read_only_tail(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Select(s) if s.body.into_target().is_none()) || matches!(stmt, Stmt::NoOp)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Checkpoint {
+    Archive(u64),
+    Follower([u8; 32]),
+}
+
 impl Session {
+    pub(super) fn record_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), SqlError> {
+        match checkpoint {
+            Checkpoint::Archive(seq) => {
+                pockettsql_catalog::Instance::advance_restore_position(&self.conn, seq)
+            }
+            Checkpoint::Follower(receipt) => {
+                self.conn.execute_batch("CREATE TABLE IF NOT EXISTS main.__sys_raft_receipt (
+                    id INTEGER PRIMARY KEY CHECK(id=1), receipt BLOB NOT NULL CHECK(length(receipt)=32))")
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let changes = self
+                    .conn
+                    .execute(
+                        "INSERT OR REPLACE INTO main.__sys_raft_receipt VALUES(1, ?1)",
+                        [&receipt[..]],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if changes != 1 {
+                    return Err(SqlError::internal("Failed to record follower receipt"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Missing or unreadable evidence must prevent automatic recovery.
+    pub fn verify_follower_receipt(&self, receipt: &[u8; 32]) -> Result<(), SqlError> {
+        let found: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.__sys_raft_receipt WHERE id=1 AND receipt=?1)",
+                [&receipt[..]],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if !found {
+            return Err(SqlError::internal("Follower receipt mismatch"));
+        }
+        Ok(())
+    }
+
+    pub fn apply_follower_unit(&mut self, sql: &str, receipt: [u8; 32]) -> Result<(), SqlError> {
+        self.apply_unit(
+            sql,
+            Some((&self.current_db(), Checkpoint::Follower(receipt))),
+        )
+    }
+
     /// Apply one complete journal entry. A normal client can consume result
     /// sets following a statement error, but a replay cursor cannot skip it.
     pub fn apply_replay_unit(&mut self, sql: &str) -> Result<(), SqlError> {
         self.apply_unit(sql, None)
     }
 
-    fn apply_unit(&mut self, sql: &str, restore: Option<(&str, u64)>) -> Result<(), SqlError> {
+    fn apply_unit(
+        &mut self,
+        sql: &str,
+        restore: Option<(&str, Checkpoint)>,
+    ) -> Result<(), SqlError> {
         if !self.archiving_suppressed
             || !self.replication_suppressed
             || self.pending_bulk.is_some()
@@ -71,14 +128,14 @@ impl Session {
         // control must retain its own BEGIN, savepoints and COMMIT.
         let result = if parsed.has_write && !self.implicit_transactions && local_batch(&parsed) {
             self.with_replica_boundary(|s| s.execute_unit(sql, restore))
-        } else if let Some((db, seq)) = restore
+        } else if let Some((db, checkpoint)) = restore
             && self.current_db().eq_ignore_ascii_case(db)
             && self.has_terminal_commit(&parsed, |stmt| matches!(stmt, Stmt::NoOp))
         {
             // Only a terminal outer COMMIT can safely acknowledge the entry.
-            self.restore_at_commit = Some(seq);
+            self.checkpoint_at_commit = Some(checkpoint);
             let outcome = self.execute_unit(sql, None);
-            let skipped = self.restore_at_commit.take().is_some();
+            let skipped = self.checkpoint_at_commit.take().is_some();
             if outcome.is_ok() && skipped {
                 Err(SqlError::internal(
                     "Restore did not reach the expected COMMIT",
@@ -98,7 +155,11 @@ impl Session {
         result
     }
 
-    fn execute_unit(&mut self, sql: &str, restore: Option<(&str, u64)>) -> Result<(), SqlError> {
+    fn execute_unit(
+        &mut self,
+        sql: &str,
+        restore: Option<(&str, Checkpoint)>,
+    ) -> Result<(), SqlError> {
         for output in self.execute_batch(sql)? {
             if let super::ExecOutput::Error(error) = output {
                 return Err(error);
@@ -112,13 +173,13 @@ impl Session {
                 "Incomplete transaction or bulk payload in replay entry",
             ));
         }
-        if let Some((canonical, seq)) = restore {
+        if let Some((canonical, checkpoint)) = restore {
             if !self.current_db().eq_ignore_ascii_case(canonical) {
                 return Err(SqlError::internal(
                     "Replay changed the restore target database",
                 ));
             }
-            pockettsql_catalog::Instance::advance_restore_position(&self.conn, seq)?;
+            self.record_checkpoint(checkpoint)?;
         }
         Ok(())
     }
@@ -142,7 +203,10 @@ impl Session {
             // Consecutive units may originate from unrelated connections.
             // Preserve scope within an entry, including GO-separated requests.
             replay.reset_connection(false)?;
-            replay.apply_unit(&entry.sql, Some((canonical, entry.seq)))?;
+            replay.apply_unit(
+                &entry.sql,
+                Some((canonical, Checkpoint::Archive(entry.seq))),
+            )?;
         }
         Ok(())
     }
@@ -327,9 +391,12 @@ mod tests {
             )
             .unwrap();
         s.set_replay_mode(true);
-        let err = s.apply_unit(sql, Some(("master", 4))).unwrap_err();
+        let err = s
+            .apply_unit(sql, Some(("master", super::Checkpoint::Archive(4))))
+            .unwrap_err();
         assert!(err.message.contains("Invalid restore sequence"), "{err:?}");
-        s.apply_unit(sql, Some(("master", 5))).unwrap();
+        s.apply_unit(sql, Some(("master", super::Checkpoint::Archive(5))))
+            .unwrap();
         let out = s.execute_batch("SELECT i FROM t").unwrap();
         let ExecOutput::ResultSet(rows) = &out[0] else {
             panic!()

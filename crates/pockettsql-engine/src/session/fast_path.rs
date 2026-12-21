@@ -164,6 +164,7 @@ impl Session {
             None
         };
         if self.cancel_flag.load(Ordering::Acquire) {
+            self.finish_attention();
             return Err(SqlError::cancelled());
         }
         self.maybe_sync_db_cache();
@@ -661,6 +662,7 @@ impl Session {
             None
         };
         if self.cancel_flag.load(Ordering::Acquire) {
+            self.finish_attention();
             return Err(SqlError::cancelled());
         }
         self.maybe_sync_db_cache();

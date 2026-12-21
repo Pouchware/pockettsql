@@ -53,3 +53,25 @@ fn live_read_protects_schema_until_completion_or_abort() {
     ddl.execute_batch("ALTER TABLE dbo.SourceRows ADD extra int NULL")
         .unwrap();
 }
+
+#[test]
+fn pending_attention_survives_dispatch_and_expires_with_the_request() {
+    use std::sync::atomic::Ordering;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session
+        .execute_batch("CREATE TABLE t(k int primary key)")
+        .unwrap();
+    let (_, cancel) = session.interrupt_handle();
+    cancel.store(true, Ordering::Release);
+    let err = session.execute_batch("INSERT t VALUES (7)").unwrap_err();
+    assert!(err.is_attention());
+    session.execute_batch("INSERT t VALUES (7)").unwrap();
+    cancel.store(true, Ordering::Release);
+    let err = session
+        .execute_compiled_dml_fast("INSERT t VALUES (8)", "", &[])
+        .err()
+        .expect("pending cancellation");
+    assert!(err.is_attention());
+    session.execute_batch("INSERT t VALUES (8)").unwrap();
+}

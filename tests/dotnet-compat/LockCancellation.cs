@@ -5,20 +5,20 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
-    public static TheoryData<bool, bool, bool, bool> CancellationCases
+    public static TheoryData<bool, bool, bool, bool, bool> CancellationCases
     {
         get
         {
-            var cases = new TheoryData<bool, bool, bool, bool>();
-            for (int mask = 0; mask < 16; mask++)
-                cases.Add((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
+            var cases = new TheoryData<bool, bool, bool, bool, bool>();
+            for (int mask = 0; mask < 32; mask++)
+                cases.Add((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0, (mask & 16) != 0);
             return cases;
         }
     }
 
     [Theory]
     [MemberData(nameof(CancellationCases))]
-    public async Task CancelBlockedWrite(bool schema, bool rpc, bool transaction, bool abort)
+    public async Task CancelBlockedWrite(bool schema, bool rpc, bool transaction, bool abort, bool caught)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -37,7 +37,10 @@ public sealed partial class TypedOracleTests
                 await Execute(writer, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
                 if (transaction) await Execute(writer, "BEGIN TRANSACTION");
                 else if (!rpc) await Execute(writer, "SET LOCK_TIMEOUT 5000");
-                await using var cmd = new SqlCommand($"UPDATE dbo.{name} SET v=v+{(rpc ? "@v" : "100")} WHERE k=1", writer);
+                var update = $"UPDATE dbo.{name} SET v=v+{(rpc ? "@v" : "100")} WHERE k=1";
+                if (caught)
+                    update = $"BEGIN TRY {update}; END TRY BEGIN CATCH THROW 50001, 'Attention reached CATCH', 1; END CATCH";
+                await using var cmd = new SqlCommand(update, writer);
                 if (rpc) cmd.Parameters.Add("@v", System.Data.SqlDbType.Int).Value = 100;
                 await Execute(owner, "BEGIN TRANSACTION");
                 Task<int> work;
@@ -62,13 +65,15 @@ public sealed partial class TypedOracleTests
                     foreach (SqlError e in ex.Errors)
                         events.Add((e.Number, e.Class, e.State, e.Message));
                 }
-                await using (var state = new SqlCommand("SELECT @@TRANCOUNT, XACT_STATE()", writer))
+                await using (var state = new SqlCommand($"SELECT @@TRANCOUNT, XACT_STATE(), v FROM dbo.{name} WHERE k=1", writer))
                 await using (var result = await state.ExecuteReaderAsync())
                 {
                     Assert.True(await result.ReadAsync());
-                    events.Add((result.GetInt32(0), result.GetValue(1)));
+                    events.Add((result.GetInt32(0), result.GetValue(1), result.GetInt32(2)));
                 }
-                await Execute(writer, "IF @@TRANCOUNT > 0 ROLLBACK");
+                // Committing a surviving transaction exposes a write that a
+                // cleanup rollback could otherwise hide from the final check.
+                await Execute(writer, "IF @@TRANCOUNT > 0 COMMIT");
                 events.Add(await Execute(writer, $"UPDATE dbo.{name} SET v=v+1 WHERE k=1"));
                 await using var check = new SqlCommand($"SELECT v,@@TRANCOUNT,XACT_STATE() FROM dbo.{name} WHERE k=1", writer);
                 await using var rows = await check.ExecuteReaderAsync();

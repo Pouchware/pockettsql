@@ -213,9 +213,18 @@ impl Session {
         Ok(None)
     }
 
+    /// Arm before dispatch. An attention may arrive before the worker starts.
     pub fn interrupt_handle(&self) -> (rusqlite::InterruptHandle, Arc<AtomicBool>) {
         self.cancel_flag.store(false, Ordering::Release);
         (self.conn.get_interrupt_handle(), Arc::clone(&self.cancel_flag))
+    }
+
+    /// Clear only at the outer request boundary. Nested SQL must not
+    /// consume an attention that still applies to its calling request.
+    pub(super) fn finish_attention(&self) {
+        if !self.in_execute_batch && self.cancel_flag.load(Ordering::Acquire) {
+            self.cancel_flag.store(false, Ordering::Release);
+        }
     }
 
     pub fn cancel_pending_bulk(&mut self) {
@@ -897,11 +906,12 @@ impl Session {
     }
 
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
-        let (mut outputs, fatal) = self.execute_batch_request(sql);
+        let (mut outputs, mut fatal) = self.execute_batch_request(sql);
         if fatal.is_none() && let Err(err) = self.finish_transaction_request(&outputs) {
             outputs.push(ExecOutput::Error(err.clone()));
-            return (outputs, Some(err));
+            fatal = Some(err);
         }
+        self.finish_attention();
         (outputs, fatal)
     }
 

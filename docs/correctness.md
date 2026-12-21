@@ -2883,3 +2883,19 @@ before owner rollback, transaction state and a subsequent committed write.
 Local tests cover cancellation during reader drain and indefinite waits.
 Pending areas include inline admission races, bulk copy, queued commit,
 cancellation after SQLite begins writing and disconnect cleanup.
+
+### Request-scoped attention and durable outcomes
+
+Clearing attention on worker entry lost pending requests. Removing that
+reset alone left the embedded session cancelled on its next call. The
+outer request now consumes the signal after execution, including early
+compiled rejection. A local test arms attention before dispatch and
+reuses the same primary key in the next request.
+
+The expanded live matrix adds TRY/CATCH to the four axes above. Both
+servers matched all 32 scenarios, including the value in the surviving
+transaction before cleanup. The test commits any remaining transaction,
+then checks the result after a new write. This avoids hiding a cancelled
+write behind a test rollback. The wait scenario uses a 150 ms delay and
+requires that the request is still pending at cancellation. Local lock
+tests synchronize on the actual wait graph or schema ownership.

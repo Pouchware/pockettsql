@@ -1680,3 +1680,17 @@ and qualified references. Local fixtures cover base tables, derived tables,
 CTEs, TOP, WITH TIES, DESC, explicit overrides and OFFSET/FETCH.
 Computed sort expressions still need explicit propagation of their result
 collation. Live ordering checks remain pending.
+
+### Single-source computed text
+
+CAST of Turkish text selected ids 1 and 2 instead of 1 and 3. Track the
+source of character casts and single-source text functions through nested
+expressions. Use the same source for explicit precedence, output metadata
+and the comparison attached to the lowered value. OrderScope keeps input
+aliases and relation metadata available when binding hidden sort keys.
+
+Local coverage includes 35 embedded and 28 SqlClient checks for CAST,
+CONVERT, LEFT, RIGHT, SUBSTRING, nested LTRIM/RTRIM and REVERSE. Live
+verification remains pending. Source tracking does not verify the character
+mapping in UPPER/LOWER, supplementary character handling, multi-source
+expressions, correlated outer sort references or user-defined type aliases.

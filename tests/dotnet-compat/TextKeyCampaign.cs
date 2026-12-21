@@ -78,6 +78,34 @@ public sealed partial class TypedOracleTests
             await Execute(conn,"DROP TABLE TextKeys");
         }
         await Execute(conn, """
+            CREATE TABLE TransformedKeys(id INT PRIMARY KEY, tr NVARCHAR(8) COLLATE Turkish_CI_AS,
+                b NVARCHAR(8) COLLATE Latin1_General_BIN2);
+            INSERT TransformedKeys VALUES (1,N'I',N'a'),(2,N'i',N'Z'),(3,N'ı',N'A');
+            """);
+        foreach (var template in new[] {
+            "CAST(@ AS NVARCHAR(8))", "CONVERT(NVARCHAR(8),@)", "LEFT(@,1)",
+            "SUBSTRING(@,1,1)", "RIGHT(@,1)", "LTRIM(RTRIM(@))", "REVERSE(@)"
+        })
+        {
+            var key = template.Replace("@", "tr");
+            var order = template.Replace("@", "b");
+            foreach (var (sql, expected) in new[] {
+                ($"SELECT id FROM TransformedKeys WHERE {key}=N'I' ORDER BY id", new[] { 1, 3 }),
+                ($"SELECT MIN(id) FROM TransformedKeys GROUP BY {key} ORDER BY MIN(id)", new[] { 1, 2 }),
+                ($"SELECT id FROM TransformedKeys ORDER BY {order}", new[] { 3, 2, 1 }),
+                ($"SELECT TOP 1 id FROM TransformedKeys ORDER BY {order}", new[] { 3 })
+            })
+            {
+                await using var cmd = new SqlCommand(sql, conn);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var selected = new List<int>();
+                while (await reader.ReadAsync()) selected.Add(reader.GetInt32(0));
+                events.Add(JsonSerializer.Serialize(new { sql, selected }));
+                Assert.Equal(expected, selected);
+            }
+        }
+        await Execute(conn, "DROP TABLE TransformedKeys");
+        await Execute(conn, """
             CREATE TABLE ConflictingKeys(id INT PRIMARY KEY, a NVARCHAR(8) COLLATE Turkish_CI_AS,
                 b NVARCHAR(8) COLLATE Latin1_General_BIN2);
             INSERT ConflictingKeys VALUES (1,N'I',N'ı'),(2,N'A',N'A');

@@ -851,8 +851,34 @@ pub(super) fn infer_expr_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option
     projected_collation(expr, ctx).map(str::to_owned)
 }
 
-pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
+// Only follow operations whose character result inherits one source.
+// Numeric conversions terminate the chain, even inside another text cast.
+pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
     match expr {
+        Expr::Cast { expr, sql_type, .. } | Expr::Convert { expr, sql_type, .. }
+            if sql_type.is_string() => Some(expr.as_ref()),
+        Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
+            && ["LEFT", "RIGHT", "SUBSTRING", "LTRIM", "RTRIM", "REVERSE",
+                "UPPER", "LOWER", "REPLICATE", "MIN", "MAX"].iter()
+                .any(|f| name.table_name().eq_ignore_ascii_case(f))
+            && let Some(FunctionArg::Expr(first)) = args.first() => Some(first),
+        _ => None,
+    }
+}
+
+fn text_source(mut expr: &Expr) -> &Expr {
+    while let Some(input) = text_input(expr) {
+        expr = input;
+    }
+    expr
+}
+
+pub(crate) fn explicit_collation(expr: &Expr) -> bool {
+    matches!(text_source(expr), Expr::Collate { .. })
+}
+
+pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
+    match text_source(expr) {
         Expr::Collate { collation, .. } => pockettsql_types::canonical_collation_name(collation),
         Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id).collation,
         Expr::CompoundIdent(parts) => ctx.column_semantics(
@@ -867,7 +893,7 @@ pub(super) fn membership_collation(
 ) -> Result<Option<String>, SqlError> {
     let outer = crate::binder::ProjectionSemantics {
         collation: projected_collation(expr, ctx),
-        explicit_collation: matches!(expr, Expr::Collate { .. }),
+        explicit_collation: explicit_collation(expr),
         raw_json: false,
     };
     let inner = sub.projection_semantics.first().copied().unwrap_or_default();
@@ -889,7 +915,7 @@ pub(super) fn comparison_collation<'a>(
     for explicit in [true, false] {
         let mut chosen: Option<String> = None;
         for operand in operands.clone() {
-            if matches!(operand, Expr::Collate { .. }) != explicit {
+            if explicit_collation(operand) != explicit {
                 continue;
             }
             let Some(name) = infer_expr_collation(operand, ctx) else { continue };

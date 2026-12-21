@@ -222,7 +222,7 @@ impl std::ops::DerefMut for SessionConn {
 }
 
 struct ShardPooledConn {
-    instance_ptr: usize,
+    owner: std::sync::Weak<Instance>,
     canonical_db: Arc<str>,
     db_lower: Arc<str>,
     login_lower: Arc<str>,
@@ -765,7 +765,7 @@ impl Session {
         rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
         let runtime = Arc::new(RwLock::new(rt_info));
         let login_lower: Arc<str> = Arc::from(login_trimmed.to_ascii_lowercase());
-        let inst_ptr = Arc::as_ptr(&instance) as usize;
+        let inst_ptr = Arc::as_ptr(&instance);
         let req_db_lower = initial_db.to_ascii_lowercase();
         // Logical sessions retain their pin across thread-local pool detaches.
         let db_pin = if bypass_restoring { None } else { Some(instance.pin_database(initial_db)?) };
@@ -777,7 +777,8 @@ impl Session {
                 pool.borrow()
                     .iter()
                     .find(|e| {
-                        e.instance_ptr == inst_ptr
+                        e.owner.as_ptr() == inst_ptr
+                            && e.synced_db_catalog_ver == instance.db_catalog_version()
                             && &*e.db_lower == req_db_lower.as_str()
                             && e.login_lower == login_lower
                     })
@@ -962,11 +963,11 @@ impl Session {
         if self.conn.is_attached() {
             return Ok(());
         }
-        let inst_ptr = Arc::as_ptr(&self.instance) as usize;
+        let inst_ptr = Arc::as_ptr(&self.instance);
         let pooled = SHARD_CONN_POOL.with(|pool| {
             let mut v = pool.borrow_mut();
             let pos = v.iter().position(|e| {
-                e.instance_ptr == inst_ptr
+                e.owner.as_ptr() == inst_ptr
                     && &*e.db_lower == self.current_db_lower.as_str()
                     && e.login_lower == self.login_lower
             })?;
@@ -1026,7 +1027,6 @@ impl Session {
         let read_snapshot_epoch = self.read_snap_epoch;
         self.read_snap_active = false;
         self.read_snap_epoch = 0;
-        let inst_ptr = Arc::as_ptr(&self.instance) as usize;
         let (canonical_db, db_lower) = match self.pooled_db_keys.take() {
             Some((c, l)) if &*l == self.current_db_lower.as_str() => (c, l),
             _ => (
@@ -1035,7 +1035,7 @@ impl Session {
             ),
         };
         let entry = ShardPooledConn {
-            instance_ptr: inst_ptr,
+            owner: Arc::downgrade(&self.instance),
             canonical_db,
             db_lower,
             login_lower: Arc::clone(&self.login_lower),
@@ -1051,7 +1051,7 @@ impl Session {
             // Keep at most 1 idle pooled connection per (instance, db, login) and cap total
             // shard pool entries to MAX_SHARD_POOL_CONNS so memory stays strictly bounded.
             let already_has = v.iter().any(|e| {
-                e.instance_ptr == entry.instance_ptr
+                e.owner.ptr_eq(&entry.owner)
                     && e.db_lower == entry.db_lower
                     && e.login_lower == entry.login_lower
             });

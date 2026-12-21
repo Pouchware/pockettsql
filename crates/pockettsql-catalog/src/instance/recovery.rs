@@ -74,6 +74,14 @@ impl Instance {
         Ok(pin)
     }
 
+    /// Call while holding restoring_dbs exclusively to exclude new bindings.
+    pub(super) fn has_database_users(&self, key: &str) -> bool {
+        self.db_users
+            .lock()
+            .get(key)
+            .is_some_and(|pin| pin.strong_count() != 0)
+    }
+
     pub fn is_database_restoring(&self, db: &str) -> bool {
         self.restoring_dbs
             .read()
@@ -102,13 +110,7 @@ impl Instance {
         let master = self.open_raw_db("master", rt)?;
         let key = db.to_ascii_lowercase();
         let mut phases = self.restoring_dbs.write();
-        if phase == Some(Phase::Applying)
-            && self
-                .db_users
-                .lock()
-                .get(&key)
-                .is_some_and(|pin| pin.strong_count() != 0)
-        {
+        if phase == Some(Phase::Applying) && self.has_database_users(&key) {
             return Err(SqlError::new(
                 3101,
                 16,

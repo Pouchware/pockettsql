@@ -1521,3 +1521,19 @@ Pending live verification includes typed metadata, explicit collations,
 correlated queries, set operands and parameterized plans. Measure temporary
 storage and latency for large ranked inputs. The analytics corpus now includes
 a duplicate-heavy WITH TIES query with deterministic outer ordering.
+
+### Scalar subquery cardinality
+
+SQLite previously selected the first row silently. A two-row result starting
+with NULL reproduced the problem. Bind an ordinary scalar subquery once and
+check its completed relation, after TOP, DISTINCT, windows and set operations.
+Count rows including NULL and inspect at most two output rows. Empty yields
+NULL, singleton yields its stored value, and a second row raises 512. Reject
+multiple columns at bind time (116). TOP now uses the same expression path
+instead of counting a separate evaluation. A source-free query without
+grouping sets has at most one row. EXISTS, IN, XML and JSON have their own
+contracts and do not use this check.
+
+Track correlated execution cost and SQLite nesting limits. Verify late errors
+in streamed result sets, trigger effects, active transactions with XACT_ABORT,
+and the error number, severity and state against live SQL Server.

@@ -287,22 +287,28 @@ impl Session {
             && !self.in_execute_batch
             && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
                 || (!self.replication_suppressed && self.instance.replication_hook().is_some()));
-        let mut replay_chunks: Vec<String> = Vec::new();
+        let mut replay_sql = String::new();
         if need_replay_sql && !rows.is_empty() {
             let bracket_cols: Vec<String> = target_cols
                 .iter()
                 .map(|c| format!("[{}]", c.replace(']', "]]")))
                 .collect();
-            let header = format!(
-                "INSERT INTO [{}].[{}] ({}) VALUES ",
-                tm.schema_name.replace(']', "]]"),
-                tm.table_name.replace(']', "]]"),
-                bracket_cols.join(", ")
-            );
+            let table = format!("[{}].[{}]",
+                tm.schema_name.replace(']', "]]"), tm.table_name.replace(']', "]]"));
+            let preserve = tm.columns.iter().any(|c| c.is_identity
+                && target_cols.iter().any(|name| name.eq_ignore_ascii_case(&c.name)));
+            // One wire operation must have one STOPAT boundary, even when the
+            // generated VALUES statements need to be split for the parser.
+            replay_sql.push_str("BEGIN TRANSACTION;\n");
+            if preserve {
+                replay_sql.push_str(&format!("SET IDENTITY_INSERT {table} ON;\n"));
+            }
+            let header = format!("INSERT INTO {table} ({}) VALUES ", bracket_cols.join(", "));
             if target_cols.is_empty() {
-                let default = format!("INSERT INTO [{}].[{}] DEFAULT VALUES;",
-                    tm.schema_name.replace(']', "]]"), tm.table_name.replace(']', "]]"));
-                replay_chunks.resize(rows.len(), default);
+                let default = format!("INSERT INTO {table} DEFAULT VALUES;\n");
+                for _ in &rows {
+                    replay_sql.push_str(&default);
+                }
             }
             for chunk in rows.chunks(200).filter(|_| !target_cols.is_empty()) {
                 let row_tuples: Vec<String> = chunk
@@ -315,8 +321,14 @@ impl Session {
                         format!("({})", vals.join(", "))
                     })
                     .collect();
-                replay_chunks.push(format!("{header}{};", row_tuples.join(", ")));
+                replay_sql.push_str(&header);
+                replay_sql.push_str(&row_tuples.join(", "));
+                replay_sql.push_str(";\n");
             }
+            if preserve {
+                replay_sql.push_str(&format!("SET IDENTITY_INSERT {table} OFF;\n"));
+            }
+            replay_sql.push_str("COMMIT TRANSACTION;");
         }
 
         let mut generated = None;
@@ -349,14 +361,12 @@ impl Session {
         if self.trancount == 0 && count > 0 {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
-        if need_replay_sql {
+        if !replay_sql.is_empty() {
             let db_now = self.current_db();
-            for chunk_sql in replay_chunks {
-                if self.trancount > 0 {
-                    self.pending_wal_batches.push((db_now.clone(), chunk_sql));
-                } else {
-                    self.publish_write(&db_now, &chunk_sql)?;
-                }
+            if self.trancount > 0 {
+                self.pending_wal_batches.push((db_now, replay_sql));
+            } else {
+                self.publish_write(&db_now, &replay_sql)?;
             }
         }
         self.metrics
@@ -889,7 +899,9 @@ impl Session {
             }
         }
         self.in_execute_batch = prev_in_batch;
-        if has_write {
+        // INSERT BULK only negotiates metadata. Publish after rows commit.
+        if has_write && !batches.iter().flat_map(|b| &b.statements)
+            .all(|stmt| matches!(stmt, Stmt::InsertBulk { .. })) {
             if self.trancount > 0 {
                 if !self.archiving_suppressed || !self.replication_suppressed {
                     self.pending_wal_batches.push((db_at_start.clone(), sql.to_string()));

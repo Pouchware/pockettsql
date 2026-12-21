@@ -199,3 +199,26 @@ fn explicit_bulk_identity_preserves_rows_and_generator_extreme() {
         );
     }
 }
+
+#[test]
+fn bulk_identity_replays_as_one_archive_record() {
+    let dir = std::env::temp_dir().join(format!("pql-bulk-wal-{}", std::process::id()));
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let ddl = "CREATE TABLE B(id INT IDENTITY(10,5) PRIMARY KEY, tag INT)";
+    s.execute_batch(ddl).unwrap();
+    engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+    s.execute_batch("INSERT BULK B(id INT, tag INT)").unwrap();
+    let batch = (0..201).map(|i| vec![SqlValue::Int(71+i), SqlValue::Int(i)]).collect();
+    s.execute_bulk_rows(&["id".into(), "tag".into()], batch).unwrap();
+    let log = engine.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+    engine.instance().set_wal_archive_dir(None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(log.len(), 1);
+    let replica = Engine::new(Instance::in_memory().unwrap());
+    let mut r = replica.open_session("master", "sa").unwrap();
+    r.execute_batch(ddl).unwrap();
+    r.execute_batch(&log[0].sql).unwrap();
+    let check = "INSERT B(tag) VALUES (999); SELECT id, tag FROM B ORDER BY id";
+    assert_eq!(rows(r.execute_batch(check).unwrap()), rows(s.execute_batch(check).unwrap()));
+}

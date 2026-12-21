@@ -3060,3 +3060,21 @@ savepoint for counter retention and the observer for omitted keys.
 The remaining variation ranges from -0.9% to +3.7% relative to the
 baseline. This is a local microbenchmark, without network, WAL, client
 encoding or competing sessions. No inference about SQL Server speed.
+
+### OEE event composition campaign
+
+OeeIntervalCampaign uses seeds 1729, 40403 and 90001 with eight data
+replacements per seed. Stops include near-boundary starts, overlapping
+intervals, equal start times and missing ends. For each replacement,
+compare the event-level clipped interval and preceding coverage, the
+unfiltered report, and three prepared executions (partial, empty, full)
+on a reused SqlCommand. The full prepared report must match the direct
+report on the reference. Compare ordered typed cells including decimal
+limbs and timestamp ticks, column names, types, lengths, precision, scale,
+nullability and input row counts. On result divergence reduce the event
+list without renumbering events or changing the parameter cutoff.
+
+Both SQL Server 2022 and 2025 matched on all 24 datasets per reference
+(120 ordered result sets each). This checks a fixed shift schema using
+temporary tables and SqlClient. It does not establish parity for other
+date precisions, calendars, execution plans or client drivers.

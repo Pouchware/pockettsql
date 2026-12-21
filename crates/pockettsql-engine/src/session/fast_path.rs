@@ -8,18 +8,31 @@ impl Session {
         }
         let decl_sql = format!("DECLARE {pdef_trimmed}");
         let decl_batch = parse_batch(&decl_sql)?;
-        let vec_decls: Vec<CachedVarDecl> = if let Some(Stmt::Declare(d)) = decl_batch.statements.first() {
-            d.iter()
-                .map(|vd| CachedVarDecl {
-                    orig_name: Box::from(vd.name.as_str()),
-                    name_lower: Box::from(vd.name.to_ascii_lowercase().as_str()),
-                    sql_type: vd.sql_type.clone(),
-                    default_init: vd.init.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let [Stmt::Declare(declarations)] = decl_batch.statements.as_slice() else {
+            return Err(SqlError::syntax("Expected a parameter declaration list.", 1));
         };
+        let mut vec_decls = Vec::with_capacity(declarations.len());
+        let mut names = std::collections::HashSet::new();
+        for vd in declarations {
+            let name_lower = vd.name.to_ascii_lowercase();
+            if !names.insert(name_lower.clone()) {
+                return Err(SqlError::new(134, 15, 1, format!(
+                    "The variable name '@{}' has already been declared. Variable names must be unique within a query batch or stored procedure.", vd.name
+                )));
+            }
+            // Cache syntax only. DECLARE stores alias candidates separately
+            // from the scalar placeholder. Never cache a database's base type.
+            let sql_type = match &vd.table_type {
+                Some(obj) => SqlType::UserDefined(Box::new(obj.display())),
+                None => vd.sql_type.clone(),
+            };
+            vec_decls.push(CachedVarDecl {
+                orig_name: Box::from(vd.name.as_str()),
+                name_lower: name_lower.into_boxed_str(),
+                sql_type,
+                default_init: vd.init.clone(),
+            });
+        }
         let arc: Arc<[CachedVarDecl]> = Arc::from(vec_decls);
         if pdef_trimmed.len() <= 2048 {
             self.pdef_cache.insert(pdef_trimmed, Arc::clone(&arc));
@@ -228,6 +241,9 @@ impl Session {
                     Some(self.parse_pdef_shared(pdef_trimmed)?)
                 };
 
+                if pdef_decls.as_deref().is_some_and(|ds| ds.iter().any(|d| matches!(d.sql_type, SqlType::UserDefined(_)))) {
+                    return Ok(None);
+                }
                 let Some(bindings) = compiled_arguments(pdef_decls.as_deref(), &[], rpc_args, pdef_trimmed, sql)? else {
                     return Ok(None);
                 };
@@ -793,6 +809,9 @@ impl Session {
                     Some(self.parse_pdef_shared(pdef_trimmed)?)
                 };
 
+                if pdef_decls.as_deref().is_some_and(|ds| ds.iter().any(|d| matches!(d.sql_type, SqlType::UserDefined(_)))) {
+                    return Ok(None);
+                }
                 let Some(bindings) = compiled_arguments(pdef_decls.as_deref(), &[], rpc_args, pdef_trimmed, sql)? else {
                     return Ok(None);
                 };

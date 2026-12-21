@@ -1295,13 +1295,14 @@ impl Session {
             )?;
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {
+                let (target, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
                 let provided = bindings.position(i).map(|pos| &arguments[pos]);
                 let (var_type, val) = match provided {
                     Some(p)
                         if p.is_encrypted
                             || (matches!(&p.value, SqlValue::Binary(_))
                                 && !matches!(
-                                    &d.sql_type,
+                                    &target,
                                     SqlType::Binary(_)
                                         | SqlType::VarBinary(_)
                                         | SqlType::RowVersion
@@ -1310,13 +1311,13 @@ impl Session {
                         (SqlType::VarBinary(Some(8000)), p.value.clone())
                     }
                     Some(p) => (
-                        d.sql_type.clone(),
-                        coerce_value(p.value.clone(), &d.sql_type)?,
+                        target.clone(),
+                        coerce_value(p.value.clone(), &target)?,
                     ),
                     None => {
                         if let Some(def_expr) = &d.default_init {
-                            let dv = self.eval_expr_typed(def_expr, Some(&d.sql_type))?;
-                            (d.sql_type.clone(), dv)
+                            let dv = self.eval_expr_typed(def_expr, Some(&target))?;
+                            (target.clone(), dv)
                         } else {
                             return Err(d.missing_argument(pdef_trimmed, &stmt_sql));
                         }

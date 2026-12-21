@@ -158,6 +158,24 @@ impl SqlType {
         }
     }
 
+    pub fn substring_result(&self, length: Option<u64>, coll: crate::Collation) -> Option<Self> {
+        let limit = |width: u16, factor: u64| {
+            length.and_then(|n| u16::try_from(n.saturating_mul(factor)).ok())
+                .map_or(width, |n| width.min(n.max(1)))
+        };
+        let ansi = if coll == crate::Collation::Latin1General100CiAsUtf8 { 8 } else { 1 };
+        let wide = if coll.supplementary_characters() { 2 } else { 1 };
+        Some(match self {
+            Self::Char(n) | Self::VarChar(Some(n)) => Self::VarChar(Some(limit(*n, ansi))),
+            Self::NChar(n) | Self::NVarChar(Some(n)) => Self::NVarChar(Some(limit(*n, wide))),
+            Self::Binary(n) | Self::VarBinary(Some(n)) => Self::VarBinary(Some(limit(*n, 1))),
+            Self::RowVersion => Self::VarBinary(Some(limit(8, 1))),
+            Self::VarChar(None) | Self::NVarChar(None) | Self::VarBinary(None) => self.clone(),
+            Self::Null => Self::VarChar(Some(1)),
+            _ => return None,
+        })
+    }
+
     pub fn scalar_storage_bytes(&self) -> Option<i16> {
         (self.is_numeric() || self.is_datetime() || matches!(self, Self::UniqueIdentifier | Self::RowVersion))
             .then(|| self.max_length_bytes())

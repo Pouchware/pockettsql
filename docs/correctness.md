@@ -1882,3 +1882,19 @@ Open discrepancy on Azure SQL Edge only so far. DATALENGTH of DECIMAL(38,0)
 at 0, 2^32, 2^64 and 2^96 returned 5, 9, 13 and 17. The local precision-based
 rule returns 17 for all four. Check SQL Server 2022 and 2025 before changing
 the decimal matrix. Preserve declared catalog widths separately.
+
+### SUBSTRING slicing and metadata
+
+Use binder lowering for all SUBSTRING expressions. The independent native
+evaluator converted binary values to strings, discarded negative lengths
+and lost the declared result domain. The storage function now clips
+one-based intervals using widened arithmetic and scans text without building
+a character array. Binary values retain every selected byte. SQL Edge probes
+informed constant-width caps for single-byte, UTF-8 and supplementary
+character collations. SqlClient checks type, capacity and payload.
+
+Non-SC slicing that would return an isolated UTF-16 surrogate reports
+40510 because Rust strings cannot carry it. This remains a compatibility
+gap. Stored legacy expressions without a collation argument retain scalar
+positions. Check 2022 and 2025 metadata, large index overflow semantics,
+profile-specific arity and the cost of bypassing native expression plans.

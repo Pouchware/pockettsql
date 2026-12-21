@@ -118,35 +118,53 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Integer(i64::try_from(bytes).map_err(|_| overflow())?))
         })?;
     }
-    reg_det(conn, "tsql_substring", -1, |ctx| {
-        if ctx.len() < 2 || ctx.len() > 3 {
-            return Err(rusqlite::Error::UserFunctionError("SUBSTRING expects 2 or 3 arguments.".into()));
-        }
-        if matches!(ctx.get_raw(0), ValueRef::Null)
-            || matches!(ctx.get_raw(1), ValueRef::Null)
-            || (ctx.len() == 3 && matches!(ctx.get_raw(2), ValueRef::Null))
-        {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let start: i64 = ctx.get(1)?;
-        let chars: Vec<char> = s.chars().collect();
-        let len: i64 = if ctx.len() == 3 {
-            ctx.get(2)?
-        } else {
-            (chars.len() as i64).saturating_sub(start - 1).max(0)
-        };
-        if len < 0 {
-            return Err(tsql_udf_err(537, 16, 3, "Invalid length parameter passed to the LEFT or SUBSTRING function."));
-        }
-        let s_end = start.saturating_add(len).saturating_sub(1);
-        let lo = start.max(1);
-        let hi = s_end.min(chars.len() as i64);
-        if hi < lo {
-            return Ok(Value::Text(String::new()));
-        }
-        Ok(Value::Text(chars[(lo - 1) as usize..hi as usize].iter().collect()))
-    })?;
+    for (name, offset) in [("tsql_substring", 0), ("tsql_substring_collated", 1)] {
+        reg_det(conn, name, -1, move |ctx| {
+            use pockettsql_types::Collation;
+            if !(offset + 2..=offset + 3).contains(&ctx.len()) {
+                return Err(tsql_udf_err(174, 15, 1, "Invalid SUBSTRING arity."));
+            }
+            if (offset..ctx.len()).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
+                return Ok(Value::Null);
+            }
+            let coll = if offset == 0 {
+                Collation::Latin1General100CiAsSc
+            } else {
+                ctx.get_raw(0).as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid SUBSTRING collation."))?
+            };
+            // Clip the one-based interval after computing its exclusive end.
+            let start = i128::from(ctx.get::<i64>(offset + 1)?) - 1;
+            let end = if ctx.len() == offset + 3 {
+                let len = ctx.get::<i64>(offset + 2)?;
+                if len < 0 {
+                    return Err(tsql_udf_err(537, 16, 3, "Invalid length parameter passed to the LEFT or SUBSTRING function."));
+                }
+                start + i128::from(len)
+            } else {
+                i128::MAX
+            };
+            let clip = |n: i128| usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+            let (lo, hi) = (clip(start), clip(end));
+            if let ValueRef::Blob(bytes) = ctx.get_raw(offset) {
+                return Ok(Value::Blob(bytes[lo.min(bytes.len())..hi.min(bytes.len())].to_vec()));
+            }
+            let text = ctx.get_raw(offset).as_str()
+                .map_err(|_| tsql_udf_err(8116, 16, 1, "Invalid SUBSTRING input."))?;
+            if lo == hi { return Ok(Value::Text(String::new())); }
+            let mut units = 0;
+            let mut begin = None;
+            for (i, c) in text.char_indices() {
+                if units == lo { begin = Some(i); }
+                if units == hi { return Ok(Value::Text(text[begin.unwrap_or(i)..i].to_owned())); }
+                units += if coll.supplementary_characters() { 1 } else { c.len_utf16() };
+                if (units > lo && begin.is_none()) || units > hi {
+                    return Err(tsql_udf_err(40510, 16, 1, "SUBSTRING cannot represent an isolated UTF-16 surrogate."));
+                }
+            }
+            Ok(Value::Text(text[begin.unwrap_or(text.len())..].to_owned()))
+        })?;
+    }
     reg_det(conn, "tsql_like", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);

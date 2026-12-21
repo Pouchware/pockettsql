@@ -935,18 +935,6 @@ pub(super) fn eval_scalar_function(
                 Ok(SqlValue::Null)
             }
         }
-        "SUBSTRING" => {
-            if vals.len() >= 3 && !vals[0].is_null() && !vals[1].is_null() && !vals[2].is_null() {
-                let s = sql_as_string(&vals[0]);
-                let start_1 = sql_as_i128(&vals[1]).unwrap_or(1);
-                let len = sql_as_i128(&vals[2]).unwrap_or(0).max(0);
-                let zero_idx = (start_1 - 1).max(0) as usize;
-                let eff_len = (len - (1 - start_1).max(0)).max(0) as usize;
-                Ok(SqlValue::String(s.chars().skip(zero_idx).take(eff_len).collect()))
-            } else {
-                Ok(SqlValue::Null)
-            }
-        }
         "REPLACE" => {
             if vals.iter().any(SqlValue::is_null) {
                 return Ok(SqlValue::Null);

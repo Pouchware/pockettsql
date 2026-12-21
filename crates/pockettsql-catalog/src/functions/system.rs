@@ -408,7 +408,7 @@ pub(super) fn register_system_udfs(
             return Ok(Value::Null);
         }
         let mut buf = vec![0u8; len as usize];
-        aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut buf);
+        getrandom::fill(&mut buf).map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         if ctx.len() >= 2
             && let ValueRef::Blob(seed) = ctx.get_raw(1)
             && !seed.is_empty()
@@ -659,9 +659,9 @@ pub(super) fn register_system_udfs(
         let key: [u8; 32] = Sha256::digest(&pass_bytes).into();
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
-        let nonce_uuid = Uuid::new_v4();
-        let nonce_bytes = &nonce_uuid.as_bytes()[..12];
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut nonce_bytes).map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
+        let nonce = (&nonce_bytes).into();
         let ct = cipher
             .encrypt(
                 nonce,
@@ -673,7 +673,7 @@ pub(super) fn register_system_udfs(
             .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         let mut out = Vec::with_capacity(3 + 12 + ct.len());
         out.extend_from_slice(&[0x01, 0x00, u8::from(add_auth)]);
-        out.extend_from_slice(nonce_bytes);
+        out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ct);
         Ok(Value::Blob(out))
     })?;
@@ -710,7 +710,7 @@ pub(super) fn register_system_udfs(
         let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
             return Ok(Value::Null);
         };
-        let nonce = Nonce::from_slice(&blob[3..15]);
+        let Ok(nonce) = (&blob[3..15]).try_into() else { return Ok(Value::Null) };
         match cipher.decrypt(
             nonce,
             Payload {

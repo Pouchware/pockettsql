@@ -24,22 +24,22 @@ keywords = ["tsql", "sqlite", "sql-server", "database", "tds"]
 
 [workspace.dependencies]
 aes = "0.8"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 ahash = "0.8"
-argon2 = "0.5"
+argon2 = "0.6"
 bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
 jsonwebtoken = "9"
-logos = "0.15"
+logos = "0.16"
 mimalloc = { version = "0.1", default-features = false }
-parking_lot = "0.12"
+parking_lot = "0.13"
 rcgen = "0.13"
 regex = "1"
 ring = "0.17"
 roxmltree = "0.20"
-rusqlite = { version = "0.41", features = ["bundled", "functions", "window", "collation", "vtab", "modern_sqlite", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "window", "collation", "vtab", "modern_sqlite", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }

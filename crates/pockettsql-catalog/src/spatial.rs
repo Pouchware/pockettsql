@@ -760,8 +760,8 @@ fn value_ref_to_f64(v: ValueRef<'_>) -> rusqlite::Result<f64> {
             .unwrap_or("")
             .trim()
             .parse::<f64>()
-            .map_err(|_| rusqlite::Error::InvalidFunctionParameterType(0, rusqlite::types::Type::Real)),
-        other => Err(rusqlite::Error::InvalidFunctionParameterType(0, other.data_type())),
+            .map_err(|_| rusqlite::Error::InvalidParameterType(0, rusqlite::types::Type::Real)),
+        other => Err(rusqlite::Error::InvalidParameterType(0, other.data_type())),
     }
 }
 

@@ -823,7 +823,7 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(a % b))
     })?;
 
-    use rusqlite::types::ToSqlOutput::{Arg, Owned};
+    use ScalarResult::{Arg, Owned};
     // Arg(0) asks SQLite to return the original value. Do not build owned
     // strings or fetch the database name just to prove that a value fits.
     let rt_width = Arc::clone(&runtime);
@@ -1710,8 +1710,8 @@ pub(super) fn round_f64(f: f64, digits: i64, trunc: bool) -> f64 {
 pub(super) fn eval_greatest_or_least(
     ctx: &rusqlite::functions::Context<'_>,
     want_max: bool,
-) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'static>> {
-    use rusqlite::types::ToSqlOutput::{Arg, Owned};
+) -> rusqlite::Result<ScalarResult> {
+    use ScalarResult::{Arg, Owned};
     if ctx.len() < 2 {
         return Err(tsql_udf_err(174, 15, 1, "GREATEST or LEAST requires at least one argument."));
     }
@@ -1916,6 +1916,28 @@ fn multipart_identifier(input: &str) -> Option<Vec<String>> {
             None => return Some(parts),
             Some('.') => (),
             _ => return None,
+        }
+    }
+}
+
+// Forward the original SQLite argument without copying text or blob data.
+pub(super) enum ScalarResult {
+    Arg(usize),
+    Owned(Value),
+}
+
+impl rusqlite::ToSql for ScalarResult {
+    fn to_sql(&self, target: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
+            Self::Arg(index) => target.assign_arg(*index),
+            Self::Owned(value) => value.to_sql(target),
+        }
+    }
+
+    fn into_sql(self, target: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
+            Self::Arg(index) => target.assign_arg(index),
+            Self::Owned(value) => value.into_sql(target),
         }
     }
 }

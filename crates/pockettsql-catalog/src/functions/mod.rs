@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
@@ -422,7 +422,7 @@ pub(super) fn reg_det<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
     T: rusqlite::types::ToSql,
 {
     conn.create_scalar_function(
@@ -440,7 +440,7 @@ pub(super) fn reg_fn<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
     T: rusqlite::types::ToSql,
 {
     conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, f)

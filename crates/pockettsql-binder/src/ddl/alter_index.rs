@@ -1296,7 +1296,7 @@ impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
                     let value = self.convert(raw)?;
                     write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
                 } else {
-                    write.raw_bind_parameter(i + 1, rusqlite::types::ToSqlOutput::Borrowed(raw)).map_err(storage_error)?;
+                    write.raw_bind_parameter(i + 1, raw).map_err(storage_error)?;
                 }
             }
             write.raw_execute().map_err(storage_error)?;

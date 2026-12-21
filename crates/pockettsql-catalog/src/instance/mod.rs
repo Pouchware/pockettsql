@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::Utc;
 use pockettsql_types::{ColumnCryptoMeta, ResultSet, SqlError, SqlServerVersion};
@@ -1199,11 +1199,8 @@ fn hash_password_argon2(password: &str) -> Result<String, SqlError> {
     let params = Params::new(4096, 2, 1, None)
         .map_err(|e| SqlError::internal(format!("Argon2 params error: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let salt_bytes = Uuid::new_v4();
-    let salt = SaltString::encode_b64(salt_bytes.as_bytes())
-        .map_err(|e| SqlError::internal(format!("Salt generation failed: {e}")))?;
     argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| SqlError::internal(format!("Password hashing failed: {e}")))
 }

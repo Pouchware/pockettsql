@@ -82,6 +82,7 @@ impl SqlServerVersion {
     pub fn edition(self) -> &'static str {
         match self {
             Self::AzureSql => "SQL Azure",
+            Self::Sql2025 => "Enterprise Developer Edition (64-bit)",
             _ => "Developer Edition (64-bit)",
         }
     }

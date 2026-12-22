@@ -874,7 +874,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "DM_DB_PARTITION_STATS") => Some(view("__view_sys_dm_db_partition_stats", &[
             ("partition_id", BIGINT, true), ("object_id", INT, false), ("index_id", INT, false),
-            ("partition_number", INT, false), ("row_count", BIGINT, false),
+            ("partition_number", INT, false), ("row_count", BIGINT, true),
             ("in_row_data_page_count", BIGINT, false), ("used_page_count", BIGINT, false),
             ("reserved_page_count", BIGINT, false),
         ])),
@@ -1021,7 +1021,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("id", INT, false), ("status", INT, true), ("indid", SMALLINT, false),
             ("minlen", SMALLINT, false), ("keycnt", SMALLINT, false), ("groupid", SMALLINT, true),
             ("dpages", INT, false), ("reserved", INT, false), ("used", INT, false),
-            ("rowcnt", BIGINT, false), ("rowmodctr", INT, false), ("name", NV128, true),
+            ("rowcnt", BIGINT, true), ("rowmodctr", INT, false), ("name", NV128, true),
             ("first", SqlType::Binary(6), true), ("root", INT, true), ("distribution", INT, true),
             ("reserved3", TINYINT, true), ("reserved4", TINYINT, true), ("xmaxlen", SMALLINT, true),
             ("maxirow", SMALLINT, true), ("OrigFillFactor", TINYINT, true), ("StatVersion", TINYINT, true),

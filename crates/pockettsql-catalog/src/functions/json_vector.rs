@@ -1,6 +1,8 @@
 use super::datetime::*;
 use super::string_convert::*;
 use super::*;
+use pockettsql_types::{SqlType, SqlValue};
+use rusqlite::OptionalExtension;
 
 pub(super) fn register_json_format_udfs(
     conn: &Connection,
@@ -465,52 +467,103 @@ pub(super) fn register_json_format_udfs(
             return Ok(Value::Null);
         }
         let ver = rt_sp.read().server_version;
+        let latest = ver == pockettsql_types::SqlServerVersion::Sql2025;
         let prop = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
         let val = match prop.as_str() {
-            "productversion" => Value::Text(ver.product_version().into()),
-            "productmajorversion" => Value::Text(ver.product_major_version().into()),
-            "productminorversion" => Value::Text(ver.product_minor_version().into()),
-            "productbuild" => Value::Text(ver.product_build().into()),
-            "productlevel" => Value::Text(ver.product_level().into()),
-            "edition" => Value::Text(ver.edition().into()),
-            "engineedition" => Value::Integer(ver.engine_edition()),
-            "servername" | "machinename" => Value::Text("pockettsql".into()),
-            "instancename" => Value::Null,
-            "collation" => Value::Text("SQL_Latin1_General_CP1_CI_AS".into()),
-            "collationid" => Value::Integer(872_468_488),
-            "comparisonstyle" => Value::Integer(196_609),
-            "sqlsortorder" => Value::Integer(52),
-            "isfulltextinstalled" => Value::Integer(0),
-            "isintegratedsecurityonly" => Value::Integer(0),
-            "ishadrenabled" => Value::Integer(0),
-            "islocaldb" => Value::Integer(0),
-            "buildclrversion" => Value::Text("v4.0.30319".into()),
-            "resourceversion" => Value::Text(ver.resource_version().into()),
+            "productversion" => property(ver.product_version()),
+            "productmajorversion" => property(ver.product_major_version()),
+            "productminorversion" => property(ver.product_minor_version()),
+            "productbuild" => property(ver.product_build()),
+            "productlevel" => property(ver.product_level()),
+            "edition" => property(ver.edition()),
+            "editionid" => property(-2_117_995_310),
+            "engineedition" => property(ver.engine_edition() as i32),
+            "servername" | "machinename" | "computernamephysicalnetbios" => property("pockettsql"),
+            "collation" => property("SQL_Latin1_General_CP1_CI_AS"),
+            "collationid" => property(872_468_488),
+            "comparisonstyle" => property(196_609),
+            "sqlsortorder" => property(52u8),
+            "sqlsortordername" => property("nocase_iso"),
+            "sqlcharset" => property(1u8),
+            "sqlcharsetname" => property("iso_1"),
+            "lcid" => property(1033),
+            "isxtpsupported" | "isadvancedanalyticsinstalled" | "hadrmanagerstatus" => property(1),
+            "isfulltextinstalled" | "isintegratedsecurityonly" | "ishadrenabled" | "islocaldb" | "isclustered"
+            | "issingleuser" | "ispolybaseinstalled" | "isbigdatacluster" | "istempdbmetadatamemoryoptimized"
+            | "filestreamconfiguredlevel" | "filestreameffectivelevel" | "suspendeddatabasecount"
+            | "isserversuspendedforsnapshotbackup" => property(0),
+            "isexternalauthenticationonly" if latest => property(0),
+            "buildclrversion" => property("v4.0.30319"),
+            "resourceversion" => property(ver.resource_version()),
+            "licensetype" => property("DISABLED"),
+            "processid" => property(std::process::id() as i32),
+            "pathseparator" => property("/"),
             _ => Value::Null,
         };
         Ok(val)
     })?;
 
     let rt_dbp = Arc::clone(&runtime);
-    reg_det(conn, "tsql_databasepropertyex", 2, move |ctx| {
+    reg_fn(conn, "tsql_databasepropertyex", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let ver = rt_dbp.read().server_version;
+        let name = value_ref_to_string(ctx.get_raw(0));
         let prop = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase();
-        let val = match prop.as_str() {
-            "collation" => Value::Text("SQL_Latin1_General_CP1_CI_AS".into()),
-            "status" => Value::Text("ONLINE".into()),
-            "updateability" => Value::Text("READ_WRITE".into()),
-            "useraccess" => Value::Text("MULTI_USER".into()),
-            "recovery" => Value::Text("SIMPLE".into()),
-            "isautoshrink" | "isautoclose" | "isansinullsenabled" | "isquotedidentifiersenabled" => Value::Integer(0),
-            "isfulltextenabled" => Value::Integer(1),
-            "version" => Value::Integer(ver.db_internal_version()),
-            "sqlsortorder" => Value::Integer(52),
+        // SAFETY: the borrowed connection stays inside this synchronous call.
+        let recovery: Option<String> = unsafe { ctx.get_connection()? }.query_row(
+            "SELECT recovery_model_desc FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            [name.trim_end_matches(' ')], |r| r.get(0)).optional()?;
+        let Some(recovery) = recovery else { return Ok(Value::Null) };
+        Ok(match prop.as_str() {
+            "collation" => property("SQL_Latin1_General_CP1_CI_AS"),
+            "status" => property("ONLINE"),
+            "updateability" => property("READ_WRITE"),
+            "useraccess" => property("MULTI_USER"),
+            "recovery" => property(recovery.as_str()),
+            "isautocreatestatistics" | "isautoupdatestatistics" => property(1),
+            "isautoshrink" | "isautoclose" | "isansinullsenabled" | "isansinulldefault" | "isansipaddingenabled"
+            | "isansiwarningsenabled" | "isarithmeticabortenabled" | "isclosecursorsoncommitenabled" | "isfulltextenabled"
+            | "isinstandby" | "islocalcursorsdefault" | "ismergepublished" | "isnullconcat" | "isnumericroundabortenabled"
+            | "isparameterizationforced" | "isquotedidentifiersenabled" | "ispublished" | "isrecursivetriggersenabled"
+            | "issubscribed" | "issyncwithbackup" | "istornpagedetectionenabled" => property(0),
+            "isverifiedclone" => property(0u8),
+            "isxtpsupported" => property(1u8),
+            "comparisonstyle" => property(196_609),
+            "lcid" => property(1033),
+            "sqlsortorder" => property(52u8),
+            "version" => property(ver.db_internal_version() as i32),
             _ => Value::Null,
-        };
-        Ok(val)
+        })
+    })?;
+
+    // Rows of a table, or of the part that a filtered index covers.
+    reg_fn(conn, "tsql_table_rows", 2, |ctx| {
+        let object: i64 = ctx.get(0)?;
+        let filter: Option<String> = ctx.get(1)?;
+        // SAFETY: the borrowed connection stays inside this synchronous call.
+        let conn = unsafe { ctx.get_connection()? };
+        let table: Option<String> = conn.query_row(
+            "SELECT physical_name FROM __sys_tables WHERE object_id=?1 AND is_user_table=1", [object], |r| r.get(0)).optional()?;
+        let Some(table) = table else { return Ok(0i64) };
+        let storage = pockettsql_types::sqlite_ident(&table);
+        let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        Ok(conn.query_row(&format!("SELECT COUNT(*) FROM main.{storage}{filter}"), [], |r| r.get(0)).unwrap_or(0))
+    })?;
+
+    // STRING_AGG has a limit unless its result is a LOB.
+    reg_det(conn, "tsql_string_agg_limit", 2, |ctx| {
+        let unicode: bool = ctx.get(1)?;
+        if let ValueRef::Text(text) = ctx.get_raw(0) {
+            let text = std::str::from_utf8(text)?;
+            let bytes = if unicode { 2 * text.encode_utf16().count() } else { text.chars().count() };
+            if bytes > 8000 {
+                return Err(tsql_udf_err(9829, 16, 0,
+                    "STRING_AGG aggregation result exceeded the limit of 8000 bytes. Use LOB types to avoid result truncation."));
+            }
+        }
+        ctx.get::<Value>(0)
     })?;
 
     reg_det(conn, "tsql_checksum", -1, |ctx| {
@@ -1967,3 +2020,30 @@ fn base64_decode_str(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The value of a property, which has the type sql_variant.
+fn property(value: impl Property) -> Value {
+    let (ty, value) = value.parts();
+    Value::Text(SqlValue::encode_variant_json(&ty, &value))
+}
+
+trait Property {
+    fn parts(self) -> (SqlType, SqlValue);
+}
+
+impl Property for i32 {
+    fn parts(self) -> (SqlType, SqlValue) {
+        (SqlType::Int, SqlValue::Int(self))
+    }
+}
+
+impl Property for u8 {
+    fn parts(self) -> (SqlType, SqlValue) {
+        (SqlType::TinyInt, SqlValue::TinyInt(self))
+    }
+}
+
+impl Property for &str {
+    fn parts(self) -> (SqlType, SqlValue) {
+        (SqlType::NVarChar(Some(128)), SqlValue::String(self.into()))
+    }
+}

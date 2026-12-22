@@ -468,18 +468,21 @@ impl Session {
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, tname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
-        let tm = find_table(&self.conn, schema, tname)?
-            .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
+        let Some(tm) = find_table(&self.conn, schema, tname)? else {
+            return Err(SqlError::new(15009, 16, 1, format!(
+                "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()))
+                .with_line(41).in_module(Some("sp_helpindex".into())));
+        };
         let mut stmt = self
             .conn
             .prepare(
                 r#"
                 SELECT i.index_id, i.name,
                        CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
-                       i.is_unique, i.is_primary_key
+                       i.is_unique, i.is_primary_key + 2 * i.is_unique_constraint
                 FROM __sys_indexes i
                 WHERE i.object_id = ?1
-                ORDER BY i.index_id
+                ORDER BY i.name
                 "#,
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -521,13 +524,14 @@ impl Session {
             if uniq != 0 {
                 desc_parts.push("unique".into());
             }
-            if pk != 0 {
-                desc_parts.push("primary key".into());
+            match pk {
+                0 => {}
+                1 => desc_parts.push("primary key".into()),
+                _ => desc_parts.push("unique key".into()),
             }
-            desc_parts.push("located on PRIMARY".into());
             rows.push(vec![
                 SqlValue::String(iname),
-                SqlValue::String(desc_parts.join(", ")),
+                SqlValue::String(format!("{} located on PRIMARY", desc_parts.join(", "))),
                 SqlValue::String(keys.join(", ")),
             ]);
         }
@@ -535,7 +539,7 @@ impl Session {
             columns: vec![
                 col("index_name", SqlType::NVarChar(Some(128)), false),
                 col("index_description", SqlType::VarChar(Some(210)), true),
-                col("index_keys", SqlType::NVarChar(Some(2078)), true),
+                col("index_keys", SqlType::NVarChar(Some(2126)), true),
             ],
             rows,
         }));

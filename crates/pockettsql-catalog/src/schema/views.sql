@@ -354,7 +354,8 @@ SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
        0 AS is_cleanly_shutdown, 0 AS is_supplemental_logging_enabled,
        0 AS snapshot_isolation_state, 'OFF' AS snapshot_isolation_state_desc,
        0 AS is_read_committed_snapshot_on,
-       1 AS recovery_model, 'FULL' AS recovery_model_desc,
+       CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 3 ELSE 1 END AS recovery_model,
+       CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 'SIMPLE' ELSE 'FULL' END AS recovery_model_desc,
        2 AS page_verify_option, 'CHECKSUM' AS page_verify_option_desc,
        1 AS is_auto_create_stats_on, 0 AS is_auto_create_stats_incremental_on,
        1 AS is_auto_update_stats_on, 0 AS is_auto_update_stats_async_on,
@@ -1216,7 +1217,7 @@ SELECT
     0 AS index_id,
     1 AS partition_number,
     (4000000 + t.object_id * 10) AS hobt_id,
-    0 AS rows,
+    tsql_table_rows(t.object_id, NULL) AS rows,
     0 AS filestream_filegroup_id,
     0 AS data_compression,
     'NONE' AS data_compression_desc,
@@ -1233,7 +1234,7 @@ SELECT
     i.index_id AS index_id,
     1 AS partition_number,
     (4000000 + i.object_id * 10 + i.index_id) AS hobt_id,
-    0 AS rows,
+    tsql_table_rows(i.object_id, i.filter_definition) AS rows,
     0 AS filestream_filegroup_id,
     0 AS data_compression,
     'NONE' AS data_compression_desc,
@@ -1725,7 +1726,7 @@ SELECT 'Linux' AS host_platform,
 DROP VIEW IF EXISTS __view_sys_dm_db_partition_stats;
 CREATE VIEW __view_sys_dm_db_partition_stats AS
 SELECT p.partition_id, p.object_id, p.index_id, p.partition_number,
-       COALESCE(ts.row_count, p.rows) AS row_count,
+       p.rows AS row_count,
        COALESCE(ts.page_count, 1) AS in_row_data_page_count,
        COALESCE(ts.page_count, 1) AS used_page_count,
        COALESCE(ts.page_count, 1) AS reserved_page_count
@@ -1961,13 +1962,13 @@ DROP VIEW IF EXISTS __view_sys_sysindexes;
 CREATE VIEW __view_sys_sysindexes AS
 SELECT t.object_id AS id, 0 AS status, 0 AS indid, 0 AS minlen,
        0 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
-       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, CAST(NULL AS TEXT) AS name,
+       0 AS used, tsql_table_rows(t.object_id, NULL) AS rowcnt, 0 AS rowmodctr, CAST(NULL AS TEXT) AS name,
        CAST(NULL AS BLOB) AS first, 0 AS root, 0 AS distribution,
        0 AS reserved3, 0 AS reserved4, 0 AS xmaxlen, 0 AS maxirow,
        0 AS OrigFillFactor, 0 AS StatVersion, 0 AS reserved2,
        CAST(NULL AS BLOB) AS FirstIAM, 0 AS impid, 0 AS lockflags,
        0 AS pgmodctr, CAST(NULL AS BLOB) AS keys,
-       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, 0 AS rows
+       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, tsql_table_rows(t.object_id, NULL) AS rows
 FROM __sys_tables t
 WHERE NOT EXISTS (
     SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
@@ -1975,13 +1976,13 @@ WHERE NOT EXISTS (
 UNION ALL
 SELECT object_id AS id, 0 AS status, index_id AS indid, 0 AS minlen,
        1 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
-       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, name,
+       0 AS used, tsql_table_rows(object_id, filter_definition) AS rowcnt, 0 AS rowmodctr, name,
        CAST(NULL AS BLOB) AS first, 0 AS root, 0 AS distribution,
        0 AS reserved3, 0 AS reserved4, 0 AS xmaxlen, 0 AS maxirow,
        0 AS OrigFillFactor, 0 AS StatVersion, 0 AS reserved2,
        CAST(NULL AS BLOB) AS FirstIAM, 0 AS impid, 0 AS lockflags,
        0 AS pgmodctr, CAST(NULL AS BLOB) AS keys,
-       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, 0 AS rows
+       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, tsql_table_rows(object_id, filter_definition) AS rows
 FROM __sys_indexes;
 
 DROP VIEW IF EXISTS __view_sys_systypes;

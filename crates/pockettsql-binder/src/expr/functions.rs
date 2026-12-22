@@ -477,12 +477,12 @@ fn lower_call_body(
 
     let mut arg_sqls = Vec::with_capacity(args.len());
     let mut arg_types = Vec::with_capacity(args.len());
+    let mut first_type = SqlType::Null;
     let mut arg_is_raw = Vec::with_capacity(args.len());
     let mut nullable_argument = false;
     let mut nullable_iif_branch = false;
     let mut first_nullable = true;
     let mut coalesce_nullable = None;
-    let mut aggregates_text = true;
     for (position, a) in args.iter().enumerate() {
         match a {
             FunctionArg::Star => {
@@ -524,7 +524,6 @@ fn lower_call_body(
                 } else {
                     be
                 };
-                if fn_upper == "STRING_AGG" && position == 0 { aggregates_text = be.sql_type.is_string(); }
                 let text = takes_text(&fn_upper, position);
                 if be.sql_type == SqlType::SqlVariant && (text || fn_upper == "SUBSTRING" && position == 0) {
                     return Err(match fn_upper.as_str() {
@@ -537,6 +536,7 @@ fn lower_call_body(
                     return Err(SqlError::new(8116, 16, 1,
                         "Argument data type uniqueidentifier is invalid for argument 1 of string_agg function."));
                 }
+                if position == 0 { first_type = be.sql_type.clone(); }
                 let be = if text { be.text_argument() } else { be };
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
@@ -1615,9 +1615,23 @@ fn lower_call_body(
             } else {
                 String::new()
             };
+            let separator = arg_types.get(1);
+            let sql_type = match first_type {
+                SqlType::VarChar(None) => SqlType::VarChar(None),
+                SqlType::VarChar(_) | SqlType::Char(_) => SqlType::VarChar(Some(8000)),
+                SqlType::NVarChar(None) => SqlType::NVarChar(None),
+                _ => SqlType::NVarChar(Some(4000)),
+            };
+            if matches!(sql_type, SqlType::VarChar(_)) && matches!(separator, Some(SqlType::NVarChar(_) | SqlType::NChar(_))) {
+                return Err(SqlError::new(8116, 16, 1, "Argument data type nvarchar is invalid for argument 2 of string_agg function."));
+            }
+            let joined = format!("GROUP_CONCAT({}{order_clause})", arg_sqls.join(", "));
             BoundExpr {
-                sql: format!("GROUP_CONCAT({}{order_clause})", arg_sqls.join(", ")),
-                sql_type: SqlType::NVarChar(if aggregates_text { None } else { Some(4000) }),
+                sql: match sql_type {
+                    SqlType::VarChar(None) | SqlType::NVarChar(None) => joined,
+                    _ => format!("tsql_string_agg_limit({joined}, {})", i32::from(matches!(sql_type, SqlType::NVarChar(_)))),
+                },
+                sql_type,
                 nullable: true,
             }
         }
@@ -2338,8 +2352,8 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("ISJSON", 0, false, "tsql_isjson", SqlType::Int, true),
         ("FORMAT", 0, false, "tsql_format", SqlType::NVarChar(Some(4000)), true),
         ("EOMONTH", 0, false, "tsql_eomonth", SqlType::Date, true),
-        ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::NVarChar(Some(256)), true),
-        ("DATABASEPROPERTYEX", 0, false, "tsql_databasepropertyex", SqlType::NVarChar(Some(256)), true),
+        ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::SqlVariant, true),
+        ("DATABASEPROPERTYEX", 0, false, "tsql_databasepropertyex", SqlType::SqlVariant, true),
         ("NEWSEQUENTIALID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
         ("HOST_ID", 0, true, "tsql_host_id()", SqlType::Char(10), false),
         ("MAX_CONNECTIONS", 0, true, "32767", SqlType::Int, false),

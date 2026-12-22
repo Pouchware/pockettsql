@@ -44,16 +44,12 @@ fn catalog_name(name: &str, object_id: i64) -> String {
 }
 
 fn generated_name(kind: &str, table: &TableMeta) -> String {
-    let name: String = catalog_name(&table.table_name, table.object_id).chars().take(8).collect();
-    format!("{kind}__{name}__{:016X}", table.object_id.unsigned_abs())
+    pockettsql_binder::ddl::generated_name(
+        kind, &catalog_name(&table.table_name, table.object_id), None, table.object_id.unsigned_abs())
 }
 
-/// Generated names have 30 characters. A short column name leaves more of
-/// them for the table name.
 fn generated_column_name(kind: &str, table: &str, column: &str, object_id: i64, ordinal: usize) -> String {
-    let column: String = column.chars().take(5).collect();
-    let table: String = table.chars().take(14 - column.chars().count()).collect();
-    format!("{kind}__{table}__{column}__{:08X}", (object_id.unsigned_abs() << 8) + ordinal as u64)
+    pockettsql_binder::ddl::generated_name(kind, table, Some(column), (object_id.unsigned_abs() << 8) + ordinal as u64)
 }
 
 impl TempDefinition {

@@ -68,7 +68,7 @@ fn blocks(kind: Kind, change: Option<ColumnChange>) -> bool {
 
 /// Stored SQL comes from the DDL binder. Column references are delimited
 /// identifiers. Do not mistake string literals or function names for them.
-fn uses(sql: &str, column: &str) -> Result<bool, SqlError> {
+pub(super) fn uses(sql: &str, column: &str) -> Result<bool, SqlError> {
     use pockettsql_parser::{TokenKind, tokenize};
     Ok(tokenize(sql)?.iter().any(|t| matches!(&t.kind,
         TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.eq_ignore_ascii_case(column))))

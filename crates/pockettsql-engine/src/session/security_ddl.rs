@@ -38,7 +38,7 @@ impl DuplicateKey {
     fn project_key(&self, session: &Session, input: &SingleInsertInput, params: &[rusqlite::types::Value]) -> Option<String> {
         if self.oid != input.object_id { return None; }
         let mut stmt = session.conn.prepare(&input.sql).ok()?;
-        if !stmt.readonly() || stmt.column_count() != input.columns.len() { return None; }
+        if !stmt.readonly() || stmt.column_count() < input.columns.len() { return None; }
         let mut rows = stmt.query(rusqlite::params_from_iter(params)).ok()?;
         let row = rows.next().ok()??;
         let mut parts = Vec::with_capacity(self.columns.len());

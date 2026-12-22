@@ -24,8 +24,11 @@ mod foreign_keys;
 mod keys;
 pub use keys::key_size_limit;
 mod nullable_keys;
+mod rename;
 pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
+pub use constraint_names::generated_name;
+pub use rename::{ColumnUse, column_use, rename_column, rename_constraint, rename_index, rename_table};
 pub use alter_index::{
     atomic_ddl, execute_alter_table, execute_alter_table_in_database, execute_create_index, execute_create_index_on_meta,
     execute_create_statistics, execute_drop_index, execute_drop_index_on_meta,
@@ -193,6 +196,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         declarations.constraint(constraint)?;
     }
     declarations.check_schema(conn, schema_id, table_name)?;
+    let (stmt, generated) = &name_constraints(conn, schema_id, stmt)?;
     let bare_phys = physical_table_name(schema_name, table_name);
     let raw_fg = stmt
         .filegroup
@@ -264,7 +268,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     let size = |name: &str, columns: &[String], clustered| keys::check_key_size(
         name, columns.iter().filter_map(|c| key_column(c)).map(|(ty, _)| ty), clustered);
     keys::check_key_columns(table_name, &table_pk_cols, true, key_column)?;
-    size(pk_custom_name.as_deref().unwrap_or(&format!("PK_{table_name}")), &table_pk_cols, pk_clustered)?;
+    size(pk_custom_name.as_deref().unwrap_or_default(), &table_pk_cols, pk_clustered)?;
     for column in stmt.columns.iter().filter(|c| c.is_unique) {
         let columns = std::slice::from_ref(&column.name);
         keys::check_key_columns(table_name, columns, false, key_column)?;
@@ -283,16 +287,16 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     for col in &stmt.columns {
         if let Some(fk) = &col.references {
             let columns = std::slice::from_ref(&col.name);
-            let name = foreign_key_name(table_name, col.fk_constraint_name.as_deref(), columns, fk);
+            let name = constraint_name(&col.fk_constraint_name)?;
             foreign_keys.push((name, columns, fk));
         }
         if let Some(check) = &col.check_expr {
-            let name = column_check_name(table_name, col);
+            let name = constraint_name(&col.check_constraint_name)?;
             let sql = lower_ddl_expr(check, conn, &table_col_scope)?;
             col_defs_sql.push(format!("CONSTRAINT {} CHECK ({sql})", sqlite_ident(&name)));
         }
         if col.is_unique && !col.is_primary_key {
-            let name = col.uq_constraint_name.clone().unwrap_or_else(|| format!("UQ_{table_name}_{}", col.name));
+            let name = constraint_name(&col.uq_constraint_name)?;
             col_defs_sql.push(format!("CONSTRAINT {} UNIQUE ({})", sqlite_ident(&name), sqlite_ident(&col.name)));
         }
     }
@@ -320,16 +324,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    let mut check_counter = 0usize;
-    let mut uq_counter = 0usize;
     for constraint in &stmt.constraints {
         match constraint {
             TableConstraint::PrimaryKey { .. } => {}
             TableConstraint::Unique { name, columns, .. } => {
-                uq_counter += 1;
-                let uq_name = name
-                    .clone()
-                    .unwrap_or_else(|| format!("UQ_{}_{}", table_name, uq_counter));
+                let uq_name = constraint_name(name)?;
                 let cols: Vec<String> = columns.iter().map(|c| sqlite_ident(c)).collect();
                 col_defs_sql.push(format!("CONSTRAINT {} UNIQUE ({})", sqlite_ident(&uq_name), cols.join(", ")));
             }
@@ -338,14 +337,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 columns,
                 references,
             } => {
-                let name = foreign_key_name(table_name, name.as_deref(), columns, references);
+                let name = constraint_name(name)?;
                 foreign_keys.push((name, columns.as_slice(), references));
             }
             TableConstraint::Check { name, expr } => {
-                check_counter += 1;
-                let ck_name = name
-                    .clone()
-                    .unwrap_or_else(|| format!("CK_{}_{}", table_name, check_counter));
+                let ck_name = constraint_name(name)?;
                 let check_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
                 col_defs_sql.push(format!("CONSTRAINT {} CHECK ({check_sql})", sqlite_ident(&ck_name)));
             }
@@ -361,6 +357,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     .map_err(|e| SqlError::internal(e.to_string()))?;
 
     let object_id = conn.last_insert_rowid();
+    generated.record(object_id)?;
 
     for (idx, col) in stmt.columns.iter().enumerate() {
         let col_ty = &resolved[idx].ty;
@@ -449,7 +446,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    let unique_meta = if stmt.columns.iter().any(|c| c.is_unique) || uq_counter > 0 {
+    let unique_meta = if stmt.columns.iter().any(|c| c.is_unique)
+        || stmt.constraints.iter().any(|c| matches!(c, TableConstraint::Unique { .. }))
+    {
         Some(find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?)
     } else {
         None
@@ -464,7 +463,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     };
     if !table_pk_cols.is_empty() {
         let pk_id = allocate_index(pk_clustered);
-        let pk_name = pk_custom_name.unwrap_or_else(|| format!("PK_{table_name}"));
+        let pk_name = constraint_name(&pk_custom_name)?;
         conn.execute(
             "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?4, ?2, 1, 1, 0, ?3, ?5)",
             params![object_id, pk_name, table_pk_cols.join(","), pk_id, pk_clustered],
@@ -508,8 +507,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
 
     for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
-            let uq_name = col.uq_constraint_name.clone()
-                .unwrap_or_else(|| format!("UQ_{table_name}_{}", col.name));
+            let uq_name = constraint_name(&col.uq_constraint_name)?;
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, std::slice::from_ref(&col.name), None, true)?;
             }
@@ -527,13 +525,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
 
         }
     }
-    let mut rec_uq_counter = 0usize;
     for constraint in &stmt.constraints {
         if let TableConstraint::Unique { name, columns, clustered, descending } = constraint {
-            rec_uq_counter += 1;
-            let uq_name = name
-                .clone()
-                .unwrap_or_else(|| format!("UQ_{table_name}_{rec_uq_counter}"));
+            let uq_name = constraint_name(name)?;
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, columns, None, true)?;
             }
@@ -564,19 +558,17 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     for (idx, col) in stmt.columns.iter().enumerate() {
         if let Some(ck) = &col.check_expr {
             let ck_sql = lower_ddl_expr(ck, conn, &table_col_scope)?;
-            let ck_name = column_check_name(table_name, col);
+            let ck_name = constraint_name(&col.check_constraint_name)?;
             record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
         }
     }
-    let mut check_counter = 0;
     for constraint in &stmt.constraints {
         if let TableConstraint::Check { name, expr } = constraint {
-            check_counter += 1;
             let ck_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
-            let ck_name = name
-                .clone()
-                .unwrap_or_else(|| format!("CK_{table_name}_{check_counter}"));
-            record_check_constraint(conn, object_id, 0, &ck_name, &format!("({ck_sql})"))?;
+            let ck_name = constraint_name(name)?;
+            let used = constraint_names::single_column(expr, conn, &table_col_scope, stmt.columns.iter().map(|c| c.name.as_str()))?;
+            let column = used.and_then(|name| stmt.columns.iter().position(|c| c.name == name)).map_or(0, |i| i as i32 + 1);
+            record_check_constraint(conn, object_id, column, &ck_name, &format!("({ck_sql})"))?;
         }
     }
 
@@ -879,15 +871,32 @@ pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection
     lower_ddl_expr(expr, conn, &DdlScope::definitions(columns))
 }
 
-fn column_check_name(table: &str, col: &ColumnDef) -> String {
-    col.check_constraint_name.clone().unwrap_or_else(|| format!("CK_{table}_{}", col.name))
+/// `name_constraints` gave every constraint a name.
+fn constraint_name(name: &Option<String>) -> Result<String, SqlError> {
+    name.clone().ok_or_else(|| SqlError::internal("A constraint has no name."))
 }
 
-fn foreign_key_name(table: &str, name: Option<&str>, columns: &[String], fk: &pockettsql_parser::ForeignKeyRef) -> String {
-    name.map(str::to_owned).unwrap_or_else(|| {
-        let first = columns.first().map(String::as_str).unwrap_or("Id");
-        format!("FK_{table}_{}_{first}", fk.table.table_name())
-    })
+fn name_constraints<'a>(
+    conn: &'a Connection, schema: i64, stmt: &'a CreateTableStmt,
+) -> Result<(CreateTableStmt, constraint_names::Generator<'a>), SqlError> {
+    let previous: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM main.sqlite_sequence WHERE name='__sys_tables'", [], |r| r.get(0),
+    ).map_err(|e| SqlError::internal(e.to_string()))?;
+    let mut generator = constraint_names::Generator::new(conn, schema, stmt.name.table_name(), previous + 1);
+    let mut stmt = stmt.clone();
+    for column in &mut stmt.columns {
+        generator.column(column)?;
+    }
+    let scope = DdlScope::definitions(&stmt.columns);
+    for column in &stmt.columns {
+        constraint_names::check_own_column(column, stmt.name.table_name(), conn, &scope,
+            stmt.columns.iter().map(|c| c.name.as_str()))?;
+    }
+    for constraint in &mut stmt.constraints {
+        generator.constraint(constraint, |expr| constraint_names::single_column(
+            expr, conn, &scope, stmt.columns.iter().map(|c| c.name.as_str())))?;
+    }
+    Ok((stmt, generator))
 }
 
 /// Record a foreign key and return its clause in the table definition.
@@ -1305,6 +1314,7 @@ fn drop_table_inner(
         "DELETE FROM __sys_triggers WHERE parent_class=1 AND parent_object_id=?1",
         "DELETE FROM __sys_check_constraints WHERE parent_object_id=?1",
         "DELETE FROM __sys_column_domains WHERE object_id=?1",
+        "DELETE FROM __sys_generated_names WHERE parent_object_id=?1",
         "DELETE FROM __sys_table_stats WHERE object_id=?1",
         "DELETE FROM __sys_temporal_tables WHERE object_id=?1",
     ] {

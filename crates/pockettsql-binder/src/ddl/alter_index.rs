@@ -146,6 +146,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
+                let mut col = col.clone();
+                let mut generator = constraint_names::Generator::new(conn, meta.schema_id, &meta.table_name, meta.object_id);
+                generator.column(&mut col)?;
+                generator.record(meta.object_id)?;
+                let col = &col;
                 if meta.storage_rowid().is_ok_and(|alias| alias.eq_ignore_ascii_case(&col.name))
                     && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=?1)",
                         [&meta.physical_name], |r| r.get::<_, bool>(0)).map_err(storage_error)?
@@ -298,15 +303,17 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     let named = if col.is_primary_key { &col.pk_constraint_name } else { &col.uq_constraint_name };
                     let columns = std::slice::from_ref(&col.name);
                     keys::add_key(conn, &meta, &keys::NewKey {
-                        name: named.clone().unwrap_or_else(|| new_key_name(table, columns, col.is_primary_key)),
+                        name: constraint_name(named)?,
                         columns, descending: &[], primary: col.is_primary_key,
                         clustered: if col.is_primary_key { col.pk_clustered } else { Some(col.uq_clustered) },
                     })?;
                     meta = reload(conn, stmt)?;
                 }
                 if let Some(expr) = &col.check_expr {
+                    constraint_names::check_own_column(col, table, conn, &DdlScope::catalog(&meta),
+                        meta.columns.iter().map(|c| c.name.as_str()))?;
                     let check = TableConstraint::Check {
-                        name: Some(column_check_name(table, col)),
+                        name: col.check_constraint_name.clone(),
                         expr: expr.clone(),
                     };
                     execute_add_constraint(conn, database, &stmt.name, &meta, &check, true, next_col_id)?;
@@ -539,7 +546,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
             AlterTableAction::DropConstraint { name: cname, if_exists } => {
                 use rusqlite::OptionalExtension;
                 let kind: Option<String> = conn.query_row(
-                    "SELECT type FROM __view_sys_objects WHERE parent_object_id = ?1
+                    "SELECT trim(type) FROM __view_sys_objects WHERE parent_object_id = ?1
                      AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND type IN ('PK','UQ','C','F','D')",
                     params![meta.object_id, cname], |r| r.get(0)
                 ).optional().map_err(storage_error)?;
@@ -550,6 +557,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 if matches!(kind.as_str(), "PK" | "UQ") {
                     pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname).map_err(could_not_drop)?;
                 }
+                constraint_names::forget_generated_name(conn, meta.object_id, cname)?;
                 if kind == "D" {
                     drop_default(conn, &meta, cname)?;
                     meta = reload(conn, stmt)?;
@@ -652,10 +660,6 @@ fn could_not_drop(error: SqlError) -> SqlError {
     error.followed_by(SqlError::new(3727, 16, 0, "Could not drop constraint. See previous errors."))
 }
 
-fn new_key_name(table: &str, columns: &[String], primary: bool) -> String {
-    if primary { format!("PK_{table}") } else { format!("UQ_{table}_{}", columns.join("_")) }
-}
-
 /// Only CHECK and FOREIGN KEY constraints can be disabled.
 fn require_toggle_target(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), SqlError> {
     use rusqlite::OptionalExtension;
@@ -717,13 +721,19 @@ fn execute_add_constraint(
     check_column_id: i32,
 ) -> Result<(), SqlError> {
     let table = written.table_name();
+    let mut constraint = constraint.clone();
+    let mut generator = constraint_names::Generator::new(conn, meta.schema_id, &meta.table_name, meta.object_id);
+    generator.constraint(&mut constraint, |expr| constraint_names::single_column(
+        expr, conn, &DdlScope::catalog(meta), meta.columns.iter().map(|c| c.name.as_str())))?;
+    generator.record(meta.object_id)?;
+    let constraint = &constraint;
     match constraint {
         TableConstraint::Index(_) => return Err(index_not_allowed()),
         TableConstraint::Unique { name, columns, clustered, descending }
         | TableConstraint::PrimaryKey { name, columns, clustered, descending } => {
             let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });
             keys::add_key(conn, meta, &keys::NewKey {
-                name: name.clone().unwrap_or_else(|| new_key_name(table, columns, primary)),
+                name: constraint_name(name)?,
                 columns, descending, primary,
                 clustered: if primary { *clustered } else { Some(clustered.unwrap_or(false)) },
             })?;
@@ -733,7 +743,7 @@ fn execute_add_constraint(
             columns,
             references,
         } => {
-            let fk_name = foreign_key_name(table, name.as_deref(), columns, references);
+            let fk_name = constraint_name(name)?;
             let clause = declare_foreign_key(conn, meta, &foreign_keys::Declaration {
                 name: &fk_name, table: written, columns, target: references,
             })?;
@@ -751,7 +761,13 @@ fn execute_add_constraint(
         TableConstraint::Check { name, expr } => {
             let col_scope = DdlScope::catalog(meta);
             let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
-            let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
+            let ck_name = constraint_name(name)?;
+            let check_column_id = if check_column_id == 0 {
+                let used = constraint_names::single_column(expr, conn, &col_scope, meta.columns.iter().map(|c| c.name.as_str()))?;
+                used.and_then(|name| meta.columns.iter().find(|c| c.name == name)).map_or(0, |c| c.column_id)
+            } else {
+                check_column_id
+            };
             record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"))?;
             if with_check {
                 validate_table_constraints_in_conn(conn, database, meta, Some(&ck_name), false)?;

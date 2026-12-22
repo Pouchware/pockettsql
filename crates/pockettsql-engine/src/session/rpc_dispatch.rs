@@ -285,7 +285,7 @@ impl Session {
                     self.run_sp_tablecollations(&call.params, &mut outputs)?;
                 }
                 "SP_RENAME" | "DBO.SP_RENAME" | "SYS.SP_RENAME" => {
-                    self.run_sp_rename(&call.params)?;
+                    self.run_sp_rename(&call.params, &mut outputs)?;
                     self.invalidate_db_schema();
                 }
                 "SP_ADDTYPE" | "DBO.SP_ADDTYPE" | "SYS.SP_ADDTYPE" => {
@@ -1327,8 +1327,10 @@ impl Session {
             if e.number == 266 {
                 assign_return(self, None)?;
             } else if self.ends_scope_only(&e) {
-                // The status of a scope that ended early is the error.
-                assign_return(self, Some(SqlValue::Int(e.number)))?;
+                // The status of a scope that ended early is the error. A system
+                // procedure returns 1 after it raises an error of its own.
+                let status = if (15000..16000).contains(&e.number) { 1 } else { e.number };
+                assign_return(self, Some(SqlValue::Int(status)))?;
             }
             return Err(e);
         }

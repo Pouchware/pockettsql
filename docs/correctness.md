@@ -4142,7 +4142,28 @@ Measured with about 300 typed cases on SQL Server 2022 and 2025.
 
 Known differences: 213 and 207 in a branch that does not run are no error; an
 index id that a dropped index had is used again earlier than on the server;
-generated constraint names have another form; temporary tables cause no 1945.
+temporary tables cause no 1945.
+
+### Generated constraint names and sp_rename
+
+A constraint without a name gets a name in the form of the server
+(`PK__table__` and 16 hexadecimal digits, or `CK__table__col__` and 8), and
+`is_system_named` is 1. The digits differ from the server, as they differ between
+two servers. They depend on the schema, the table and its id, so a replay of the
+archive gives the same names. Constraints of an older database keep their names
+(`PK_table`), with `is_system_named` 0.
+
+`sp_rename` renames tables, columns, indexes, constraints, views, modules,
+sequences, synonyms and alias types. Earlier versions renamed only tables,
+columns and indexes, and failed for a table with a named index. It checks for a
+name in use, for dependent expressions and for WITH SCHEMABINDING. The latter
+compares names in the text of the module, so a module that only mentions the same
+name also blocks the change.
+
+Known differences: `tempdb..sp_rename` cannot rename a temporary table or its
+columns; when a row breaks several unique keys, the error can name another key
+than the server does; a computed column cannot declare a UNIQUE or PRIMARY KEY
+constraint of its own.
 
 ### Indexes in a table declaration
 

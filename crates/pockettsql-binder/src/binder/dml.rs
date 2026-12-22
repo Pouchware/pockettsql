@@ -118,14 +118,15 @@ pub fn bind_insert_with_identity(
     // Assignment casts belong to this projection, not to the error formatter.
     let single_input = if let InsertSource::Values(rows) = &stmt.source
         && let [row] = rows.as_slice()
-        && row.len() == target_cols.len()
         && simple_insert_operands(stmt)
         && enc_cols.is_empty() && !ctx.reads_relation
         && target_cols.iter().all(|c| c.masking_function.is_none())
     {
-        source.as_ref().map(|sql| std::sync::Arc::new(SingleInsertInput {
+        // The defaults follow the written values. Evaluating one again can
+        // give another value or advance a sequence.
+        source.as_ref().filter(|sql| !sql.contains("tsql_next_seq")).map(|sql| std::sync::Arc::new(SingleInsertInput {
             object_id: meta.object_id,
-            columns: target_cols.iter().map(|c| (c.name.clone(),c.sql_type.clone())).collect(),
+            columns: target_cols.iter().take(row.len()).map(|c| (c.name.clone(),c.sql_type.clone())).collect(),
             sql: sql.clone(),
         }))
     } else { None };

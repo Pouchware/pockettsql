@@ -52,7 +52,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
     match (s_upper.as_str(), n_upper.as_str()) {
         ("SYS", "TABLES") => Some(view("__view_sys_tables", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("lob_data_space_id", INT, false), ("filestream_data_space_id", INT, true),
@@ -70,7 +70,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "OBJECTS") | ("SYS", "ALL_OBJECTS") | ("SYS", "SYSTEM_OBJECTS") => Some(view("__view_sys_objects", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
         ])),
@@ -121,7 +121,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "FOREIGN_KEYS") => Some(view("__view_sys_foreign_keys", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("referenced_object_id", INT, false), ("key_index_id", INT, true),
@@ -194,14 +194,14 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "DEFAULT_CONSTRAINTS") => Some(view("__view_sys_default_constraints", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("parent_column_id", INT, false), ("definition", NVMAX, true), ("is_system_named", BIT, false),
         ])),
         ("SYS", "PROCEDURES") => Some(view("__view_sys_procedures", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("is_auto_executed", BIT, false), ("is_execution_replicated", BIT, true),
@@ -209,7 +209,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "VIEWS") | ("SYS", "ALL_VIEWS") => Some(view("__view_sys_views", &[
             ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),
-            ("parent_object_id", INT, false), ("principal_id", INT, true), ("type", CH2, false),
+            ("parent_object_id", INT, false), ("principal_id", INT, true), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("is_replicated", BIT, true), ("has_replication_filter", BIT, true),
@@ -328,7 +328,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "SEQUENCES") => Some(view("__view_sys_sequences", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("start_value", BIGINT, false), ("increment", BIGINT, false), ("minimum_value", BIGINT, true),
@@ -339,14 +339,14 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "KEY_CONSTRAINTS") => Some(view("__view_sys_key_constraints", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("unique_index_id", INT, true), ("is_system_named", BIT, false),
         ])),
         ("SYS", "CHECK_CONSTRAINTS") => Some(view("__view_sys_check_constraints", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("is_disabled", BIT, false), ("is_not_for_replication", BIT, false), ("is_not_trusted", BIT, false),
@@ -435,7 +435,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "SYNONYMS") => Some(view("__view_sys_synonyms", &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
-            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, false),
+            ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
             ("base_object_name", SqlType::NVarChar(Some(1035)), true),
@@ -583,7 +583,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "SERVICE_QUEUES") => Some(view("__view_sys_service_queues", &[
             ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),
-            ("parent_object_id", INT, false), ("type", CH2, false), ("type_desc", NV60, true),
+            ("parent_object_id", INT, false), ("type", CH2, true), ("type_desc", NV60, true),
             ("is_receive_enabled", BIT, false), ("is_enqueue_enabled", BIT, false),
         ])),
         ("SYS", "SERVICES") => Some(view("__view_sys_services", &[
@@ -827,7 +827,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "SYSTEM_VIEWS") => Some(view("__view_sys_system_views", &[
             ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),
-            ("parent_object_id", INT, false), ("type", CH2, false), ("type_desc", NV60, true),
+            ("parent_object_id", INT, false), ("type", CH2, true), ("type_desc", NV60, true),
         ])),
         ("SYS", "SYSTEM_SQL_MODULES") => Some(view("__view_sys_system_sql_modules", &[
             ("object_id", INT, false), ("definition", NVMAX, true), ("uses_ansi_nulls", BIT, true),

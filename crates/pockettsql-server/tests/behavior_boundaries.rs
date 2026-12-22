@@ -721,7 +721,9 @@ fn dropping_inline_constraints_preserves_other_rules_on_the_same_column() {
     }
     s.execute_batch("ALTER TABLE ChildRules DROP CONSTRAINT valid_x;
         INSERT ChildRules VALUES(-1);
-        ALTER TABLE ChildRules DROP CONSTRAINT FK_ChildRules_P2_x;
+        DECLARE @drop NVARCHAR(300) = (SELECT N'ALTER TABLE ChildRules DROP CONSTRAINT ' + QUOTENAME(name)
+            FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('ChildRules') AND is_system_named = 1);
+        EXEC (@drop);
         INSERT ChildRules VALUES(3);").unwrap();
 }
 

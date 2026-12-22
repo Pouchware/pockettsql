@@ -1667,8 +1667,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("SEQUENCE") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropSequence { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            let mut drops: Vec<_> = names.into_iter().map(|name| Stmt::DropSequence { name, if_exists }).collect();
+            return Ok(if drops.len() == 1 { drops.remove(0) } else { Stmt::BeginEnd(drops.into()) });
         }
         if self.eat_kw("TYPE") {
             let if_exists = self.parse_if_exists()?;
@@ -1688,8 +1692,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("SYNONYM") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropSynonym { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            let mut drops: Vec<_> = names.into_iter().map(|name| Stmt::DropSynonym { name, if_exists }).collect();
+            return Ok(if drops.len() == 1 { drops.remove(0) } else { Stmt::BeginEnd(drops.into()) });
         }
         if self.eat_kw("MESSAGE") {
             self.expect_kw("TYPE")?;

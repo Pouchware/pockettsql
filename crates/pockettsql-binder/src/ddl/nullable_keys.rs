@@ -15,13 +15,17 @@ pub fn null_guard_identity(index: &str) -> Option<(i64, &str, bool)> {
     Some((oid.parse().ok()?, name, constraint))
 }
 
+pub(super) fn null_guard_name(meta: &TableMeta, name: &str, constraint: bool) -> String {
+    let prefix = if constraint { UQ_GUARD } else { IX_GUARD };
+    format!("{prefix}{}_{}", meta.object_id, name.to_ascii_lowercase())
+}
+
 fn qualified(meta: &TableMeta, name: &str, constraint: bool) -> String {
     let schema = meta
         .physical_name
         .split_once('.')
         .map_or(if meta.object_id < 0 { "temp" } else { "main" }, |(s, _)| s);
-    let prefix = if constraint { UQ_GUARD } else { IX_GUARD };
-    let index = format!("{prefix}{}_{}", meta.object_id, name.to_ascii_lowercase());
+    let index = null_guard_name(meta, name, constraint);
     format!("{}.{}", sqlite_ident(schema), sqlite_ident(&index))
 }
 

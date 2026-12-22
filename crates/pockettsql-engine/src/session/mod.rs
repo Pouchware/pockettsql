@@ -59,6 +59,7 @@ mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
+mod rename;
 mod table_scope;
 mod temp_alter;
 mod update_rows;

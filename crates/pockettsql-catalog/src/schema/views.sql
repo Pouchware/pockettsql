@@ -10,7 +10,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     0 AS parent_object_id,
-    ('U' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('U ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -52,7 +52,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     0 AS parent_object_id,
-    ('U' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('U ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -68,8 +68,8 @@ SELECT
     m.schema_id AS schema_id,
     COALESCE(tr.parent_object_id, 0) AS parent_object_id,
     (CASE m.object_type
-        WHEN 'P' THEN 'P'
-        WHEN 'V' THEN 'V'
+        WHEN 'P' THEN 'P '
+        WHEN 'V' THEN 'V '
         WHEN 'IF' THEN 'IF'
         WHEN 'TF' THEN 'TF'
         WHEN 'TR' THEN 'TR'
@@ -97,7 +97,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     cc.parent_object_id AS parent_object_id,
-    ('C' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('C ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'CHECK_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -113,7 +113,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     f.parent_object_id AS parent_object_id,
-    ('F' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('F ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'FOREIGN_KEY_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -146,7 +146,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
-    ('D' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('D ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'DEFAULT_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -322,7 +322,7 @@ SELECT f.name AS name,
        CAST(NULL AS INTEGER) AS principal_id,
        COALESCE(t.schema_id, 1) AS schema_id,
        f.parent_object_id AS parent_object_id,
-       ('F' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+       ('F ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
        'FOREIGN_KEY_CONSTRAINT' AS type_desc,
        COALESCE(t.create_date, '2026-01-01 00:00:00') AS create_date,
        COALESCE(t.modify_date, '2026-01-01 00:00:00') AS modify_date,
@@ -338,7 +338,7 @@ SELECT f.name AS name,
        CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET_NULL' WHEN 3 THEN 'SET_DEFAULT' ELSE 'NO_ACTION' END AS delete_referential_action_desc,
        f.update_referential_action AS update_referential_action,
        CASE f.update_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET_NULL' WHEN 3 THEN 'SET_DEFAULT' ELSE 'NO_ACTION' END AS update_referential_action_desc,
-       0 AS is_system_named
+       EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=f.name AND g.parent_object_id=f.parent_object_id) AS is_system_named
 FROM __sys_fks f
 LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id;
 
@@ -564,7 +564,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
-    ('D' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('D ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'DEFAULT_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -573,7 +573,7 @@ SELECT
     0 AS is_schema_published,
     c.column_id AS parent_column_id,
     c.default_definition AS definition,
-    (c.default_constraint_name IS NULL) AS is_system_named
+    (c.default_constraint_name IS NULL OR EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=c.default_constraint_name AND g.parent_object_id=c.object_id)) AS is_system_named
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
 WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL;
@@ -582,7 +582,7 @@ DROP VIEW IF EXISTS __view_sys_procedures;
 CREATE VIEW __view_sys_procedures AS
 SELECT m.name AS name, m.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id,
        m.schema_id AS schema_id, 0 AS parent_object_id,
-       ('P' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
+       ('P ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
        m.create_date AS create_date, m.modify_date AS modify_date,
        0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
        0 AS is_auto_executed, 0 AS is_execution_replicated,
@@ -593,7 +593,7 @@ DROP VIEW IF EXISTS __view_sys_views;
 CREATE VIEW __view_sys_views AS
 SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
        0 AS parent_object_id, NULL AS principal_id,
-       ('V' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'VIEW' AS type_desc,
+       ('V ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'VIEW' AS type_desc,
        m.create_date AS create_date, m.modify_date AS modify_date,
        0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
        0 AS is_replicated, 0 AS has_replication_filter, 0 AS has_opaque_metadata,
@@ -1041,7 +1041,7 @@ SELECT
     0 AS is_published,
     0 AS is_schema_published,
     i.index_id AS unique_index_id,
-    0 AS is_system_named
+    EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=i.name AND g.parent_object_id=i.object_id) AS is_system_named
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
 WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1;
@@ -1054,7 +1054,7 @@ SELECT
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     cc.parent_object_id AS parent_object_id,
-    ('C' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    ('C ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'CHECK_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
@@ -1067,7 +1067,7 @@ SELECT
     cc.parent_column_id AS parent_column_id,
     cc.definition AS definition,
     1 AS uses_database_collation,
-    0 AS is_system_named
+    EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=cc.name AND g.parent_object_id=cc.parent_object_id) AS is_system_named
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id;
 

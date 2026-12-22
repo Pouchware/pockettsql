@@ -247,6 +247,13 @@ CREATE TABLE IF NOT EXISTS __sys_sequences (
 );
 INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_sequences', 2000000);
 
+-- The names of constraints that the client did not name.
+CREATE TABLE IF NOT EXISTS __sys_generated_names (
+    parent_object_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    PRIMARY KEY (name, parent_object_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS __sys_check_constraints (
     object_id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_object_id INTEGER NOT NULL,

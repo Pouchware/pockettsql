@@ -735,6 +735,15 @@ impl Instance {
         Ok(())
     }
 
+    /// Keep the old entry: a rollback restores the old name.
+    pub fn rename_sequence(&self, db_name: &str, schema_name: &str, old: &str, new: &str) {
+        let key = |name: &str| (db_name.to_ascii_lowercase(), schema_name.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let mut guard = self.sequences.lock();
+        if let Some(state) = guard.get(&key(old)).cloned() {
+            guard.insert(key(new), state);
+        }
+    }
+
     pub fn update_sequence_cache(
         &self,
         db_name: &str,

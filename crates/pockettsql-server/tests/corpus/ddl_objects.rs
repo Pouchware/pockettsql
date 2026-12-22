@@ -277,5 +277,98 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["4", "8", "A", "5"], vec!["8", "16", "b", "15"],
             ],
         },
+        Scenario {
+            name: "generated_constraint_names",
+            setup: "CREATE TABLE GenParent (id INT PRIMARY KEY, code INT UNIQUE);
+                    CREATE TABLE GenChildTable (id INT NOT NULL PRIMARY KEY, x INT DEFAULT 1 CHECK (x > 0) REFERENCES GenParent (id),
+                      long_column INT, CONSTRAINT CK__GenChild__x__0A1B2C3D CHECK (x < 9), CHECK (x < 8), CHECK (x < id),
+                      FOREIGN KEY (long_column) REFERENCES GenParent (code));
+                    ALTER TABLE GenChildTable ADD z INT DEFAULT 2 CHECK (z > 0);
+                    ALTER TABLE GenChildTable ADD CHECK (z < 5), DEFAULT 3 FOR long_column;",
+            query: "SELECT CASE WHEN type IN ('PK', 'UQ') THEN LEFT(name, LEN(name) - 16) ELSE LEFT(name, LEN(name) - 8) END AS n,
+                      LEN(name), '[' + type + ']'
+                    FROM sys.objects WHERE parent_object_id IN (OBJECT_ID('GenChildTable'), OBJECT_ID('GenParent')) ORDER BY 1, 2;
+                    SELECT LEFT(name, LEN(name) - 8), parent_column_id, is_system_named
+                    FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('GenChildTable') ORDER BY 1, 3;
+                    SELECT SUM(CAST(is_system_named AS INT)) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('GenChildTable');
+                    SELECT SUM(CAST(is_system_named AS INT)) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('GenChildTable');
+                    SELECT SUM(CAST(is_system_named AS INT)) FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('GenParent');",
+            expected_rows: vec![
+                vec!["CK__GenChild__x__", "25", "[C ]"],
+                vec!["CK__GenChildTable__", "27", "[C ]"],
+                vec!["CK__GenChildTable__x__", "30", "[C ]"],
+                vec!["CK__GenChildTable__x__", "30", "[C ]"],
+                vec!["CK__GenChildTable__z__", "30", "[C ]"],
+                vec!["CK__GenChildTable__z__", "30", "[C ]"],
+                vec!["DF__GenChildT__long___", "30", "[D ]"],
+                vec!["DF__GenChildTable__x__", "30", "[D ]"],
+                vec!["DF__GenChildTable__z__", "30", "[D ]"],
+                vec!["FK__GenChildT__long___", "30", "[F ]"],
+                vec!["FK__GenChildTable__x__", "30", "[F ]"],
+                vec!["PK__GenChild__", "30", "[PK]"],
+                vec!["PK__GenParen__", "30", "[PK]"],
+                vec!["UQ__GenParen__", "30", "[UQ]"],
+                vec!["CK__GenChild__x__", "2", "0"],
+                vec!["CK__GenChildTable__", "0", "1"],
+                vec!["CK__GenChildTable__x__", "2", "1"],
+                vec!["CK__GenChildTable__x__", "2", "1"],
+                vec!["CK__GenChildTable__z__", "4", "1"],
+                vec!["CK__GenChildTable__z__", "4", "1"],
+                vec!["3"],
+                vec!["2"],
+                vec!["2"],
+            ],
+        },
+        Scenario {
+            name: "sp_rename_keeps_data_and_rules",
+            setup: "CREATE TABLE RnOld (a INT NOT NULL CONSTRAINT rn_pk PRIMARY KEY, b INT CONSTRAINT rn_uq UNIQUE,
+                      c INT CONSTRAINT rn_ck CHECK (c > 0), d INT CONSTRAINT rn_df DEFAULT 4, e AS a * 2);
+                    CREATE INDEX rn_ix ON RnOld (d) INCLUDE (b);
+                    CREATE TABLE RnChild (x INT CONSTRAINT rn_fk REFERENCES RnOld (a));
+                    INSERT RnOld (a, b, c) VALUES (1, 1, 1);
+                    CREATE SEQUENCE RnSeq START WITH 7;",
+            query: "EXEC sp_rename 'dbo.rn_pk', 'rn_pk2'; EXEC sp_rename 'dbo.rn_uq', 'rn_uq2'; EXEC sp_rename 'dbo.rn_ck', 'rn_ck2';
+                    EXEC sp_rename 'dbo.rn_df', 'rn_df2', 'OBJECT'; EXEC sp_rename 'dbo.rn_fk', 'rn_fk2';
+                    EXEC sp_rename 'dbo.RnOld.rn_ix', 'rn.ix2', 'INDEX';
+                    EXEC sp_rename 'dbo.RnOld.b', 'b 2', 'COLUMN';
+                    EXEC sp_rename 'dbo.RnOld', 'RnNew'; EXEC sp_rename 'dbo.RnSeq', 'RnSeq2';
+                    SELECT name FROM sys.objects WHERE name LIKE 'rn[_]%' ORDER BY name;
+                    SELECT i.name, c.name FROM sys.index_columns k JOIN sys.indexes i ON i.object_id = k.object_id AND i.index_id = k.index_id
+                      JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
+                      WHERE k.object_id = OBJECT_ID('dbo.RnNew') ORDER BY 1, 2;
+                    EXEC ('INSERT RnNew (a, [b 2], c) VALUES (2, 2, 2); INSERT RnChild VALUES (2); SELECT * FROM RnNew ORDER BY a');
+                    BEGIN TRY EXEC ('INSERT RnNew (a, c) VALUES (1, 1)') END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC ('INSERT RnNew (a, [b 2], c) VALUES (3, 1, 1)') END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC ('UPDATE RnNew SET c = 0') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('DELETE RnNew WHERE a = 2') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    EXEC ('SELECT NEXT VALUE FOR dbo.RnSeq2');
+                    BEGIN TRY EXEC sp_rename 'dbo.RnNew.a', 'z', 'COLUMN' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC sp_rename 'dbo.nope', 'z' END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_PROCEDURE() END CATCH;
+                    BEGIN TRY EXEC sp_rename 'dbo.RnNew', 'RnChild' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRAN; EXEC sp_rename 'dbo.RnNew', 'RnThird'; ROLLBACK;
+                    SELECT name FROM sys.tables WHERE name IN ('RnNew', 'RnThird');",
+            expected_rows: vec![
+                vec!["rn_ck2"],
+                vec!["rn_df2"],
+                vec!["rn_fk2"],
+                vec!["rn_pk2"],
+                vec!["rn_uq2"],
+                vec!["rn.ix2", "b 2"],
+                vec!["rn.ix2", "d"],
+                vec!["rn_pk2", "a"],
+                vec!["rn_uq2", "b 2"],
+                vec!["1", "1", "1", "4", "2"],
+                vec!["2", "2", "2", "4", "4"],
+                vec!["Violation of PRIMARY KEY constraint 'rn_pk2'. Cannot insert duplicate key in object 'dbo.RnNew'. The duplicate key value is (1)."],
+                vec!["Violation of UNIQUE KEY constraint 'rn_uq2'. Cannot insert duplicate key in object 'dbo.RnNew'. The duplicate key value is (1)."],
+                vec!["547"],
+                vec!["547"],
+                vec!["7"],
+                vec!["15336"],
+                vec!["15225", "sp_rename"],
+                vec!["15335"],
+                vec!["RnNew"],
+            ],
+        },
     ]
 }

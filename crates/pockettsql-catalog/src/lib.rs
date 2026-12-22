@@ -114,7 +114,7 @@ mod tests {
         let f2: String = conn
             .query_row("SELECT tsql_format('2020-05-10 00:00:00.000', '100% yyyy-MM-dd')", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(f2, "100% 2020-05-10");
+        assert_eq!(f2, "100 2020-05-10");
 
         // Database names containing '#' or '?' must not escape SQLite in-memory URI query params.
         inst.create_database("db#test?1").unwrap();

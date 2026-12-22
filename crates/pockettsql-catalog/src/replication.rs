@@ -332,11 +332,17 @@ impl LogBackup {
 }
 
 #[cfg(test)]
+/// A child process holds a copy of every open lock file between fork and
+/// exec, so a test that starts one must not run beside the others.
+static CHILD_PROCESS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn archive_rejects_damage_before_filtering_and_on_reopen() {
+        let _child = CHILD_PROCESS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!(
             "pql-wal-{}-{}",
             std::process::id(),
@@ -365,6 +371,7 @@ mod tests {
 
     #[test]
     fn log_validates_even_records_beyond_stopat() {
+        let _child = CHILD_PROCESS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let raw = r#"{"database":"a","from_seq":1,"to_seq":4,"entries":[{"db":"a","sql":"select 1","seq":4,"ts_utc_ms":22}]}"#;
         assert_eq!(LogBackup::decode(raw, "A", 1, None).unwrap().len(), 1);
         assert!(LogBackup::decode(raw, "a", 1, Some(21)).unwrap().is_empty());

@@ -222,9 +222,11 @@ impl WalArchiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::CHILD_PROCESS;
 
     #[test]
     fn recovery_cannot_discard_a_live_decision() {
+        let _child = CHILD_PROCESS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("pql-live-{}", uuid::Uuid::new_v4()));
         let archive = WalArchiver::new(Some(dir.clone())).unwrap();
         let competing = WalArchiver::new(Some(dir.clone())).unwrap();
@@ -255,6 +257,7 @@ mod tests {
 
     #[test]
     fn unfinished_storage_commit_cannot_publish() {
+        let _child = CHILD_PROCESS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("pql-open-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let archive = WalArchiver::new(Some(dir.clone())).unwrap();
@@ -275,6 +278,7 @@ mod tests {
 
     #[test]
     fn crash_between_archive_and_storage() {
+        let _child = CHILD_PROCESS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         const ROOT: &str = "POCKETTSQL_CRASH_DECISION";
         const PHASE: &str = "POCKETTSQL_CRASH_PHASE";
         const INSERT: &str = "INSERT ledger VALUES(7)";

@@ -3520,6 +3520,11 @@ now match both references across the scalar call, a NOCOUNT procedure,
 outer writes, explicit NOCOUNT changes, a zero-row delete and final count.
 This does not yet test return status binding on a native RPC.
 
+Result sets follow NOCOUNT as well: with it on, the end of a SELECT, an
+OUTPUT clause or a FETCH carries no count. Both TDS encoders used to add the
+number of rows. RoutineCounts compares StatementCompleted events and
+RecordsAffected for batches and RPC calls against both reference versions.
+
 ### Native RPC function results
 
 SqlClient receives a typed unnamed return parameter from a scalar function

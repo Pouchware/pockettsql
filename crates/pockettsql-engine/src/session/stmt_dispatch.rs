@@ -141,6 +141,9 @@ impl Session {
             } else {
                 self.exec_stmt(cur_stmt, outputs)
             };
+            if self.nocount && outputs.len() > first_output && matches!(outputs.last(), Some(ExecOutput::ResultSet(_))) {
+                outputs.push(ExecOutput::Uncounted);
+            }
             for output in outputs.iter_mut().skip(first_output) {
                 match output {
                     ExecOutput::Error(error) => self.locate_error(error, cur_stmt, stmts.line(pc)),

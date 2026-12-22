@@ -82,11 +82,17 @@ public sealed partial class TypedOracleTests
                     $"SET NOCOUNT ON; UPDATE {prefix} SET id=id",
                     $"SET NOCOUNT OFF; UPDATE {prefix} SET id=id",
                     $"DELETE FROM {prefix} WHERE id=8",
-                    $"SELECT COUNT(*) FROM {prefix}"
+                    $"SELECT COUNT(*) FROM {prefix}",
+                    "SET NOCOUNT ON",
+                    $"SELECT id FROM {prefix} WHERE id=2",
+                    $"SELECT id FROM {prefix} WHERE id=2",
+                    $"INSERT {prefix} OUTPUT inserted.id VALUES(4)",
+                    $"SET NOCOUNT OFF; SELECT id FROM {prefix} WHERE id=2; SET NOCOUNT ON; SELECT id FROM {prefix} WHERE id=3; SET NOCOUNT OFF; UPDATE {prefix} SET id=id OUTPUT inserted.id"
                 })
                 {
                     await using var cmd = new SqlCommand(sql,client);
                     if (rpc) cmd.Parameters.Add("@unused",System.Data.SqlDbType.Int).Value = 1;
+                    cmd.StatementCompleted += (_, done) => events.Add(("completed", done.RecordCount));
                     try
                     {
                         await using var reader = await cmd.ExecuteReaderAsync();

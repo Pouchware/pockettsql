@@ -63,6 +63,8 @@ pub enum ExecOutput {
     /// Successful completion without an affected-row count (e.g. DDL).
     Done,
     RowCount { count: u64, is_select: bool },
+    /// End of the previous result set without a row count (SET NOCOUNT ON).
+    Uncounted,
     /// Text for the client that is no error, such as PRINT.
     Message(Box<SqlError>),
     EnvDbChange { old_db: String, new_db: String },

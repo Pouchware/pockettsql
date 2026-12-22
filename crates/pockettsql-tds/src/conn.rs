@@ -836,7 +836,8 @@ pub async fn handle_connection_with_limits(
                 ) {
                     Ok(Some(row_count)) => {
                         read_buf.advance(pkt_len);
-                        encode_done(&mut resp_buf, 0xFD, 0x0010, 0x00C1, row_count);
+                        let (status, count) = if session.is_nocount() { (0, 0) } else { (0x0010, row_count) };
+                        encode_done(&mut resp_buf, 0xFD, status, 0x00C1, count);
                         write_tabular_fast(
                             &mut stream,
                             spid,
@@ -965,7 +966,8 @@ pub async fn handle_connection_with_limits(
                     ) {
                         Ok(Some(row_count)) => {
                             read_buf.advance(pkt_len);
-                            encode_done(&mut resp_buf, 0xFF, 0x0011, 0x00C1, row_count);
+                            let (status, count) = if session.is_nocount() { (0x0001, 0) } else { (0x0011, row_count) };
+                            encode_done(&mut resp_buf, 0xFF, status, 0x00C1, count);
                             encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
                             write_tabular_fast(
                                 &mut stream,
@@ -1102,7 +1104,8 @@ pub async fn handle_connection_with_limits(
                             &mut sink,
                         ) {
                             Ok(Some(row_count)) => {
-                                encode_done(&mut resp_buf, 0xFD, 0x0010, 0x00C1, row_count);
+                                let (status, count) = if session.is_nocount() { (0, 0) } else { (0x0010, row_count) };
+                                encode_done(&mut resp_buf, 0xFD, status, 0x00C1, count);
                                 write_tds_message_buf(
                                     &mut stream,
                                     PacketType::TabularResult,
@@ -1228,7 +1231,8 @@ pub async fn handle_connection_with_limits(
                             &mut sink,
                         ) {
                             Ok(Some(row_count)) => {
-                                encode_done(&mut resp_buf, 0xFF, 0x0011, 0x00C1, row_count);
+                                let (status, count) = if session.is_nocount() { (0x0001, 0) } else { (0x0011, row_count) };
+                                encode_done(&mut resp_buf, 0xFF, status, 0x00C1, count);
                                 encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
                                 write_tds_message_buf(
                                     &mut stream,
@@ -1546,6 +1550,7 @@ fn completion_fields(output: &ExecOutput, more: bool) -> (u16, u16, u64) {
     let status = u16::from(more);
     match output {
         ExecOutput::Done => (status, 0, 0),
+        ExecOutput::Uncounted => (status, 0x00C1, 0),
         ExecOutput::RowCount { count, is_select } =>
             (status | 0x0010, if *is_select { 0x00C1 } else { 0x00C3 }, *count),
         _ => unreachable!("not a statement completion"),
@@ -1555,7 +1560,7 @@ fn completion_fields(output: &ExecOutput, more: bool) -> (u16, u16, u64) {
 // A SELECT that failed while producing rows must deliver ERROR before
 // DONE. Otherwise SqlClient reports a successful end of rows on Read().
 fn needs_result_done(next: Option<&ExecOutput>) -> bool {
-    !matches!(next, Some(ExecOutput::RowCount { .. } | ExecOutput::Error(SqlError {
+    !matches!(next, Some(ExecOutput::RowCount { .. } | ExecOutput::Uncounted | ExecOutput::Error(SqlError {
         origin: pockettsql_types::error::ErrorOrigin::Projection, ..
     })))
 }
@@ -1754,7 +1759,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 }
                 sw.flush_full_packets().await?;
             }
-            completion @ (ExecOutput::Done | ExecOutput::RowCount { .. }) => {
+            completion @ (ExecOutput::Done | ExecOutput::Uncounted | ExecOutput::RowCount { .. }) => {
                 let (status, cmd, count) = completion_fields(completion, is_rpc || has_more || has_ret_vals);
                 encode_done(sw.buffer_mut(), stmt_done_token, tx.status(status), cmd, count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
@@ -2012,7 +2017,7 @@ fn encode_traced(
                     last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 }
             }
-            completion @ (ExecOutput::Done | ExecOutput::RowCount { .. }) => {
+            completion @ (ExecOutput::Done | ExecOutput::Uncounted | ExecOutput::RowCount { .. }) => {
                 let (status, cmd, count) = completion_fields(completion, is_rpc || has_more || has_ret_vals);
                 encode_done(buf, stmt_done_token, tx.status(status), cmd, count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
@@ -2122,7 +2127,7 @@ mod completion_tests {
         let outputs = [
             ExecOutput::Done,
             ExecOutput::RowCount { count: 0, is_select: false },
-            ExecOutput::Done,
+            ExecOutput::Uncounted,
         ];
         for rpc in [false, true] {
             let mut plain = Vec::new();
@@ -2137,6 +2142,7 @@ mod completion_tests {
                 let status = u16::from_le_bytes([token[1], token[2]]);
                 assert_eq!(status & 0x10 != 0, counted);
                 assert_eq!(status & 1 != 0, rpc || index < 2);
+                assert_eq!(token[3], if index == 2 { 0xc1 } else { token[3] });
                 assert_eq!(&token[5..], &[0; 8]);
             }
         }

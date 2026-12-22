@@ -307,49 +307,48 @@ fn lower_call_body(
 
     // T-SQL scalar UDF calls require a schema. An unqualified built-in
     // must not depend on a same-named UDF in the default schema.
-    if name.schema_name().is_some() {
-        if let Some(module) = ctx.load_module(name, "FN")?
-            && let Stmt::CreateFunction(cf) = &module.definition
-            && let FunctionKind::Scalar { return_type, body } = &cf.kind
-        {
-            let given: Vec<Expr> = args.iter().map(|arg| match arg {
-                FunctionArg::Expr(e) => e.clone(),
-                FunctionArg::Star => Expr::Null,
-            }).collect();
-            ctx.has_volatile_sysvar |= module.foreign;
-            let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
-            let first = ctx.params.len();
-            let mut arguments = Vec::with_capacity(values.len());
-            for (param, value) in cf.params.iter().zip(&values) {
-                let bound = lower_expr(value, ctx, scope)?;
-                bound.sql_type.validate_assignment_pair(&param.sql_type)?;
-                arguments.push(bound.sql);
-            }
-            if values.iter().all(helpers::is_repeatable) {
-                let mut types: HashMap<String, SqlType> = cf.params.iter().map(|p| (p.name.name_key(), p.sql_type.clone())).collect();
-                let mut subst = cf.params.iter().zip(&values).map(|(p, value)| (p.name.name_key(), Expr::Cast {
-                    expr: Box::new(value.clone()), sql_type: p.sql_type.clone(), is_try: false,
-                })).collect();
-                if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types) {
-                    ctx.drop_params(first);
-                    let result = Expr::Cast { expr: Box::new(value), sql_type: return_type.clone(), is_try: false };
-                    return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
-                }
-            }
-            module.require_local(name)?;
-            let m = &module.meta;
-            let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
-            let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
-            let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
-            sql_args.push(format!("?{s_idx}"));
-            sql_args.push(format!("?{n_idx}"));
-            sql_args.extend(arguments);
-            return Ok(BoundExpr {
-                sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),
-                sql_type: return_type.clone(),
-                nullable: true,
-            });
+    if name.schema_name().is_some()
+        && let Some(module) = ctx.load_module(name, "FN")?
+        && let Stmt::CreateFunction(cf) = &module.definition
+        && let FunctionKind::Scalar { return_type, body } = &cf.kind
+    {
+        let given: Vec<Expr> = args.iter().map(|arg| match arg {
+            FunctionArg::Expr(e) => e.clone(),
+            FunctionArg::Star => Expr::Null,
+        }).collect();
+        ctx.has_volatile_sysvar |= module.foreign;
+        let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
+        let first = ctx.params.len();
+        let mut arguments = Vec::with_capacity(values.len());
+        for (param, value) in cf.params.iter().zip(&values) {
+            let bound = lower_expr(value, ctx, scope)?;
+            bound.sql_type.validate_assignment_pair(&param.sql_type)?;
+            arguments.push(bound.sql);
         }
+        if values.iter().all(helpers::is_repeatable) {
+            let mut types: HashMap<String, SqlType> = cf.params.iter().map(|p| (p.name.name_key(), p.sql_type.clone())).collect();
+            let mut subst = cf.params.iter().zip(&values).map(|(p, value)| (p.name.name_key(), Expr::Cast {
+                expr: Box::new(value.clone()), sql_type: p.sql_type.clone(), is_try: false,
+            })).collect();
+            if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types) {
+                ctx.drop_params(first);
+                let result = Expr::Cast { expr: Box::new(value), sql_type: return_type.clone(), is_try: false };
+                return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
+            }
+        }
+        module.require_local(name)?;
+        let m = &module.meta;
+        let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
+        let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
+        let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
+        sql_args.push(format!("?{s_idx}"));
+        sql_args.push(format!("?{n_idx}"));
+        sql_args.extend(arguments);
+        return Ok(BoundExpr {
+            sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),
+            sql_type: return_type.clone(),
+            nullable: true,
+        });
     }
 
     if over.is_some() {

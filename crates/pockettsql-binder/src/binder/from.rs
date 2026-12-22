@@ -800,12 +800,17 @@ fn lower_table_source(
             let qual = alias
                 .clone()
                 .unwrap_or_else(|| name.table_name().to_string());
+            let target = ctx.resolve_synonym_target(name)?;
+            let foreign = ctx.other_catalog(target.as_ref().unwrap_or(name));
             // FOR SYSTEM_TIME on a view reads the versioned tables in it.
             let viewed = ctx.view_time.clone().filter(|_| system_time.is_none());
             let system_time = system_time.as_ref().or(viewed.as_ref());
             let temporal_opt = match (system_time, &meta_opt) {
                 (Some(_), Some(meta)) => {
-                    let link = ctx.find_temporal_meta_cached(meta.object_id)?.filter(|t| t.enabled);
+                    let link = match &foreign {
+                        Some(alias) => pockettsql_catalog::schema::find_temporal_meta_in_catalog(ctx.conn, alias, meta.object_id)?,
+                        None => ctx.find_temporal_meta_cached(meta.object_id)?,
+                    }.filter(|t| t.enabled);
                     if link.is_none() && viewed.is_none() {
                         return Err(SqlError::new(13544, 16, 2, format!(
                             "Temporal FOR SYSTEM_TIME clause can only be used with system-versioned tables. '{}' is not a system-versioned table.",
@@ -821,10 +826,12 @@ fn lower_table_source(
                 if !versions && tablesample.is_none() && hints.iter().any(|h| h == "READPAST") {
                     ctx.skip_locked.push((qual.clone(), format!("{}.{}", sqlite_ident(&qual), meta.storage_rowid()?)));
                 }
-                ctx.table_aliases.push((qual.clone(), meta));
+                // Policies and keys of this database have their own object numbers.
+                let object_id = if foreign.is_some() { 0 } else { meta.object_id };
+                ctx.table_aliases.push((qual.clone(), TableMeta { object_id, ..meta }));
             }
             let sql = if let (Some(st_clause), Some(tm)) = (system_time, temporal_opt) {
-                let hist_ident = sqlite_ident(&tm.history_physical_name);
+                let hist_ident = foreign.iter().chain([&tm.history_physical_name]).map(|part| sqlite_ident(part)).collect::<Vec<_>>().join(".");
                 let sc = sqlite_ident(&tm.start_col);
                 let ec = sqlite_ident(&tm.end_col);
                 let col_list: Vec<String> =
@@ -1629,7 +1636,6 @@ fn lower_table_function(
             Ok((sql, scope))
         }
         _ => {
-            let tbl = name.table_name();
             let tvf_opt = ctx.load_module(name, "IF")?;
             if let Some(m) = tvf_opt
                 && let Stmt::CreateFunction(cf) = &m.definition

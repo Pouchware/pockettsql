@@ -299,12 +299,43 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
-        let result = self.exec_stmt_or_wait(stmt, outputs);
+        let result = match self.home_of(stmt)? {
+            Some(database) => self.exec_in_database(&database, stmt, outputs),
+            None => self.exec_stmt_or_wait(stmt, outputs),
+        };
         if self.transaction.depth() == 0 && self.instance.has_unsaved_sequences() {
             self.release_read_snapshot();
             self.instance.save_sequences(&self.current_db(), &self.conn);
         }
         result
+    }
+
+    /// The other database that has to run the statement.
+    fn home_of(&mut self, stmt: &Stmt) -> Result<Option<String>, SqlError> {
+        use super::execution_mode::Dispatch;
+        if !matches!(self.execution_mode().dispatch(stmt), Dispatch::Execute) {
+            return Ok(None);
+        }
+        let Some(home) = pockettsql_binder::binder::statement_home(stmt, &self.conn, self)? else { return Ok(None) };
+        let moves = self.transaction.depth() == 0 && !self.transaction.storage_active() && self.conn.is_autocommit()
+            && !self.implicit_transactions && !self.moved && !self.replica_boundary
+            && self.user_stack.is_empty() && self.app_role_cookie.is_none();
+        if !moves && home.fires {
+            return Err(SqlError::internal(format!(
+                "This statement fires triggers in the database '{}'. That is unsupported inside a transaction, a module of another database or EXECUTE AS.",
+                home.database)));
+        }
+        Ok(moves.then_some(home.database))
+    }
+
+    fn exec_in_database(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        let own = self.current_db();
+        let stmt = pockettsql_binder::binder::moved_statement(stmt, &self.conn, self);
+        self.switch_database(database)?;
+        self.moved = true;
+        let result = self.exec_stmt_or_wait(&stmt, outputs);
+        self.moved = false;
+        self.switch_database(&own).and(result)
     }
 
     fn exec_stmt_or_wait(

@@ -405,6 +405,8 @@ pub struct Session {
     approved_prefix: bool,
     language: String,
     implicit_transactions: bool,
+    /// The current statement runs in the database that it changes.
+    moved: bool,
     rowcount_limit: i64,
     datefirst: i32,
     dateformat: String,
@@ -956,6 +958,7 @@ impl Session {
             approved_prefix: false,
             language: "us_english".into(),
             implicit_transactions: false,
+            moved: false,
             rowcount_limit: 0,
             datefirst: 7,
             dateformat: "mdy".into(),

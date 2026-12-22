@@ -2444,8 +2444,6 @@ fn local_ddl_cannot_strip_a_database_qualifier() {
         "ALTER TABLE Elsewhere.dbo.T ADD extra INT",
         "CREATE INDEX Bad ON Elsewhere.dbo.T(id)",
         "DROP TABLE dbo.KeepMe, Elsewhere.dbo.T",
-        "CREATE TABLE Elsewhere.dbo.Bad(id INT)",
-        "SELECT 1 AS id INTO Elsewhere.dbo.Bad",
     ] {
         assert!(s.execute_batch(stmt).is_err(), "{stmt}");
         let result = s.execute_batch("SELECT * FROM dbo.T").unwrap();
@@ -2453,6 +2451,13 @@ fn local_ddl_cannot_strip_a_database_qualifier() {
         assert_eq!(set.rows, vec![vec![SqlValue::Int(7)]], "{stmt}");
         s.execute_batch("SELECT * FROM dbo.KeepMe").unwrap();
         assert!(s.execute_batch("SELECT * FROM dbo.Bad").is_err());
+    }
+    for stmt in ["CREATE TABLE Elsewhere.dbo.Made(id INT)", "SELECT 1 AS id INTO Elsewhere.dbo.Copied"] {
+        s.execute_batch(stmt).unwrap();
+    }
+    for name in ["Made", "Copied"] {
+        assert_eq!(s.execute_batch(&format!("SELECT * FROM dbo.{name}")).unwrap_err().number, 208);
+        s.execute_batch(&format!("SELECT * FROM Elsewhere.dbo.{name}")).unwrap();
     }
     s.execute_batch("TRUNCATE TABLE master.dbo.T").unwrap();
 }

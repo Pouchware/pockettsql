@@ -1425,7 +1425,7 @@ It does not simulate torn sectors, power loss or interrupted master writes.
   dbo for a missing explicit schema or silently invent NVARCHAR for an invalid
   type. Attach errors propagate, including 927 during recovery. Operations
   that only mutate the current catalog reject foreign targets before the
-  first side effect (50000, unsupported). Cross-database DDL is partial.
+  first side effect (50000, unsupported). See "Objects of another database".
 - New synonyms store bracket-escaped components. The binder and execution
   paths share the parser. Old unescaped names that lost their original
   boundaries cannot be recovered automatically. Review and recreate legacy
@@ -5115,3 +5115,29 @@ Known differences:
 - `ALTER INDEX ... DISABLE` and `SET (IGNORE_DUP_KEY = ...)` are refused for a temporary
   table.
 - A rollback does not undo `CREATE STATISTICS` on a temporary table.
+
+## Objects of another database
+
+Measured on SQL Server 2022 with the same names in both databases.
+
+- `other.dbo.v`, `other.dbo.f(1)`, `other.dbo.tvf(1)` and a synonym for one of them used
+  the view or function with the same name in the current database. Reads returned the
+  wrong rows, and writes through such a view changed the wrong table. The database in the
+  name now decides, also for every name inside of the view or function.
+- A common table expression of a query replaced a table with the same name inside of a
+  view or inline function that the query used.
+- Triggers of a table in another database did not run. A statement that changes another
+  database now runs there: triggers, `MERGE`, `SELECT INTO`, `OUTPUT INTO`, `CREATE`,
+  `ALTER`, `TRUNCATE` and `DROP TABLE`, indexes and statistics.
+- `FOR SYSTEM_TIME` works on a table of another database.
+
+Known differences:
+
+- Inside of a transaction, with `IMPLICIT_TRANSACTIONS` or after `EXECUTE AS`, plain
+  `INSERT`, `UPDATE` and `DELETE` work. A statement that fires triggers in the other
+  database fails with error 50000, and so do `MERGE`, `SELECT INTO` and DDL there.
+- Functions of another database work when they are one query or expression. Others fail
+  with error 50000.
+- Row-level security and column encryption of another database do not apply.
+- `IDENT_CURRENT('other.dbo.t')` is NULL.
+- The text of error 547 for a foreign key of another database does not name the key.

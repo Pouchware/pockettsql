@@ -2,8 +2,9 @@
 //!
 //! The names in a module belong to the database of the module, and the common
 //! table expressions of the query that uses it are not visible there.
+//! A statement that changes another database can run there in the same way.
 use pockettsql_types::collation::Name;
-use pockettsql_parser::{StmtList, SystemTimeClause, WindowSpec};
+use pockettsql_parser::{MergeMatchedAction, MergeWhen, StmtList, SystemTimeClause, WindowSpec};
 use super::group_windows::children;
 use super::*;
 
@@ -27,7 +28,7 @@ impl Module {
 
 impl BindContext<'_> {
     /// The storage name of the database in `name` when it is another one that exists.
-    fn other_catalog(&self, name: &ObjectName) -> Option<String> {
+    pub(super) fn other_catalog(&self, name: &ObjectName) -> Option<String> {
         let database = name.db_name().filter(|db| !db.same_name(&self.vars.current_database()))?;
         self.vars.attach_external_db(database).ok().flatten()
     }
@@ -82,6 +83,81 @@ impl BindContext<'_> {
         }
         Ok(Some(Module { meta, definition, foreign }))
     }
+}
+
+/// The database that has to run a statement.
+pub struct Home {
+    pub database: String,
+    /// The statement fires triggers there. In its own database it would not.
+    pub fires: bool,
+}
+
+/// Find the other database in which a statement belongs, because only that one
+/// has the triggers and the catalog that it needs.
+pub fn statement_home(stmt: &Stmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<Option<Home>, SqlError> {
+    let ctx = BindContext::new(conn, vars);
+    let there = |name: &ObjectName| -> Result<Option<(ObjectName, String)>, SqlError> {
+        let name = ctx.resolve_synonym_target(name)?.unwrap_or_else(|| name.clone());
+        if name.parts.len() != 3 || name.table_name().starts_with(['#', '@']) {
+            return Ok(None);
+        }
+        Ok(ctx.other_catalog(&name).map(|alias| (name, alias)))
+    };
+    let home = |name: &ObjectName, fires| name.db_name().map(|db| Home { database: db.to_owned(), fires });
+    let written = |target: &ObjectName, event: &str, joined: bool, output: &Option<OutputClause>| {
+        let Some((name, alias)) = there(target)? else {
+            let into = output.as_ref().and_then(|o| o.into_table.as_ref());
+            return Ok(match into { Some((into, _)) => there(into)?.and_then(|(name, _)| home(&name, false)), None => None });
+        };
+        let schema = name.schema_name().unwrap_or("dbo");
+        let table = pockettsql_catalog::schema::find_table_in_catalog(conn, &alias, schema, name.table_name())?;
+        // What a view writes is not known here.
+        let of_table = if table.is_some() { "t.parent_object_id = ?1" } else { "?1 IS NULL" };
+        let at = sqlite_ident(&alias);
+        let fires: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {at}.__sys_triggers t WHERE {of_table} AND t.parent_class = 1 AND t.{event} AND NOT t.is_disabled)"),
+            [table.as_ref().map(|t| t.object_id)], |r| r.get(0)).map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(if fires || joined || table.is_none() { home(&name, fires) } else { None })
+    };
+    match stmt {
+        Stmt::Insert(i) if !matches!(i.source, InsertSource::Exec(_)) => written(&i.table, "on_insert", false, &i.output),
+        Stmt::Insert(i) => Ok(written(&i.table, "on_insert", false, &None)?.filter(|home| home.fires)),
+        Stmt::Update(u) => match named_target(&u.target, &u.from, &u.ctes)? {
+            Some(target) => written(target, "on_update", !u.from.is_empty(), &u.output),
+            None => Ok(None),
+        },
+        Stmt::Delete(d) => match named_target(&d.target, &d.from, &d.ctes)? {
+            Some(target) => written(target, "on_delete", !d.from.is_empty(), &d.output),
+            None => Ok(None),
+        },
+        _ => {
+            let target = match stmt {
+                Stmt::Merge(m) => Some(&m.target),
+                Stmt::Select(q) => q.body.into_target(),
+                Stmt::CreateTable(t) => Some(&t.name),
+                Stmt::AlterTable(t) => Some(&t.name),
+                Stmt::CreateIndex(i) => Some(&i.table),
+                Stmt::DropTables { names, .. } => names.first()
+                    .filter(|first| names.iter().all(|n| n.db_name().zip(first.db_name()).is_some_and(|(a, b)| a.same_name(b)))),
+                Stmt::DropStatistics { targets } => targets.first().map(|(table, _)| table).filter(|_| targets.len() == 1),
+                Stmt::DropTable { name, .. } | Stmt::TruncateTable { name, .. } | Stmt::UpdateStatistics { target: name }
+                | Stmt::DropIndex { table: Some(name), .. } | Stmt::AlterIndex { table: name, .. }
+                | Stmt::CreateStatistics { table: name, .. } | Stmt::DbccCheckIdent { table: name, .. } => Some(name),
+                _ => None,
+            };
+            Ok(match target { Some(target) => there(target)?.and_then(|(name, _)| home(&name, false)), None => None })
+        }
+    }
+}
+
+/// The same statement for a session that has moved to another database.
+pub fn moved_statement(stmt: &Stmt, conn: &Connection, vars: &dyn SessionVarsView) -> Stmt {
+    let ctx = BindContext::new(conn, vars);
+    let database = vars.current_database();
+    let mut names = ModuleNames { ctx: &ctx, database: Some(&database), ctes: Vec::new() };
+    let mut stmt = stmt.clone();
+    names.statement(&mut stmt);
+    stmt
 }
 
 /// Give the names in a module the parts that they need outside of it.
@@ -143,10 +219,7 @@ impl ModuleNames<'_> {
 
     fn select(&mut self, query: &mut SelectStmt) {
         let outer = self.ctes.len();
-        for cte in &mut query.ctes {
-            self.ctes.push(cte.name.clone());
-            self.select(&mut cte.query);
-        }
+        self.with(&mut query.ctes);
         self.set(&mut query.body);
         self.order(&mut query.order_by);
         self.exprs(query.offset.iter_mut().chain(&mut query.fetch));
@@ -246,6 +319,12 @@ impl ModuleNames<'_> {
                     self.window(window);
                 }
             }
+            Expr::NextValueFor { name, over } => {
+                self.table(name);
+                if let Some(window) = over {
+                    self.window(window);
+                }
+            }
             Expr::JsonObjectAgg { key, value, .. } => self.exprs([key.as_mut(), value.as_mut()]),
             Expr::JsonArrayAgg { value, order_by, .. } => {
                 self.expr(value);
@@ -254,6 +333,98 @@ impl ModuleNames<'_> {
             _ => {}
         }
         self.exprs(children(expr));
+    }
+
+    fn target(&self, target: &mut ObjectName, from: &[TableRef]) {
+        let alias = target.parts.len() == 1 && from.iter().flat_map(TableRef::relations).any(|r| match r {
+            TableFactor::Table { name, alias, .. } => alias.as_deref().unwrap_or(name.table_name()).same_name(target.table_name()),
+            _ => false,
+        });
+        if !alias {
+            self.table(target);
+        }
+    }
+
+    fn output(&mut self, output: &mut Option<OutputClause>) {
+        if let Some(output) = output {
+            if let Some((name, _)) = &mut output.into_table {
+                self.table(name);
+            }
+            for item in &mut output.items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    self.expr(expr);
+                }
+            }
+        }
+    }
+
+    fn with(&mut self, ctes: &mut [Cte]) {
+        for cte in ctes {
+            self.ctes.push(cte.name.clone());
+            self.select(&mut cte.query);
+        }
+    }
+
+    fn statement(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Select(query) => self.select(query),
+            Stmt::Insert(i) => {
+                self.with(&mut i.ctes);
+                self.table(&mut i.table);
+                self.output(&mut i.output);
+                self.exprs(i.top.iter_mut().map(|top| top.expr.as_mut()));
+                match &mut i.source {
+                    InsertSource::Values(rows) => self.exprs(rows.iter_mut().flatten()),
+                    InsertSource::Select(query) => self.select(query),
+                    InsertSource::Exec(_) | InsertSource::DefaultValues => {}
+                }
+            }
+            Stmt::Update(u) => {
+                self.with(&mut u.ctes);
+                self.target(&mut u.target, &u.from);
+                self.output(&mut u.output);
+                self.exprs(u.top.iter_mut().map(|top| top.expr.as_mut()));
+                self.exprs(u.assignments.iter_mut().map(|(_, value)| value));
+                self.exprs(u.var_assignments.iter_mut().map(|v| &mut v.value));
+                for table in &mut u.from {
+                    self.source(table);
+                }
+                self.exprs(&mut u.where_clause);
+            }
+            Stmt::Delete(d) => {
+                self.with(&mut d.ctes);
+                self.target(&mut d.target, &d.from);
+                self.output(&mut d.output);
+                self.exprs(d.top.iter_mut().map(|top| top.expr.as_mut()));
+                for table in &mut d.from {
+                    self.source(table);
+                }
+                self.exprs(&mut d.where_clause);
+            }
+            Stmt::Merge(m) => {
+                self.with(&mut m.ctes);
+                self.table(&mut m.target);
+                self.output(&mut m.output);
+                self.exprs(m.top.iter_mut().map(|top| top.expr.as_mut()));
+                self.factor(&mut m.source);
+                self.expr(&mut m.on);
+                for clause in &mut m.when_clauses {
+                    match clause {
+                        MergeWhen::Matched { condition, action } | MergeWhen::NotMatchedBySource { condition, action } => {
+                            self.exprs(condition);
+                            if let MergeMatchedAction::Update(items) = action {
+                                self.exprs(items.iter_mut().map(|(_, value)| value));
+                            }
+                        }
+                        MergeWhen::NotMatchedByTarget { condition, values, .. } => {
+                            self.exprs(condition);
+                            self.exprs(values);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The statements of a function that can become an expression.

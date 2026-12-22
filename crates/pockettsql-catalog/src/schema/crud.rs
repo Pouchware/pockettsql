@@ -1426,20 +1426,24 @@ pub fn upsert_temporal_meta(
 }
 
 pub fn find_temporal_meta(conn: &Connection, object_id: i64) -> Result<Option<TemporalMeta>, SqlError> {
+    find_temporal_meta_in_catalog(conn, "main", object_id)
+}
+
+pub fn find_temporal_meta_in_catalog(conn: &Connection, alias: &str, object_id: i64) -> Result<Option<TemporalMeta>, SqlError> {
     // Session-local objects have negative IDs and no persistent catalog rows.
     if object_id < 0 {
         return Ok(None);
     }
     let mut stmt = conn
-        .prepare_cached(
-            // The names can change after versioning starts.
-            "SELECT COALESCE((SELECT c.name FROM __sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=1), start_col),
-                    COALESCE((SELECT c.name FROM __sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=2), end_col),
+        // The names can change after versioning starts.
+        .prepare_cached(&catalog_sql(alias,
+            "SELECT COALESCE((SELECT c.name FROM main.__sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=1), start_col),
+                    COALESCE((SELECT c.name FROM main.__sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=2), end_col),
                     history_object_id,
-                    COALESCE((SELECT h.physical_name FROM __sys_tables h WHERE h.object_id=history_object_id), history_physical_name),
+                    COALESCE((SELECT h.physical_name FROM main.__sys_tables h WHERE h.object_id=history_object_id), history_physical_name),
                     enabled
-             FROM __sys_temporal_tables t WHERE object_id = ?1",
-        )
+             FROM main.__sys_temporal_tables t WHERE object_id = ?1",
+        ))
         .map_err(|e| SqlError::internal(e.to_string()))?;
     stmt.query_row(params![object_id], |r| {
         Ok(TemporalMeta {

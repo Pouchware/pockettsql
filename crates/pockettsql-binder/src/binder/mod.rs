@@ -33,6 +33,7 @@ mod group_windows;
 mod indexed_views;
 mod management_functions;
 mod module_names;
+pub use module_names::{Home, moved_statement, statement_home};
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 mod row_limit;

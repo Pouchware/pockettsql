@@ -11,8 +11,8 @@ use aes_gcm::{
 };
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use pockettsql_types::{
-    SqlDecimal, SqlServerVersion, SqlType, SqlValue, compare_bin2, compare_ci_ai, compare_ci_as,
-    compare_cs_as, compare_turkish_ci_as, compare_turkish_cs_as, format_guid_upper, parse_guid_str,
+    SqlDecimal, SqlServerVersion, SqlType, SqlValue,
+    format_guid_upper, parse_guid_str,
 };
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -242,6 +242,8 @@ pub fn register_sqlite_extensions(
     for &(name, compare) in KEY_COLLATIONS {
         conn.create_collation(name, compare)?;
     }
+    let rules = pockettsql_types::Collation::default();
+    conn.create_collation("DATABASE_DEFAULT", move |a, b| rules.compare(a, b))?;
     conn.collation_needed(needed_collation)?;
 
     datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
@@ -265,28 +267,14 @@ pub fn register_sqlite_extensions(
 }
 
 type KeyComparison = fn(&str, &str) -> std::cmp::Ordering;
-/// The comparison of the collations that have no entry in `KEY_COLLATIONS`.
-fn named_comparison(name: &str) -> Option<KeyComparison> {
-    use pockettsql_types::Collation;
-    Some(match Collation::from_name(name)? {
-        Collation::Latin1GeneralBin2 => compare_bin2,
-        Collation::SqlLatin1GeneralCp1CsAs => compare_cs_as,
-        Collation::SqlLatin1GeneralCp1CiAi => compare_ci_ai,
-        Collation::TurkishCiAs | Collation::TurkishCiAsUtf8 => compare_turkish_ci_as,
-        Collation::TurkishCsAs => compare_turkish_cs_as,
-        _ => compare_ci_as,
-    })
-}
 
 /// SQLite asks for every other collation by name.
 fn needed_collation(conn: &Connection, name: &str) -> rusqlite::Result<()> {
-    named_comparison(name).map_or(Ok(()), |compare| conn.create_collation(name, compare))
+    pockettsql_types::Collation::from_name(name)
+        .map_or(Ok(()), |rules| conn.create_collation(name, move |a, b| rules.compare(a, b)))
 }
 
 const KEY_COLLATIONS: &[(&str, KeyComparison)] = &[
-    (pockettsql_types::collation::UNICODE_WORD, pockettsql_types::collation::compare_unicode_word),
-    ("SQL_Latin1_General_CP1_CI_AS", compare_ci_as),
-    ("DATABASE_DEFAULT", compare_ci_as),
     ("TSQL_VARIANT", pockettsql_types::variant::compare),
     ("TSQL_DECIMAL", compare_decimal_collation),
     ("DateTimeOffset_UTC", compare_offset),

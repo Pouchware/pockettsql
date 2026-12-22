@@ -225,7 +225,7 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collati
 
 /// Full T-SQL `LIKE` matcher supporting `%`, `_`, `[a-z]`, `[^x]`, optional `ESCAPE`, and CI/CS.
 pub fn tsql_like_matches(text: &str, pat: &str, escape: Option<char>, cs: bool) -> bool {
-    let collation = if cs { crate::Collation::Latin1GeneralBin2 } else { crate::Collation::default() };
+    let collation = if cs { crate::Collation::binary() } else { crate::Collation::default() };
     like_collated(text, pat, escape, collation, false)
 }
 
@@ -359,7 +359,7 @@ fn collect_text(
         for c in piece.chars() {
             let width = match result {
                 SqlType::NVarChar(_) => c.len_utf16(),
-                _ if coll == crate::Collation::Latin1General100CiAsUtf8 => c.len_utf8(),
+                _ if coll.utf8() => c.len_utf8(),
                 _ => 1,
             };
             let Some(left) = remaining.checked_sub(width) else { return false };
@@ -446,7 +446,7 @@ fn charindex_matches_naive_utf16_search() {
         let text: String = (0..draw() % 60).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
         let needle: String = (0..1 + draw() % 7).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
         let start = i64::from(draw() % 70) - 4;
-        let actual = replace_text(&text, &needle, "x😀", crate::Collation::Latin1GeneralBin2,
+        let actual = replace_text(&text, &needle, "x😀", crate::Collation::binary(),
             &crate::SqlType::NVarChar(None));
         assert_eq!(actual, text.replace(&needle, "x😀"), "replacement case {case}");
         let units = text.encode_utf16().collect::<Vec<_>>();
@@ -454,7 +454,7 @@ fn charindex_matches_naive_utf16_search() {
         let expected = units.windows(key.len()).enumerate()
             .skip(usize::try_from(start.max(1) - 1).unwrap())
             .find_map(|(i, w)| (w == key).then_some(i + 1)).unwrap_or(0);
-        assert_eq!(charindex(&needle, &text, start, crate::Collation::Latin1GeneralBin2),
+        assert_eq!(charindex(&needle, &text, start, crate::Collation::binary()),
             expected, "case {case}, {needle:?}, {text:?}, {start}");
     }
 }

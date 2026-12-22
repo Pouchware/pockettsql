@@ -161,8 +161,8 @@ fn update_statistics_mcv_histogram_and_showplan() {
     assert_eq!(status_row.0, 5000);
     let status_mcv = &status_row.3;
     assert!(
-        status_mcv.contains("hot"),
-        "expected HOT MCV in status stats, got: {status_mcv}"
+        status_mcv.contains("\"freq\":0.7}"),
+        "expected the frequency of HOT as MCV in status stats, got: {status_mcv}"
     );
     let score_hist = &score_row.4;
     assert!(

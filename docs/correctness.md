@@ -4561,8 +4561,6 @@ Two implicit collations in one operation give 468, or 457 where `varchar` values
 
 Differences that remain:
 
-- Comparison and order follow the case, accent and binary options and the Turkish letters. Other
-  rules of a language, kana, width and variation selectors do not count.
 - The pages 932, 936, 949 and 950 count two bytes for a character, but clients receive `?`, and
   a conversion to `varbinary` gives UTF-8.
 - `nvarchar` values with two collations are joined; the server gives 451. `CONCAT` gives 468.
@@ -4628,3 +4626,24 @@ read-only here, and dynamic on the server. A `FAST_FORWARD` cursor with `DISTINC
 row with a lower key in the same step is read next. A dynamic cursor over more than 100 rows
 notices a passed row that an `UPDATE` moves ahead only when a new row arrives. Rows of a heap come
 in the order of their insertion, not of the free space in its pages.
+
+### The order of text
+
+Measured on SQL Server 2022 and 2025. `sort_orders.tsv` has the order of every character of the
+Basic Multilingual Plane in the three generations of Windows collations, the letters that each
+language moves, letter pairs such as the Czech `ch`, and the `varchar` order of the SQL collations.
+A comparison looks at the letters first, then at accents, case, kana and width, and then at hyphens
+and apostrophes. In 670 lists of random words, two for each option of each collation, 661 had the
+order of the server. Earlier versions sorted other letters than A to Z by code point, so `ç` came
+after `z`, and case-sensitive collations put `B` before `a`. The first start with an older database
+builds its indexes again.
+
+Known differences:
+
+- In SQL collations, `nvarchar` columns do not treat `ß` as `ss` or `æ` as `ae` in `=`, `GROUP BY`
+  and `DISTINCT`. They do in Windows collations, and in every order.
+- `LIKE`, `CHARINDEX` and `REPLACE` compare one character with one character, so `ß` does not
+  contain `ss`.
+- East Asian collations sort ideographs like Latin1. Characters outside the plane come last.
+- `Hungarian_Technical` differs for some accents.
+- Names of objects follow case and the Turkish letters only.

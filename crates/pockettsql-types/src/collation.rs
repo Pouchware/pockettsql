@@ -1,69 +1,124 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 use crate::code_page::CodePage;
+use crate::sort_order::{Levels, Order};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Collation {
-    #[default]
-    SqlLatin1GeneralCp1CiAs,
-    UnicodeWordCiAs,
-    SqlLatin1GeneralCp1CiAi,
-    SqlLatin1GeneralCp1CsAs,
-    Latin1General100CiAs,
-    Latin1General100CiAsSc,
-    Latin1General100CiAsUtf8,
-    Latin1GeneralBin2,
-    TurkishCiAs,
-    TurkishCiAsUtf8,
-    TurkishCsAs,
+/// The rules of a collation for one kind of text.
+#[derive(Debug, Clone, Copy)]
+pub struct Collation {
+    info: &'static CollationInfo,
+    /// `None` compares the characters themselves.
+    order: Option<(&'static Order, Levels)>,
+    unicode: bool,
+}
+
+impl PartialEq for Collation {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.info, other.info) && self.unicode == other.unicode
+    }
+}
+
+impl Eq for Collation {}
+
+impl Default for Collation {
+    fn default() -> Self {
+        static RULES: LazyLock<Collation> = LazyLock::new(|| Collation::new(*DEFAULT_INFO, false));
+        *RULES
+    }
 }
 
 impl Collation {
+    fn new(info: &'static CollationInfo, unicode: bool) -> Self {
+        let has = |option: &str| info.has(option);
+        let order = (!info.is_binary()).then(|| {
+            let mut family = info.family;
+            let sql = family.starts_with("SQL_");
+            if sql && unicode {
+                family = info.windows_family();
+            }
+            let options = if sql && !unicode { info.name } else { family };
+            (Order::shared(options), Levels {
+                accent: !has("AI"), case: has("CS"),
+                kana: has("KS"), width: has("WS"),
+            })
+        });
+        // Windows collations have one order for all text.
+        Self { info, order, unicode: unicode && info.family.starts_with("SQL_") }
+    }
+
     /// The rules of the current database.
     pub fn of_database() -> Self {
-        other_database_collation().and_then(|info| Self::from_name(info.name)).unwrap_or_default()
+        other_database_collation().map_or_else(Self::default, |info| Self::known(info, false))
+    }
+
+    /// The rules that compare characters by their number.
+    pub fn binary() -> Self {
+        static RULES: LazyLock<Collation> =
+            LazyLock::new(|| Collation::from_name("Latin1_General_BIN2").unwrap_or_default());
+        *RULES
+    }
+
+    /// The case mapping of `i` in Turkish.
+    pub fn turkish() -> Self {
+        static RULES: LazyLock<Collation> =
+            LazyLock::new(|| Collation::from_name("Turkish_CI_AS").unwrap_or_default());
+        *RULES
+    }
+
+    /// The default rules, but a character is always one position.
+    pub fn of_characters() -> Self {
+        static RULES: LazyLock<Collation> =
+            LazyLock::new(|| Collation::from_name("Latin1_General_100_CI_AS_SC").unwrap_or_default());
+        *RULES
+    }
+
+    fn known(info: &'static CollationInfo, unicode: bool) -> Self {
+        info.rules[usize::from(unicode)].get_or_init(|| Box::new(Self::new(info, unicode))).as_ref().to_owned()
+    }
+
+    pub fn utf8(self) -> bool {
+        self.info.utf8
     }
 
     /// Width of `varchar` text in bytes.
     pub fn varchar_bytes(self, text: &str) -> usize {
-        if matches!(self, Self::Latin1General100CiAsUtf8 | Self::TurkishCiAsUtf8) || text.is_ascii() {
+        if self.info.utf8 || text.is_ascii() {
             text.len()
         } else {
             text.encode_utf16().count()
         }
     }
 
-    /// The comparison rules of a collation. Languages without their own rules
-    /// here compare like Latin1.
+    /// The rules of a collation, or of its `nvarchar` text when the name has
+    /// the prefix of `comparison_name`.
     pub fn from_name(raw: &str) -> Option<Self> {
-        let info = CollationInfo::find(raw)?;
-        let name = info.name;
-        let has = |part: &str| name.contains(part);
-        let turkish = ["Turkish", "Azeri_Latin"].iter().any(|p| name.starts_with(p)) || has("_CP1254_");
-        Some(if has("_BIN") {
-            Self::Latin1GeneralBin2
-        } else if has("_CS_") {
-            if turkish { Self::TurkishCsAs } else { Self::SqlLatin1GeneralCp1CsAs }
-        } else if has("_CI_AI") {
-            Self::SqlLatin1GeneralCp1CiAi
-        } else if turkish {
-            if info.utf8 { Self::TurkishCiAsUtf8 } else { Self::TurkishCiAs }
-        } else if info.utf8 {
-            Self::Latin1General100CiAsUtf8
-        } else if has("_SC") || has("_140_") || has("_160_") {
-            Self::Latin1General100CiAsSc
-        } else if name == DEFAULT_COLLATION {
-            Self::SqlLatin1GeneralCp1CiAs
-        } else {
-            Self::Latin1General100CiAs
-        })
+        if raw == UNICODE_WORD {
+            return Some(Self::known(*DEFAULT_INFO, true));
+        }
+        match raw.strip_prefix(UNICODE_PREFIX) {
+            Some(name) => CollationInfo::find(name).map(|info| Self::known(info, true)),
+            None => CollationInfo::find(raw).map(|info| Self::known(info, false)),
+        }
+    }
+
+    /// The rules for the values of a type.
+    pub fn for_type(self, ty: &crate::SqlType) -> Self {
+        if is_national(ty) { Self::known(self.info, true) } else { self }
     }
 
     pub fn supplementary_characters(self) -> bool {
-        matches!(self, Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 | Self::TurkishCiAsUtf8)
+        self.info.utf8 || ["_SC", "_140_", "_160_"].iter().any(|part| self.info.name.contains(part))
+    }
+
+    pub fn compare(self, a: &str, b: &str) -> Ordering {
+        let (a, b) = (trim_trailing_spaces(a), trim_trailing_spaces(b));
+        match self.order {
+            Some((order, levels)) => order.compare(a, b, levels),
+            None => a.cmp(b),
+        }
     }
 
     pub fn text_len(self, input: &str) -> usize {
@@ -76,7 +131,8 @@ impl Collation {
     }
 
     pub fn uses_turkish_casing(self) -> bool {
-        matches!(self, Self::TurkishCiAs | Self::TurkishCiAsUtf8 | Self::TurkishCsAs)
+        self.order.is_some() && (["Turkish", "Azeri_Latin"].iter().any(|p| self.info.name.starts_with(p))
+            || self.info.name.contains("_CP1254_"))
     }
 
     /// Case conversion preserves spaces and applies even for case-sensitive
@@ -101,124 +157,80 @@ impl Collation {
 
     /// Fold text without trimming. Pattern matching retains literal spaces.
     pub fn fold(self, s: &str) -> String {
-        match self {
-            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
-            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if s.is_ascii() =>
-                s.to_ascii_lowercase(),
-            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
-            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
-                s.chars().flat_map(char::to_lowercase).collect(),
-            Self::SqlLatin1GeneralCp1CiAi => accent_insensitive_chars(s).collect(),
-            Self::TurkishCiAs | Self::TurkishCiAsUtf8 => s.chars().map(turkish_lower).collect(),
-            _ => s.to_owned(),
-        }
+        s.chars().map(|c| self.pattern_char(c)).collect()
     }
 
     // LIKE consumes one input character per literal or wildcard. Escape
     // handling and bracket syntax must be parsed before case folding.
     pub(crate) fn pattern_char(self, c: char) -> char {
-        match self {
-            Self::TurkishCiAs | Self::TurkishCiAsUtf8 => turkish_lower(c),
-            Self::SqlLatin1GeneralCp1CiAi => fold_ci_ai_char(c),
-            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
-            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
-                c.to_ascii_lowercase(),
-            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
-            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
-                c.to_lowercase().next().unwrap_or(c),
-            _ => c,
+        type Key = (usize, u8);
+        type Places = &'static HashMap<char, char>;
+        static PLACES: LazyLock<RwLock<HashMap<Key, Places>>> = LazyLock::new(RwLock::default);
+        let Some((order, levels)) = self.order else { return c };
+        thread_local! {
+            static LAST: Cell<Option<(Key, Places)>> = const { Cell::new(None) };
         }
+        let key = (std::ptr::from_ref(order) as usize, levels.bits());
+        let places = match LAST.get() {
+            Some((last, places)) if last == key => places,
+            _ => {
+                let known = PLACES.read().ok().and_then(|places| places.get(&key).copied());
+                let places = known.unwrap_or_else(|| {
+                    let places: &'static _ = Box::leak(Box::new(order.places(levels)));
+                    PLACES.write().map_or(places, |mut all| *all.entry(key).or_insert(places))
+                });
+                LAST.set(Some((key, places)));
+                places
+            }
+        };
+        places.get(&c).copied().unwrap_or(c)
     }
 
     pub fn key(self, s: &str) -> String {
-        if self == Self::UnicodeWordCiAs { return word_weights(s).collect(); }
-        self.fold(trim_trailing_spaces(s))
+        let s = trim_trailing_spaces(s);
+        match self.order {
+            Some((order, levels)) => order.key(s, levels),
+            None => s.to_owned(),
+        }
     }
-
 
     pub fn name(&self) -> &'static str {
-        match self {
-            Collation::UnicodeWordCiAs | Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
-            Collation::SqlLatin1GeneralCp1CiAi => "SQL_Latin1_General_CP1_CI_AI",
-            Collation::SqlLatin1GeneralCp1CsAs => "SQL_Latin1_General_CP1_CS_AS",
-            Collation::Latin1General100CiAs => "Latin1_General_100_CI_AS",
-            Collation::Latin1General100CiAsSc => "Latin1_General_100_CI_AS_SC",
-            Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_SC_UTF8",
-            Collation::Latin1GeneralBin2 => "Latin1_General_BIN2",
-            Collation::TurkishCiAs => "Turkish_CI_AS",
-            Collation::TurkishCiAsUtf8 => "Turkish_100_CI_AS_SC_UTF8",
-            Collation::TurkishCsAs => "Turkish_CS_AS",
-        }
+        self.info.name
     }
 }
 
-/// SQL Latin1 uses word sorting for Unicode operands. Keep this separate
-/// from the ANSI comparator registered on existing SQLite indexes.
+/// The name of the order of `nvarchar` text in the default collation. Indexes
+/// of existing databases have it.
 pub const UNICODE_WORD: &str = "TSQL_UNICODE_WORD_CI_AS";
+const UNICODE_PREFIX: &str = "TSQL_UNICODE_";
 
+fn is_national(ty: &crate::SqlType) -> bool {
+    matches!(ty, crate::SqlType::NChar(_) | crate::SqlType::NVarChar(_))
+}
+
+/// SQL collations have another order for `nvarchar` than for `varchar`.
 pub fn comparison_name<'a>(name: &'a str, ty: &crate::SqlType) -> &'a str {
-    if name == "SQL_Latin1_General_CP1_CI_AS" && matches!(ty, crate::SqlType::NChar(_) | crate::SqlType::NVarChar(_)) {
+    if !is_national(ty) || !name.starts_with("SQL_") {
+        name
+    } else if name == DEFAULT_COLLATION {
         UNICODE_WORD
     } else {
-        name
+        CollationInfo::find(name).map_or(name, |info| info.unicode_name)
     }
-}
-
-// ASCII weights under the Unicode SQL Latin1 profile. Non-ASCII letters
-// retain the existing lowercase fallback until full locale tables exist.
-const PUNCTUATION: &[u8] = br##" !"#$%&()*,./:;?@[\]^_`{|}~+<=>"##;
-
-fn primary(c: char) -> char {
-    if c.is_ascii_punctuation()
-        && let Some((weight, _)) = (33u8..).zip(PUNCTUATION).find(|(_, p)| char::from(**p) == c)
-    {
-        return char::from(weight);
-    }
-    if c.is_ascii_digit() {
-        return char::from_u32(65 + u32::from(c) - u32::from('0')).unwrap_or(c);
-    }
-    if c <= ' ' { return char::from_u32(c as u32 + 1).unwrap_or(c); }
-    c
-}
-
-fn word_weights(text: &str) -> impl Iterator<Item = char> + '_ {
-    let text = trim_trailing_spaces(text);
-    let letters = text.chars().filter(|c| !matches!(c, '-' | '\''))
-        .flat_map(char::to_lowercase).map(primary);
-    // A secondary run distinguishes equal primary strings by the position
-    // and identity of each deferred mark. Fixed-width big-endian positions
-    // preserve order when planner keys are compared as UTF-8.
-    let marks = text.chars().flat_map(char::to_lowercase).enumerate()
-        .filter(|(_, c)| matches!(c, '\'' | '-'))
-        .flat_map(|(i, c)| (i as u64).to_be_bytes().into_iter().map(char::from)
-            .chain(std::iter::once(c)));
-    letters.chain(std::iter::once('\0')).chain(marks)
-}
-
-pub fn compare_unicode_word(a: &str, b: &str) -> Ordering {
-    let left = trim_trailing_spaces(a).as_bytes();
-    let right = trim_trailing_spaces(b).as_bytes();
-    // For ASCII letters and digits the primary ordering is identical to
-    // folded byte order. A deferred mark may change the result even at the
-    // end of a prefix, so restart on any other character.
-    for (&x, &y) in left.iter().zip(right) {
-        if !x.is_ascii_alphanumeric() || !y.is_ascii_alphanumeric() {
-            return word_weights(a).cmp(word_weights(b));
-        }
-        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        if ord != Ordering::Equal { return ord; }
-    }
-    if left.len() == right.len() { return Ordering::Equal; }
-    word_weights(a).cmp(word_weights(b))
 }
 
 pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
 
 /// The properties of a collation of SQL Server.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CollationInfo {
     /// The name as the server writes it.
     pub name: &'static str,
+    /// The name without its options.
+    family: &'static str,
+    unicode_name: &'static str,
+    /// The rules for `varchar` and for `nvarchar`.
+    rules: [OnceLock<Box<Collation>>; 2],
     pub code_page: u16,
     pub utf8: bool,
     pub lcid: u32,
@@ -345,7 +357,23 @@ fn windows_options(family: &str, options: &str, generation: &str) -> bool {
     }
 }
 
+impl PartialEq for CollationInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for CollationInfo {}
+
 impl CollationInfo {
+    /// The Windows collation that orders the `nvarchar` text of an SQL collation.
+    fn windows_family(&self) -> &'static str {
+        let lcid = self.lcid.to_string();
+        FAMILIES.iter().find(|[family, _, other, version, ..]| {
+            !family.starts_with("SQL_") && *version == "0" && *other == lcid
+        }).map_or("Latin1_General", |[family, ..]| family)
+    }
+
     /// The collation of the server, of master and of tempdb.
     pub fn server() -> &'static Self {
         *DEFAULT_INFO
@@ -390,6 +418,9 @@ impl CollationInfo {
             let utf8 = options.ends_with("UTF8");
             let info = Self {
                 name: Box::leak(format!("{family}_{options}").into_boxed_str()),
+                family,
+                unicode_name: Box::leak(format!("{UNICODE_PREFIX}{family}_{options}").into_boxed_str()),
+                rules: Default::default(),
                 code_page: if utf8 { 65001 } else { code_page.parse().ok()? },
                 utf8,
                 lcid: lcid.parse().ok()?,
@@ -544,144 +575,58 @@ pub fn trim_trailing_spaces(s: &str) -> &str {
     s.trim_end_matches(' ')
 }
 
-/// Compare two strings using SQL Server `SQL_Latin1_General_CP1_CI_AS` semantics:
-/// case-insensitive (Unicode-aware lowercase folding) and trailing-space-insensitive.
-pub fn compare_ci_as(a: &str, b: &str) -> Ordering {
-    let ta = trim_trailing_spaces(a);
-    let tb = trim_trailing_spaces(b);
-
-    // Fast ASCII path
-    if ta.is_ascii() && tb.is_ascii() {
-        for (ba, bb) in ta.bytes().zip(tb.bytes()) {
-            let ca = ba.to_ascii_lowercase();
-            let cb = bb.to_ascii_lowercase();
-            if ca != cb {
-                return ca.cmp(&cb);
-            }
-        }
-        return ta.len().cmp(&tb.len());
-    }
-
-    let mut ia = ta.chars().flat_map(|c| c.to_lowercase());
-    let mut ib = tb.chars().flat_map(|c| c.to_lowercase());
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(ca), Some(cb)) => {
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-            }
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => return Ordering::Equal,
-        }
-    }
-}
-
-/// Case-sensitive, accent-sensitive, ANSI trailing-space-trimmed comparison (`*_CS_AS`).
-pub fn compare_cs_as(a: &str, b: &str) -> Ordering {
-    trim_trailing_spaces(a).cmp(trim_trailing_spaces(b))
-}
-
-fn fold_ci_ai_char(c: char) -> char {
-    let folded = match c {
-        'À'..='Å' | 'à'..='å' | 'Ā'..='Ą' | 'ā'..='ą' => 'a',
-        'Ç' | 'ç' | 'Ć'..='Č' | 'ć'..='č' => 'c',
-        'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
-        'È'..='Ë' | 'è'..='ë' | 'Ē'..='Ě' | 'ē'..='ě' => 'e',
-        'Ĝ'..='Ģ' | 'ĝ'..='ģ' => 'g',
-        'Ĥ'..='Ħ' | 'ĥ'..='ħ' => 'h',
-        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' | 'ĩ'..='ı' => 'i',
-        'Ĵ' | 'ĵ' => 'j',
-        'Ķ' | 'ķ' => 'k',
-        'Ĺ'..='Ł' | 'ĺ'..='ł' => 'l',
-        'Ñ' | 'ñ' | 'Ń'..='Ň' | 'ń'..='ň' => 'n',
-        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō'..='Ő' | 'ō'..='ő' => 'o',
-        'Ŕ'..='Ř' | 'ŕ'..='ř' => 'r',
-        'Ś'..='Š' | 'ś'..='š' => 's',
-        'Ţ'..='Ŧ' | 'ţ'..='ŧ' => 't',
-        'Ù'..='Ü' | 'ù'..='ü' | 'Ũ'..='Ű' | 'ũ'..='ű' => 'u',
-        'Ŵ' | 'ŵ' => 'w',
-        'Ý' | 'Ÿ' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' => 'y',
-        'Ź'..='Ž' | 'ź'..='ž' => 'z',
-        other => other,
-    };
-    folded.to_lowercase().next().unwrap_or(folded)
-}
-
-/// Case-insensitive, accent-insensitive comparison (`SQL_Latin1_General_CP1_CI_AI`).
-pub fn compare_ci_ai(a: &str, b: &str) -> Ordering {
-    let ta = trim_trailing_spaces(a);
-    let tb = trim_trailing_spaces(b);
-    accent_insensitive_chars(ta).cmp(accent_insensitive_chars(tb))
-}
-
-fn accent_insensitive_chars(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.chars()
-        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
-        .map(fold_ci_ai_char)
-}
-
-/// Codepoint binary comparison (`*_BIN2`) — ignores trailing ASCII spaces and preserves case.
-pub fn compare_bin2(a: &str, b: &str) -> Ordering {
-    trim_trailing_spaces(a)
-        .as_bytes()
-        .cmp(trim_trailing_spaces(b).as_bytes())
-}
-
-fn turkish_lower(c: char) -> char {
-    match c {
-        'I' => 'ı',
-        'İ' => 'i',
-        'Ç' => 'ç',
-        'Ğ' => 'ğ',
-        'Ö' => 'ö',
-        'Ş' => 'ş',
-        'Ü' => 'ü',
-        other => other.to_lowercase().next().unwrap_or(other),
-    }
-}
-
-/// Turkish `Turkish_CI_AS`: `I` <-> `ı`, `İ` <-> `i`, trailing spaces trimmed.
-pub fn compare_turkish_ci_as(a: &str, b: &str) -> Ordering {
-    let ta = trim_trailing_spaces(a);
-    let tb = trim_trailing_spaces(b);
-    let mut ia = ta.chars().map(turkish_lower);
-    let mut ib = tb.chars().map(turkish_lower);
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(ca), Some(cb)) => {
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-            }
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => return Ordering::Equal,
-        }
-    }
-}
-
-/// Turkish `Turkish_CS_AS`: case-sensitive, trailing spaces trimmed.
-pub fn compare_turkish_cs_as(a: &str, b: &str) -> Ordering {
-    trim_trailing_spaces(a).cmp(trim_trailing_spaces(b))
-}
-
-pub fn eq_ci_as(a: &str, b: &str) -> bool {
-    compare_ci_as(a, b) == Ordering::Equal
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn compare(name: &str, a: &str, b: &str) -> Ordering {
+        Collation::from_name(name).unwrap().compare(a, b)
+    }
+
+    fn sorted(name: &str, words: &str) -> String {
+        let rules = Collation::from_name(name).unwrap();
+        let mut words: Vec<&str> = words.split(' ').collect();
+        words.sort_by(|a, b| rules.compare(a, b));
+        for pair in words.windows(2) {
+            assert_eq!(rules.compare(pair[0], pair[1]), rules.key(pair[0]).cmp(&rules.key(pair[1])), "{pair:?}");
+        }
+        words.join(" ")
+    }
+
+    #[test]
+    fn letters_have_the_order_of_the_server() {
+        assert_eq!(sorted("Turkish_CI_AS", "zil şal sel ünal ulu örs on ince ılık hız dağ çay cam"),
+            "cam çay dağ hız ılık ince on örs sel şal ulu ünal zil");
+        assert_eq!(sorted("SQL_Latin1_General_CP1_CI_AS", "zil sel çay cam cb straßf strasse straße aet æs aes"),
+            "aes æs aet cam çay cb sel strasse straße straßf zil");
+        assert_eq!(sorted("Latin1_General_CS_AS", "ac Áb áb AB A-b Ab aB a-b ab aa"), "aa ab a-b aB Ab A-b AB áb Áb ac");
+        assert_eq!(sorted("SQL_Latin1_General_CP1_CS_AS", "ac áb Áb ab aB Ab AB aa a-b A-b"),
+            "A-b a-b aa AB Ab aB ab Áb áb ac");
+        assert_eq!(sorted("Czech_CI_AS", "i ch cha hz h cz cH"), "cH cz h hz ch cha i");
+        assert_eq!(sorted("Danish_Norwegian_CI_AS", "aab åb aa å øa z az aA"), "aA az z øa å aa åb aab");
+        assert_eq!(sorted("Estonian_CI_AS", "z t u s"), "s z t u");
+    }
+
     #[test]
     fn ci_as_trailing_spaces_and_unicode() {
-        assert_eq!(compare_ci_as("ilyas", "ILYAS   "), Ordering::Equal);
-        assert_ne!(compare_ci_as("İlyas", "ilyas"), Ordering::Equal);
-        assert_eq!(compare_ci_as("ÜBER", "über  "), Ordering::Equal);
-        assert_eq!(compare_ci_as("abc", "abd"), Ordering::Less);
-        assert_eq!(compare_ci_as("  abc", "abc  "), Ordering::Less);
+        let compare = |a, b| compare(DEFAULT_COLLATION, a, b);
+        assert_eq!(compare("ilyas", "ILYAS   "), Ordering::Equal);
+        assert_ne!(compare("İlyas", "ilyas"), Ordering::Equal);
+        assert_eq!(compare("ÜBER", "über  "), Ordering::Equal);
+        assert_eq!(compare("abc", "abd"), Ordering::Less);
+        assert_eq!(compare("  abc", "abc  "), Ordering::Less);
+    }
+
+    #[test]
+    fn letters_stand_for_others_and_marks_join_them() {
+        for (a, b, equal) in [("straße", "STRASSE", true), ("æ", "ae", true), ("e\u{301}", "é", true), ("é", "e", false),
+            ("ａ", "a", true), ("あ", "ア", true), ("a\u{ad}b", "ab", false)] {
+            assert_eq!(compare("Latin1_General_CI_AS", a, b).is_eq(), equal, "{a} {b}");
+        }
+        assert!(compare("Latin1_General_CI_AI", "é", "E").is_eq());
+        assert!(compare("Latin1_General_CS_AI", "é", "E").is_ne());
+        assert!(compare("Latin1_General_CI_AS_KS", "あ", "ア").is_ne());
+        assert!(compare("Latin1_General_CI_AS_WS", "ａ", "a").is_ne());
     }
 
     #[test]
@@ -699,26 +644,26 @@ mod tests {
 
     #[test]
     fn turkish_cs_and_bin2_collations() {
-        assert_eq!(compare_turkish_ci_as("İSTANBUL", "istanbul  "), Ordering::Equal);
-        assert_eq!(compare_turkish_ci_as("ISPARTA", "ısparta"), Ordering::Equal);
-        assert_ne!(compare_turkish_ci_as("I", "i"), Ordering::Equal);
-        assert_eq!(compare_cs_as("abc   ", "abc"), Ordering::Equal);
-        assert_ne!(compare_cs_as("Abc", "abc"), Ordering::Equal);
-        assert_eq!(compare_bin2("abc ", "abc"), Ordering::Equal);
-        assert_ne!(compare_bin2("Abc", "abc"), Ordering::Equal);
+        assert!(compare("Turkish_CI_AS", "İSTANBUL", "istanbul  ").is_eq());
+        assert!(compare("Turkish_CI_AS", "ISPARTA", "ısparta").is_eq());
+        assert!(compare("Turkish_CI_AS", "I", "i").is_ne());
+        assert!(compare("Latin1_General_CS_AS", "abc   ", "abc").is_eq());
+        assert!(compare("Latin1_General_CS_AS", "Abc", "abc").is_ne());
+        assert!(compare("Latin1_General_BIN2", "abc ", "abc").is_eq());
+        assert!(compare("Latin1_General_BIN2", "Abc", "abc").is_ne());
     }
-}
 
-#[test]
-fn unicode_word_order_agrees_with_owned_planner_keys() {
-    let words = ["", " ", "1", "10", "'1", "-10", "1-0", "0", "--1", "a", "a b", "A  ",
-        "ab", "a-b", "a'b", "ab-", "a--b", "\0", "İ", "İ-1", "a😀b", "a.b", "a_b", "a+b"];
-    let key = |s| Collation::UnicodeWordCiAs.key(s);
-    for a in words {
-        for b in words {
-            let order = compare_unicode_word(a, b);
-            assert_eq!(order, key(a).cmp(&key(b)), "{a:?}, {b:?}");
-            assert_eq!(order.is_eq(), compare_ci_as(a, b).is_eq(), "{a:?}, {b:?}");
+    #[test]
+    fn unicode_word_order_agrees_with_owned_planner_keys() {
+        let words = ["", " ", "1", "10", "'1", "-10", "1-0", "0", "--1", "a", "a b", "A  ", "é", "e\u{301}", "ß", "ss", "Ab",
+            "ab", "a-b", "a'b", "ab-", "a--b", "\0", "İ", "İ-1", "a😀b", "a.b", "a_b", "a+b"];
+        for name in [UNICODE_WORD, "Latin1_General_CS_AS", "Hungarian_CI_AI", DEFAULT_COLLATION] {
+            let rules = Collation::from_name(name).unwrap();
+            for a in words {
+                for b in words {
+                    assert_eq!(rules.compare(a, b), rules.key(a).cmp(&rules.key(b)), "{name}: {a:?}, {b:?}");
+                }
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ fn call(name: &str, arg: Expr) -> Expr {
 
 #[test]
 fn native_case_mapping_uses_input_locale_through_nested_calls() {
-    for collation in [Collation::TurkishCiAs, Collation::TurkishCsAs] {
+    for collation in [Collation::turkish(), Collation::from_name("Turkish_CS_AS").unwrap()] {
         let schema = RowSchema::from_vec(vec![RowColMeta {
             rel_idx: 0,
             alias_lower: "t".into(),
@@ -60,7 +60,7 @@ fn native_charindex_uses_declared_source_width_and_collation() {
             col_lower: "k".into(),
             sql_type: ty,
             nullable: true,
-            collation: Collation::TurkishCiAs,
+            collation: Collation::turkish(),
         }]);
         let mut expr = call("CHARINDEX", Expr::String { value: "I".into(), is_unicode: true });
         if let Expr::FunctionCall { args, .. } = &mut expr {
@@ -74,8 +74,8 @@ fn native_charindex_uses_declared_source_width_and_collation() {
 #[test]
 fn native_replacement_preserves_original_unmatched_text() {
     for (collation, expected) in [
-        (Collation::TurkishCiAs, "xxiİ "),
-        (Collation::Latin1GeneralBin2, "xıiİ "),
+        (Collation::turkish(), "xxiİ "),
+        (Collation::binary(), "xıiİ "),
     ] {
         let schema = RowSchema::from_vec(vec![RowColMeta {
             rel_idx: 0,

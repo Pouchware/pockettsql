@@ -5,17 +5,40 @@ use rusqlite::Connection;
 use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER as TRIGGERS;
 
 /// `PRAGMA user_version` of a database that has one text form per timestamp.
-const VERSION: i64 = 1;
+const ONE_FORM: i64 = 1;
+/// The version whose indexes have the measured order of characters.
+const MEASURED_ORDER: i64 = 2;
+const VERSION: i64 = MEASURED_ORDER;
+
+fn version(conn: &Connection) -> Result<i64, SqlError> {
+    conn.query_row("PRAGMA main.user_version", [], |r| r.get(0)).map_err(storage)
+}
+
+/// Earlier versions sorted text by code points. Build its indexes again before
+/// any other step reads them.
+pub(super) fn rebuild_indexes(conn: &Connection) -> Result<(), SqlError> {
+    if version(conn)? >= MEASURED_ORDER {
+        return Ok(());
+    }
+    conn.execute_batch("REINDEX").map_err(storage)
+}
 
 fn storage(e: rusqlite::Error) -> SqlError {
     SqlError::internal(e.to_string())
 }
 
 pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
-    let version: i64 = conn.query_row("PRAGMA main.user_version", [], |r| r.get(0)).map_err(storage)?;
+    let version = version(conn)?;
     if version >= VERSION {
         return Ok(());
     }
+    if version < ONE_FORM {
+        normalize_all(conn)?;
+    }
+    conn.execute_batch(&format!("PRAGMA main.user_version={VERSION}")).map_err(storage)
+}
+
+fn normalize_all(conn: &Connection) -> Result<(), SqlError> {
     let columns = conn
         .prepare(
             "SELECT t.physical_name,c.name FROM __sys_tables t
@@ -37,8 +60,7 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
     conn.set_db_config(TRIGGERS, false).map_err(storage)?;
     let result = columns.iter().try_for_each(|(table, column)| normalize(conn, table, column));
     conn.set_db_config(TRIGGERS, enabled).map_err(storage)?;
-    result?;
-    conn.execute_batch(&format!("PRAGMA main.user_version={VERSION}")).map_err(storage)
+    result
 }
 
 fn normalize(conn: &Connection, table: &str, column: &str) -> Result<(), SqlError> {

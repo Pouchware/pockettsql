@@ -235,6 +235,7 @@ pub fn physical_table_name(schema: &str, table: &str) -> String {
 
 pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
     catalog_transaction(conn, |conn| {
+        timestamps::rebuild_indexes(conn)?;
         tables_ddl::create_catalog_tables(conn)?;
         typed_keys::upgrade(conn)?;
         reconcile_text_collations(conn)?;

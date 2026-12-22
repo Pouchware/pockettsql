@@ -63,7 +63,7 @@ pub fn compare(a: &str, b: &str) -> Ordering {
     let left = key(a).unwrap_or_else(|| Key::Invalid(a.to_owned()));
     let right = key(b).unwrap_or_else(|| Key::Invalid(b.to_owned()));
     match (&left, &right) {
-        (Key::Character(a), Key::Character(b)) => crate::collation::compare_unicode_word(a, b),
+        (Key::Character(a), Key::Character(b)) => crate::Collation::default().for_type(&crate::SqlType::NVarChar(None)).compare(a, b),
         _ => left.cmp(&right),
     }
 }

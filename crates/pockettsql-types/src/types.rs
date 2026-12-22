@@ -340,7 +340,7 @@ impl SqlType {
     // SQL metadata reserves up to eight bytes per UTF-8 position and two
     // UTF-16 units per SC position. Actual storage uses the encoded length.
     fn position_capacity(coll: crate::Collation, unicode: bool) -> u64 {
-        if !unicode && coll == crate::Collation::Latin1General100CiAsUtf8 { 8 }
+        if !unicode && coll.utf8() { 8 }
         else if unicode && coll.supplementary_characters() { 2 }
         else { 1 }
     }

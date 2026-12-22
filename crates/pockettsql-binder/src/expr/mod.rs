@@ -47,7 +47,7 @@ impl BoundExpr {
     pub(crate) fn ordered(self, name: Option<&str>) -> String {
         let suffix = unicode_order_suffix(&self.sql_type, name);
         let mut sql = self.into_order_sql();
-        sql.push_str(suffix);
+        sql.push_str(&suffix);
         sql
     }
 
@@ -67,11 +67,10 @@ impl BoundExpr {
     }
 }
 
-pub(crate) fn unicode_order_suffix(ty: &SqlType, name: Option<&str>) -> &'static str {
+pub(crate) fn unicode_order_suffix(ty: &SqlType, name: Option<&str>) -> String {
     let name = name.unwrap_or_else(|| database_collation().name);
-    if pockettsql_types::collation::comparison_name(name, ty) == pockettsql_types::collation::UNICODE_WORD {
-        " COLLATE TSQL_UNICODE_WORD_CI_AS"
-    } else { "" }
+    let compared = pockettsql_types::collation::comparison_name(name, ty);
+    if compared == name { String::new() } else { format!(" COLLATE {compared}") }
 }
 
 // Deferred weights change ordering but retain literal punctuation for

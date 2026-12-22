@@ -56,10 +56,7 @@ impl TableStats {
 }
 
 pub fn column_collation(col: &ColumnCatalogMeta) -> Collation {
-    let coll = col.collation_name.as_deref().and_then(Collation::from_name).unwrap_or_default();
-    if pockettsql_types::collation::comparison_name(coll.name(), &col.sql_type) == pockettsql_types::collation::UNICODE_WORD {
-        Collation::UnicodeWordCiAs
-    } else { coll }
+    col.collation_name.as_deref().and_then(Collation::from_name).unwrap_or_default().for_type(&col.sql_type)
 }
 
 fn next_xorshift64(state: &mut u64) -> u64 {

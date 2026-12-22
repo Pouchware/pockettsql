@@ -505,7 +505,7 @@ fn lower_select(
             crate::expr::check_sortable(&be.sql_type)?;
             let word = crate::expr::unicode_order_suffix(&be.sql_type, order_collation);
             let coll = if !word.is_empty() {
-                word
+                word.as_str()
             } else if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
             } else if be.sql_type.is_string() && crate::expr::text_input(&o.expr).is_none() && !matches!(o.expr,

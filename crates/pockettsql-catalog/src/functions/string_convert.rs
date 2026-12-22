@@ -129,7 +129,7 @@ pub(super) fn register_string_and_convert_udfs(
             use pockettsql_types::Collation;
             let coll = if ctx.len() == 1 {
                 // Preserve scalar counting for legacy stored expressions.
-                Collation::Latin1General100CiAsSc
+                Collation::of_characters()
             } else {
                 ctx.get_raw(1).as_str().ok().and_then(Collation::from_name)
                     .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid LEN collation."))?
@@ -256,7 +256,7 @@ pub(super) fn register_string_and_convert_udfs(
             let collation = match ctx.get_raw(3) {
                 // Previously persisted expressions used a case-sensitive flag.
                 ValueRef::Integer(0) => Collation::default(),
-                ValueRef::Integer(1) => Collation::Latin1GeneralBin2,
+                ValueRef::Integer(1) => Collation::binary(),
                 value => value.as_str().ok().and_then(Collation::from_name)
                     .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid collation for LIKE."))?,
             };
@@ -273,7 +273,7 @@ pub(super) fn register_string_and_convert_udfs(
             let collation = match ctx.get_raw(1) {
                 // Keep the persisted integer ABI and avoid per-row name parsing.
                 ValueRef::Integer(0) => Collation::default(),
-                ValueRef::Integer(1) => Collation::TurkishCiAs,
+                ValueRef::Integer(1) => Collation::turkish(),
                 _ => return Err(tsql_udf_err(448, 16, 1, "Invalid case mapping collation.")),
             };
             let converted;
@@ -688,7 +688,7 @@ pub(super) fn register_string_and_convert_udfs(
             let len = ctx.get::<i64>(2)?;
             if start <= 0 || len < 0 { return Ok(Value::Null); }
             let (coll, ty) = if arity == 4 {
-                (Collation::Latin1General100CiAsSc, SqlType::NVarChar(None))
+                (Collation::of_characters(), SqlType::NVarChar(None))
             } else {
                 let coll = ctx.get_raw(4).as_str().ok().and_then(Collation::from_name)
                     .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid STUFF collation."))?;
@@ -2195,8 +2195,8 @@ pub(super) fn eval_greatest_or_least(
     }
     let mode = ctx.get_raw(0).as_str()?;
     let invalid = || tsql_udf_err(245, 16, 1, "Incompatible storage for GREATEST or LEAST.");
-    let collation = KEY_COLLATIONS.iter().find(|(name, _)| *name == mode).map(|(_, cmp)| *cmp)
-        .or_else(|| super::named_comparison(mode));
+    let compare_keys = KEY_COLLATIONS.iter().find(|(name, _)| *name == mode).map(|(_, compare)| *compare);
+    let collation = pockettsql_types::Collation::from_name(mode);
     let mut winner = None;
     for i in 1..ctx.len() {
         let cell = ctx.get_raw(i);
@@ -2216,7 +2216,10 @@ pub(super) fn eval_greatest_or_least(
                 let b = SqlDecimal::parse(b.as_str()?).map_err(|_| invalid())?;
                 a.cmp(&b)
             }
-            (_, a, b) => collation.ok_or_else(invalid)?(a.as_str()?, b.as_str()?),
+            (_, a, b) => match compare_keys {
+                Some(compare) => compare(a.as_str()?, b.as_str()?),
+                None => collation.ok_or_else(invalid)?.compare(a.as_str()?, b.as_str()?),
+            },
         };
         if (want_max && ord.is_gt()) || (!want_max && ord.is_lt()) {
             winner = Some(i);

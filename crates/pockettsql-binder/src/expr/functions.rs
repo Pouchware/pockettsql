@@ -517,7 +517,7 @@ fn lower_call_body(
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
                 } else if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
                     let mut key = be.with_key_collation();
-                    key.sql.push_str(unicode_order_suffix(&key.sql_type, projected_collation(e, ctx)));
+                    key.sql.push_str(&unicode_order_suffix(&key.sql_type, projected_collation(e, ctx)));
                     key
                 } else {
                     be

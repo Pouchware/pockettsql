@@ -50,5 +50,33 @@ pub fn scenarios() -> Vec<Scenario> {
             query: "SET XACT_ABORT ON; DECLARE @s0 INT = XACT_STATE(); BEGIN TRAN; INSERT INTO XTbl VALUES (1); DECLARE @s1 INT = XACT_STATE(); COMMIT; SELECT @s0 AS BeforeTx, @s1 AS InTx, XACT_STATE() AS AfterTx;",
             expected_rows: vec![vec!["0", "1", "0"]],
         },
+        Scenario {
+            name: "rowcount_after_statements_without_rows",
+            setup: "CREATE TABLE RcT (a INT); INSERT RcT VALUES (1), (2), (3); EXEC ('CREATE PROCEDURE RcP AS RETURN 5'); EXEC ('CREATE PROCEDURE RcQ AS RETURN'); CREATE TABLE RcL (n INT IDENTITY, c INT);",
+            query: "DECLARE @y INT; UPDATE RcT SET a = 1; DECLARE @z INT; SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; SET @y = 5; SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; SET XACT_ABORT OFF; SELECT @@ROWCOUNT;
+                    UPDATE RcT SET a = 1; EXEC RcP; SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; EXEC RcQ; SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; BEGIN TRAN; SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; COMMIT; SELECT @@ROWCOUNT;
+                    UPDATE RcT SET a = 1; IF @@ROWCOUNT = 3 SELECT 'three', @@ROWCOUNT; UPDATE RcT SET a = 1; BEGIN SELECT @@ROWCOUNT END; UPDATE RcT SET a = 1; BEGIN TRY UPDATE RcT SET a = 1 END TRY BEGIN CATCH END CATCH; SELECT @@ROWCOUNT;
+                    UPDATE RcT SET a = 1; CREATE TABLE RcN (a INT); SELECT @@ROWCOUNT; UPDATE RcT SET a = 1; DROP TABLE RcN; SELECT @@ROWCOUNT; WHILE @y > 0 SET @y -= 1; SELECT @@ROWCOUNT;
+                    EXEC ('CREATE TRIGGER RcTr ON RcT AFTER UPDATE AS BEGIN IF @@ROWCOUNT = 0 RETURN; INSERT RcL SELECT @@ROWCOUNT END'); UPDATE RcT SET a = 2; SELECT @@ROWCOUNT; SELECT c FROM RcL;
+                    DECLARE @i INT = 0; WHILE @i < 1000005 SET @i += 1; SELECT @i;",
+            expected_rows: vec![
+                vec!["3"],
+                vec!["1"],
+                vec!["0"],
+                vec!["1"],
+                vec!["0"],
+                vec!["0"],
+                vec!["0"],
+                vec!["three", "0"],
+                vec!["3"],
+                vec!["0"],
+                vec!["0"],
+                vec!["0"],
+                vec!["0"],
+                vec!["3"],
+                vec!["0"],
+                vec!["1000005"],
+            ],
+        },
     ]
 }

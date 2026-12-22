@@ -911,11 +911,10 @@ impl ScalarUdfVm<'_> {
                 }
             }
             Stmt::While { condition, body } => {
-                let mut iter_count = 0usize;
                 while self.eval_condition(condition)? {
-                    iter_count += 1;
-                    if iter_count > 1_000_000 {
-                        return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
+                    // The interrupt of the calling statement reaches this loop.
+                    if self.conn.is_interrupted() {
+                        return Err(SqlError::cancelled());
                     }
                     match self.exec_stmt_list(body)? {
                         FlowSignal::None | FlowSignal::Continue => continue,

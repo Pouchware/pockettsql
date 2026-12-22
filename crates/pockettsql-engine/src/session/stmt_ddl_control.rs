@@ -872,7 +872,9 @@ impl Session {
                 then_branch,
                 else_branch,
             } => {
-                if self.eval_condition(condition)? {
+                let holds = self.eval_condition(condition)?;
+                self.rowcount = 0;
+                if holds {
                     self.exec_stmt_list(then_branch, outputs)
                 } else if let Some(el) = else_branch {
                     self.exec_stmt_list(el, outputs)
@@ -881,11 +883,12 @@ impl Session {
                 }
             }
             Stmt::While { condition, body } => {
-                let mut iter_count = 0usize;
-                while self.eval_condition(condition)? {
-                    iter_count += 1;
-                    if iter_count > 1_000_000 {
-                        return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
+                loop {
+                    self.check_attention()?;
+                    let holds = self.eval_condition(condition)?;
+                    self.rowcount = 0;
+                    if !holds {
+                        break;
                     }
                     match self.exec_stmt_list(body, outputs)? {
                         FlowSignal::None | FlowSignal::Continue => continue,
@@ -903,13 +906,17 @@ impl Session {
                 catch_body,
             } => {
                 self.try_depth += 1;
+                self.rowcount = 0;
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
                 match try_res {
                     Err(err) if err.is_attention() || err.is_local_compile_error() || matches!(err.origin,
                         ErrorOrigin::ConstraintCreation { local_binding: true, .. }
                         | ErrorOrigin::SchemaProbeTimeout { local_binding: true }) => Err(err),
-                    Ok(sig) => Ok(sig),
+                    Ok(sig) => {
+                        self.rowcount = 0;
+                        Ok(sig)
+                    }
                     Err(err) => {
                         // CATCH observes the final diagnostic in an
                         // error chain. Uncaught failures retain the entire chain.
@@ -922,6 +929,9 @@ impl Session {
                         let res = self.exec_stmt_list(catch_body, outputs);
                         self.last_catch_error = prev;
                         self.last_catch_procedure = prev_proc;
+                        if res.is_ok() {
+                            self.rowcount = 0;
+                        }
                         res
                     }
                 }

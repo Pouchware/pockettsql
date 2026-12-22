@@ -4305,6 +4305,15 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### @@ROWCOUNT
+
+Measured on SQL Server 2022 and 2025. Most statements that do not count rows set
+`@@ROWCOUNT` to 0: `SET` options, `PRINT`, `RAISERROR`, transaction statements, DDL, `USE`,
+`WAITFOR`, a condition of `IF` or `WHILE`, the ends of `TRY` and `CATCH`, and `RETURN` without
+a value. An assignment with `SET` or `DECLARE`, a `RETURN` with a value and a `FETCH` that finds a
+row set it to 1. `DECLARE` without a value, `BEGIN ... END` and `GOTO` keep it. Earlier
+versions kept the old count everywhere, and stopped a `WHILE` after a million turns.
+
 ### MERGE
 
 Measured on SQL Server 2022 and 2025. The target can be a CTE or an updatable view, the

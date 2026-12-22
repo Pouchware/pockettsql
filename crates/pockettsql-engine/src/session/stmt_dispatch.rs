@@ -181,6 +181,7 @@ impl Session {
                     return Err(e);
                 }
             };
+            self.count_after_statement(cur_stmt);
             if !matches!(
                 cur_stmt,
                 Stmt::Declare(_)
@@ -215,6 +216,25 @@ impl Session {
         }
         *progress += pc;
         Ok(FlowSignal::None)
+    }
+
+    /// @@ROWCOUNT after a statement that does not count rows. Most of them
+    /// set it to 0, and an assignment of a variable sets it to 1.
+    fn count_after_statement(&mut self, stmt: &Stmt) {
+        self.rowcount = match stmt {
+            Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::Insert(_) | Stmt::InsertBulk { .. } | Stmt::BulkInsert { .. }
+            | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_) | Stmt::Exec(_)
+            | Stmt::ReceiveFromQueue { .. } | Stmt::SendOnConversation { .. } | Stmt::BeginDialog { .. } | Stmt::XmlModifyVar { .. }
+            | Stmt::DeclareTable { .. } | Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(_) | Stmt::SetCursorVar { .. }
+            | Stmt::Dbcc(_) | Stmt::DbccCheckIdent { .. } | Stmt::NoOp | Stmt::Label(_) | Stmt::Goto(_)
+            // These have set the count themselves.
+            | Stmt::If { .. } | Stmt::While { .. } | Stmt::TryCatch { .. } | Stmt::BeginEnd(_)
+            | Stmt::Break | Stmt::Continue => return,
+            Stmt::Declare(variables) if variables.iter().all(|v| v.init.is_none()) => return,
+            Stmt::Declare(_) | Stmt::SetVar { .. } | Stmt::Return(Some(_)) => 1,
+            Stmt::FetchCursor { .. } => i32::from(self.fetch_status == 0),
+            _ => 0,
+        };
     }
 
     fn check_schema_access(&self, stmt: &Stmt) -> Result<(), SqlError> {

@@ -86,6 +86,22 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
+/// The client sends the ciphertext of a value that it compares with an
+/// encrypted column. Compare the stored bytes, not the declared type.
+fn compare_ciphertext<'a>(
+    ctx: &BindContext<'_>, exprs: impl IntoIterator<Item = &'a Expr>, values: &mut [BoundExpr],
+) -> Result<(), SqlError> {
+    if !values.iter().any(|v| is_binary_value(&v.sql_type)) {
+        return Ok(());
+    }
+    for (expr, value) in exprs.into_iter().zip(values) {
+        if !is_binary_value(&value.sql_type) && ctx.is_encrypted_column(expr)? {
+            value.sql_type = SqlType::VarBinary(None);
+        }
+    }
+    Ok(())
+}
+
 /// A binary operand takes the type of the other operands.
 fn convert_binary_operands(values: &mut [BoundExpr]) -> Result<(), SqlError> {
     if !values.iter().any(|v| is_binary_value(&v.sql_type)) {
@@ -979,6 +995,7 @@ fn lower_value(
                         }));
                     }
                     let mut operands = [l, r];
+                    compare_ciphertext(ctx, [left.as_ref(), right.as_ref()], &mut operands)?;
                     normalize_typed_operands(ctx, &mut operands)?;
                     let [l, r] = operands;
                     let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
@@ -1229,6 +1246,7 @@ fn lower_value(
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
+            compare_ciphertext(ctx, operands.clone(), &mut keys)?;
             comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {

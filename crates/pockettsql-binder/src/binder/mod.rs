@@ -508,6 +508,20 @@ impl<'a> BindContext<'a> {
         pockettsql_catalog::tde::load_table_column_crypto_map(self.conn, db_id, object_id)
     }
 
+    pub(crate) fn is_encrypted_column(&self, expr: &Expr) -> Result<bool, SqlError> {
+        let (qualifier, name) = match expr {
+            Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+            Expr::CompoundIdent(parts) if let Some(name) = parts.last() => (parts.iter().rev().nth(1), name),
+            _ => return Ok(false),
+        };
+        let table = self.table_aliases.iter().rev()
+            .filter(|(alias, _)| qualifier.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
+            .find(|(_, meta)| meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)));
+        let Some((_, meta)) = table else { return Ok(false) };
+        let encrypted = self.table_crypto_map_cached(0, meta.object_id)?;
+        Ok(encrypted.keys().any(|column| column.eq_ignore_ascii_case(name)))
+    }
+
     pub fn find_temporal_meta_cached(
         &self,
         object_id: i64,

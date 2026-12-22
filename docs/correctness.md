@@ -4166,3 +4166,9 @@ A table type keeps its DEFAULT, CHECK, computed column and COLLATE definitions.
 Earlier versions dropped them without an error, so a type that an earlier version
 created still lacks them: drop it and create it again. Known difference:
 `sys.columns` does not list the columns of table types.
+
+### Always Encrypted comparisons
+
+A comparison or IN list with an encrypted column compares the ciphertext that
+the client sends. The binary conversions of 22 December 2026 had changed it to
+text, so `WHERE ssn = @ssn` found no row.

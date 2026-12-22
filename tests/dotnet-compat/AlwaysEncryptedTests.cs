@@ -133,6 +133,18 @@ public class AlwaysEncryptedTests : IClassFixture<PocketTSQLServerFixture>
                 Assert.Equal("Confidential diagnosis", rdr.GetString(2));
                 Assert.False(await rdr.ReadAsync());
             }
+
+            async Task<int> Run(string sql, string ssn)
+            {
+                await using var cmd = aeConn.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.Parameters.Add(new SqlParameter("@ssn", SqlDbType.NVarChar, 20) { Value = ssn });
+                return Convert.ToInt32(await cmd.ExecuteScalarAsync());
+            }
+            Assert.Equal(1, await Run("SELECT COUNT(*) FROM dbo.Patients p WHERE p.SSN IN (@ssn);", "123-45-6789"));
+            Assert.Equal(0, await Run("SELECT COUNT(*) FROM dbo.Patients p WHERE p.SSN = @ssn;", "other"));
+            Assert.Equal(1, await Run("UPDATE dbo.Patients SET Id = 1 WHERE SSN = @ssn; SELECT @@ROWCOUNT;", "123-45-6789"));
+            Assert.Equal(0, await Run("DELETE dbo.Patients WHERE SSN = @ssn; SELECT @@ROWCOUNT;", "other"));
         }
 
         // Raw non-AE connection must see opaque ciphertext bytes, NEVER plaintext strings!

@@ -5141,3 +5141,21 @@ Known differences:
 - Row-level security and column encryption of another database do not apply.
 - `IDENT_CURRENT('other.dbo.t')` is NULL.
 - The text of error 547 for a foreign key of another database does not name the key.
+
+## Conversions of columns and assigned values
+
+Measured on SQL Server 2022: `ALTER COLUMN` between 25 types in all 600 pairs, with one
+value and one NULL.
+
+- `ALTER COLUMN` uses the conversion of `INSERT ... SELECT` for every pair that it did not
+  support. It refused about 140 pairs, for example `datetime` to `varchar`.
+- `ALTER COLUMN` from `money` to an integer type cut the value. It now rounds: 2.5 is 3.
+- `money` in a `char` or `nchar` value stands at the right end.
+- A binary value for a `char` column was stored as the text of its hexadecimal form. For
+  a `varchar` column it was stored as bytes, so comparisons with text did not find it.
+
+Known differences:
+
+- `ALTER COLUMN` from `xml` to a binary type fails with error 50000.
+- Error 3621 is missing after 295 and 8169 of `ALTER COLUMN`.
+- A binary value that is not XML gives error 9420 instead of 9403.

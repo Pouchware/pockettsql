@@ -1179,7 +1179,8 @@ pub(super) fn register_string_and_convert_udfs(
             _ => std::borrow::Cow::Owned(value_ref_to_string(raw)),
         };
         let limit = ctx.get::<u16>(1)?;
-        let unicode = ctx.get::<bool>(5)?;
+        let source = ctx.get::<u8>(5)?;
+        let unicode = source & 1 != 0;
         let fixed = ctx.get::<bool>(6)?;
         // The code page of the target, or zero for Unicode text.
         let page = ctx.get::<u16>(7)?;
@@ -1199,7 +1200,7 @@ pub(super) fn register_string_and_convert_udfs(
                 let e = if wide && compat < 170 {
                     pockettsql_types::SqlError::new(8152, 16, 31, "String or binary data would be truncated.")
                 } else {
-                    pockettsql_types::SqlError::truncation(compat, &table, &col, trunc)
+                    pockettsql_types::SqlError::truncation(compat, &table, &col, if source & 2 == 0 { trunc } else { "" })
                 };
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }

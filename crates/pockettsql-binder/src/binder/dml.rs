@@ -1001,7 +1001,7 @@ pub fn checked_assignment(
     assignment_sql(input, col_type, page, &format!("{schema_name}.{table_name}"), col_name, level, ctx)
 }
 
-fn assignment_sql(
+pub(crate) fn assignment_sql(
     input: crate::expr::BoundExpr, col_type: &SqlType, page: u16, table: &str, col_name: &str, compat: i32, ctx: &mut BindContext<'_>,
 ) -> Result<String, SqlError> {
     if *col_type == SqlType::SqlVariant {
@@ -1023,6 +1023,13 @@ fn assignment_sql(
         let hint = crate::expr::conversion_source(source, col_type);
         return Ok(format!("tsql_convert('{spec}', {expr_sql}, 0, 0{hint})"));
     }
+    // The text has to exist before its length is checked.
+    let expr_sql = if source.is_binary() && col_type.is_string() {
+        let whole = if matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NText) { SqlType::NVarChar(None) } else { SqlType::VarChar(None) };
+        format!("tsql_convert('{}', {expr_sql}, 0, 0{})", whole.serialize_spec(), crate::expr::conversion_source(source, &whole))
+    } else {
+        expr_sql
+    };
     match col_type {
         SqlType::Binary(n) => {
             let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
@@ -1053,7 +1060,8 @@ fn assignment_sql(
     let page = if col_type.is_ansi() { page } else { 0 };
     let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
-    let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_)));
+    // An error does not show the text of a binary value.
+    let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_))) | i32::from(source.is_binary()) << 1;
     let fixed = i32::from(fixed_char_len.is_some());
     Ok(format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed}, {page})"))
 }

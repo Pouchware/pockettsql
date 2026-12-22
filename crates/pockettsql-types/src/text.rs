@@ -40,8 +40,10 @@ pub fn convert(value: &SqlValue, source: &SqlType, style: i64, target: &SqlType)
         }
     }
     if fixed {
-        let used = text.chars().count();
-        text.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
+        let padding = " ".repeat(width.saturating_sub(text.chars().count()));
+        // Money stands at the right end.
+        let at = if matches!(source, SqlType::Money | SqlType::SmallMoney) { 0 } else { text.len() };
+        text.insert_str(at, &padding);
     }
     Ok(text)
 }

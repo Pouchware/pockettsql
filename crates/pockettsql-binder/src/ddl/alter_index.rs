@@ -1426,6 +1426,8 @@ enum ColumnConversion {
     Text,
     Binary,
     StorageFunction,
+    /// The conversion of INSERT ... SELECT.
+    Assignment,
 }
 
 impl ColumnConversion {
@@ -1442,11 +1444,12 @@ impl ColumnConversion {
         if source == target {
             return Ok(Self::Preserve);
         }
-        if target.is_numeric() && (source.is_numeric() || source.is_string()) {
+        let money = matches!(source, Money | SmallMoney);
+        if target.is_numeric() && !money && (source.is_numeric() || source.is_string()) {
             return Ok(Self::Numeric);
         }
         if target.is_string() && (source.is_string() || source.is_integer()
-            || matches!(source, UniqueIdentifier | Decimal { .. } | Numeric { .. })) {
+            || matches!(source, Decimal { .. } | Numeric { .. })) {
             return Ok(Self::Text);
         }
         if source.is_binary() && target.is_binary() {
@@ -1457,10 +1460,17 @@ impl ColumnConversion {
                 && !matches!((source, target), (Date, Time(_)) | (Time(_), Date))) {
             return Ok(Self::StorageFunction);
         }
+        if *source == Xml && target.is_binary() {
+            return Err(SqlError::internal("Unsupported ALTER COLUMN conversion from xml to a binary type."));
+        }
+        if *source == Xml && target.is_string() {
+            return Ok(Self::Assignment);
+        }
         source.validate_assignment_pair(target)?;
-        let from = source.sql_server_name();
-        let to = target.sql_server_name();
-        Err(SqlError::internal(format!("Unsupported ALTER COLUMN conversion from {from} to {to}.")))
+        if *source == SqlVariant {
+            return Err(SqlError::implicit_variant(target.sql_server_name()));
+        }
+        Ok(Self::Assignment)
     }
 }
 
@@ -1489,6 +1499,27 @@ impl ColumnRewrite<'_> {
                 b.is_some_and(|limit| a.is_none_or(|old| old > limit)),
             _ => !(source.is_integer() && target.is_integer() && *target != SqlType::Bit),
         }
+    }
+
+    fn copy_assigned(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
+        let mut ctx = BindContext::new(conn, &EmptySessionVars);
+        let input = crate::expr::BoundExpr { sql: sqlite_ident(self.name), sql_type: self.source.clone(), nullable: true };
+        let page = self.collation.and_then(pockettsql_types::CollationInfo::find).map_or(1252, |info| info.code_page);
+        let input = if *self.source == SqlType::Xml {
+            // Only CONVERT accepts XML in a query.
+            let whole = SqlType::NVarChar(None);
+            crate::expr::BoundExpr {
+                sql: format!("tsql_convert('{}', {}, 0, 0{})", whole.serialize_spec(), input.sql, crate::expr::conversion_source(self.source, &whole)),
+                sql_type: whole, nullable: true,
+            }
+        } else {
+            input
+        };
+        let value = crate::binder::assignment_sql(input, self.target, page, &self.table, self.name, self.compatibility, &mut ctx)?;
+        let values = columns.iter().map(|c| if c.same_name(self.name) { value.clone() } else { sqlite_ident(c) }).collect::<Vec<_>>();
+        let params = ctx.params.iter().map(crate::lower::sql_value_to_sqlite_param);
+        conn.execute(&format!("INSERT INTO {staging} ({projection}) SELECT {} FROM {original}", values.join(", ")),
+            rusqlite::params_from_iter(params)).map(drop).map_err(storage_error)
     }
 
     fn convert(&self, raw: rusqlite::types::ValueRef<'_>) -> Result<SqlValue, SqlError> {
@@ -1552,6 +1583,9 @@ impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
         let pos = columns.iter().position(|c| c.same_name(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
+        if self.conversion == ColumnConversion::Assignment {
+            return self.copy_assigned(conn, original, staging, columns, projection);
+        }
         let via_function = self.conversion == ColumnConversion::StorageFunction;
         let mut markers = vec!["?"; columns.len()];
         let conversion;
@@ -1562,6 +1596,10 @@ impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
             markers[pos] = &conversion;
         }
         let markers = markers.join(", ");
+        let ended = |e: SqlError| match e.number {
+            295 | 8169 => e.with_origin(pockettsql_types::error::ErrorOrigin::Dml),
+            _ => e,
+        };
         let mut read = conn.prepare(&format!("SELECT {projection} FROM {original}")).map_err(storage_error)?;
         let mut write = conn.prepare(&format!("INSERT INTO {staging} ({projection}) VALUES ({markers})")).map_err(storage_error)?;
         let mut rows = read.query([]).map_err(storage_error)?;
@@ -1578,7 +1616,7 @@ impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
                     write.raw_bind_parameter(i + 1, raw).map_err(storage_error)?;
                 }
             }
-            write.raw_execute().map_err(storage_error)?;
+            write.raw_execute().map_err(storage_error).map_err(ended)?;
         }
         Ok(())
     }

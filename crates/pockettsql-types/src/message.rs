@@ -187,7 +187,7 @@ fn substitute<'t>(text: &'t str, arguments: &mut Arguments<'_>, out: &mut String
         }
         at += 1;
     }
-    let mut size = |at: &mut usize, arguments: &mut Arguments<'_>| -> Result<usize, SqlError> {
+    let size = |at: &mut usize, arguments: &mut Arguments<'_>| -> Result<usize, SqlError> {
         if bytes.get(*at) == Some(&b'*') {
             *at += 1;
             return arguments.size();

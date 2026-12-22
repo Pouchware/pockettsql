@@ -1,0 +1,370 @@
+//! SQLite takes a value from any row for a column that is not grouped.
+//! SQL Server refuses such a query, so check it before it is lowered.
+use super::group_windows::children;
+use super::*;
+use pockettsql_parser::WindowSpec;
+
+/// Columns of this query block are replaced with this marker and their
+/// position in the scope, so that `a`, `T.A` and `dbo.t.a` are equal.
+const LOCAL: &str = "\0";
+
+pub(super) struct Block<'a> {
+    pub query: &'a QuerySpec,
+    pub scope: &'a [ScopeColumn],
+    pub quoted_identifier: bool,
+}
+
+/// The columns of a grouped query that a subquery in it cannot read.
+#[derive(Debug, Clone)]
+pub struct Ungrouped {
+    pub(crate) level: usize,
+    having: bool,
+    columns: Vec<(Option<String>, String, String)>,
+}
+
+impl Ungrouped {
+    pub(super) fn in_having(self) -> Self {
+        Self { having: true, ..self }
+    }
+
+    pub(crate) fn error(&self, column: &ScopeColumn) -> Option<SqlError> {
+        self.columns.iter().find(|(qualifier, name, _)| *qualifier == column.qualifier && *name == column.display_name)
+            .map(|(_, _, name)| ungrouped_error(name, if self.having { Place::Having } else { Place::SelectList }))
+    }
+}
+
+fn ungrouped_error(name: &str, place: Place) -> SqlError {
+    let rule = "is not contained in either an aggregate function or the GROUP BY clause.";
+    match place {
+        Place::SelectList => SqlError::new(8120, 16, 1, format!("Column '{name}' is invalid in the select list because it {rule}")),
+        Place::Having => SqlError::new(8121, 16, 1, format!("Column '{name}' is invalid in the HAVING clause because it {rule}")),
+        Place::OrderBy => SqlError::new(8127, 16, 1, format!("Column \"{name}\" is invalid in the ORDER BY clause because it {rule}")),
+    }
+}
+
+pub(super) fn repeated_order_error() -> SqlError {
+    SqlError::new(169, 15, 1,
+        "A column has been specified more than once in the order by list. Columns in the order by list must be unique.")
+}
+
+pub(crate) fn is_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => is_constant(expr),
+        Expr::BinaryOp { left, right, .. } => is_constant(left) && is_constant(right),
+        Expr::Case { operand, when_clauses, else_clause } => operand.as_deref().into_iter()
+            .chain(when_clauses.iter().flat_map(|(w, t)| [w, t])).chain(else_clause.as_deref()).all(is_constant),
+        _ => false,
+    }
+}
+
+/// `-1` is not one: SQL Server reports it as another constant.
+pub(crate) fn is_integer_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Cast { expr, sql_type, .. } => sql_type.is_integer() && is_integer_constant(expr),
+        Expr::BinaryOp { left, right, .. } => is_integer_constant(left) && is_integer_constant(right),
+        _ => false,
+    }
+}
+
+fn collect_marked(e: &mut Expr, found: &mut Vec<usize>) {
+    found.extend(marked(e));
+    for part in parts(e) {
+        collect_marked(part, found);
+    }
+}
+
+/// A number is a position in the select list. No other constant sorts.
+pub(super) fn check_order_item(expr: &Expr, at: usize, columns: usize) -> Result<(), SqlError> {
+    let position = match expr {
+        Expr::Int(n) => n.parse::<i64>().ok(),
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr } => match expr.as_ref() {
+            Expr::Int(n) => n.parse::<i64>().ok().map(|n| -n),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(n) = position {
+        return if usize::try_from(n).is_ok_and(|n| (1..=columns).contains(&n)) { Ok(()) } else {
+            Err(SqlError::new(108, 16, 1, format!(
+                "The ORDER BY position number {n} is out of range of the number of items in the select list.")))
+        };
+    }
+    let place = at + 1;
+    if matches!(expr, Expr::Var(name) if !name.starts_with("@@")) {
+        return Err(SqlError::new(1008, 16, 1, format!("The SELECT item identified by the ORDER BY number {place} contains a variable as part of the expression identifying a column position. Variables are only allowed when ordering by an expression referencing a column name.")));
+    }
+    if is_constant(expr) {
+        return Err(SqlError::new(408, 16, 1, format!("A constant expression was encountered in the ORDER BY list, position {place}.")));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Place { SelectList, Having, OrderBy }
+
+pub(super) fn is_aggregate_name(name: &str) -> bool {
+    ["COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP", "STRING_AGG", "CHECKSUM_AGG",
+     "APPROX_COUNT_DISTINCT", "APPROX_PERCENTILE_CONT", "APPROX_PERCENTILE_DISC"]
+        .iter().any(|a| name.eq_ignore_ascii_case(a))
+}
+
+fn is_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { name, over: None, .. } => name.parts.len() == 1 && is_aggregate_name(name.table_name()),
+        Expr::JsonObjectAgg { .. } | Expr::JsonArrayAgg { .. } => true,
+        _ => false,
+    }
+}
+
+/// Every expression of the block below this one, with those of a window.
+fn parts(e: &mut Expr) -> Vec<&mut Expr> {
+    if let Expr::FunctionCall { name, args, over, within_group, .. } = e {
+        let skipped = usize::from(name.parts.len() == 1 && takes_datepart(name.table_name()));
+        let mut found: Vec<&mut Expr> = args.iter_mut().skip(skipped)
+            .filter_map(|arg| if let FunctionArg::Expr(e) = arg { Some(e) } else { None }).collect();
+        found.extend(within_group.iter_mut().flatten().map(|o| &mut o.expr));
+        if let Some(WindowSpec { partition_by, order_by, .. }) = over {
+            found.extend(partition_by.iter_mut().chain(order_by.iter_mut().map(|o| &mut o.expr)));
+        }
+        return found;
+    }
+    children(e)
+}
+
+fn takes_datepart(name: &str) -> bool {
+    ["DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC", "DATE_BUCKET"]
+        .iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+fn has_aggregate(e: &mut Expr) -> bool {
+    is_aggregate(e) || parts(e).into_iter().any(has_aggregate)
+}
+
+/// Two calls of a window function are never the same expression.
+fn has_window(e: &mut Expr) -> bool {
+    matches!(e, Expr::FunctionCall { over: Some(_), .. }) || parts(e).into_iter().any(has_window)
+}
+
+fn has_subquery(e: &mut Expr) -> bool {
+    matches!(e, Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }) || parts(e).into_iter().any(has_subquery)
+}
+
+impl Block<'_> {
+    /// `keys` are all keys of the grouping, also those that this branch of a
+    /// ROLLUP leaves out. The result has the columns that are not grouped.
+    pub(super) fn check(&self, keys: &[Expr], expanded: bool, order_by: &[OrderByExpr], level: usize) -> Result<Option<Ungrouped>, SqlError> {
+        let keys: Vec<Expr> = if keys.is_empty() { &self.query.group_by } else { keys }.iter().map(|k| self.canonical(k)).collect();
+        for key in &keys {
+            if has_aggregate(&mut key.clone()) || has_subquery(&mut key.clone()) {
+                return Err(crate::expr::group_by_expression_error());
+            }
+            if !self.has_column(&mut key.clone()) {
+                return Err(SqlError::new(164, 15, 1,
+                    "Each GROUP BY expression must contain at least one column that is not an outer reference."));
+            }
+        }
+        let plain = |e: &Expr| matches!(e, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) | Expr::Int(_) | Expr::Var(_));
+        let grouped = expanded || !keys.is_empty() || self.query.having.is_some()
+            || self.query.projection.iter().filter_map(|item| if let SelectItem::Expr { expr, .. } = item { Some(expr) } else { None })
+                .chain(order_by.iter().map(|o| &o.expr))
+                .any(|e| !plain(e) && has_aggregate(&mut e.clone()));
+        if !grouped && order_by.is_empty() {
+            return Ok(None);
+        }
+        let outputs = self.outputs();
+        if grouped {
+            for (_, expr) in &outputs {
+                self.visit(&mut expr.clone(), &keys, Place::SelectList)?;
+            }
+            for window in &self.query.window_defs {
+                for expr in window.spec.partition_by.iter().chain(window.spec.order_by.iter().map(|o| &o.expr)) {
+                    self.visit(&mut self.canonical(expr), &keys, Place::SelectList)?;
+                }
+            }
+            if let Some(having) = &self.query.having {
+                self.visit(&mut self.canonical(having), &keys, Place::Having)?;
+            }
+        }
+        self.check_order(order_by, &outputs, grouped.then_some(&keys))?;
+        Ok(grouped.then(|| {
+            let mut grouped = Vec::new();
+            for key in &keys {
+                collect_marked(&mut key.clone(), &mut grouped);
+            }
+            Ungrouped {
+                level,
+                having: false,
+                columns: self.scope.iter().enumerate().filter(|(at, _)| !grouped.contains(at))
+                    .map(|(at, c)| (c.qualifier.clone(), c.display_name.clone(), self.column_name(at))).collect(),
+            }
+        }))
+    }
+
+    fn outputs(&self) -> Vec<(&str, Expr)> {
+        let mut outputs = Vec::new();
+        for item in &self.query.projection {
+            match item {
+                SelectItem::Expr { expr, alias } => {
+                    let name = alias.as_deref().or(match expr {
+                        Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name),
+                        Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
+                        _ => None,
+                    });
+                    outputs.push((name.unwrap_or_default(), self.canonical(expr)));
+                }
+                wildcard => outputs.extend(self.covered(wildcard).map(|at| (self.scope[at].display_name.as_str(), marker(at)))),
+            }
+        }
+        outputs
+    }
+
+    fn check_order(&self, order_by: &[OrderByExpr], outputs: &[(&str, Expr)], keys: Option<&Vec<Expr>>) -> Result<(), SqlError> {
+        let mut seen: Vec<Expr> = Vec::new();
+        for (at, o) in order_by.iter().enumerate() {
+            let output = match &o.expr {
+                Expr::Int(n) => n.parse::<usize>().ok().and_then(|n| outputs.get(n.wrapping_sub(1))).map(|(_, expr)| expr),
+                Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => {
+                    let mut named = outputs.iter().filter(|(output, _)| output.eq_ignore_ascii_case(name));
+                    let first = named.next();
+                    if named.next().is_some() {
+                        return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
+                    }
+                    first.map(|(_, expr)| expr)
+                }
+                _ => None,
+            };
+            if output.is_none() {
+                match &o.expr {
+                    Expr::QuotedIdent(name) if !self.quoted_identifier =>
+                        check_order_item(&Expr::String { value: name.clone(), is_unicode: false }, at, outputs.len())?,
+                    expr => check_order_item(expr, at, outputs.len())?,
+                }
+            }
+            let mut key = output.cloned().unwrap_or_else(|| self.canonical(&o.expr));
+            if seen.contains(&key) {
+                return Err(repeated_order_error());
+            }
+            seen.push(key.clone());
+            if output.is_some() || matches!(key, Expr::Var(_)) {
+                continue;
+            }
+            if let Some(alias) = self.unbound_alias(&mut key, outputs) {
+                return Err(SqlError::invalid_column(&alias));
+            }
+            if !has_window(&mut key) && outputs.iter().any(|(_, expr)| *expr == key) {
+                continue;
+            }
+            if self.query.distinct {
+                return Err(SqlError::new(145, 15, 1,
+                    "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
+            }
+            if let Some(keys) = keys {
+                self.visit(&mut key, keys, Place::OrderBy)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An expression of ORDER BY reads the columns of FROM and no alias.
+    fn unbound_alias(&self, e: &mut Expr, outputs: &[(&str, Expr)]) -> Option<String> {
+        if let Expr::Ident(name) = e {
+            return (outputs.iter().any(|(output, _)| output.eq_ignore_ascii_case(name))
+                && !self.scope.iter().any(|c| c.display_name.eq_ignore_ascii_case(name))).then(|| name.clone());
+        }
+        parts(e).into_iter().find_map(|part| self.unbound_alias(part, outputs))
+    }
+
+    fn covered(&self, wildcard: &SelectItem) -> impl Iterator<Item = usize> {
+        let qualifier = if let SelectItem::QualifiedWildcard(name) = wildcard { Some(name.table_name().to_owned()) } else { None };
+        self.scope.iter().enumerate()
+            .filter(move |(_, c)| !c.hidden && qualifier.as_ref()
+                .is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(q))))
+            .map(|(at, _)| at)
+    }
+
+    /// The column of this block that a name refers to. An unknown name, an
+    /// ambiguous one and an outer reference are left to the binder.
+    fn local(&self, names: &[&str]) -> Option<usize> {
+        let (column, rest) = names.split_last()?;
+        let mut found = self.scope.iter().enumerate().filter(|(_, c)| c.display_name.eq_ignore_ascii_case(column)
+            && rest.last().is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(q))));
+        let (at, _) = found.next()?;
+        (found.next().is_none()).then_some(at)
+    }
+
+    fn canonical(&self, e: &Expr) -> Expr {
+        let mut e = e.clone();
+        self.mark(&mut e);
+        e
+    }
+
+    fn mark(&self, e: &mut Expr) {
+        let at = match e {
+            Expr::Ident(name) => self.local(&[name]),
+            Expr::QuotedIdent(name) if self.quoted_identifier => self.local(&[name]),
+            Expr::CompoundIdent(names) => self.local(&names.iter().map(String::as_str).collect::<Vec<_>>()),
+            _ => None,
+        };
+        if let Some(at) = at {
+            *e = marker(at);
+            return;
+        }
+        if let Expr::FunctionCall { name, args, .. } = e {
+            if let [FunctionArg::Expr(Expr::Ident(part)), ..] = args.as_mut_slice()
+                && takes_datepart(name.table_name())
+                && let Some(known) = crate::expr::canonical_datepart(part)
+            {
+                known.clone_into(part);
+            }
+            for part in &mut name.parts {
+                part.make_ascii_uppercase();
+            }
+        }
+        for part in parts(e) {
+            self.mark(part);
+        }
+    }
+
+    fn has_column(&self, e: &mut Expr) -> bool {
+        marked(e).is_some() || parts(e).into_iter().any(|part| self.has_column(part))
+            // The binder reports an unknown name, and may know columns that this check does not.
+            || matches!(e, Expr::Ident(_) | Expr::CompoundIdent(_))
+    }
+
+    fn visit(&self, e: &mut Expr, keys: &[Expr], place: Place) -> Result<(), SqlError> {
+        if keys.contains(e) || is_aggregate(e) || matches!(e, Expr::FunctionCall { name, .. }
+            if name.table_name() == "GROUPING" || name.table_name() == "GROUPING_ID")
+        {
+            return Ok(());
+        }
+        if let Some(at) = marked(e) {
+            return Err(ungrouped_error(&self.column_name(at), place));
+        }
+        parts(e).into_iter().try_for_each(|part| self.visit(part, keys, place))
+    }
+
+    /// The table as the query names it, and not its alias.
+    fn column_name(&self, at: usize) -> String {
+        let column = &self.scope[at];
+        let Some(qualifier) = &column.qualifier else { return column.display_name.clone() };
+        let table = self.query.from.iter().flat_map(TableRef::relations).find_map(|factor| match factor {
+            TableFactor::Table { name, alias, .. }
+                if alias.as_deref().unwrap_or(name.table_name()).eq_ignore_ascii_case(qualifier) => Some(name.parts.join(".")),
+            _ => None,
+        });
+        format!("{}.{}", table.as_ref().unwrap_or(qualifier), column.display_name)
+    }
+}
+
+fn marker(at: usize) -> Expr {
+    Expr::CompoundIdent(vec![LOCAL.to_owned(), at.to_string()])
+}
+
+fn marked(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::CompoundIdent(parts) if parts[0] == LOCAL => parts[1].parse().ok(),
+        _ => None,
+    }
+}

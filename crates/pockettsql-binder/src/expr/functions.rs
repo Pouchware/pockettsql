@@ -156,8 +156,13 @@ pub(super) fn lower_function_call(
         return Err(error);
     }
 
+    if name.parts.len() == 1 && let Some(state) = window_function_state(&fn_upper) && over.is_none() {
+        return Err(SqlError::new(10753, 15, state, format!("The function '{fn_upper}' must have an OVER clause.")));
+    }
+
     // Aggregate arguments are evaluated before the grouping projection.
-    let saved = (row_aggregate && over.is_none()).then(|| ctx.grouping.take());
+    let saved = (row_aggregate && over.is_none())
+        .then(|| (ctx.grouping.take(), std::mem::take(&mut ctx.ungrouped)));
     let outer = ctx.clause;
     if over.is_some() {
         ctx.clause = Clause::Window;
@@ -166,10 +171,21 @@ pub(super) fn lower_function_call(
     }
     let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper);
     ctx.clause = outer;
-    if let Some(group) = saved {
+    if let Some((group, ungrouped)) = saved {
         ctx.grouping = group;
+        ctx.ungrouped = ungrouped;
     }
     result
+}
+
+/// The error state of a function that only exists with OVER.
+fn window_function_state(name: &str) -> Option<u8> {
+    match name {
+        "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" => Some(1),
+        "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "CUME_DIST" | "PERCENT_RANK"
+        | "PERCENTILE_CONT" | "PERCENTILE_DISC" => Some(3),
+        _ => None,
+    }
 }
 
 pub(crate) fn group_by_expression_error() -> SqlError {
@@ -607,6 +623,9 @@ fn lower_call_body(
             }
         }
         "NULLIF" if arg_sqls.len() == 2 => {
+            if matches!(args[0], FunctionArg::Expr(Expr::Null)) {
+                return Err(SqlError::new(4151, 16, 1, "The type of the first argument to NULLIF cannot be the NULL constant because the type of the first argument has to be known."));
+            }
             let coll = args.iter().find_map(|a| match a {
                 FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
                 _ => None,
@@ -953,12 +972,22 @@ fn lower_call_body(
             }
         }
         "COALESCE" => {
+            if args.len() < 2 {
+                return Err(SqlError::syntax("Incorrect syntax near ')'.", 1));
+            }
+            if args.iter().all(|a| matches!(a, FunctionArg::Expr(Expr::Null))) {
+                return Err(SqlError::new(4127, 16, 1,
+                    "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
+            }
             super::convert_binary_branches(&mut arg_sqls, &mut arg_types)?;
             conditional_result(
                 ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
             )
         }
         "IIF" if arg_sqls.len() >= 3 => {
+            if args[1..3].iter().all(|a| matches!(a, FunctionArg::Expr(Expr::Null))) {
+                return Err(super::null_case_error());
+            }
             super::convert_binary_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
             conditional_result(
                 ctx,
@@ -2180,6 +2209,29 @@ fn lower_call_body(
         } else {
             w.clone()
         };
+        if let Some(state) = window_function_state(&fn_upper) {
+            if resolved_w.order_by.is_empty() {
+                return Err(if w.window_ref.is_some() {
+                    SqlError::new(5366, 15, 3, format!(
+                        "The function '{}' must have an OVER clause or a WINDOW with ORDER BY.", fn_upper.to_ascii_lowercase()))
+                } else {
+                    SqlError::new(4112, 15, 1, format!("The function '{fn_upper}' must have an OVER clause with ORDER BY."))
+                });
+            }
+            if resolved_w.frame.is_some() && !matches!(fn_upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
+                return Err(SqlError::new(10752, 15, state, format!("The function '{fn_upper}' may not have a window frame.")));
+            }
+        }
+        for o in &resolved_w.order_by {
+            use crate::binder::grouping::{is_constant, is_integer_constant};
+            let place = "Windowed functions, aggregates and NEXT VALUE FOR functions do not support";
+            if is_integer_constant(&o.expr) {
+                return Err(SqlError::new(5308, 16, 1, format!("{place} integer indices as ORDER BY clause expressions.")));
+            }
+            if is_constant(&o.expr) {
+                return Err(SqlError::new(5309, 16, 1, format!("{place} constants as ORDER BY clause expressions.")));
+            }
+        }
         let mut over_parts = Vec::new();
         if !resolved_w.partition_by.is_empty() {
             let mut p_sqls = Vec::new();
@@ -2396,7 +2448,7 @@ fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
     }
 }
 
-fn canonical_datepart(part: &str) -> Option<&'static str> {
+pub(crate) fn canonical_datepart(part: &str) -> Option<&'static str> {
     Some(match part.trim().to_ascii_lowercase().as_str() {
         "year" | "yy" | "yyyy" => "year",
         "quarter" | "qq" | "q" => "quarter",

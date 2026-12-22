@@ -599,6 +599,12 @@ pub(super) fn resolve_scope_col(
                     "The reference to column \"{name}\" is not allowed in an argument to a TOP, OFFSET, or FETCH clause. Only references to columns at an outer scope or standalone expressions and subqueries are allowed here."
                 )));
             }
+            if depth > 0 {
+                let level = ctx.outer_widths.len().checked_sub(depth);
+                if let Some(error) = ctx.ungrouped.iter().filter(|u| Some(u.level) == level).find_map(|u| u.error(c)) {
+                    return Err(error);
+                }
+            }
             Ok(c.clone())
         };
         let (level, rest) = remaining.split_at(width.min(remaining.len()));
@@ -1089,13 +1095,13 @@ pub(super) fn lower_ident_expr(
             Ok(BoundExpr {
                 sql: format!("?{u_idx}"),
                 sql_type: SqlType::NVarChar(Some(128)),
-                nullable: false,
+                nullable: true,
             })
         }
         Err(_) if name.eq_ignore_ascii_case("SYSTEM_USER") => Ok(BoundExpr {
             sql: "tsql_suser_sname()".into(),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
+            nullable: true,
         }),
         Err(_) if name.eq_ignore_ascii_case("CURRENT_DATE") => {
             if ctx.vars.compat_level() < 170 {

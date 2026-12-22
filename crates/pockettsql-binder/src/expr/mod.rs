@@ -14,7 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
-pub(crate) use functions::{group_by_expression_error, nested_aggregate_error};
+pub(crate) use functions::{canonical_datepart, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
 pub(crate) use helpers::{collation_conflict, text_semantics, projected_collation, text_input};
 pub use helpers::{
@@ -539,6 +539,11 @@ fn lower_with_origin(
     Ok(value)
 }
 
+fn null_case_error() -> SqlError {
+    SqlError::new(8133, 16, 1,
+        "At least one of the result expressions in a CASE specification must be an expression other than the NULL constant.")
+}
+
 fn lower_value(
     expr: &Expr,
     ctx: &mut BindContext<'_>,
@@ -628,7 +633,7 @@ fn lower_value(
                 let idx = ctx.push_param(SqlValue::String(name.clone()));
                 Ok(BoundExpr {
                     sql: format!("?{idx}"),
-                    sql_type: SqlType::VarChar(None),
+                    sql_type: SqlType::inferred_text(name, false),
                     nullable: false,
                 })
             } else {
@@ -1403,7 +1408,21 @@ fn lower_value(
             })
         }
         Expr::Exists { subquery, negated } => {
-            let sub = lower_correlated_subquery(subquery, ctx, scope)?;
+            // The star of EXISTS (SELECT * ...) reads no column.
+            let mut subquery = std::borrow::Cow::Borrowed(subquery.as_ref());
+            if let pockettsql_parser::SetExpr::Query(q) = &subquery.body
+                && (!q.group_by.is_empty() || q.having.is_some())
+                && q.projection.contains(&pockettsql_parser::SelectItem::Wildcard)
+            {
+                let mut q = q.clone();
+                for item in &mut q.projection {
+                    if *item == pockettsql_parser::SelectItem::Wildcard {
+                        *item = pockettsql_parser::SelectItem::Expr { expr: Expr::Int("1".into()), alias: None };
+                    }
+                }
+                subquery.to_mut().body = pockettsql_parser::SetExpr::Query(q);
+            }
+            let sub = lower_correlated_subquery(&subquery, ctx, scope)?;
             let kw = if *negated { "NOT EXISTS" } else { "EXISTS" };
             Ok(BoundExpr {
                 sql: format!("({kw} ({}))", sub.sql),
@@ -1453,6 +1472,9 @@ fn lower_value(
             when_clauses,
             else_clause,
         } => {
+            if when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref()).all(|value| matches!(value, Expr::Null)) {
+                return Err(null_case_error());
+            }
             let mut parts = vec!["CASE".to_string()];
             let mut nullable = else_clause.is_none();
             let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);

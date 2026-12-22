@@ -4305,6 +4305,37 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### Queries that SQL Server refuses
+
+SQLite accepts these queries and picks a value or an order of its own. They
+fail now with the number of SQL Server, measured on 2022.
+
+- A column that is neither grouped nor in an aggregate: 8120 in the select
+  list, 8121 in HAVING, 8127 in ORDER BY. A subquery of the select list or of
+  HAVING cannot read such a column either. The planner leaves these queries to
+  the binder. A constant in GROUP BY is 164.
+- ORDER BY: 108 for a position out of range, 408 for a constant, 1008 for a
+  variable, 169 for a repeated item, 209 for a name that two result columns
+  have, 207 for an alias inside an expression, 145 with DISTINCT, 104 after a
+  set operation. Text that is the name of a result column sorts by it.
+- A value where a condition is expected is 4145: WHERE, HAVING, ON, IF, WHILE,
+  CHECK, CASE WHEN and the operands of AND, OR and NOT. A condition where a
+  value is expected is a syntax error.
+- Window functions: 4112 without ORDER BY, 10753 without OVER, 10752 with a
+  frame, 5366 for a named window, 5308 and 5309 for a constant key.
+- Results that are always NULL: 8133 for CASE and IIF, 4127 for COALESCE, 4151
+  for NULLIF.
+
+`GROUP BY ... WITH ROLLUP` and `WITH CUBE` work, and so does ORDER BY in a
+subquery that reads a column of the outer query.
+
+Differences that remain: `GROUP BY ALL` with a WHERE clause is refused. CREATE
+PROCEDURE does not check the grouping; the call does. An aggregate in a
+subquery over a column of the outer query does not group the outer query. An
+unknown name in ORDER BY after a set operation reports 104 without the 207
+before it. A constant function call such as `ABS(1)` in ORDER BY is accepted.
+A definition with such a condition that an older archive holds fails to replay.
+
 ### Text that becomes a date
 
 Measured on SQL Server 2022: 39 text forms for six types and 40 style numbers for seven numeric

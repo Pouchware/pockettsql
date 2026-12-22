@@ -91,26 +91,30 @@ pub(super) struct RawJoinInput {
 }
 
 pub(super) fn expr_touches_alias_lower(expr: &Expr, alias_lower: &str) -> bool {
+    any_column(expr, &|parts| parts[0].eq_ignore_ascii_case(alias_lower))
+}
+
+pub(super) fn any_column(expr: &Expr, test: &dyn Fn(&[String]) -> bool) -> bool {
     match expr {
-        Expr::CompoundIdent(parts) if parts.len() == 2 => parts[0].eq_ignore_ascii_case(alias_lower),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => test(parts),
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
-        | Expr::Convert { expr, .. } => expr_touches_alias_lower(expr, alias_lower),
+        | Expr::Convert { expr, .. } => any_column(expr, test),
         Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            expr_touches_alias_lower(left, alias_lower)
-                || expr_touches_alias_lower(right, alias_lower)
+            any_column(left, test)
+                || any_column(right, test)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_touches_alias_lower(expr, alias_lower)
-                || expr_touches_alias_lower(low, alias_lower)
-                || expr_touches_alias_lower(high, alias_lower)
+            any_column(expr, test)
+                || any_column(low, test)
+                || any_column(high, test)
         }
         Expr::InList { expr, list, .. } => {
-            expr_touches_alias_lower(expr, alias_lower)
-                || list.iter().any(|x| expr_touches_alias_lower(x, alias_lower))
+            any_column(expr, test)
+                || list.iter().any(|x| any_column(x, test))
         }
         Expr::Like {
             expr,
@@ -118,11 +122,11 @@ pub(super) fn expr_touches_alias_lower(expr: &Expr, alias_lower: &str) -> bool {
             escape,
             ..
         } => {
-            expr_touches_alias_lower(expr, alias_lower)
-                || expr_touches_alias_lower(pattern, alias_lower)
+            any_column(expr, test)
+                || any_column(pattern, test)
                 || escape
                     .as_deref()
-                    .is_some_and(|e| expr_touches_alias_lower(e, alias_lower))
+                    .is_some_and(|e| any_column(e, test))
         }
         Expr::Case {
             operand,
@@ -131,18 +135,18 @@ pub(super) fn expr_touches_alias_lower(expr: &Expr, alias_lower: &str) -> bool {
         } => {
             operand
                 .as_deref()
-                .is_some_and(|o| expr_touches_alias_lower(o, alias_lower))
+                .is_some_and(|o| any_column(o, test))
                 || when_clauses.iter().any(|(w, t)| {
-                    expr_touches_alias_lower(w, alias_lower)
-                        || expr_touches_alias_lower(t, alias_lower)
+                    any_column(w, test)
+                        || any_column(t, test)
                 })
                 || else_clause
                     .as_deref()
-                    .is_some_and(|e| expr_touches_alias_lower(e, alias_lower))
+                    .is_some_and(|e| any_column(e, test))
         }
         Expr::FunctionCall { args, .. } => args.iter().any(|a| match a {
             FunctionArg::Star => false,
-            FunctionArg::Expr(e) => expr_touches_alias_lower(e, alias_lower),
+            FunctionArg::Expr(e) => any_column(e, test),
         }),
         _ => false,
     }

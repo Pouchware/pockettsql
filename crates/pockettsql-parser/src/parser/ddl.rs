@@ -820,7 +820,7 @@ impl<'a> Parser<'a> {
             let columns = self.parse_ident_list()?;
             self.expect_tok(&TokenKind::RParen)?;
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_expr()?)
+                Some(self.parse_condition()?)
             } else {
                 None
             };
@@ -855,7 +855,7 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
             }
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_expr()?)
+                Some(self.parse_condition()?)
             } else {
                 None
             };
@@ -1141,7 +1141,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("CHECK") {
                     let _ = self.eat_not_for_replication();
                     self.expect_tok(&TokenKind::LParen)?;
-                    col.check_expr = Some(self.parse_expr()?);
+                    col.check_expr = Some(self.parse_condition()?);
                     col.check_constraint_name = Some(cname);
                     self.expect_tok(&TokenKind::RParen)?;
                 } else if self.eat_kw("REFERENCES") {
@@ -1165,7 +1165,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("CHECK") {
                 let _ = self.eat_not_for_replication();
                 self.expect_tok(&TokenKind::LParen)?;
-                col.check_expr = Some(self.parse_expr()?);
+                col.check_expr = Some(self.parse_condition()?);
                 self.expect_tok(&TokenKind::RParen)?;
             } else if self.eat_kw("FOREIGN") {
                 self.expect_kw("KEY")?;
@@ -1314,7 +1314,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("CHECK") {
             let _ = self.eat_not_for_replication();
             self.expect_tok(&TokenKind::LParen)?;
-            let expr = self.parse_expr()?;
+            let expr = self.parse_condition()?;
             self.expect_tok(&TokenKind::RParen)?;
             Ok(TableConstraint::Check { name, expr })
         } else if self.eat_kw("DEFAULT") {

@@ -1335,7 +1335,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_if(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("IF")?;
-        let condition = self.parse_expr()?;
+        let condition = self.parse_condition()?;
         let then_branch = self.parse_branch()?;
         self.skip_semicolons();
         let else_branch = if self.eat_kw("ELSE") {
@@ -1352,7 +1352,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_while(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("WHILE")?;
-        let condition = self.parse_expr()?;
+        let condition = self.parse_condition()?;
         let body = self.parse_branch()?;
         Ok(Stmt::While { condition, body })
     }

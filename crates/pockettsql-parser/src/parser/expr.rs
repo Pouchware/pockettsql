@@ -5,6 +5,52 @@ impl<'a> Parser<'a> {
         self.parse_expr_bp(0)
     }
 
+    /// The expression of WHERE, ON, IF and other places that need a condition.
+    pub(super) fn parse_condition(&mut self) -> Result<Expr, SqlError> {
+        let condition = self.parse_expr()?;
+        self.require_condition(&condition)?;
+        Ok(condition)
+    }
+
+    /// The expression of a select list or an argument: no condition.
+    pub(super) fn parse_value(&mut self) -> Result<Expr, SqlError> {
+        if self.check_kw("NOT") || self.check_kw("EXISTS") {
+            return Err(self.unexpected());
+        }
+        self.parse_expr_bp(31)
+    }
+
+    fn is_condition(e: &Expr) -> bool {
+        match e {
+            Expr::BinaryOp { op, .. } => matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le
+                | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::And | BinaryOp::Or),
+            Expr::Unary { op, .. } => *op == UnaryOp::Not,
+            Expr::IsNull { .. } | Expr::IsDistinctFrom { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::InList { .. }
+            | Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::QuantifiedCompare { .. } => true,
+            Expr::FunctionCall { name, .. } => ["UPDATE", "CONTAINS", "FREETEXT", "REGEXP_LIKE"].iter()
+                .any(|f| name.table_name().eq_ignore_ascii_case(f)),
+            _ => false,
+        }
+    }
+
+    fn require_condition(&self, e: &Expr) -> Result<(), SqlError> {
+        if Self::is_condition(e) || matches!(e, Expr::Bool(_)) {
+            return Ok(());
+        }
+        // The token after the value, or the last one of the batch.
+        Err(self.not_a_condition(self.peek().or_else(|| self.tokens.last())))
+    }
+
+    fn not_a_condition(&self, near: Option<&Token>) -> SqlError {
+        let (text, line) = near.map_or(("", 1), |t| (match &t.kind {
+            TokenKind::StringLit { value, .. } => value.as_str(),
+            TokenKind::BracketIdent(name) | TokenKind::QuotedIdent(name) => name.as_str(),
+            _ => t.lexeme.as_str(),
+        }, t.span.line));
+        SqlError::new(4145, 15, 1, format!(
+            "An expression of non-boolean type specified in a context where a condition is expected, near '{text}'.")).with_line(line)
+    }
+
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, SqlError> {
         let mut lhs = self.parse_prefix()?;
 
@@ -57,6 +103,12 @@ impl<'a> Parser<'a> {
             if l_bp < min_bp {
                 break;
             }
+            let logical = matches!(op, BinaryOp::And | BinaryOp::Or);
+            if logical {
+                self.require_condition(&lhs)?;
+            } else if Self::is_condition(&lhs) {
+                return Err(self.unexpected());
+            }
             self.advance();
             if matches!(
                 op,
@@ -87,6 +139,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let rhs = self.parse_expr_bp(r_bp)?;
+            if logical {
+                self.require_condition(&rhs)?;
+            }
             lhs = Expr::BinaryOp {
                 op,
                 left: Box::new(lhs),
@@ -212,10 +267,9 @@ impl<'a> Parser<'a> {
                     negated: true,
                 });
             }
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(self.parse_expr_bp(25)?),
-            });
+            let expr = self.parse_expr_bp(25)?;
+            self.require_condition(&expr)?;
+            return Ok(Expr::Unary { op: UnaryOp::Not, expr: Box::new(expr) });
         }
         self.parse_primary()
     }
@@ -415,7 +469,7 @@ impl<'a> Parser<'a> {
             let is_try = self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE");
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
-            let expr = Box::new(self.parse_expr()?);
+            let expr = Box::new(self.parse_value()?);
             self.expect_kw("AS")?;
             let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
             if is_parse && self.eat_kw("USING") {
@@ -762,7 +816,13 @@ impl<'a> Parser<'a> {
                                 self.advance();
                                 args.push(FunctionArg::Expr(Expr::Default));
                             } else {
-                                args.push(FunctionArg::Expr(self.parse_expr()?));
+                                let start = self.pos;
+                                let test = fn_up == "IIF" && args.is_empty();
+                                let arg = if test { self.parse_expr()? } else { self.parse_value()? };
+                                if test && self.require_condition(&arg).is_err() {
+                                    return Err(self.not_a_condition(self.tokens.get(start - 1)));
+                                }
+                                args.push(FunctionArg::Expr(arg));
                             }
                             if !self.eat_tok(&TokenKind::Comma) {
                                 break;
@@ -1024,7 +1084,13 @@ impl<'a> Parser<'a> {
                                 self.advance();
                                 args.push(FunctionArg::Expr(Expr::Default));
                             } else {
-                                args.push(FunctionArg::Expr(self.parse_expr()?));
+                                let start = self.pos;
+                                let test = fn_up == "IIF" && args.is_empty();
+                                let arg = if test { self.parse_expr()? } else { self.parse_value()? };
+                                if test && self.require_condition(&arg).is_err() {
+                                    return Err(self.not_a_condition(self.tokens.get(start - 1)));
+                                }
+                                args.push(FunctionArg::Expr(arg));
                             }
                             if !self.eat_tok(&TokenKind::Comma) {
                                 break;
@@ -1130,6 +1196,9 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if order_by.is_empty() && window_ref.is_none() && (self.check_kw("ROWS") || self.check_kw("RANGE")) {
+            return Err(self.unexpected());
+        }
         let frame = if self.check_kw("ROWS") || self.check_kw("RANGE") {
             let start_f = self.pos;
             while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
@@ -1163,13 +1232,13 @@ impl<'a> Parser<'a> {
         };
         let mut when_clauses = Vec::new();
         while self.eat_kw("WHEN") {
-            let cond = self.parse_expr()?;
+            let cond = if operand.is_none() { self.parse_condition()? } else { self.parse_expr()? };
             self.expect_kw("THEN")?;
-            let res = self.parse_expr()?;
+            let res = self.parse_value()?;
             when_clauses.push((cond, res));
         }
         let else_clause = if self.eat_kw("ELSE") {
-            Some(Box::new(self.parse_expr()?))
+            Some(Box::new(self.parse_value()?))
         } else {
             None
         };

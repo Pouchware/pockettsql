@@ -437,7 +437,7 @@ fn wave3_v072_ddl_triggers_eventdata_alter_and_sps() {
     assert_eq!(drop_err.number, 3609);
     // Verify table still exists because DDL trigger rolled back
     let rs_still = first_rs(
-        sess.execute_batch("SELECT OBJECT_ID('dbo.DdlTemp') IS NOT NULL AS Kept;").unwrap(),
+        sess.execute_batch("SELECT IIF(OBJECT_ID('dbo.DdlTemp') IS NOT NULL, 1, 0) AS Kept;").unwrap(),
     );
     assert_eq!(rs_still.rows[0][0].to_display_string(), "1");
 

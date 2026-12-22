@@ -25,6 +25,7 @@ mod dml;
 mod from;
 pub use from::is_value_rowset;
 mod group_windows;
+pub(crate) mod grouping;
 mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
@@ -309,6 +310,8 @@ pub struct BindContext<'a> {
     pub outer_scope: Vec<ScopeColumn>,
     pub(crate) outer_widths: Vec<usize>,
     pub(crate) limit_levels: Vec<usize>,
+    /// Columns that a subquery of the select list or HAVING cannot read.
+    pub(crate) ungrouped: Vec<grouping::Ungrouped>,
     pub table_aliases: Vec<(String, TableMeta)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
@@ -355,6 +358,7 @@ impl<'a> BindContext<'a> {
             outer_scope: Vec::new(),
             outer_widths: Vec::new(),
             limit_levels: Vec::new(),
+            ungrouped: Vec::new(),
             table_aliases: Vec::new(),
             active_rls_objects: Vec::new(),
             grouping: None,

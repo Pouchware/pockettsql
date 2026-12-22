@@ -656,6 +656,17 @@ pub(super) fn build_plan_internal(
         });
     }
 
+    // The binder refuses a column that is not grouped.
+    if has_agg {
+        let ungrouped = |parts: &[String]| !group_by_can.iter()
+            .any(|key| matches!(key, Expr::CompoundIdent(k) if k == parts));
+        if project_items.iter().map(|(e, _)| e).chain(&having_can).chain(order_by_can.iter().map(|o| &o.expr))
+            .any(|e| any_column(e, &ungrouped))
+        {
+            return None;
+        }
+    }
+
     // Resolve all plain WHERE conjuncts
     let mut where_conjs: Vec<Expr> = Vec::with_capacity(raw_where_plain.len());
     for wc in &raw_where_plain {

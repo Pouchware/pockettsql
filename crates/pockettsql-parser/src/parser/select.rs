@@ -662,20 +662,23 @@ impl<'a> Parser<'a> {
         };
 
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            Some(self.parse_condition()?)
         } else {
             None
         };
 
         let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
+            if where_clause.is_some() && self.check_kw("ALL") {
+                return Err(self.syntax_err("GROUP BY ALL with a WHERE clause is not supported."));
+            }
             self.parse_group_by()?
         } else {
             (Vec::new(), None)
         };
 
         let having = if self.eat_kw("HAVING") {
-            Some(self.parse_expr()?)
+            Some(self.parse_condition()?)
         } else {
             None
         };
@@ -712,6 +715,7 @@ impl<'a> Parser<'a> {
         // GROUPING SETS concatenates alternatives, preserving duplicates.
         let mut fixed = Vec::new();
         let mut product: Option<Vec<Vec<Expr>>> = None;
+        let _ = self.eat_kw("ALL");
         loop {
             let alternatives = if self.check_kw("GROUPING") && self.check_kw_at(1, "SETS") {
                 self.pos += 2;
@@ -755,6 +759,18 @@ impl<'a> Parser<'a> {
                 });
             }
             if !self.eat_tok(&TokenKind::Comma) { break; }
+        }
+        // The older form: GROUP BY a, b WITH ROLLUP.
+        if self.check_kw("WITH") && (self.check_kw_at(1, "ROLLUP") || self.check_kw_at(1, "CUBE")) {
+            if product.is_some() {
+                return Err(SqlError::new(10702, 15, 1,
+                    "The WITH CUBE and WITH ROLLUP options are not permitted with a ROLLUP, CUBE, or GROUPING SETS specification."));
+            }
+            let cube = self.check_kw_at(1, "CUBE");
+            self.pos += 2;
+            Self::check_group_width(fixed.len())?;
+            let units = std::mem::take(&mut fixed).into_iter().map(|key| vec![key]).collect();
+            product = Some(Self::grouping_sets(units, cube)?);
         }
         let Some(mut sets) = product else { return Ok((fixed, None)); };
         Self::check_group_width(fixed.len())?;
@@ -818,6 +834,10 @@ impl<'a> Parser<'a> {
             if !self.eat_tok(&TokenKind::Comma) { break; }
         }
         self.expect_tok(&TokenKind::RParen)?;
+        Self::grouping_sets(units, cube)
+    }
+
+    fn grouping_sets(units: Vec<Vec<Expr>>, cube: bool) -> Result<Vec<Vec<Expr>>, SqlError> {
         if !cube {
             return Ok((0..=units.len()).rev()
                 .map(|n| units[..n].iter().flatten().cloned().collect()).collect());
@@ -875,7 +895,7 @@ impl<'a> Parser<'a> {
                 _ => self.parse_identifier()?,
             };
             self.advance(); // =
-            let expr = self.parse_expr()?;
+            let expr = self.parse_value()?;
             return Ok(SelectItem::Expr {
                 expr,
                 alias: Some(alias),
@@ -902,7 +922,7 @@ impl<'a> Parser<'a> {
         }
         self.pos = checkpoint;
 
-        let expr = self.parse_expr()?;
+        let expr = self.parse_value()?;
         if matches!(
             &expr,
             Expr::BinaryOp {
@@ -1069,7 +1089,7 @@ impl<'a> Parser<'a> {
                         right = TableFactor::Nested(Box::new(joined(right, inner)));
                     }
                     self.expect_kw("ON")?;
-                    Some(self.parse_expr()?)
+                    Some(self.parse_condition()?)
                 }
             };
             joins.push(Join { join_type, hint, right, on });
@@ -1645,7 +1665,10 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_order_by_list(&mut self) -> Result<Vec<OrderByExpr>, SqlError> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr()?;
+            let expr = match self.parse_expr()? {
+                Expr::Unary { op: UnaryOp::Plus, expr } if matches!(*expr, Expr::Int(_)) => *expr,
+                expr => expr,
+            };
             let asc = if self.eat_kw("DESC") {
                 false
             } else {

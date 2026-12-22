@@ -991,7 +991,7 @@ fn split_writes_restore_every_scalar_variable_type() {
         ("DATE", "'0001-01-01'"), ("TIME(7)", "'23:59:59.9999999'"), ("DATETIME", "'2026-12-21T23:59:59.997'"),
         ("DATETIME", "'2026-12-21T01:02:03.003'"), ("SMALLDATETIME", "'2026-12-21T23:14:00'"),
         ("DATETIME2(7)", "'9999-12-31T23:59:59.9999999'"),
-        ("DATETIMEOFFSET(7)", "'2026-12-21T23:59:59.1234567 -05:30'"),
+        ("DATETIMEOFFSET(7)", "'2026-12-21 23:59:59.1234567 -05:30'"),
     ] {
         let ddl = format!("CREATE TABLE vals(k INT, v {ty} NULL)");
         let sql = format!("DECLARE @v {ty} = {literal}; INSERT vals VALUES(1,@v); INSERT vals VALUES(2,@v)");

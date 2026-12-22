@@ -60,7 +60,17 @@ pub fn scenarios() -> Vec<Scenario> {
                     SELECT ISDATE('2024-01-05T10:00:00.123'), ISDATE('2024-01-05T10:00:00.1234'), ISDATE('2024-01-05 10:00:00Z'), ISDATE('2024-01-05 10AM');
                     SELECT CONVERT(VARCHAR(20), TRY_CAST('2024-01-05T10:00:60' AS DATETIME2), 120), CONVERT(VARCHAR(20), TRY_CAST('2024-01-05 10 PM' AS DATETIME), 120), CONVERT(VARCHAR(20), TRY_CAST('13:00PM' AS TIME), 108);
                     SELECT CONVERT(VARCHAR(40), SWITCHOFFSET('2024-01-05T10:00:00.1234567', '+01:00'), 121);",
-            expected_rows: vec![],
+            expected_rows: vec![
+                vec!["241"],
+                vec!["295"],
+                vec!["241"],
+                vec!["241"],
+                vec!["NULL", "2024-01-05 10:00:00.1234567"],
+                vec!["2024-01-05 10:00:00.123", "NULL"],
+                vec!["1", "0", "0", "1"],
+                vec!["NULL", "2024-01-05 22:00:00", "13:00:00"],
+                vec!["2024-01-05 11:00:00.1234567 +01:00"],
+            ],
         },
         Scenario {
             name: "convert_style_sets_the_order_of_a_numeric_date",
@@ -68,7 +78,11 @@ pub fn scenarios() -> Vec<Scenario> {
             query: "SELECT CONVERT(VARCHAR(8), CONVERT(DATE, '05.01.2024', 103), 112), CONVERT(VARCHAR(8), CONVERT(DATETIME, '05/01/2024', 104), 112), CONVERT(VARCHAR(8), CONVERT(DATETIME2, '05-01-2024 10:00', 105), 112), CONVERT(VARCHAR(8), CONVERT(DATE, '05.01.2024', 101), 112);
                     SELECT CONVERT(VARCHAR(8), TRY_CONVERT(DATE, '2024-01-05', 103), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATETIME, '2024-01-05', 103), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATE, '05/01/2024', 120), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATETIME, '05/01/2024', 120), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATE, '05/01/2024', 1), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATE, '05/01/24', 3), 112), CONVERT(VARCHAR(8), TRY_CONVERT(DATE, '05/01/24', 103), 112);
                     SET DATEFORMAT dmy; SELECT CONVERT(VARCHAR(8), CONVERT(DATETIME, '2024-01-05'), 112), CONVERT(VARCHAR(8), CONVERT(DATETIME2, '2024-01-05'), 112), CONVERT(VARCHAR(8), CONVERT(DATETIME, '2024-01-05T10:00:00'), 112), CONVERT(VARCHAR(8), CONVERT(DATETIME, '05/01/2024', 101), 112);",
-            expected_rows: vec![],
+            expected_rows: vec![
+                vec!["20240105", "20240105", "20240105", "20240501"],
+                vec!["NULL", "20240501", "NULL", "20240501", "NULL", "20240105", "NULL"],
+                vec!["20240501", "20240105", "20240105", "20240501"],
+            ],
         },
     ]
 }

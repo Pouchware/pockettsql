@@ -270,7 +270,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            Some(self.parse_condition()?)
         } else {
             None
         };
@@ -305,7 +305,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            Some(self.parse_condition()?)
         } else {
             None
         };
@@ -333,7 +333,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("USING")?;
         let source = self.parse_table_factor()?;
         self.expect_kw("ON")?;
-        let on = self.parse_expr()?;
+        let on = self.parse_condition()?;
 
         let mut when_clauses = Vec::new();
         while self.eat_kw("WHEN") {
@@ -351,7 +351,7 @@ impl<'a> Parser<'a> {
                     false
                 };
                 let condition = if self.eat_kw("AND") {
-                    Some(self.parse_expr()?)
+                    Some(self.parse_condition()?)
                 } else {
                     None
                 };
@@ -388,7 +388,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let condition = if self.eat_kw("AND") {
-                    Some(self.parse_expr()?)
+                    Some(self.parse_condition()?)
                 } else {
                     None
                 };

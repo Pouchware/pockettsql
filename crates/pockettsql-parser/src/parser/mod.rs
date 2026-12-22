@@ -1103,7 +1103,7 @@ impl<'a> Parser<'a> {
                         | "VALUES"
                         | "OUTPUT"
                 );
-            if !is_reserved_non_proc {
+            if !is_reserved_non_proc && !self.peek().is_some_and(|t| is_reserved_word(&t.lexeme)) {
                 let saved = self.pos;
                 if let Ok(exec_stmt) = self.parse_exec_body(true)
                     && self.is_stmt_end()

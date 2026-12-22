@@ -313,6 +313,34 @@ fn lower_select(
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
 
+    let set_order_error = || SqlError::new(104, 16, 1,
+        "ORDER BY items must appear in the select list if the statement contains a UNION, INTERSECT or EXCEPT operator.");
+    let is_set = matches!(stmt.body, SetExpr::SetOp { .. });
+    if is_set {
+        let mut seen = Vec::new();
+        for (at, o) in stmt.order_by.iter().enumerate() {
+            let named = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+            if let Expr::String { value, .. } = &o.expr && named(value).is_some() {
+                continue;
+            }
+            grouping::check_order_item(&o.expr, at, columns.len()).map_err(|e| if e.number == 108 { e.followed_by(set_order_error()) } else { e })?;
+            let position = match &o.expr {
+                Expr::Int(n) => n.parse::<usize>().ok().map(|n| n - 1),
+                Expr::Ident(name) | Expr::QuotedIdent(name) =>
+                    match named(name).or_else(|| renamed_column(&stmt.body, name)) {
+                        Some(at) => Some(at),
+                        None => return Err(set_order_error()),
+                    },
+                Expr::CompoundIdent(_) => None,
+                _ => return Err(set_order_error()),
+            };
+            if position.is_some() && seen.contains(&position) {
+                return Err(grouping::repeated_order_error());
+            }
+            seen.push(position);
+        }
+    }
+
     if let Some(fj) = &stmt.for_json {
         if fj.auto_mode && matches!(&stmt.body, SetExpr::Query(q) if q.from.is_empty()) {
             return Err(SqlError::new(13600, 16, 1,
@@ -353,7 +381,19 @@ fn lower_select(
             }
             Ok(format!("tsql_guid_key({}) {dir}", sqlite_ident(&name)))
         };
+        // A subquery can sort by a column of the query around it.
+        scope_for_order.columns.extend_from_slice(&ctx.outer_scope);
         for o in &stmt.order_by {
+            // The text of a constant names a column of the result.
+            let named = match &o.expr {
+                Expr::String { value, .. } => Some(value),
+                Expr::QuotedIdent(name) if !ctx.vars.quoted_identifier() => Some(name),
+                _ => None,
+            }.and_then(|name| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)));
+            if let Some(at) = named {
+                obs.push(projected_order(at, if o.asc { "ASC" } else { "DESC" })?);
+                continue;
+            }
             if let Expr::Int(n_str) = &o.expr
                 && let Ok(ord) = n_str.parse::<usize>()
                 && ord >= 1
@@ -373,6 +413,14 @@ fn lower_select(
             let be = match bound {
                 Ok(be) => be,
                 Err(err) => {
+                    if is_set
+                        && let Expr::Ident(name) | Expr::QuotedIdent(name) = &o.expr
+                        && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                        && let Some(at) = renamed_column(&stmt.body, name)
+                    {
+                        obs.push(projected_order(at, dir)?);
+                        continue;
+                    }
                     if let Expr::Ident(col_name) = &o.expr {
                         let mut matches = columns
                             .iter()
@@ -445,6 +493,7 @@ fn lower_select(
             };
             obs.push(format!("{}{coll} {dir}", be.into_order_sql()));
         }
+        scope_for_order.columns.truncate(scope_for_order.columns.len() - ctx.outer_scope.len());
         order_clause = format!(" ORDER BY {}", obs.join(", "));
     }
 
@@ -1125,12 +1174,31 @@ pub fn collect_rls_predicates(
     Ok(conds)
 }
 
+/// The first query of a set operation names the result. Its source column
+/// still sorts when the select list gives it another name.
+fn renamed_column(body: &SetExpr, name: &str) -> Option<usize> {
+    match body {
+        SetExpr::Query(q) => {
+            if q.projection.iter().any(|item| !matches!(item, SelectItem::Expr { .. })) {
+                return None;
+            }
+            q.projection.iter().position(|item| match item {
+                SelectItem::Expr { expr: Expr::Ident(column) | Expr::QuotedIdent(column), .. } => column.eq_ignore_ascii_case(name),
+                SelectItem::Expr { expr: Expr::CompoundIdent(parts), .. } => parts.last().is_some_and(|c| c.eq_ignore_ascii_case(name)),
+                _ => false,
+            })
+        }
+        SetExpr::SetOp { left, .. } => renamed_column(left, name),
+        SetExpr::Parenthesized(inner) => renamed_column(&inner.body, name),
+    }
+}
+
 fn projected_index(expr: &Expr, cols: &[ColumnMeta]) -> Result<Option<usize>, SqlError> {
     match expr {
         Expr::Int(n) => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
             .filter(|&i| i < cols.len()).map(Some)
-            .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list.")),
-        Expr::Ident(name) | Expr::QuotedIdent(name) => {
+            .ok_or_else(|| SqlError::internal("Invalid projected order key.")),
+        Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => {
             let mut found = cols.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(name));
             let first = found.next().map(|(i, _)| i);
             if found.next().is_some() {
@@ -1220,7 +1288,9 @@ fn lower_single_query_spec(
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
     let outer = ctx.grouping.take();
+    let ungrouped = ctx.ungrouped.len();
     let result = lower_group_branch(q, ctx, outer_order_by, keys, expanded, rank_page);
+    ctx.ungrouped.truncate(ungrouped);
     ctx.grouping = outer;
     result
 }
@@ -1244,6 +1314,8 @@ fn lower_group_branch(
         from_parts.push(part_sql);
         scope.extend(part_scope);
     }
+    let block = grouping::Block { query: q, scope: &scope, quoted_identifier: ctx.vars.quoted_identifier() };
+    let ungrouped = block.check(keys, expanded, outer_order_by, ctx.outer_widths.len())?;
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
     let mut alias_crypto: HashMap<String, HashMap<String, ColumnCryptoMeta>> = HashMap::new();
     if !local_aliases.is_empty() {
@@ -1288,6 +1360,8 @@ fn lower_group_branch(
     let mut expr_scope = scope.clone();
     expr_scope.extend(ctx.outer_scope.iter().cloned());
 
+    let restricted = ungrouped.is_some();
+    ctx.ungrouped.extend(ungrouped);
     let mut proj_sqls = Vec::new();
     // Keep source expressions aligned with expanded wildcard columns.
     let mut rank_keys = (rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx))).then(Vec::new);
@@ -1403,6 +1477,8 @@ fn lower_group_branch(
                     a.clone()
                 } else {
                     match expr {
+                        Expr::Ident(id) if ["CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "CURRENT_DATE"]
+                            .iter().any(|f| id.eq_ignore_ascii_case(f)) => String::new(),
                         Expr::Ident(id) => id.clone(),
                         Expr::QuotedIdent(id) if ctx.vars.quoted_identifier() => id.clone(),
                         Expr::CompoundIdent(parts) => {
@@ -1472,6 +1548,7 @@ fn lower_group_branch(
         stage = Some(rank);
     }
     let output_group = ctx.grouping.take();
+    let ungrouped = if restricted { ctx.ungrouped.pop() } else { None };
     if q.into.is_some() {
         ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
     }
@@ -1514,6 +1591,7 @@ fn lower_group_branch(
 
     ctx.grouping = output_group;
     if let Some(h) = &q.having {
+        ctx.ungrouped.extend(ungrouped.map(grouping::Ungrouped::in_having));
         let bh = lower_in(Clause::Having, h, ctx, &expr_scope)?;
         sql.push_str(&format!(" HAVING {}", bh.sql));
     }

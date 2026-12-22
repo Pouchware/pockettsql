@@ -205,15 +205,10 @@ impl Session {
             Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
             _ => None,
         });
-        let mut seen = HashSet::new();
         for name in keys.chain(index.included_columns.iter().map(String::as_str)) {
             if !table.columns.iter().any(|column| column.name.eq_ignore_ascii_case(name)) {
                 return Err(SqlError::new(1911, 16, 1, format!(
                     "Column name '{name}' does not exist in the target table or view.")));
-            }
-            if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(SqlError::new(1909, 16, 1, format!(
-                    "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
             }
         }
         Ok(())
@@ -247,7 +242,16 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {
+        let table = name.table_name();
+        if is_temp_or_var_obj(name) && !table.starts_with("##") {
+            return table.starts_with('@') || self.temp_tables.contains_key(&table.to_ascii_lowercase());
+        }
+        self.resolve_user_table(name).is_ok()
+    }
+
     pub(super) fn check_object_names(&self, stmt: &Stmt) -> Result<(), SqlError> {
+        pockettsql_binder::ddl::check_statement(stmt, &|name| self.write_target_exists(name))?;
         let create_table = |name: &ObjectName| if name.table_name().starts_with('#') {
             Ok(())
         } else {
@@ -256,8 +260,7 @@ impl Session {
         match stmt {
             Stmt::Select(select) => select.body.into_target().map_or(Ok(()), create_table),
             Stmt::CreateTable(table) => {
-                create_table(&table.name)?;
-                unique_columns(table.columns.iter().map(|c| c.name.as_str()), table.name.table_name())
+                create_table(&table.name)
             }
             Stmt::DeclareTable { name, columns, .. } =>
                 unique_columns(columns.iter().map(|c| c.name.as_str()), &format!("@{}", name.trim_start_matches('@'))),

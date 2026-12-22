@@ -45,6 +45,23 @@ impl Session {
             }
             Stmt::AlterTable(at) => {
                 let table = at.name.table_name();
+                let mut local = None;
+                if table.starts_with('#') {
+                    let mut stmt = at.clone();
+                    let mut added = Vec::new();
+                    stmt.actions.retain_mut(|action| match action {
+                        pockettsql_parser::AlterTableAction::AddConstraint(c) | pockettsql_parser::AlterTableAction::AddConstraintWithCheck { constraint: c, .. }
+                            if matches!(c, TableConstraint::ForeignKey { .. }) => { added.push(c.clone()); false }
+                        _ => true,
+                    });
+                    let mut columns = stmt.actions.iter_mut().filter_map(|action| match action {
+                        pockettsql_parser::AlterTableAction::AddColumn(column) => Some(&mut *column),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    super::stmt_dispatch::skip_foreign_keys(&stmt.name, &mut columns, Some(&mut added), outputs)?;
+                    local = Some(stmt);
+                }
+                let at = local.as_ref().unwrap_or(at);
                 if table.starts_with("##") {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
                     let (_, tempdb) = self.instance.open_database_connection("tempdb", rt)?;
@@ -880,9 +897,9 @@ impl Session {
                         | ErrorOrigin::SchemaProbeTimeout { local_binding: true }) => Err(err),
                     Ok(sig) => Ok(sig),
                     Err(err) => {
-                        // CATCH observes the final diagnostic in a constraint
+                        // CATCH observes the final diagnostic in an
                         // error chain. Uncaught failures retain the entire chain.
-                        let err = err.constraint_summary().unwrap_or(err);
+                        let err = err.caught();
                         self.last_error = err.number;
                         self.apply_caught_failure(&err);
                         let caught_proc = err.procedure.as_deref().map(str::to_owned);
@@ -1245,7 +1262,7 @@ impl Session {
 
             let mut rows = Vec::new();
             let mut count = 0u64;
-            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err_for_write(e, bound))? {
                 count += 1;
                 if let Some(id) = explicit {
                     let raw = row.get_ref(bound.output_columns.len()).map_err(|e| self.map_sqlite_err(e))?;

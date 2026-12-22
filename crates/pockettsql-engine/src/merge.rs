@@ -314,6 +314,10 @@ fn execute_merge_inner(
         };
         writes.push((write, source));
     }
+    // The server checks references after the last row.
+    sess.defer_foreign_keys(true)?;
+    let mut stored = false;
+    let applied = (|| {
     for (write, source) in writes {
         let (event, old, new) = match write {
             MergeWrite::Existing { rowid, old, update: Some(assignment) } => {
@@ -343,11 +347,16 @@ fn execute_merge_inner(
             };
             out.push(sess, new.as_deref(), old.as_deref(), Some((source, verb)))?;
         }
+        stored |= event != TriggerEvent::Delete;
         if let Some(rows) = transitions.iter_mut().find(|t| t.event == event) {
             rows.deleted.extend(old);
             rows.inserted.extend(new);
         }
     }
+        sess.check_deferred_foreign_keys(stored)
+    })();
+    sess.defer_foreign_keys(false)?;
+    applied?;
     sess.set_rowcount(affected);
     if let Some(out) = output {
         out.finish(sess, outputs)?;
@@ -682,7 +691,7 @@ fn evaluate_merge_insert(
     };
 
     if target_cols.len() != values.len() {
-        return Err(SqlError::invalid_syntax("MERGE INSERT column count does not match VALUES count."));
+        return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
     }
 
     let (src_cte, params, scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);

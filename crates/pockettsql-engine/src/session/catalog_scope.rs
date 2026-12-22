@@ -24,11 +24,31 @@ impl Session {
         Ok(())
     }
 
+    /// A foreign key cannot leave its database.
+    fn require_local_reference(&self, key: &str, table: &ObjectName) -> Result<(), SqlError> {
+        let Some(db) = table.db_name().filter(|db| !db.eq_ignore_ascii_case(&self.current_db_cached)) else {
+            return self.require_current_catalog(table);
+        };
+        let mut found = false;
+        if self.instance.list_databases()?.iter().any(|(_, name, ..)| name.eq_ignore_ascii_case(db)) {
+            let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new(db, &self.runtime.read().login_name)));
+            let (_, conn) = self.instance.open_database_connection(db, runtime)?;
+            found = pockettsql_catalog::find_table(&conn, table.schema_name().unwrap_or("dbo"), table.table_name())?.is_some();
+        }
+        let shown = table.display();
+        Err(if found {
+            SqlError::constraint_creation(1763, 0, format!(
+                "Cross-database foreign key references are not supported. Foreign key '{shown}'."))
+        } else {
+            SqlError::constraint_creation(1767, 0, format!("Foreign key '{key}' references invalid table '{shown}'."))
+        })
+    }
+
     pub(super) fn validate_catalog_scope(&self, stmt: &Stmt) -> Result<(), SqlError> {
         let check = |obj: &ObjectName| self.require_current_catalog(obj);
         let constraint = |c: &TableConstraint| {
-            if let TableConstraint::ForeignKey { references, .. } = c {
-                check(&references.table)?;
+            if let TableConstraint::ForeignKey { name, columns, references } = c {
+                self.require_local_reference(name.as_deref().unwrap_or(&columns[0]), &references.table)?;
             }
             Ok::<_, SqlError>(())
         };
@@ -48,7 +68,7 @@ impl Session {
                 }
                 for col in &t.columns {
                     if let Some(fk) = &col.references {
-                        check(&fk.table)?;
+                        self.require_local_reference(col.fk_constraint_name.as_deref().unwrap_or(&col.name), &fk.table)?;
                     }
                 }
                 t.constraints.iter().try_for_each(constraint)
@@ -59,7 +79,7 @@ impl Session {
                     match action {
                         AlterTableAction::AddColumn(col) | AlterTableAction::AlterColumn(col) => {
                             if let Some(fk) = &col.references {
-                                check(&fk.table)?;
+                                self.require_local_reference(col.fk_constraint_name.as_deref().unwrap_or(&col.name), &fk.table)?;
                             }
                         }
                         AlterTableAction::AddConstraint(c)

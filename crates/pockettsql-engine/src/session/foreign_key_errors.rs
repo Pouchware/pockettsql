@@ -1,0 +1,129 @@
+//! The constraint that a failed write broke.
+use super::*;
+use rusqlite::types::Value;
+
+struct Reference {
+    name: String,
+    child: Side,
+    parent: Side,
+}
+
+struct Side {
+    oid: i64,
+    /// The name with its schema.
+    name: String,
+    storage: String,
+    columns: Vec<String>,
+}
+
+impl Reference {
+    /// Count the rows of the referencing table that have no parent.
+    fn orphans(&self, conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        let pairs = self.child.columns.iter().zip(&self.parent.columns)
+            .map(|(child, parent)| (sqlite_ident(child), sqlite_ident(parent)));
+        let present = pairs.clone().map(|(child, _)| format!("c.{child} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
+        let equal = pairs.map(|(child, parent)| format!("p.{parent} = c.{child}")).collect::<Vec<_>>().join(" AND ");
+        conn.query_row(&format!(
+            "SELECT COUNT(*) FROM {} c WHERE {present} AND NOT EXISTS(SELECT 1 FROM {} p WHERE {equal})",
+            sqlite_table_ref(&self.child.storage), sqlite_table_ref(&self.parent.storage),
+        ), [], |r| r.get(0))
+    }
+
+    fn error(&self, verb: &str, database: &str, written: Option<i64>, stored: bool) -> SqlError {
+        let itself = self.child.oid == self.parent.oid;
+        // A table that references itself can break on either side.
+        let outgoing = written == Some(self.child.oid) && (!itself || stored);
+        let (kind, side) = match (outgoing, itself) {
+            (true, false) => ("FOREIGN KEY", &self.parent),
+            (true, true) => ("FOREIGN KEY SAME TABLE", &self.parent),
+            (false, false) => ("REFERENCE", &self.child),
+            (false, true) => ("SAME TABLE REFERENCE", &self.child),
+        };
+        let column = match side.columns.as_slice() {
+            [column] => format!(", column '{column}'"),
+            _ => String::new(),
+        };
+        SqlError::fk_violation(format!(
+            "The {verb} statement conflicted with the {kind} constraint \"{}\". The conflict occurred in database \"{database}\", table \"{}\"{column}.",
+            self.name, side.name))
+    }
+}
+
+pub(super) fn is_foreign_key_failure(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(f, _) if i32::from(f.extended_code) == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+}
+
+impl Session {
+    /// SQLite does not name the foreign key that a statement breaks. Repeat the
+    /// write with deferred checks, look for new orphans and undo it.
+    pub(super) fn foreign_key_conflict(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
+        let references = self.references(self.current_dml_target_oid).ok()?;
+        self.conn.execute_batch("SAVEPOINT __pql_references").ok()?;
+        let count = || references.iter().map(|r| r.orphans(&self.conn)).collect::<rusqlite::Result<Vec<_>>>();
+        let found = (|| {
+            let before = count()?;
+            self.conn.pragma_update(None, "defer_foreign_keys", true)?;
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+            while rows.next()?.is_some() {}
+            drop(rows);
+            let after = count()?;
+            Ok::<_, rusqlite::Error>(before.iter().zip(&after).position(|(before, after)| after > before))
+        })();
+        self.conn.execute_batch("ROLLBACK TO __pql_references; RELEASE __pql_references")
+            .and(self.conn.pragma_update(None, "defer_foreign_keys", false)).ok()?;
+        let reference = &references[found.ok()??];
+        let stored = match self.current_dml_verb {
+            "DELETE" => false,
+            "UPDATE" => reference.child.columns.iter().any(|c| sql.contains(&format!("{} =", sqlite_ident(c)))),
+            _ => true,
+        };
+        Some(reference.error(self.current_dml_verb, &self.current_db(), self.current_dml_target_oid, stored))
+    }
+
+    /// Leave the checks of a statement that writes row by row to its end.
+    pub(crate) fn defer_foreign_keys(&self, defer: bool) -> Result<(), SqlError> {
+        self.conn.pragma_update(None, "defer_foreign_keys", defer).map_err(|e| self.map_sqlite_err(e))
+    }
+
+    /// `stored` tells whether the statement inserted or updated a row.
+    pub(crate) fn check_deferred_foreign_keys(&self, stored: bool) -> Result<(), SqlError> {
+        let (mut open, mut peak) = (0, 0);
+        // SAFETY: The connection outlives the call and both outputs are valid.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                self.conn.handle(), rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS, &mut open, &mut peak, 0)
+        };
+        if rc != rusqlite::ffi::SQLITE_OK {
+            return Err(SqlError::internal("Cannot read the state of the foreign keys."));
+        }
+        if open == 0 {
+            return Ok(());
+        }
+        let references = self.references(self.current_dml_target_oid).map_err(|e| self.map_sqlite_err(e))?;
+        for reference in &references {
+            if reference.orphans(&self.conn).map_err(|e| self.map_sqlite_err(e))? > 0 {
+                return Err(reference.error(self.current_dml_verb, &self.current_db(), self.current_dml_target_oid, stored));
+            }
+        }
+        Err(SqlError::fk_violation("The statement conflicted with a FOREIGN KEY constraint."))
+    }
+
+    /// The foreign keys of the written table come first, then those that refer
+    /// to it, then those that a cascade can reach.
+    fn references(&self, written: Option<i64>) -> rusqlite::Result<Vec<Reference>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.name, f.parent_object_id, cs.name||'.'||c.name, c.physical_name, f.parent_columns,
+                    f.referenced_object_id, ps.name||'.'||p.name, p.physical_name, f.referenced_columns
+             FROM __sys_fks f
+             JOIN __sys_tables c ON c.object_id=f.parent_object_id JOIN __sys_schemas cs ON cs.schema_id=c.schema_id
+             JOIN __sys_tables p ON p.object_id=f.referenced_object_id JOIN __sys_schemas ps ON ps.schema_id=p.schema_id
+             WHERE f.is_disabled=0
+             ORDER BY CASE ?1 WHEN f.parent_object_id THEN 0 WHEN f.referenced_object_id THEN 1 ELSE 2 END, f.object_id")?;
+        let side = |r: &rusqlite::Row<'_>, at: usize| Ok::<_, rusqlite::Error>(Side {
+            oid: r.get(at)?, name: r.get(at + 1)?, storage: r.get(at + 2)?,
+            columns: r.get::<_, String>(at + 3)?.split(',').map(|c| c.trim().to_owned()).collect(),
+        });
+        stmt.query_map([written], |r| Ok(Reference { name: r.get(0)?, child: side(r, 1)?, parent: side(r, 5)? }))?.collect()
+    }
+}

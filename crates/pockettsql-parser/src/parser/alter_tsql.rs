@@ -617,18 +617,22 @@ impl<'a> Parser<'a> {
                 actions.push(AlterTableAction::AlterColumn(col));
             }
         } else if self.eat_kw("DROP") {
-            if self.eat_kw("COLUMN") {
-                let if_exists = self.parse_if_exists()?;
+            if !self.check_kw("PERIOD") {
+                // The kind applies until the list names another one.
+                let mut column = false;
                 loop {
-                    actions.push(AlterTableAction::DropColumn { name: self.parse_identifier()?, if_exists });
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
+                    if self.eat_kw("COLUMN") {
+                        column = true;
+                    } else if self.eat_kw("CONSTRAINT") {
+                        column = false;
                     }
-                }
-            } else if self.eat_kw("CONSTRAINT") {
-                let if_exists = self.parse_if_exists()?;
-                loop {
-                    actions.push(AlterTableAction::DropConstraint { name: self.parse_identifier()?, if_exists });
+                    let if_exists = self.parse_if_exists()?;
+                    let name = self.parse_identifier()?;
+                    actions.push(if column {
+                        AlterTableAction::DropColumn { name, if_exists }
+                    } else {
+                        AlterTableAction::DropConstraint { name, if_exists }
+                    });
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }
@@ -826,7 +830,16 @@ impl<'a> Parser<'a> {
             self.mark_variable(Role::Table);
             let _ = self.eat_kw("AS");
             self.expect_kw("TABLE")?;
+            let start = self.pos;
             let (columns, constraints, _) = self.parse_table_body()?;
+            let foreign = columns.iter().any(|c| c.references.is_some())
+                || constraints.iter().any(|c| matches!(c, TableConstraint::ForeignKey { .. }));
+            if foreign && let Some(at) = (start..self.pos).find(|&i| matches!(&self.tokens[i].kind,
+                TokenKind::Ident(word) if word.eq_ignore_ascii_case("REFERENCES") || word.eq_ignore_ascii_case("FOREIGN")))
+            {
+                self.pos = at;
+                return Err(self.unexpected());
+            }
             return Ok(Stmt::DeclareTable {
                 name,
                 columns,

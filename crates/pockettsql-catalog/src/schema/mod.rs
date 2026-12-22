@@ -77,6 +77,8 @@ pub struct TableMeta {
     pub physical_name: String,
     pub filegroup: String,
     pub columns: Vec<ColumnCatalogMeta>,
+    /// The catalog counts the identity values, not SQLite.
+    pub counts_identity: bool,
 }
 
 #[derive(Debug, Clone)]

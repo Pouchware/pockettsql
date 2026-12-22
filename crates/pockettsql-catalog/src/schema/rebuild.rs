@@ -119,6 +119,19 @@ fn without_cascades(
     result
 }
 
+/// Rows whose reference to `table` has no parent. A missing key is an error.
+fn broken_references(conn: &Connection, table: &str) -> Result<i64, SqlError> {
+    conn.query_row(
+        r#"SELECT COUNT(*) FROM main.sqlite_master AS t
+           JOIN pragma_foreign_key_list(t.name, 'main') AS fk
+           JOIN pragma_foreign_key_check(t.name, 'main') AS violation ON violation.fkid = fk.id AND fk.seq = 0
+           WHERE t.type = 'table' AND fk."table" = ?1 COLLATE NOCASE"#,
+        [table],
+        |row| row.get(0),
+    )
+    .map_err(storage_error)
+}
+
 fn rebuild_inner(
     conn: &Connection,
     phys: &str,
@@ -134,19 +147,18 @@ fn rebuild_inner(
     let (db_prefix, bare_phys) = phys.split_once('.').unwrap_or(("main", phys));
     let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
     // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.
-    // Only an additive copy can swap a referenced table. Type changes
-    // and arbitrary rewrites could invalidate keys or change their equality.
+    // A swap keeps the row ids and the referenced values. The check at the end
+    // rejects a copy that breaks a reference which was valid before.
     let added = rewrite.and_then(TableCopy::added_column);
     let referenced = !upgrade && conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM {db_master} t JOIN pragma_foreign_key_list(t.name, ?1) fk
                   WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
         params![db_prefix, bare_phys], |r| r.get(0)
     ).map_err(storage_error)?;
-    if (referenced && added.is_none()) || (!upgrade && db_prefix != "main") {
-        return Err(SqlError::internal(
-            "Cannot safely rebuild a referenced or attached table.",
-        ));
+    if !upgrade && db_prefix != "main" {
+        return Err(SqlError::internal("Cannot safely rebuild an attached table."));
     }
+    let broken = if referenced { broken_references(conn, bare_phys)? } else { 0 };
     let mut objects = conn.prepare(&format!(
         "SELECT sql FROM {db_master} WHERE type IN ('index','trigger') AND tbl_name = ?1 COLLATE NOCASE AND sql IS NOT NULL ORDER BY rowid"
     )).map_err(storage_error)?;
@@ -209,8 +221,14 @@ fn rebuild_inner(
         .map_err(storage_error)?;
     conn.execute_batch("PRAGMA legacy_alter_table = ON")
         .map_err(storage_error)?;
-    let result = (|| {
+    // The rows are not new. WITH NOCHECK may have accepted some of them.
+    let ignored: bool = conn
+        .query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
+        .map_err(storage_error)?;
+    let result = without_cascades(conn, || {
         conn.execute(&format!("CREATE TABLE {staging} ({})", kept.join(", ")), [])
+            .map_err(storage_error)?;
+        conn.pragma_update(None, "ignore_check_constraints", true)
             .map_err(storage_error)?;
         if let Some(edit) = rewrite {
             edit.copy_rows(conn, &original, &staging, &columns, &projection)?;
@@ -220,19 +238,11 @@ fn rebuild_inner(
             ))
             .map_err(storage_error)?;
         }
-        let swap = || {
-            conn.execute_batch(&format!(
-                "DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
-                sqlite_ident(bare_phys)
-            ))
-            .map_err(storage_error)
-        };
-        if referenced {
-            // Never evaluate defaults or run user code with enforcement off.
-            without_cascades(conn, swap)?;
-        } else {
-            swap()?;
-        }
+        conn.execute_batch(&format!(
+            "DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
+            sqlite_ident(bare_phys)
+        ))
+        .map_err(storage_error)?;
         if let Some(seq) = high_water {
             let changed = conn
                 .execute(
@@ -255,19 +265,7 @@ fn rebuild_inner(
         if referenced {
             // External unique indexes must be restored before this check.
             // Fail inside the caller's schema savepoint on any dangling key.
-            let invalid: bool = conn
-                .query_row(
-                    r#"SELECT EXISTS(
-                    SELECT 1 FROM main.sqlite_master AS t
-                    JOIN pragma_foreign_key_list(t.name, 'main') AS fk
-                    JOIN pragma_foreign_key_check(t.name, 'main') AS violation
-                      ON violation.fkid = fk.id
-                    WHERE t.type = 'table' AND fk."table" = ?1 COLLATE NOCASE
-                )"#,
-                    [bare_phys],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
+            let invalid = broken_references(conn, bare_phys)? > broken;
             if invalid {
                 return Err(SqlError::fk_violation(
                     "Table rebuild would leave a dangling reference.",
@@ -275,7 +273,9 @@ fn rebuild_inner(
             }
         }
         Ok(())
-    })();
+    });
+    conn.pragma_update(None, "ignore_check_constraints", ignored)
+        .map_err(storage_error)?;
     conn.pragma_update(None, "legacy_alter_table", legacy)
         .map_err(storage_error)?;
     result

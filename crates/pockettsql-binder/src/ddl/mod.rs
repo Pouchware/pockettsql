@@ -1,6 +1,6 @@
 use chrono::{Datelike, Utc};
 use pockettsql_catalog::{
-    TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
+    ColumnCatalogMeta, TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
     record_check_constraint, set_temporal_enabled, upsert_temporal_meta,
 };
 use pockettsql_parser::{
@@ -17,6 +17,12 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 mod alter_index;
 mod constraint_names;
+mod declaration;
+pub use declaration::{check_batch, check_statement};
+mod dependents;
+mod foreign_keys;
+mod keys;
+pub use keys::key_size_limit;
 mod nullable_keys;
 pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
@@ -150,6 +156,7 @@ pub fn populate_new_table(
 }
 
 fn primary_key(
+    table: &ObjectName,
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
 ) -> Result<(Vec<String>, Option<String>), SqlError> {
@@ -160,15 +167,8 @@ fn primary_key(
         .map(|c| (vec![c.name.clone()], c.pk_constraint_name.clone())));
     let (names, name) = keys.next().unwrap_or_default();
     if keys.next().is_some() {
-        return Err(SqlError::new(1779, 16, 1, "Table already has a primary key defined."));
-    }
-    for (i, key) in names.iter().enumerate() {
-        if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
-            return Err(SqlError::invalid_column(key));
-        }
-        if names[..i].iter().any(|s| s.eq_ignore_ascii_case(key)) {
-            return Err(SqlError::new(1909, 16, 1, format!("Column '{key}' is specified more than once.")));
-        }
+        return Err(SqlError::new(8110, 16, 0, format!(
+            "Cannot add multiple PRIMARY KEY constraints to table '{}'.", table.display())));
     }
     Ok((names, name))
 }
@@ -181,25 +181,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         return Err(SqlError::object_already_exists(table_name));
     }
 
-    validate_identity_count(table_name, stmt.columns.iter().filter(|c| c.identity.is_some()).count())?;
+    declaration::check_table(stmt)?;
     validate_rowversion_count(stmt.columns.iter().map(|col| &col.sql_type))?;
-    // Reject duplicate column names in CREATE TABLE (Msg 2705)
-    let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for col in &stmt.columns {
-        let lower = col.name.to_ascii_lowercase();
-        if !seen_cols.insert(lower) {
-            return Err(SqlError::new(
-                2705,
-                16,
-                3,
-                format!(
-                    "Column names in each table must be unique. Column name '{}' in table '{}' is specified more than once.",
-                    col.name,
-                    stmt.name.display()
-                ),
-            ));
-        }
-    }
 
     let schema_id = ensure_schema(conn, schema_name)?;
     let mut declarations = constraint_names::Declarations::default();
@@ -242,7 +225,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    let (table_pk_cols, pk_custom_name) = primary_key(&stmt.columns, &stmt.constraints)?;
+    let (table_pk_cols, pk_custom_name) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
     let table_col_scope = DdlScope::definitions(&stmt.columns);
     let explicit_unique = stmt.columns.iter().filter(|c| c.uq_clustered).count()
         + stmt.constraints.iter().filter(|c| matches!(c, TableConstraint::Unique { clustered: Some(true), .. })).count();
@@ -255,9 +238,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
     let pk_clustered = !table_pk_cols.is_empty() && pk_mode.unwrap_or(explicit_unique == 0);
-    if explicit_unique + usize::from(pk_clustered) > 1 {
-        return Err(SqlError::new(1902, 16, 3, "Cannot create more than one clustered index on a table."));
-    }
     let single_pk = table_pk_cols.len() == 1;
     let mut col_defs_sql = Vec::with_capacity(stmt.columns.len() + stmt.constraints.len());
     let mut resolved = Vec::with_capacity(stmt.columns.len());
@@ -276,6 +256,24 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         )?;
         col_defs_sql.push(std::mem::take(&mut bound.sql));
         resolved.push(bound);
+    }
+    let key_column = |name: &str| stmt.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).map(|i| {
+        (resolved[i].ty.clone(), stmt.columns[i].nullable == Some(true) && stmt.columns[i].computed_expr.is_none())
+    });
+    let size = |name: &str, columns: &[String], clustered| keys::check_key_size(
+        name, columns.iter().filter_map(|c| key_column(c)).map(|(ty, _)| ty), clustered);
+    keys::check_key_columns(table_name, &table_pk_cols, true, key_column)?;
+    size(pk_custom_name.as_deref().unwrap_or(&format!("PK_{table_name}")), &table_pk_cols, pk_clustered)?;
+    for column in stmt.columns.iter().filter(|c| c.is_unique) {
+        let columns = std::slice::from_ref(&column.name);
+        keys::check_key_columns(table_name, columns, false, key_column)?;
+        size(column.uq_constraint_name.as_deref().unwrap_or_default(), columns, column.uq_clustered)?;
+    }
+    for constraint in &stmt.constraints {
+        if let TableConstraint::Unique { name, columns, clustered, .. } = constraint {
+            keys::check_key_columns(table_name, columns, false, key_column)?;
+            size(name.as_deref().unwrap_or_default(), columns, clustered.unwrap_or(false))?;
+        }
     }
 
     let mut foreign_keys = Vec::new();
@@ -491,8 +489,13 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     // Resolve references after staging the columns and ordered primary key
     // in the DDL savepoint. Self-references now use the same catalog lookup
     // as external keys, including REFERENCES without an explicit column list.
-    for (name, columns, fk) in &foreign_keys {
-        col_defs_sql.push(foreign_key_clause(conn, name, columns, fk)?);
+    if !foreign_keys.is_empty() {
+        let child = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
+        for (name, columns, target) in &foreign_keys {
+            col_defs_sql.push(declare_foreign_key(conn, &child, &foreign_keys::Declaration {
+                name, table: &stmt.name, columns, target,
+            })?);
+        }
     }
     let create_sql = format!(
         "CREATE TABLE {} ({})",
@@ -556,9 +559,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    for (name, columns, fk) in foreign_keys {
-        record_fk_metadata(conn, object_id, table_name, Some(&name), columns, fk)?;
-    }
     // Record Check constraints in __sys_check_constraints
     for (idx, col) in stmt.columns.iter().enumerate() {
         if let Some(ck) = &col.check_expr {
@@ -763,6 +763,7 @@ pub(super) fn create_temporal_triggers(
 pub type TempColumn = (SqlType, Option<String>);
 
 pub fn build_temp_table_ddl(
+    table: &str,
     phys: &str,
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
@@ -770,7 +771,7 @@ pub fn build_temp_table_ddl(
 ) -> Result<(String, Vec<TempColumn>), SqlError> {
     validate_identity_count(phys, columns.iter().filter(|c| c.identity.is_some()).count())?;
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
-    let (table_pk_cols, _) = primary_key(columns, constraints)?;
+    let (table_pk_cols, _) = primary_key(&ObjectName::single(table), columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     let scope = DdlScope::definitions(columns);
     let mut parts = Vec::with_capacity(columns.len() + 1);
@@ -782,6 +783,15 @@ pub fn build_temp_table_ddl(
         let bound = build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?;
         parts.push(bound.sql);
         types.push((bound.ty, catalog_default(col.default.as_ref(), conn)?));
+    }
+    let key_column = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).map(|i| {
+        (types[i].0.clone(), columns[i].nullable == Some(true) && columns[i].computed_expr.is_none())
+    });
+    keys::check_key_columns(table, &table_pk_cols, true, key_column)?;
+    for constraint in constraints {
+        if let TableConstraint::Unique { columns, .. } = constraint {
+            keys::check_key_columns(table, columns, false, key_column)?;
+        }
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
         c.name.eq_ignore_ascii_case(&table_pk_cols[0])
@@ -859,38 +869,6 @@ pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection
     lower_ddl_expr(expr, conn, &DdlScope::definitions(columns))
 }
 
-fn foreign_target(
-    conn: &Connection,
-    fk: &pockettsql_parser::ForeignKeyRef,
-    arity: usize,
-) -> Result<(TableMeta, Vec<String>), SqlError> {
-    let schema = fk.table.schema_name().unwrap_or("dbo");
-    let target = find_table(conn, schema, fk.table.table_name())?
-        .ok_or_else(|| SqlError::invalid_object(&fk.table.display()))?;
-    let names = if fk.columns.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT c.name FROM __sys_indexes i JOIN __sys_index_columns k
-             ON k.object_id=i.object_id AND k.index_id=i.index_id
-             JOIN __sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
-             WHERE i.object_id=?1 AND i.is_primary_key=1 ORDER BY k.key_ordinal"
-        ).map_err(|e| SqlError::internal(e.to_string()))?;
-        stmt.query_map([target.object_id], |row| row.get::<_,String>(0))
-            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            .map_err(|e| SqlError::internal(e.to_string()))?
-    } else {
-        fk.columns.clone()
-    };
-    if names.is_empty() || names.len() != arity {
-        return Err(SqlError::new(1774, 16, 1, "Foreign key column count does not match referenced key."));
-    }
-    for name in &names {
-        if !target.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
-            return Err(SqlError::invalid_column(name));
-        }
-    }
-    Ok((target, names))
-}
-
 fn column_check_name(table: &str, col: &ColumnDef) -> String {
     col.check_constraint_name.clone().unwrap_or_else(|| format!("CK_{table}_{}", col.name))
 }
@@ -902,88 +880,43 @@ fn foreign_key_name(table: &str, name: Option<&str>, columns: &[String], fk: &po
     })
 }
 
-fn foreign_key_clause(
-    conn: &Connection,
-    name: &str,
-    columns: &[String],
-    fk: &pockettsql_parser::ForeignKeyRef,
+/// Record a foreign key and return its clause in the table definition.
+fn declare_foreign_key(
+    conn: &Connection, child: &TableMeta, key: &foreign_keys::Declaration<'_>,
 ) -> Result<String, SqlError> {
-    let (target, keys) = foreign_target(conn, fk, columns.len())?;
-    let quote = |cols: &[String]| cols.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
-    let prefix = format!("CONSTRAINT {} ", sqlite_ident(name));
-    let mut sql = format!("{prefix}FOREIGN KEY ({}) REFERENCES {} ({})",
-        quote(columns), sqlite_ident(&target.physical_name), quote(&keys));
-    if let Some(act) = fk.on_delete {
-        sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));
+    let (target, names) = foreign_keys::resolve(conn, child, key)?;
+    let error = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    conn.execute(
+        "INSERT INTO __sys_fks (name, parent_object_id, referenced_object_id, parent_columns,
+            referenced_columns, delete_referential_action, update_referential_action)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![key.name, child.object_id, target.object_id, key.columns.join(","), names.join(","),
+            key.target.on_delete.map_or(0, ref_action_code), key.target.on_update.map_or(0, ref_action_code)],
+    ).map_err(error)?;
+    let id = conn.last_insert_rowid();
+    let find = |table: &TableMeta, name: &str| table.columns.iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.column_id)
+        .ok_or_else(|| SqlError::invalid_column(name));
+    for (i, (own, other)) in key.columns.iter().zip(&names).enumerate() {
+        conn.execute(
+            "INSERT INTO __sys_fk_columns (constraint_object_id, constraint_column_id, parent_object_id,
+                parent_column_id, referenced_object_id, referenced_column_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, (i + 1) as i32, child.object_id, find(child, own)?, target.object_id, find(&target, other)?],
+        ).map_err(error)?;
     }
-    if let Some(act) = fk.on_update {
-        sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(act)));
+    pockettsql_catalog::schema::bind_foreign_key_index(conn, Some(id))
+        .map_err(|e| if e.number == 1776 { foreign_keys::no_matching_key(key) } else { e })?;
+    let quote = |names: &[String]| names.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let mut sql = format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", sqlite_ident(key.name),
+        quote(key.columns), sqlite_ident(&target.physical_name), quote(&names));
+    if let Some(action) = key.target.on_delete {
+        sql.push_str(&format!(" ON DELETE {}", ref_action_sql(action)));
+    }
+    if let Some(action) = key.target.on_update {
+        sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(action)));
     }
     Ok(sql)
-}
-
-pub(super) fn record_fk_metadata(
-    conn: &Connection,
-    parent_object_id: i64,
-    table_name: &str,
-    fk_name_opt: Option<&str>,
-    parent_cols: &[String],
-    fk: &pockettsql_parser::ForeignKeyRef,
-) -> Result<(), SqlError> {
-    let (ref_meta, ref_col_names) = foreign_target(conn, fk, parent_cols.len())?;
-    let fk_name = foreign_key_name(table_name, fk_name_opt, parent_cols, fk);
-    let del_act = fk.on_delete.map(ref_action_code).unwrap_or(0);
-    let upd_act = fk.on_update.map(ref_action_code).unwrap_or(0);
-    conn.execute(
-        r#"
-        INSERT INTO __sys_fks (
-            name, parent_object_id, referenced_object_id, parent_columns,
-            referenced_columns, delete_referential_action, update_referential_action
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        "#,
-        params![
-            fk_name,
-            parent_object_id,
-            ref_meta.object_id,
-            parent_cols.join(","),
-            ref_col_names.join(","),
-            del_act,
-            upd_act,
-        ],
-    )
-    .map_err(|e| SqlError::internal(e.to_string()))?;
-    let fk_id = conn.last_insert_rowid();
-
-    for (idx, pcol) in parent_cols.iter().enumerate() {
-        let pcol_id: i32 = conn.query_row(
-            "SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-            params![parent_object_id, pcol], |r| r.get(0)
-        ).map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => SqlError::invalid_column(pcol),
-            _ => SqlError::internal(e.to_string()),
-        })?;
-        let rcol = &ref_col_names[idx];
-        let rcol_id = ref_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(rcol))
-            .ok_or_else(|| SqlError::invalid_column(rcol))?.column_id;
-        conn.execute(
-            r#"
-            INSERT INTO __sys_fk_columns (
-                constraint_object_id, constraint_column_id, parent_object_id,
-                parent_column_id, referenced_object_id, referenced_column_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            "#,
-            params![
-                fk_id,
-                (idx + 1) as i32,
-                parent_object_id,
-                pcol_id,
-                ref_meta.object_id,
-                rcol_id,
-            ],
-        )
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    }
-    pockettsql_catalog::schema::bind_foreign_key_index(conn, Some(fk_id))
 }
 
 pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {
@@ -1116,22 +1049,6 @@ fn build_column_sql_with_scope_named(
         parts.push(format!("DEFAULT ('9999-12-31 23:59:59.{:0<3}')", "9".repeat(digits)));
     } else if matches!(eff_ty, SqlType::RowVersion) {
         parts.push("DEFAULT X'0000000000000000'".into());
-    }
-    if table_name_opt.is_none() && let Some(fk) = &col.references {
-        let (ref_meta, names) = foreign_target(conn, fk, 1)?;
-        let ref_col = &names[0];
-        let mut fk_sql = format!(
-            "REFERENCES {} ({})",
-            sqlite_ident(&ref_meta.physical_name),
-            sqlite_ident(ref_col)
-        );
-        if let Some(act) = fk.on_delete {
-            fk_sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));
-        }
-        if let Some(act) = fk.on_update {
-            fk_sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(act)));
-        }
-        parts.push(fk_sql);
     }
     if table_name_opt.is_none() && let Some(ck) = &col.check_expr {
         let ck_sql = lower_ddl_expr(ck, conn, table_scope)?;

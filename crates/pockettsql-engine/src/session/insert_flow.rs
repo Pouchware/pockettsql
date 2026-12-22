@@ -50,6 +50,11 @@ impl<'a> RowWriter<'a> {
             .chain(&generated)
             .map(sql_value_to_sqlite_param);
         let diagnose = |error: rusqlite::Error| {
+            if foreign_key_errors::is_foreign_key_failure(&error)
+                && let Some(error) = session.foreign_key_conflict(&target.sql, &values.clone().collect::<Vec<_>>())
+            {
+                return error;
+            }
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
                 && let Some(input) = target.diagnostic_input.as_deref()
             {

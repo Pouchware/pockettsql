@@ -4110,3 +4110,36 @@ Known differences: 207 has the line of the statement, not of the column; message
 Known differences: errors of a cursor name have line 1, not 0; the errors that
 the server finds after a first syntax error are mostly not sent; CREATE DEFAULT and
 CREATE RULE are unsupported.
+
+## Keys, foreign keys and ALTER TABLE
+
+Measured with about 300 typed cases on SQL Server 2022 and 2025.
+
+- ALTER TABLE adds and drops a primary key, also on tables with rows, an identity
+  or a computed column. The key is a separate unique index. A dropped key leaves
+  the identity counter in place. A new column may declare its own key.
+- A table that a foreign key refers to can be rebuilt. The copy keeps every row
+  id, and a check at the end rejects a copy that breaks a valid reference.
+- ALTER COLUMN lists only the objects that block the change (5074) and then
+  reports 4922. Which change an index, CHECK, default or foreign key accepts is
+  in `ddl/dependents.rs`. Without NULL or NOT NULL the column accepts NULL
+  afterwards. An older version kept the previous setting.
+- A foreign key is checked before it is stored: 1753, 1757, 1761 to 1763, 1767 to
+  1770, 1773, 1774, 1776, 1778, 1785, 8136, 8139 and 8148. Cascades of DELETE and
+  UPDATE are followed separately. Temporary tables ignore foreign keys (1756).
+- Error 547 named the first foreign key of the table, or none on the fast path.
+  SQLite does not say which key failed. The engine now repeats the write with
+  deferred checks, looks for new orphans and undoes it. This costs time only when
+  a write fails.
+- MERGE checked references after each row, so a valid MERGE on a table that
+  refers to itself could fail. It now checks them after the last row.
+- Errors that a declaration contains on its own (such as 8110, 1909 or 110) stop
+  the whole batch before its first statement, also in a branch that does not run.
+- CATCH sees the last error of a statement that reports several. A failed write
+  in TRY still reports zero rows to the client.
+- Key columns whose size may exceed 900 or 1700 bytes cause warning 1945, and
+  fixed-length columns that exceed it cause error 1944.
+
+Known differences: 213 and 207 in a branch that does not run are no error; an
+index id that a dropped index had is used again earlier than on the server;
+generated constraint names have another form; temporary tables cause no 1945.

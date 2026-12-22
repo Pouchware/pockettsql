@@ -79,7 +79,8 @@ impl SqlError {
 
     pub fn constraint_creation(number: i32, state: u8, message: impl Into<String>) -> Self {
         Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
-            summary_state: u8::from(matches!(number, 1505 | 2714)),
+            summary_state: u8::from(matches!(number, 1505 | 1753 | 1757 | 1761 | 1762 | 1763 | 1767 | 1768 | 1770 | 1773 | 1774
+                | 1776 | 1778 | 1785 | 1902 | 1944 | 2714)),
             local_binding: number != 2714,
         })
     }
@@ -102,6 +103,24 @@ impl SqlError {
             && matches!(self.number,
                 102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 2705 | 2715 | 2744
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)
+    }
+
+    /// CATCH sees the last error of a statement that reports several.
+    pub fn caught(self) -> Self {
+        if let Some(summary) = self.constraint_summary() {
+            return summary;
+        }
+        let mut last = self;
+        while last.trailing_info.as_ref().is_some_and(|next| next.severity > 10) {
+            let (line, procedure) = (last.line, last.procedure.take());
+            let Some(next) = last.trailing_info.take() else { break };
+            last = *next;
+            if last.line == 0 {
+                last.line = line;
+            }
+            last.procedure = last.procedure.or(procedure);
+        }
+        last
     }
 
     pub fn constraint_summary(&self) -> Option<Self> {

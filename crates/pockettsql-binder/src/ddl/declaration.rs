@@ -1,0 +1,182 @@
+//! Errors that a declaration contains on its own. The server finds them when
+//! it compiles the batch, so no statement of the batch runs.
+use super::*;
+use pockettsql_parser::{InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList};
+
+/// Tells whether a table exists. The server compiles a statement on a missing
+/// table only when it runs.
+pub type Exists<'a> = &'a dyn Fn(&ObjectName) -> bool;
+
+/// Check every statement, also in branches that do not run.
+pub fn check_batch(statements: &StmtList, exists: Exists<'_>) -> Result<(), SqlError> {
+    for (i, stmt) in statements.iter().enumerate() {
+        match stmt {
+            Stmt::If { then_branch, else_branch, .. } => {
+                check_batch(then_branch, exists)?;
+                if let Some(branch) = else_branch {
+                    check_batch(branch, exists)?;
+                }
+            }
+            Stmt::While { body, .. } | Stmt::BeginEnd(body) => check_batch(body, exists)?,
+            Stmt::TryCatch { try_body, catch_body } => {
+                check_batch(try_body, exists)?;
+                check_batch(catch_body, exists)?;
+            }
+            _ => check_statement(stmt, exists).map_err(|mut error| {
+                if let Some(line) = statements.line(i) {
+                    error.locate(line, None);
+                }
+                error
+            })?,
+        }
+    }
+    Ok(())
+}
+
+pub fn check_statement(stmt: &Stmt, exists: Exists<'_>) -> Result<(), SqlError> {
+    match stmt {
+        Stmt::CreateTable(table) => check_table(table),
+        Stmt::CreateIndex(index) => check_index(index),
+        Stmt::Insert(insert) => check_insert(insert, exists),
+        Stmt::Merge(merge) => merge.when_clauses.iter().try_for_each(|clause| match clause {
+            MergeWhen::NotMatchedByTarget { columns, values, .. } => check_values(columns, values.len(), &|| exists(&merge.target)),
+            _ => Ok(()),
+        }),
+        Stmt::AlterTable(table) => table.actions.iter().try_for_each(|action| {
+            let (columns, target) = match action {
+                AlterTableAction::AddColumn(column) => match &column.references {
+                    Some(target) => (std::slice::from_ref(&column.name), target),
+                    None => return Ok(()),
+                },
+                AlterTableAction::AddConstraint(constraint)
+                | AlterTableAction::AddConstraintWithCheck { constraint, .. } => match constraint {
+                    TableConstraint::ForeignKey { columns, references, .. } => (columns.as_slice(), references),
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            foreign_keys::check_column_count(&foreign_keys::Declaration { name: "", table: &table.name, columns, target })
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Without a column list only the table tells how many values there must be.
+fn check_values(columns: &[String], count: usize, exists: &dyn Fn() -> bool) -> Result<(), SqlError> {
+    let (number, kind) = match columns.len().cmp(&count) {
+        _ if columns.is_empty() => return Ok(()),
+        std::cmp::Ordering::Equal => return Ok(()),
+        std::cmp::Ordering::Greater => (109, "more"),
+        std::cmp::Ordering::Less => (110, "fewer"),
+    };
+    if !exists() {
+        return Ok(());
+    }
+    Err(SqlError::new(number, 15, 1, format!(
+        "There are {kind} columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement.")))
+}
+
+fn check_insert(insert: &InsertStmt, exists: Exists<'_>) -> Result<(), SqlError> {
+    match &insert.source {
+        InsertSource::Values(rows) => {
+            let Some(first) = rows.first() else { return Ok(()) };
+            if rows.iter().any(|row| row.len() != first.len()) && exists(&insert.table) {
+                return Err(SqlError::new(10709, 16, 1,
+                    "The number of columns for each row in a table value constructor must be the same."));
+            }
+            check_values(&insert.columns, first.len(), &|| exists(&insert.table))
+        }
+        InsertSource::Select(select) => {
+            let mut body = &select.body;
+            let items = loop {
+                match body {
+                    SetExpr::Query(query) => break &query.projection,
+                    SetExpr::SetOp { left, .. } => body = left,
+                    SetExpr::Parenthesized(inner) => body = &inner.body,
+                }
+            };
+            let expands = items.iter().any(|item| !matches!(item, SelectItem::Expr { .. }));
+            let (number, kind) = match insert.columns.len().cmp(&items.len()) {
+                _ if expands || insert.columns.is_empty() => return Ok(()),
+                std::cmp::Ordering::Equal => return Ok(()),
+                std::cmp::Ordering::Greater => (120, "fewer"),
+                std::cmp::Ordering::Less => (121, "more"),
+            };
+            Err(SqlError::new(number, 15, 1, format!(
+                "The select list for the INSERT statement contains {kind} items than the insert list. The number of SELECT values must match the number of INSERT columns.")))
+        }
+        InsertSource::Exec(_) | InsertSource::DefaultValues => Ok(()),
+    }
+}
+
+fn check_index(index: &CreateIndexStmt) -> Result<(), SqlError> {
+    let keys = index.columns.iter().filter_map(|key| match &key.expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name),
+        Expr::CompoundIdent(parts) => parts.last(),
+        _ => None,
+    });
+    let mut seen = std::collections::HashSet::new();
+    for (name, state) in keys.map(|name| (name, 1)).chain(index.included_columns.iter().map(|name| (name, 2))) {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(SqlError::new(1909, 16, state, format!(
+                "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {
+    let table = stmt.name.table_name();
+    let mut seen = std::collections::HashSet::new();
+    for column in &stmt.columns {
+        if !seen.insert(column.name.to_ascii_lowercase()) {
+            return Err(SqlError::new(2705, 16, 3, format!(
+                "Column names in each table must be unique. Column name '{}' in table '{table}' is specified more than once.",
+                column.name)));
+        }
+    }
+    validate_identity_count(table, stmt.columns.iter().filter(|c| c.identity.is_some()).count())?;
+    let (key, _) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
+    let clustered = stmt.columns.iter().filter(|c| c.uq_clustered || c.pk_clustered == Some(true)).count()
+        + stmt.constraints.iter().filter(|c| matches!(c,
+            TableConstraint::Unique { clustered: Some(true), .. } | TableConstraint::PrimaryKey { clustered: Some(true), .. }))
+            .count();
+    if clustered > 1 {
+        return Err(SqlError::new(8112, 16, 0, format!(
+            "Cannot add more than one clustered index for constraints on table '{}'.", stmt.name.display())));
+    }
+    let inline = stmt.columns.iter().filter_map(|c| Some((std::slice::from_ref(&c.name), c.references.as_ref()?)));
+    for (columns, target) in inline.chain(stmt.constraints.iter().filter_map(|c| match c {
+        TableConstraint::ForeignKey { columns, references, .. } => Some((columns.as_slice(), references)),
+        _ => None,
+    })) {
+        foreign_keys::check_column_count(&foreign_keys::Declaration { name: "", table: &stmt.name, columns, target })?;
+    }
+    let find = |name: &str| stmt.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        .map(|c| (c.sql_type.clone(), c.nullable == Some(true) && c.computed_expr.is_none()));
+    keys::check_key_columns(table, &key, true, find)?;
+    for constraint in &stmt.constraints {
+        if let TableConstraint::Unique { columns, .. } = constraint {
+            keys::check_key_columns(table, columns, false, find)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_that_does_not_run_is_checked_too() {
+        let check = |sql: &str| {
+            let batch = pockettsql_parser::parse_batch(sql).unwrap();
+            check_batch(&batch.statements, &|_| true).map_err(|e| (e.number, e.line))
+        };
+        assert_eq!(check("SELECT 1;\nIF 1 = 0\nCREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)"), Err((8110, 3)));
+        assert_eq!(check("BEGIN TRY CREATE INDEX i ON t (a) INCLUDE (a) END TRY BEGIN CATCH SELECT 1 END CATCH"), Err((1909, 1)));
+        assert_eq!(check("CREATE TABLE t (a INT NULL, PRIMARY KEY (a))"), Err((8111, 1)));
+        assert_eq!(check("CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE CLUSTERED)"), Ok(()));
+        assert_eq!(check("CREATE PROCEDURE p AS CREATE TABLE t (a INT, a INT)"), Ok(()));
+    }
+}

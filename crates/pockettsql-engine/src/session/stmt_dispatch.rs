@@ -74,13 +74,8 @@ impl Session {
     // projection sent a prefix. Binding failures preserve the previous count.
     // Batch continuation is a separate decision (e.g. column count errors).
     pub(super) fn record_statement_error(&mut self, error: &SqlError) {
-        use pockettsql_types::error::ErrorOrigin;
         self.last_error = error.number;
-        if matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
-            || matches!(error.number, 220 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
-                | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
-            || (error.origin == ErrorOrigin::Dml && error.number == 547)
-        {
+        if failed_at_run_time(error) {
             self.rowcount = 0;
         }
     }
@@ -88,6 +83,9 @@ impl Session {
     /// The innermost statement that fails gives the error its line.
     fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>) {
         self.mark_wrong_kind(error);
+        if error.number == 1911 && self.instance.sql_version() == pockettsql_types::SqlServerVersion::Sql2025 {
+            error.message = error.message.replace("target table or view.", "target table, index or view.");
+        }
         let module = |name: &ObjectName| Some(Arc::from(name.table_name()));
         match stmt {
             // Binding the arguments happens before the first line.
@@ -164,6 +162,11 @@ impl Session {
                     let failure = self.statement_failure(&e, is_dml).in_trigger(self.trigger_depth > 0, &e);
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
+                    // TRY hides the error, but not the end of the statement.
+                    if is_dml && self.try_depth > 0 && !self.nocount && failed_at_run_time(&e)
+                    {
+                        outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                    }
                     if self.may_continue_after(failure)
                         || (matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e))
                     {
@@ -417,7 +420,16 @@ impl Session {
         // suppressed arithmetic diagnostic.
         let track = pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort);
         let saved = if track { self.runtime.write().arithmetic_notice.take() } else { None };
-        let mut res = self.exec_stmt_inner(stmt, outputs);
+        let indexed = match stmt {
+            Stmt::CreateTable(table) => Some(&table.name),
+            Stmt::AlterTable(table) => Some(&table.name),
+            Stmt::CreateIndex(index) => Some(&index.table),
+            _ => None,
+        };
+        let mut res = match indexed.filter(|_| executes) {
+            Some(table) => self.with_key_warnings(table, outputs, |s, out| s.exec_stmt_inner(stmt, out)),
+            None => self.exec_stmt_inner(stmt, outputs),
+        };
         if res.is_err() {
             self.observe_storage_error();
         }
@@ -836,6 +848,14 @@ impl Session {
             }
             Stmt::CreateTable(ct) => {
                 let tbl = ct.name.table_name();
+                let mut local = None;
+                if ct.name.parts.len() == 1 && tbl.starts_with('#') {
+                    let mut table = ct.clone();
+                    skip_foreign_keys(&table.name, &mut table.columns.iter_mut().collect::<Vec<_>>(),
+                        Some(&mut table.constraints), outputs)?;
+                    local = Some(table);
+                }
+                let ct = local.as_ref().unwrap_or(ct);
                 if ct.name.parts.len() == 1 && tbl.starts_with("##") {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                         "tempdb",
@@ -893,6 +913,8 @@ impl Session {
                                 }
                                 next_pending.push(*name);
                             }
+                            // The first error of a table goes to CATCH at once.
+                            Err(e) if self.try_depth > 0 => return Err(e),
                             Err(e) if matches!(e.number, 3701 | 3705) => failed = Some(match failed.take() {
                                 Some(first) => first.followed_by(e),
                                 None => e,
@@ -2295,4 +2317,42 @@ impl Session {
         }
     }
 
+}
+
+/// Whether the statement had started when it failed.
+fn failed_at_run_time(error: &SqlError) -> bool {
+    use pockettsql_types::error::ErrorOrigin;
+    matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
+        || matches!(error.number, 220 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
+            | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
+        || (error.origin == ErrorOrigin::Dml && error.number == 547)
+}
+
+/// Temporary tables ignore foreign keys. Remove them and report their names.
+pub(super) fn skip_foreign_keys(
+    table: &ObjectName, columns: &mut [&mut ColumnDef], constraints: Option<&mut Vec<TableConstraint>>,
+    outputs: &mut Vec<ExecOutput>,
+) -> Result<(), SqlError> {
+    let table = table.table_name();
+    let mut names = Vec::new();
+    for column in columns {
+        if let Some(reference) = column.references.take() {
+            if reference.repeated {
+                return Err(SqlError::new(8148, 16, 0, format!(
+                    "More than one column FOREIGN KEY constraint specified for column '{}', table '{table}'.", column.name)));
+            }
+            names.push(column.fk_constraint_name.take());
+        }
+    }
+    if let Some(constraints) = constraints {
+        constraints.retain(|constraint| {
+            let TableConstraint::ForeignKey { name, .. } = constraint else { return true };
+            names.push(name.clone());
+            false
+        });
+    }
+    outputs.extend(names.into_iter().map(|name| ExecOutput::info(1756, 0, 0, format!(
+        "Skipping FOREIGN KEY constraint '{}' definition for temporary table. FOREIGN KEY constraints are not enforced on local or global temporary tables.",
+        name.as_deref().unwrap_or(table)))));
+    Ok(())
 }

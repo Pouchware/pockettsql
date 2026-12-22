@@ -1142,7 +1142,8 @@ impl Session {
         if rc != rusqlite::ffi::SQLITE_DONE {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
-            if is_storage_lock(&error) {
+            // The general path knows the target and names the foreign key.
+            if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error) {
                 return Ok(None);
             }
             let mut values = Vec::new();

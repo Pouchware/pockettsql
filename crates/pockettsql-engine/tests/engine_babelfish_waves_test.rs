@@ -2599,7 +2599,8 @@ fn integer_alter_checks_dependencies_and_changes_physical_order() {
          INSERT INTO dbo.alter_keys VALUES (1, N'02'), (2, N'2'), (3, N'10');"
     ).unwrap();
     let alter = "ALTER TABLE dbo.alter_keys ALTER COLUMN v BIGINT NULL;";
-    assert_eq!(session.execute_batch(alter).unwrap_err().number, 4922);
+    let blocked = session.execute_batch(alter).unwrap_err();
+    assert_eq!((blocked.number, blocked.caught().number), (5074, 4922));
     let output = session.execute_batch("SELECT v FROM dbo.alter_keys ORDER BY id").unwrap();
     let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
     assert_eq!(rs.rows[0][0], SqlValue::String("02".into()));

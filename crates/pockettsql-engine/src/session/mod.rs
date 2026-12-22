@@ -50,6 +50,7 @@ mod catalog_scope;
 mod dml_triggers;
 mod btree_scan;
 mod fast_path;
+mod foreign_key_errors;
 mod format_mstvf;
 mod helpers;
 mod rpc_cursors_meta;
@@ -64,6 +65,7 @@ mod replay;
 mod execution_mode;
 pub mod mars;
 mod object_names;
+mod key_warnings;
 pub use transaction::events as transaction_events;
 mod table_access;
 mod bulk_order;
@@ -307,6 +309,8 @@ pub struct Session {
     next_prep_handle: i32,
     temp_tables: HashMap<String, TableMeta>,
     temp_counter: u64,
+    /// The value of `temp_counter` when the batch began.
+    batch_temp_mark: u64,
     dropped_temps: HashMap<String, TableMeta>,
     /// Declarations by physical name. ALTER TABLE builds new storage from them.
     temp_definitions: HashMap<String, temp_alter::TempDefinition>,
@@ -848,6 +852,7 @@ impl Session {
             next_prep_handle: 1,
             temp_tables: HashMap::new(),
             temp_counter: 0,
+            batch_temp_mark: 0,
             dropped_temps: HashMap::new(),
             temp_definitions: HashMap::new(),
             retired_temp_storage: Vec::new(),
@@ -1164,6 +1169,7 @@ impl Session {
         let parsed = self.parse_dynamic_text(sql, [])?;
         if let [batch] = parsed.batches.as_slice() {
             batch.variables.check([])?;
+            pockettsql_binder::ddl::check_batch(&batch.statements, &|name| self.write_target_exists(name))?;
         }
         Ok(parsed)
     }
@@ -1260,7 +1266,7 @@ impl Session {
                 session.with_write_scope(multi_step, outputs, execute)?;
                 if verify {
                     let meta = target.ok_or_else(|| SqlError::internal("Missing constraint target."))?;
-                    pockettsql_binder::validate_table_constraints_in_conn(&session.conn, meta, None, true)?;
+                    pockettsql_binder::validate_table_constraints_in_conn(&session.conn, &session.current_db(), meta, None, true)?;
                 }
                 Ok(())
             })

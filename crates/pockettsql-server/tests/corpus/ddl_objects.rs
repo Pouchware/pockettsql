@@ -97,5 +97,106 @@ pub fn scenarios() -> Vec<Scenario> {
             query: "EXEC sp_rename N'OldTbl', N'NewTbl'; EXEC sp_rename N'NewTbl.OldCol', N'NewCol', N'COLUMN'; SELECT Id, NewCol FROM NewTbl;",
             expected_rows: vec![vec!["1", "ok"]],
         },
+        Scenario {
+            name: "keys_added_to_and_dropped_from_a_table",
+            setup: "CREATE TABLE dbo.ky (i INT IDENTITY, a VARCHAR(5) NOT NULL, b INT NULL);
+                    INSERT dbo.ky (a, b) VALUES ('x', 1), ('y', 2), ('z', 2);",
+            query: "ALTER TABLE dbo.ky ADD CONSTRAINT ky_pk PRIMARY KEY (i);
+                    ALTER TABLE dbo.ky ADD CONSTRAINT ky_u UNIQUE (a);
+                    BEGIN TRY CREATE UNIQUE INDEX ky_d ON dbo.ky (b) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('ALTER TABLE dbo.ky ADD CONSTRAINT ky_p2 PRIMARY KEY (a)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY DROP INDEX ky_pk ON dbo.ky END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    SELECT name, index_id, type_desc FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.ky') ORDER BY index_id;
+                    ALTER TABLE dbo.ky DROP CONSTRAINT ky_pk, CONSTRAINT ky_u, COLUMN b;
+                    INSERT dbo.ky (a) VALUES ('x'); ALTER TABLE dbo.ky ADD CONSTRAINT ky_pk PRIMARY KEY NONCLUSTERED (i, a);
+                    SELECT i, a, IDENT_CURRENT('dbo.ky') FROM dbo.ky ORDER BY i;",
+            expected_rows: vec![
+                vec!["1505", "1", "The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name 'dbo.ky' and the index name 'ky_d'. The duplicate key value is (2)."],
+                vec!["1750", "0", "Could not create constraint or index. See previous errors."],
+                vec!["3723", "4", "An explicit DROP INDEX is not allowed on index 'dbo.ky.ky_pk'. It is being used for PRIMARY KEY constraint enforcement."],
+                vec!["ky_pk", "1", "CLUSTERED"],
+                vec!["ky_u", "2", "NONCLUSTERED"],
+                vec!["1", "x", "4"],
+                vec!["2", "y", "4"],
+                vec!["3", "z", "4"],
+                vec!["4", "x", "4"],
+            ],
+        },
+        Scenario {
+            name: "columns_changed_under_their_dependents",
+            setup: "CREATE TABLE dbo.cd1 (k VARCHAR(5) NOT NULL CONSTRAINT cd1_pk PRIMARY KEY, v VARCHAR(5) NOT NULL CONSTRAINT cd1_df DEFAULT 'q' CONSTRAINT cd1_ck CHECK (v <> ''), n INT NULL);
+                    CREATE INDEX cd1_i ON dbo.cd1 (n);
+                    CREATE TABLE dbo.cd2 (k VARCHAR(5) CONSTRAINT cd2_fk REFERENCES dbo.cd1 (k));
+                    INSERT dbo.cd1 (k, n) VALUES ('a', 1);
+                    INSERT dbo.cd2 VALUES ('a');",
+            query: "ALTER TABLE dbo.cd1 ALTER COLUMN v VARCHAR(20) NULL;
+                    BEGIN TRY ALTER TABLE dbo.cd1 ALTER COLUMN v INT END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.cd1 ALTER COLUMN n INT NOT NULL END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.cd1 ALTER COLUMN k VARCHAR(9) NOT NULL END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.cd1 DROP COLUMN zz END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.cd1 DROP CONSTRAINT cd1_pk END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    ALTER TABLE dbo.cd1 ADD w INT NOT NULL CONSTRAINT cd1_w DEFAULT 4;
+                    DROP INDEX cd1_i ON dbo.cd1; ALTER TABLE dbo.cd1 ALTER COLUMN n BIGINT NOT NULL;
+                    INSERT dbo.cd1 (k, n) VALUES ('b', 5000000000); SELECT k, v, n FROM dbo.cd1 ORDER BY k;
+                    SELECT name, is_nullable FROM sys.columns WHERE object_id = OBJECT_ID('dbo.cd1') ORDER BY column_id;",
+            expected_rows: vec![
+                vec!["4922", "9", "ALTER TABLE ALTER COLUMN v failed because one or more objects access this column."],
+                vec!["4922", "9", "ALTER TABLE ALTER COLUMN n failed because one or more objects access this column."],
+                vec!["4922", "9", "ALTER TABLE ALTER COLUMN k failed because one or more objects access this column."],
+                vec!["4924", "1", "ALTER TABLE DROP COLUMN failed because column 'zz' does not exist in table 'cd1'."],
+                vec!["3727", "0", "Could not drop constraint. See previous errors."],
+                vec!["a", "q", "1"],
+                vec!["b", "q", "5000000000"],
+                vec!["k", "0"],
+                vec!["v", "1"],
+                vec!["n", "0"],
+                vec!["w", "0"],
+            ],
+        },
+        Scenario {
+            name: "foreign_keys_name_what_they_reject",
+            setup: "CREATE TABLE dbo.fr1 (a INT NOT NULL PRIMARY KEY, b INT NOT NULL CONSTRAINT fr1_b UNIQUE, c INT NOT NULL, CONSTRAINT fr1_bc UNIQUE (b, c));
+                    CREATE TABLE dbo.fr2 (k INT NOT NULL CONSTRAINT fr2_pk PRIMARY KEY, a INT CONSTRAINT fr2_a REFERENCES dbo.fr1, b INT CONSTRAINT fr2_b REFERENCES dbo.fr1 (b), c INT, p INT CONSTRAINT fr2_p REFERENCES dbo.fr2 (k), CONSTRAINT fr2_bc FOREIGN KEY (b, c) REFERENCES dbo.fr1 (b, c));
+                    INSERT dbo.fr1 VALUES (1, 1, 1), (2, 2, 2);",
+            query: "MERGE dbo.fr2 t USING (VALUES (1, 2), (2, 1)) s (k, p) ON t.k = s.k WHEN NOT MATCHED THEN INSERT (k, p, b) VALUES (s.k, s.p, 2);
+                    BEGIN TRY INSERT dbo.fr2 (k, b) VALUES (5, 9) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    BEGIN TRY INSERT dbo.fr2 (k, b, c) VALUES (5, 1, 9) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    BEGIN TRY UPDATE dbo.fr2 SET a = 9 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    BEGIN TRY INSERT dbo.fr2 (k, p) VALUES (5, 6) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    BEGIN TRY DELETE dbo.fr1 WHERE a = 2 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    BEGIN TRY DELETE dbo.fr2 WHERE k = 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), '') END CATCH;
+                    MERGE dbo.fr2 t USING (VALUES (1), (2)) s (k) ON t.k = s.k WHEN MATCHED THEN DELETE; SELECT COUNT(*) FROM dbo.fr2;",
+            expected_rows: vec![
+                vec!["547", "0", "The INSERT statement conflicted with the FOREIGN KEY constraint \"fr2_b\". The conflict occurred in database \"\", table \"dbo.fr1\", column 'b'."],
+                vec!["547", "0", "The INSERT statement conflicted with the FOREIGN KEY constraint \"fr2_bc\". The conflict occurred in database \"\", table \"dbo.fr1\"."],
+                vec!["547", "0", "The UPDATE statement conflicted with the FOREIGN KEY constraint \"fr2_a\". The conflict occurred in database \"\", table \"dbo.fr1\", column 'a'."],
+                vec!["547", "0", "The INSERT statement conflicted with the FOREIGN KEY SAME TABLE constraint \"fr2_p\". The conflict occurred in database \"\", table \"dbo.fr2\", column 'k'."],
+                vec!["547", "0", "The DELETE statement conflicted with the REFERENCE constraint \"fr2_b\". The conflict occurred in database \"\", table \"dbo.fr2\", column 'b'."],
+                vec!["547", "0", "The DELETE statement conflicted with the SAME TABLE REFERENCE constraint \"fr2_p\". The conflict occurred in database \"\", table \"dbo.fr2\", column 'p'."],
+                vec!["0"],
+            ],
+        },
+        Scenario {
+            name: "tables_report_invalid_keys",
+            setup: "CREATE TABLE dbo.ik (a INT NOT NULL CONSTRAINT ik_pk PRIMARY KEY, b BIGINT, c CHAR(1701));",
+            query: "BEGIN TRY EXEC('CREATE TABLE dbo.ik2 (a INT PRIMARY KEY, b INT PRIMARY KEY)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('CREATE TABLE dbo.ik2 (a INT PRIMARY KEY CLUSTERED, b INT UNIQUE CLUSTERED)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('CREATE TABLE dbo.ik2 (a INT, b INT, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES dbo.ik (a))') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('CREATE TABLE dbo.ik2 (a INT CONSTRAINT f REFERENCES dbo.ik (a) CONSTRAINT g REFERENCES dbo.ik (a))') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY CREATE INDEX i ON dbo.ik (c) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('CREATE INDEX i ON dbo.ik (b) INCLUDE (b)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.ik NOCHECK CONSTRAINT zz END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY ALTER TABLE dbo.ik DROP CONSTRAINT zz END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["8110", "0", "Cannot add multiple PRIMARY KEY constraints to table 'dbo.ik2'."],
+                vec!["8112", "0", "Cannot add more than one clustered index for constraints on table 'dbo.ik2'."],
+                vec!["8139", "0", "Number of referencing columns in foreign key differs from number of referenced columns, table 'dbo.ik2'."],
+                vec!["8148", "0", "More than one column FOREIGN KEY constraint specified for column 'a', table 'dbo.ik2'."],
+                vec!["1944", "1", "Index 'i' was not created because the index key size is at least 1701 bytes. The nonclustered index key size cannot exceed 1700 bytes. If the index key includes implicit key columns, the index key size cannot exceed 2600 bytes."],
+                vec!["1909", "2", "Cannot use duplicate column names in index. Column name 'b' listed more than once."],
+                vec!["4916", "0", "Could not enable or disable the constraint. See previous errors."],
+                vec!["3727", "0", "Could not drop constraint. See previous errors."],
+            ],
+        },
     ]
 }

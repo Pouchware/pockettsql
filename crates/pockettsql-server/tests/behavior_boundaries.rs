@@ -464,7 +464,8 @@ fn schema_changes_preserve_rows_keys_and_caller_transaction() {
     assert_eq!(*rows[0], vec![vec![SqlValue::Int(41)],vec![SqlValue::Int(83)],vec![SqlValue::Int(101)]]);
     assert_eq!(rows[1][0][0], SqlValue::Int(999));
     s.execute_batch("BEGIN TRAN; INSERT R VALUES(111,3,40);").unwrap();
-    assert_eq!(s.execute_batch("ALTER TABLE R DROP COLUMN a, b").unwrap_err().number, 4922);
+    let blocked = s.execute_batch("ALTER TABLE R DROP COLUMN a, b").unwrap_err();
+    assert_eq!((blocked.number, blocked.caught().number), (5074, 4922));
     assert_eq!(s.trancount(), 1);
     let out = s.execute_batch("SELECT a FROM R WHERE id = 111").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows[0][0] == SqlValue::Int(3))));
@@ -519,7 +520,7 @@ fn composite_primary_keys_reject_null_in_each_component() {
             }
         }
     }
-    assert_eq!(s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY, b INT PRIMARY KEY)").unwrap_err().number, 1779);
+    assert_eq!(s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY, b INT PRIMARY KEY)").unwrap_err().number, 8110);
     s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY)").unwrap();
 }
 
@@ -664,9 +665,9 @@ fn referenced_index_identity_survives_reopen_and_blocks_destructive_ddl() {
         let engine = Engine::new(Instance::open_dir(&dir).unwrap());
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch("DROP INDEX duplicate_a ON P; INSERT P VALUES(1,2,3);").unwrap();
-        for sql in ["DROP INDEX ix_a ON P", "ALTER INDEX ix_a ON P DISABLE",
-                    "ALTER TABLE P DROP CONSTRAINT uq_b", "ALTER INDEX ALL ON P DISABLE"] {
-            assert_eq!(s.execute_batch(sql).expect_err(sql).number, 3725, "{sql}");
+        for (sql, number) in [("DROP INDEX ix_a ON P", 3723), ("ALTER INDEX ix_a ON P DISABLE", 3725),
+                    ("ALTER TABLE P DROP CONSTRAINT uq_b", 3725), ("ALTER INDEX ALL ON P DISABLE", 3725)] {
+            assert_eq!(s.execute_batch(sql).expect_err(sql).number, number, "{sql}");
             s.execute_batch("SELECT id FROM P").unwrap();
         }
         s.execute_batch("INSERT C VALUES(2,3)").unwrap();
@@ -1293,7 +1294,7 @@ fn instead_of_insert_binds_transition_rows_before_trigger_execution() {
     s.execute_batch("CREATE PROCEDURE feedover AS BEGIN SELECT 300,N'ok'; END").unwrap();
     for (sql, number) in [
         ("INSERT Feed VALUES(1,N'ok',3)",213),
-        ("INSERT Feed(n,label) SELECT 2",213),
+        ("INSERT Feed(n,label) SELECT 2",120),
         ("INSERT Feed(n,bad) SELECT 1,2 WHERE 1=0",207),
         ("INSERT Feed VALUES(300,N'ok')",220),
         ("INSERT Feed SELECT 1,N'long'",2628),

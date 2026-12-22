@@ -152,22 +152,28 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 {
                     return Err(SqlError::internal("Cannot hide a physical row identifier used by existing triggers."));
                 }
-                if col.is_unique || col.is_primary_key {
-                    return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
-                }
                 if col.identity.is_some() {
                     validate_identity_count(table, 1 + meta.columns.iter().filter(|c| c.is_identity).count())?;
-                    if col.default.is_some() || col.computed_expr.is_some()
-                        || pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?.is_some_and(|t| t.enabled)
-                    {
-                        return Err(SqlError::internal("Cannot backfill IDENTITY with DEFAULT, computed expression or system versioning."));
-                    }
+                }
+                if col.is_primary_key {
+                    keys::require_no_primary_key(conn, &meta)?;
+                }
+                if col.identity.is_some()
+                    && (col.default.is_some() || col.computed_expr.is_some()
+                        || pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?.is_some_and(|t| t.enabled))
+                {
+                    return Err(SqlError::internal("Cannot backfill IDENTITY with DEFAULT, computed expression or system versioning."));
                 }
                 // SQLite reads a physical ADD DEFAULT for every old row.
                 // Keep the expression in the catalog for future writes instead.
                 let mut physical = col.clone();
                 physical.default = None;
                 physical.default_metadata = None;
+                physical.is_unique = false;
+                physical.is_primary_key = false;
+                if col.is_primary_key && col.nullable.is_none() {
+                    physical.nullable = Some(false);
+                }
                 let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
                     &physical,
                     false,
@@ -176,6 +182,13 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     &DdlScope::catalog(&meta),
                     Some(&meta.physical_name),
                 )?;
+                if resolved_nullable == Some(false) && col.default.is_none() && col.identity.is_none()
+                    && col.computed_expr.is_none() && resolved_ty != SqlType::RowVersion && has_rows(conn, &meta)?
+                {
+                    return Err(SqlError::new(4901, 16, 1, format!(
+                        "ALTER TABLE only allows columns to be added that can contain nulls, or have a DEFAULT definition specified, or the column being added is an identity or timestamp column, or alternatively if none of the previous conditions are satisfied the table must be empty to allow addition of this column. Column '{}' cannot be added to non-empty table '{table}' because it does not satisfy these conditions.",
+                        col.name)));
+                }
                 if col.identity.is_some() {
                     col_sql.push_str(" DEFAULT 0");
                 }
@@ -277,17 +290,26 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 }
                 // Bind against the post-ADD schema within the same savepoint.
                 // Later actions can also reference columns added in this statement.
-                meta = find_table(conn, schema, table)?
-                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                meta = reload(conn, stmt)?;
                 if col.identity.is_some() {
                     backfill_identity(conn, &meta)?;
+                }
+                if col.is_unique || col.is_primary_key {
+                    let named = if col.is_primary_key { &col.pk_constraint_name } else { &col.uq_constraint_name };
+                    let columns = std::slice::from_ref(&col.name);
+                    keys::add_key(conn, &meta, &keys::NewKey {
+                        name: named.clone().unwrap_or_else(|| new_key_name(table, columns, col.is_primary_key)),
+                        columns, descending: &[], primary: col.is_primary_key,
+                        clustered: if col.is_primary_key { col.pk_clustered } else { Some(col.uq_clustered) },
+                    })?;
+                    meta = reload(conn, stmt)?;
                 }
                 if let Some(expr) = &col.check_expr {
                     let check = TableConstraint::Check {
                         name: Some(column_check_name(table, col)),
                         expr: expr.clone(),
                     };
-                    execute_add_constraint(conn, table, &meta, &check, true, next_col_id)?;
+                    execute_add_constraint(conn, database, &stmt.name, &meta, &check, true, next_col_id)?;
                 }
                 if let Some(references) = &col.references {
                     let fk = TableConstraint::ForeignKey {
@@ -295,17 +317,22 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         columns: vec![col.name.clone()],
                         references: references.clone(),
                     };
-                    execute_add_constraint(conn, table, &meta, &fk, true, 0)?;
+                    execute_add_constraint(conn, database, &stmt.name, &meta, &fk, true, 0)?;
                 }
                 next_col_id += 1;
             }
             AlterTableAction::DropColumn { name: cname, if_exists } => {
                 let Some(pos) = meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(cname)) else {
                     if *if_exists { continue; }
-                    return Err(SqlError::new(4924, 16, 1, format!("Column '{cname}' does not exist in table '{table}'.")));
+                    return Err(missing_column("DROP", cname, table));
                 };
                 // Never strip a constraint or index to make DROP COLUMN succeed.
-                ensure_column_independent(conn, &meta, cname)?;
+                dependents::require_independent(conn, &meta, &meta.columns[pos], None)?;
+                if meta.columns.iter().filter(|c| !c.is_computed).count() == 1 && !meta.columns[pos].is_computed {
+                    return Err(SqlError::new(4923, 16, 1, format!(
+                        "ALTER TABLE DROP COLUMN failed because '{}' is the only data column in table '{table}'. A table must have at least one data column.",
+                        meta.columns[pos].name)));
+                }
                 if meta.columns[pos].is_identity {
                     let oid = meta.object_id;
                     conn.execute_batch(&format!("DROP TRIGGER IF EXISTS main.__pql_identity_{oid}")).map_err(storage_error)?;
@@ -322,8 +349,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     params![meta.object_id, cname],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-                meta = find_table(conn, schema, table)?
-                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                meta = reload(conn, stmt)?;
             }
             AlterTableAction::AlterColumn(col) => {
                 let Some(existing) = meta
@@ -331,8 +357,12 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(&col.name))
                 else {
-                    return Err(SqlError::invalid_column(&col.name));
+                    return Err(missing_column("ALTER", &col.name, table));
                 };
+                if existing.is_computed {
+                    return Err(SqlError::new(4928, 16, 1, format!(
+                        "Cannot alter column '{}' because it is 'COMPUTED'.", existing.name)));
+                }
                 if let Some(ref coll) = col.collation
                     && !coll.eq_ignore_ascii_case("DATABASE_DEFAULT")
                     && pockettsql_types::canonical_collation_name(coll).is_none()
@@ -349,14 +379,29 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 if col.identity.is_some() {
                     return Err(SqlError::invalid_syntax("ALTER COLUMN cannot add the IDENTITY property."));
                 }
-                let eff_nullable = if existing.is_identity {
+                let nullable = if existing.is_identity {
                     validate_identity_type(&eff_ty, &col.name, col.nullable, table)?;
-                    Some(false)
+                    false
                 } else {
-                    col.nullable.or(alias_nullable)
+                    // Without NULL or NOT NULL the column accepts NULL afterwards.
+                    col.nullable.or(alias_nullable).unwrap_or(true)
                 };
                 let conversion = ColumnConversion::bind(&existing.name, &existing.sql_type, &eff_ty)?;
-                if eff_nullable == Some(false) {
+                let target_collation = if eff_ty.is_string() {
+                    let raw = col.collation.as_deref().unwrap_or("DATABASE_DEFAULT");
+                    Some(canonical_collation_name(raw).ok_or_else(|| {
+                        SqlError::new(448, 16, 1, format!("Invalid collation '{raw}'."))
+                    })?)
+                } else {
+                    None
+                };
+                dependents::require_independent(conn, &meta, existing, Some(dependents::ColumnChange::new(
+                    (&existing.sql_type, existing.nullable, existing.collation_name.as_deref()),
+                    (&eff_ty, nullable, target_collation),
+                )))?;
+                let full_name = if database.is_empty() { format!("{schema}.{table}") }
+                    else { format!("{database}.{schema}.{table}") };
+                if !nullable {
                     let has_null: i64 = conn
                         .query_row(
                             &format!(
@@ -369,47 +414,33 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         )
                         .map_err(storage_error)?;
                     if has_null != 0 {
-                        return Err(SqlError::cannot_insert_null(&col.name, table));
+                        let mut error = SqlError::cannot_insert_null(&existing.name, &full_name)
+                            .with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite);
+                        error.message.push_str(" UPDATE fails.");
+                        return Err(error);
                     }
                 }
-                let target_collation = if eff_ty.is_string() {
-                    let raw = col.collation.as_deref().unwrap_or("DATABASE_DEFAULT");
-                    Some(canonical_collation_name(raw).ok_or_else(|| {
-                        SqlError::new(448, 16, 1, format!("Invalid collation '{raw}'."))
-                    })?)
-                } else {
-                    None
-                };
                 let rewrite = ColumnRewrite::required(&existing.sql_type, &eff_ty)
-                    || eff_nullable.is_some_and(|nullable| nullable != existing.nullable)
+                    || nullable != existing.nullable
                     || target_collation != existing.collation_name.as_deref();
-                if !rewrite && existing.sql_type != eff_ty {
-                    ensure_expression_independent(conn, &meta, &existing.name)?;
-                }
                 if !rewrite || matches!(eff_ty, SqlType::DateTime | SqlType::SmallDateTime) {
                     validate_alter_column_existing_rows(
                         conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
                     )?;
                 }
                 if rewrite {
-                    ensure_column_independent(conn, &meta, &existing.name)?;
                     let edit = ColumnRewrite {
                         compatibility,
-                        table: if database.is_empty() { format!("{schema}.{table}") }
-                            else { format!("{database}.{schema}.{table}") },
+                        table: full_name,
                         conversion,
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
                         collation: target_collation,
-                        nullable: eff_nullable.unwrap_or(existing.nullable),
+                        nullable,
                     };
                     rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)
                         .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))?;
                 }
                 let (prec, scale) = &eff_ty.precision_and_scale();
-                let is_nullable = match eff_nullable {
-                    Some(b) => b,
-                    None => existing.nullable,
-                };
                 conn.execute(
                     r#"
                     UPDATE __sys_columns
@@ -423,23 +454,21 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         eff_ty.max_length_bytes() as i32,
                         prec,
                         scale,
-                        if is_nullable { 1 } else { 0 },
+                        if nullable { 1 } else { 0 },
                         meta.object_id,
                         existing.column_id,
                         target_collation,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-                meta = find_table(conn, schema, table)?
-                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                meta = reload(conn, stmt)?;
             }
             AlterTableAction::AddConstraint(constraint)
             | AlterTableAction::AddConstraintWithCheck { constraint, .. } => {
                 let check = !matches!(action, AlterTableAction::AddConstraintWithCheck { with_check: false, .. });
-                execute_add_constraint(conn, table, &meta, constraint, check, 0)?;
-                if matches!(constraint, TableConstraint::Default { .. }) {
-                    meta = find_table(conn, schema, table)?
-                        .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                execute_add_constraint(conn, database, &stmt.name, &meta, constraint, check, 0)?;
+                if matches!(constraint, TableConstraint::Default { .. } | TableConstraint::PrimaryKey { .. }) {
+                    meta = reload(conn, stmt)?;
                 }
             }
             AlterTableAction::ToggleConstraint {
@@ -447,6 +476,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 enable,
                 constraint,
             } => {
+                if let Some(name) = constraint {
+                    require_toggle_target(conn, &meta, name)?;
+                }
                 if !*enable {
                     if let Some(cname) = constraint {
                         conn.execute(
@@ -475,10 +507,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     let validate_existing = *with_check == Some(true);
                     if validate_existing {
                         validate_table_constraints_in_conn(
-                            conn,
-                            &meta,
-                            constraint.as_deref(),
-                            false,
+                            conn, database, &meta, constraint.as_deref(), false,
                         )?;
                     }
                     let not_trusted_val = i32::from(!validate_existing);
@@ -516,32 +545,18 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 ).optional().map_err(storage_error)?;
                 let Some(kind) = kind else {
                     if *if_exists { continue; }
-                    return Err(SqlError::new(3728, 16, 1, format!("'{cname}' is not a constraint.")));
+                    return Err(could_not_drop(SqlError::new(3728, 16, 1, format!("'{cname}' is not a constraint."))));
                 };
                 if matches!(kind.as_str(), "PK" | "UQ") {
-                    pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname)?;
+                    pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname).map_err(could_not_drop)?;
                 }
                 if kind == "D" {
                     drop_default(conn, &meta, cname)?;
-                    meta = find_table(conn, schema, table)?
-                        .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                    meta = reload(conn, stmt)?;
                     continue;
                 }
-                if kind == "PK" {
-                    return Err(SqlError::internal("Dropping primary key constraints is unsupported."));
-                }
-                let mut dropped_index = false;
-                if kind == "UQ" {
-                    let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
-                    dropped_index = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?1 COLLATE NOCASE AND tbl_name=?2 COLLATE NOCASE)",
-                        params![idx_phys, meta.physical_name], |r| r.get(0)
-                    ).map_err(storage_error)?;
-                    if dropped_index {
-                        conn.execute_batch(&format!("DROP INDEX main.{}", sqlite_ident(&idx_phys))).map_err(storage_error)?;
-                    }
-                    remove_null_guard(conn, &meta, cname, true)?;
-                }
+                let dropped_index = matches!(kind.as_str(), "PK" | "UQ")
+                    && keys::drop_key(conn, &meta, cname, kind == "PK")?;
 
                 if !dropped_index {
                     // Column lists cannot identify a legacy FK uniquely. Never
@@ -553,7 +568,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         return Err(SqlError::internal("Cannot safely identify the physical constraint."));
                     }
                 }
-                if kind == "UQ" {
+                if matches!(kind.as_str(), "PK" | "UQ") {
                     conn.execute(
                         "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
                         params![meta.object_id, cname],
@@ -580,6 +595,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     params![meta.object_id, cname],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                if kind == "PK" {
+                    meta = reload(conn, stmt)?;
+                }
             }
             AlterTableAction::SetSystemVersioning {
                 enabled,
@@ -615,20 +633,45 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
     Ok(())
 }
 
-fn allocate_index_id(conn: &Connection, oid: i64, clustered: bool) -> Result<i32, SqlError> {
-    // Allocate the lowest vacant nonclustered id. Existing ids may be
-    // referenced by foreign keys and must never be compacted after DROP.
-    let (occupied, next): (bool, i32) = conn.query_row(
-        "WITH used AS (SELECT index_id FROM __sys_indexes WHERE object_id=?1),
-              candidates(id) AS (SELECT 2 UNION ALL SELECT index_id+1 FROM used WHERE index_id>=2)
-         SELECT EXISTS(SELECT 1 FROM used WHERE index_id=1), MIN(id)
-         FROM candidates WHERE id NOT IN (SELECT index_id FROM used)",
-        [oid], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).map_err(storage_error)?;
-    if clustered && occupied {
-        return Err(SqlError::new(1902, 16, 3, "Cannot create more than one clustered index on a table."));
-    }
-    Ok(if clustered { 1 } else { next })
+fn reload(conn: &Connection, stmt: &AlterTableStmt) -> Result<TableMeta, SqlError> {
+    find_table(conn, stmt.name.schema_name().unwrap_or("dbo"), stmt.name.table_name())?
+        .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))
+}
+
+fn has_rows(conn: &Connection, meta: &TableMeta) -> Result<bool, SqlError> {
+    conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {})", sqlite_table_ref(&meta.physical_name)), [], |r| r.get(0))
+        .map_err(storage_error)
+}
+
+fn missing_column(action: &str, column: &str, table: &str) -> SqlError {
+    SqlError::new(4924, 16, 1, format!(
+        "ALTER TABLE {action} COLUMN failed because column '{column}' does not exist in table '{table}'."))
+}
+
+fn could_not_drop(error: SqlError) -> SqlError {
+    error.followed_by(SqlError::new(3727, 16, 0, "Could not drop constraint. See previous errors."))
+}
+
+fn new_key_name(table: &str, columns: &[String], primary: bool) -> String {
+    if primary { format!("PK_{table}") } else { format!("UQ_{table}_{}", columns.join("_")) }
+}
+
+/// Only CHECK and FOREIGN KEY constraints can be disabled.
+fn require_toggle_target(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), SqlError> {
+    use rusqlite::OptionalExtension;
+    let kind: Option<String> = conn.query_row(
+        "SELECT trim(type) FROM __view_sys_objects WHERE parent_object_id=?1
+         AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND type IN ('PK','UQ','C','F','D')",
+        params![meta.object_id, name], |r| r.get(0),
+    ).optional().map_err(storage_error)?;
+    let error = match kind.as_deref() {
+        Some("C" | "F") => return Ok(()),
+        Some(_) => SqlError::new(11415, 16, 1, format!(
+            "Object '{name}' cannot be disabled or enabled. This action applies only to foreign key and check constraints.")),
+        None => SqlError::new(4917, 16, 0, format!("Constraint '{name}' does not exist.")),
+    };
+    Err(error.followed_by(SqlError::new(4916, 16, 0,
+        "Could not enable or disable the constraint. See previous errors.")))
 }
 
 // Inline defaults also exist in the physical declaration. Remove only
@@ -660,49 +703,23 @@ fn drop_default(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), S
 
 fn execute_add_constraint(
     conn: &Connection,
-    table: &str,
+    database: &str,
+    written: &ObjectName,
     meta: &TableMeta,
     constraint: &TableConstraint,
     with_check: bool,
     check_column_id: i32,
 ) -> Result<(), SqlError> {
+    let table = written.table_name();
     match constraint {
-        TableConstraint::Unique { name, columns, clustered, descending } => {
-            let next_idx = allocate_index_id(conn, meta.object_id, clustered.unwrap_or(false))?;
-            let idx_name = name
-                .clone()
-                .unwrap_or_else(|| format!("UQ_{}_{}", table, columns.join("_")));
-            let idx_phys = format!("{}__{}", meta.physical_name, idx_name.to_ascii_lowercase());
-            let cols_sql: Vec<String> = columns.iter().map(|c| sqlite_ident(c)).collect();
-            conn.execute_batch(&format!(
-                "CREATE UNIQUE INDEX {} ON {} ({})",
-                sqlite_ident(&idx_phys),
-                sqlite_ident(&meta.physical_name),
-                cols_sql.join(", ")
-            ))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-            if let Err(e) = create_null_guard(conn, meta, &idx_name, columns, None, true) {
-                let _ = conn.execute_batch(&format!("DROP INDEX {}", sqlite_ident(&idx_phys)));
-                return Err(e);
-            }
-            conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
-                params![meta.object_id, next_idx, idx_name, columns.join(",")],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-            for (ord, uq_col) in columns.iter().enumerate() {
-                if let Some(col_meta) = meta
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(uq_col))
-                {
-                    conn.execute(
-                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
-                        params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id, descending[ord]],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                }
-            }
+        TableConstraint::Unique { name, columns, clustered, descending }
+        | TableConstraint::PrimaryKey { name, columns, clustered, descending } => {
+            let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });
+            keys::add_key(conn, meta, &keys::NewKey {
+                name: name.clone().unwrap_or_else(|| new_key_name(table, columns, primary)),
+                columns, descending, primary,
+                clustered: if primary { *clustered } else { Some(clustered.unwrap_or(false)) },
+            })?;
         }
         TableConstraint::ForeignKey {
             name,
@@ -710,17 +727,11 @@ fn execute_add_constraint(
             references,
         } => {
             let fk_name = foreign_key_name(table, name.as_deref(), columns, references);
-            let clause = foreign_key_clause(conn, &fk_name, columns, references)?;
-            record_fk_metadata(
-                conn,
-                meta.object_id,
-                table,
-                Some(&fk_name),
-                columns,
-                references,
-            )?;
+            let clause = declare_foreign_key(conn, meta, &foreign_keys::Declaration {
+                name: &fk_name, table: written, columns, target: references,
+            })?;
             if with_check {
-                validate_table_constraints_in_conn(conn, meta, Some(&fk_name), false)?;
+                validate_table_constraints_in_conn(conn, database, meta, Some(&fk_name), false)?;
             } else {
                 conn.execute(
                     "UPDATE __sys_fks SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -736,7 +747,7 @@ fn execute_add_constraint(
             let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
             record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"))?;
             if with_check {
-                validate_table_constraints_in_conn(conn, meta, Some(&ck_name), false)?;
+                validate_table_constraints_in_conn(conn, database, meta, Some(&ck_name), false)?;
             } else {
                 conn.execute(
                     "UPDATE __sys_check_constraints SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -747,18 +758,8 @@ fn execute_add_constraint(
             let clause = format!("CONSTRAINT {} CHECK ({ck_sql})", sqlite_ident(&ck_name));
             // WITH NOCHECK exempts existing rows only. New writes must still
             // evaluate the constraint, including on cached and bulk paths.
-            let ignore: bool = conn.query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
-                .map_err(storage_error)?;
-            if !with_check {
-                conn.pragma_update(None, "ignore_check_constraints", true).map_err(storage_error)?;
-            }
-            let result = rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true);
-            if !with_check {
-                conn.pragma_update(None, "ignore_check_constraints", ignore).map_err(storage_error)?;
-            }
-            result?;
+            rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
         }
-        TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
         TableConstraint::Default { column, expr, name, definition } => {
             let target = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column) && !c.is_computed)
                 .ok_or_else(|| SqlError::constraint_creation(1752, 0, format!(
@@ -780,8 +781,15 @@ fn execute_add_constraint(
     Ok(())
 }
 
+fn alter_conflict(kind: &str, name: &str, database: &str, table: &str, column: Option<&str>) -> SqlError {
+    let column = column.map(|c| format!(", column '{c}'")).unwrap_or_default();
+    SqlError::new(547, 16, 0, format!(
+        "The ALTER TABLE statement conflicted with the {kind} constraint \"{name}\". The conflict occurred in database \"{database}\", table \"{table}\"{column}."))
+}
+
 pub fn validate_table_constraints_in_conn(
     conn: &Connection,
+    database: &str,
     meta: &TableMeta,
     target_constraint: Option<&str>,
     only_enabled: bool,
@@ -830,23 +838,18 @@ pub fn validate_table_constraints_in_conn(
             .query_row(&probe, [], |r| r.get(0))
             .map_err(|e| SqlError::internal(e.to_string()))?;
         if bad > 0 {
-            return Err(SqlError::new(
-                547,
-                16,
-                0,
-                format!(
-                    "The statement conflicted with the CHECK constraint \"{ck_name}\". The conflict occurred in table \"{}.{}\".",
-                    meta.schema_name, meta.table_name
-                ),
-            ));
+            let used = dependents::used_columns(meta, &def)?;
+            return Err(alter_conflict("CHECK", &ck_name, database, &format!("{}.{}", meta.schema_name, meta.table_name),
+                (used.len() == 1).then(|| used[0])));
         }
     }
 
     // 2. Validate FOREIGN KEY constraints
     // Resolve key components using catalog IDs, never comma-separated names.
     let mut fk_stmt = conn.prepare(
-        "SELECT f.object_id, f.name, t.physical_name FROM __sys_fks f
+        "SELECT f.object_id, f.name, t.physical_name, s.name||'.'||t.name FROM __sys_fks f
          JOIN __sys_tables t ON t.object_id=f.referenced_object_id
+         JOIN __sys_schemas s ON s.schema_id=t.schema_id
          WHERE f.parent_object_id=?1 AND (?2 IS NULL OR f.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS)
          AND (?3=0 OR f.is_disabled=0)"
     ).map_err(storage_error)?;
@@ -861,6 +864,7 @@ pub fn validate_table_constraints_in_conn(
         let id: i64 = row.get(0).map_err(storage_error)?;
         let fk_name: String = row.get(1).map_err(storage_error)?;
         let ref_phys: String = row.get(2).map_err(storage_error)?;
+        let ref_name: String = row.get(3).map_err(storage_error)?;
         let mut keys = key_stmt.query([id]).map_err(storage_error)?;
         let (mut pcols, mut rcols) = (Vec::<String>::new(), Vec::<String>::new());
         while let Some(key) = keys.next().map_err(storage_error)? {
@@ -889,15 +893,8 @@ pub fn validate_table_constraints_in_conn(
             .query_row(&probe, [], |r| r.get(0))
             .map_err(|e| SqlError::internal(e.to_string()))?;
         if bad > 0 {
-            return Err(SqlError::new(
-                547,
-                16,
-                0,
-                format!(
-                    "The statement conflicted with the FOREIGN KEY constraint \"{fk_name}\". The conflict occurred in table \"{}.{}\".",
-                    meta.schema_name, meta.table_name
-                ),
-            ));
+            return Err(alter_conflict("FOREIGN KEY", &fk_name, database, &ref_name,
+                (rcols.len() == 1).then(|| rcols[0].as_str())));
         }
     }
     Ok(())
@@ -927,7 +924,13 @@ fn create_index_inner(
     stmt: &CreateIndexStmt,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
-    let next_idx = if record_catalog { allocate_index_id(conn, meta.object_id, stmt.clustered)? } else { 0 };
+    let keyed = stmt.columns.iter().filter_map(|key| match &key.expr {
+        Expr::Ident(name) => Some(name),
+        Expr::CompoundIdent(parts) => parts.last(),
+        _ => None,
+    }).filter_map(|name| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))).map(|c| c.sql_type.clone());
+    keys::check_key_size(&stmt.name, keyed, stmt.clustered).map_err(|e| SqlError::new(e.number, e.severity, e.state, e.message))?;
+    let next_idx = if record_catalog { keys::allocate_index_id(conn, meta, stmt.clustered)? } else { 0 };
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
     for o in &stmt.columns {
@@ -985,7 +988,7 @@ fn create_index_inner(
     ))
     .map_err(|e| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
-            SqlError::new(1505, 16, 1, format!("Duplicate key found while creating unique index '{}'.", stmt.name))
+            keys::duplicate_key(conn, meta, &stmt.name, &col_names, where_sql.strip_prefix(" WHERE "))
         } else if e.to_string().contains("already exists") {
             SqlError::new(1913, 16, 1, format!(
                 "The operation failed because an index or statistics with name '{}' already exists on table '{}'.",
@@ -1190,14 +1193,19 @@ fn drop_index_inner(
     record_catalog: bool,
 ) -> Result<(), SqlError> {
     if record_catalog {
-        let protected: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (is_primary_key = 1 OR is_unique_constraint = 1))",
+        use rusqlite::OptionalExtension;
+        let shown = |used: &str, state| SqlError::new(3723, 16, state, format!(
+            "An explicit DROP INDEX is not allowed on index '{}.{}.{name}'. It is being used for {used} constraint enforcement.",
+            meta.schema_name, meta.table_name));
+        let primary: Option<bool> = conn.query_row(
+            "SELECT is_primary_key FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (is_primary_key = 1 OR is_unique_constraint = 1)",
             params![meta.object_id, name], |r| r.get(0)
-        ).map_err(storage_error)?;
-        if protected {
-            return Err(SqlError::new(3723, 16, 1, format!("Index '{name}' enforces a constraint.")));
+        ).optional().map_err(storage_error)?;
+        if let Some(primary) = primary {
+            return Err(if primary { shown("PRIMARY KEY", 4) } else { shown("UNIQUE KEY", 5) });
         }
-        pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, name)?;
+        pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, name)
+            .map_err(|e| if e.number == 3725 { shown("FOREIGN KEY", 6) } else { e })?;
     }
     let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
     let idx_drop = match meta.physical_name.split_once('.') {
@@ -1223,59 +1231,6 @@ fn drop_index_inner(
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(())
-}
-
-// Stored SQL comes from the DDL binder. Column references are delimited
-// identifiers. Do not mistake string literals, function names, or the
-// generated column's own declaration for references to a source column.
-fn ensure_expression_independent(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), SqlError> {
-    use pockettsql_parser::{TokenKind, tokenize};
-    let check = |sql: &str| -> Result<(), SqlError> {
-        if tokenize(sql)?.iter().any(|t| matches!(&t.kind,
-            TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.eq_ignore_ascii_case(name)))
-        {
-            return Err(SqlError::new(4922, 16, 1, format!("An expression depends on column '{name}'.")));
-        }
-        Ok(())
-    };
-    if meta.columns.iter().any(|c| c.is_computed) {
-        let clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
-        for column in meta.columns.iter().filter(|c| c.is_computed) {
-            let quoted = sqlite_ident(&column.name);
-            let definition = clauses.iter().find_map(|sql| sql.trim_start().strip_prefix(&quoted))
-                .ok_or_else(|| SqlError::internal("Missing computed column definition."))?;
-            check(definition)?;
-        }
-    }
-    let mut stmt = conn.prepare(
-        "SELECT definition FROM __sys_check_constraints WHERE parent_object_id=?1
-         UNION ALL SELECT filter_definition FROM __sys_indexes
-            WHERE object_id=?1 AND filter_definition IS NOT NULL
-         UNION ALL SELECT filter_definition FROM __sys_user_stats
-            WHERE object_id=?1 AND filter_definition IS NOT NULL"
-    ).map_err(storage_error)?;
-    let mut rows = stmt.query([meta.object_id]).map_err(storage_error)?;
-    while let Some(row) = rows.next().map_err(storage_error)? {
-        check(&row.get::<_, String>(0).map_err(storage_error)?)?;
-    }
-    Ok(())
-}
-
-fn ensure_column_independent(conn: &Connection, meta: &TableMeta, cname: &str) -> Result<(), SqlError> {
-    let object_id = meta.object_id;
-    let dependent: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM __sys_columns c
-         WHERE c.object_id = ?1 AND c.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (
-           EXISTS(SELECT 1 FROM __sys_index_columns i WHERE i.object_id = c.object_id AND i.column_id = c.column_id)
-           OR EXISTS(SELECT 1 FROM __sys_fk_columns f WHERE
-             (f.parent_object_id = c.object_id AND f.parent_column_id = c.column_id)
-             OR (f.referenced_object_id = c.object_id AND f.referenced_column_id = c.column_id))))",
-        params![object_id, cname], |r| r.get(0)
-    ).map_err(storage_error)?;
-    if dependent {
-        return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
-    }
-    ensure_expression_independent(conn, meta, cname)
 }
 
 /// Resolve conversion legality from catalog types before scanning for NULLs
@@ -1358,7 +1313,10 @@ impl ColumnRewrite<'_> {
             return Ok(value);
         }
         if self.conversion == ColumnConversion::Numeric {
-            return value.coerce_numeric(self.target).map_err(|e| {
+            return value.coerce_numeric(self.target).map_err(|mut e| {
+                if e.number == 245 {
+                    e.message = e.message.replacen("the nvarchar value", &format!("the {} value", self.source.sql_server_name()), 1);
+                }
                 if self.source.is_string() && matches!(e.number, 245 | 8114)
                     && matches!(self.target, SqlType::BigInt | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Float | SqlType::Real)
                 {
@@ -1453,28 +1411,27 @@ fn rebuild_sqlite_table(
         let name = sqlite_ident(edit.name);
         let clause = kept.iter_mut().find(|c| c.trim_start().starts_with(&name))
             .ok_or_else(|| SqlError::internal("Missing physical column definition."))?;
-        let mut words = clause.trim_start()[name.len()..].split_whitespace();
-        let affinity = words.next();
-        if !matches!(affinity, Some("TEXT" | "REAL" | "BLOB" | "INTEGER" | "INT")) {
+        // type [COLLATE name] [NOT NULL] [everything else]
+        let old = clause.trim_start()[name.len()..].trim();
+        let word = |text: &str| text.find(' ').unwrap_or(text.len());
+        let mut end = word(old);
+        if !matches!(&old[..end], "TEXT" | "REAL" | "BLOB" | "INTEGER" | "INT") {
             return Err(SqlError::internal("Unsupported source column definition."));
         }
-        if affinity == Some("TEXT") && words.clone().next() == Some("COLLATE") {
-            words.next();
-            words.next();
+        if let Some(rest) = old[end..].strip_prefix(" COLLATE ") {
+            end += " COLLATE ".len() + word(rest);
         }
-        if !matches!(words.collect::<Vec<_>>().as_slice(), [] | ["NOT", "NULL"]) {
-            return Err(SqlError::internal("Cannot safely rewrite a constrained column."));
-        }
+        let (storage, rest) = old.split_at(end);
+        let rest = rest.strip_prefix(" NOT NULL").unwrap_or(rest);
         let declaration = if edit.source == edit.target && edit.collation.is_none() {
             // Only nullability changed. Keep the actual collation and affinity.
-            let old = clause.trim_start()[name.len()..].trim();
-            old.strip_suffix(" NOT NULL").unwrap_or(old).to_owned()
+            storage.to_owned()
         } else if edit.target.is_string() && let Some(collation) = edit.collation {
             format!("TEXT COLLATE {collation}")
         } else {
             sql_type_to_sqlite_affinity(edit.target).to_owned()
         };
-        *clause = format!("{name} {declaration}{}", if edit.nullable { "" } else { " NOT NULL" });
+        *clause = format!("{name} {declaration}{}{rest}", if edit.nullable { "" } else { " NOT NULL" });
     } else if let Some(clause) = addition {
         kept.push(clause);
     } else if kept.len() == clauses.len() || kept.is_empty() {

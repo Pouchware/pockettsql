@@ -61,6 +61,12 @@ impl Session {
         err: rusqlite::Error,
         bound: &pockettsql_binder::BoundWrite,
     ) -> SqlError {
+        if foreign_key_errors::is_foreign_key_failure(&err) {
+            let values = bound.params.iter().map(sql_value_to_sqlite_param).collect::<Vec<_>>();
+            if let Some(error) = self.foreign_key_conflict(&bound.sql, &values) {
+                return error;
+            }
+        }
         if let Some(input) = &bound.single_input
             && err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
         {
@@ -438,9 +444,12 @@ impl Session {
         &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial: InitialRows<'_>,
     ) -> Result<TableMeta, SqlError> {
         let key = name.to_ascii_lowercase();
-        if self.temp_tables.contains_key(&key) {
+        if let Some(existing) = self.temp_tables.get(&key) {
             let mut error = SqlError::object_already_exists(name);
-            error.state = 1;
+            // The compiler already sees a table of an earlier batch.
+            if existing.object_id.unsigned_abs() > self.batch_temp_mark {
+                error.state = 1;
+            }
             return Err(error);
         }
 
@@ -457,7 +466,7 @@ impl Session {
             .then(|| TempDefinition::named(name, i64::from(-next), columns, constraints));
         let (columns, constraints) = named.as_ref()
             .map_or((columns, constraints), |d| (d.columns.as_slice(), d.constraints.as_slice()));
-        let (ddl, types) = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
+        let (ddl, types) = build_temp_table_ddl(name, &phys, columns, constraints, &self.conn)?;
         let mut pk_cols: Vec<String> = Vec::new();
         for c in constraints {
             if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
@@ -520,6 +529,7 @@ impl Session {
             physical_name: phys,
             filegroup: "PRIMARY".into(),
             columns: cols_meta,
+            counts_identity: false,
         };
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;

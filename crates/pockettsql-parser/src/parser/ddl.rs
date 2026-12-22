@@ -1169,7 +1169,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.expect_kw("REFERENCES")?;
-                    col.references = Some(self.parse_fk_ref()?);
+                    self.parse_column_reference(&mut col)?;
                     col.fk_constraint_name = Some(cname);
                     let _ = self.eat_not_for_replication();
                 } else if self.eat_kw("DEFAULT") {
@@ -1181,7 +1181,7 @@ impl<'a> Parser<'a> {
                     col.check_constraint_name = Some(cname);
                     self.expect_tok(&TokenKind::RParen)?;
                 } else if self.eat_kw("REFERENCES") {
-                    col.references = Some(self.parse_fk_ref()?);
+                    self.parse_column_reference(&mut col)?;
                     col.fk_constraint_name = Some(cname);
                     let _ = self.eat_not_for_replication();
                 } else {
@@ -1206,10 +1206,10 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("FOREIGN") {
                 self.expect_kw("KEY")?;
                 self.expect_kw("REFERENCES")?;
-                col.references = Some(self.parse_fk_ref()?);
+                self.parse_column_reference(&mut col)?;
                 let _ = self.eat_not_for_replication();
             } else if self.eat_kw("REFERENCES") {
-                col.references = Some(self.parse_fk_ref()?);
+                self.parse_column_reference(&mut col)?;
                 let _ = self.eat_not_for_replication();
             } else if self.eat_kw("GENERATED") {
                 self.expect_kw("ALWAYS")?;
@@ -1296,6 +1296,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_column_reference(&mut self, col: &mut ColumnDef) -> Result<(), SqlError> {
+        let mut reference = self.parse_fk_ref()?;
+        reference.repeated = col.references.is_some();
+        col.references = Some(reference);
+        Ok(())
+    }
+
     pub(super) fn parse_fk_ref(&mut self) -> Result<ForeignKeyRef, SqlError> {
         let table = self.parse_object_name()?;
         let columns = if self.eat_tok(&TokenKind::LParen) {
@@ -1321,6 +1328,7 @@ impl<'a> Parser<'a> {
             columns,
             on_delete,
             on_update,
+            repeated: false,
         })
     }
 

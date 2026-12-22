@@ -282,7 +282,7 @@ pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
     // A scalar SELECT or user-raised error with the same number does not.
     use pockettsql_types::error::ErrorOrigin;
     if matches!(err.origin, ErrorOrigin::Attention { statement_terminated: true })
-        || (err.origin == ErrorOrigin::ColumnRewrite && matches!(err.number, 241 | 245 | 8114))
+        || (err.origin == ErrorOrigin::ColumnRewrite && matches!(err.number, 241 | 245 | 1505 | 8114))
         || (matches!(err.origin, ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite)
             && matches!(err.number, 220 | 232 | 244 | 248 | 515 | 547 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152))
     {

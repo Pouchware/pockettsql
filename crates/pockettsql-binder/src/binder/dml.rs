@@ -16,7 +16,7 @@ pub fn simple_insert_operands(stmt: &InsertStmt) -> bool {
 /// binding even when a predicate, TOP or MERGE branch selects no rows.
 pub fn validate_write_columns<'a>(names: impl ExactSizeIterator<Item = &'a String> + Clone) -> Result<(), SqlError> {
     let duplicate = |name: &str| SqlError::new(264, 16, 1,
-        format!("Column '{name}' is specified more than once in the same assignment list."));
+        format!("The column name '{name}' is specified more than once in the SET clause or column list of an INSERT. A column cannot be assigned more than one value in the same clause. Modify the clause to make sure that a column is updated only once. If this statement updates or inserts columns into a view, column aliasing can conceal the duplication in your code."));
     if names.len() <= 8 {
         for (i, name) in names.clone().enumerate().skip(1) {
             if names.clone().take(i).any(|prior| prior.eq_ignore_ascii_case(name)) {
@@ -305,12 +305,7 @@ fn lower_insert_source(
             let mut fields = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.len() != explicit_col_count {
-                    return Err(SqlError::new(
-                        213,
-                        16,
-                        1,
-                        "Column name or number of supplied values does not match table definition.",
-                    ));
+                    return Err(wrong_value_count(stmt, meta, row.len()));
                 }
                 let mut vals = Vec::with_capacity(target_cols.len());
                 for (i, (expr, col)) in row.iter().zip(&target_cols).enumerate() {
@@ -385,7 +380,7 @@ fn lower_insert_source(
             let sub = sub_res?;
 
             if sub.columns.len() != explicit_col_count {
-                return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
+                return Err(wrong_value_count(stmt, meta, sub.columns.len()));
             }
             // Positional aliases handle duplicate and unnamed source columns.
             let aliases = (0..explicit_col_count).map(|i| format!("__src{i}")).collect::<Vec<_>>();
@@ -1918,6 +1913,16 @@ enum RowSource {
     Output,
     Procedure,
     Bulk { keep_nulls: bool },
+}
+
+fn wrong_value_count(stmt: &InsertStmt, meta: &TableMeta, count: usize) -> SqlError {
+    let writable = meta.columns.iter().filter(|c| !c.is_computed).count();
+    if stmt.columns.is_empty() && count == writable && meta.columns.iter().any(|c| c.is_identity) {
+        return SqlError::new(8101, 16, 1, format!(
+            "An explicit value for the identity column in table '{}' can only be specified when a column list is used and IDENTITY_INSERT is ON.",
+            stmt.table.display()));
+    }
+    SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition.")
 }
 
 fn bind_row_assignment(

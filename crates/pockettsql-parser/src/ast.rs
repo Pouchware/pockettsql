@@ -1250,6 +1250,8 @@ pub struct ForeignKeyRef {
     pub columns: Vec<String>,
     pub on_delete: Option<ReferentialAction>,
     pub on_update: Option<ReferentialAction>,
+    /// The column declares more than one foreign key.
+    pub repeated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

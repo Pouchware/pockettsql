@@ -69,8 +69,8 @@ pub fn create_null_guard(
     if predicate.is_empty() {
         return Ok(());
     }
-    let filter = filter
-        .filter(|s| !s.is_empty())
+    let filter_text = filter.filter(|s| !s.is_empty());
+    let filter = filter_text
         .map(|s| format!(" AND ({s})"))
         .unwrap_or_default();
     let index = qualified(meta, name, constraint);
@@ -86,12 +86,7 @@ pub fn create_null_guard(
     ))
     .map_err(|e| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
-            SqlError::new(
-                1505,
-                16,
-                1,
-                format!("Duplicate key found while creating unique index '{name}'."),
-            )
+            keys::duplicate_key(conn, meta, name, columns, filter_text)
         } else {
             SqlError::internal(e.to_string())
         }

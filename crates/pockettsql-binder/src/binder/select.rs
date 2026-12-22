@@ -50,9 +50,9 @@ pub fn validate_view_projection(view: &CreateViewStmt, source: &[ColumnMeta]) ->
     } else {
         // An explicit list is a relation alias list. Only inferred names
         // are validated as stored view output names.
-        return validate_relation_names(&view.name.display(), &view.columns, source.len());
+        return validate_relation_names(view.name.table_name(), &view.columns, source.len());
     };
-    check_column_list(&view.name.display(), names, source.len(), RelationKind::View)
+    check_column_list(view.name.table_name(), names, source.len(), RelationKind::View)
 }
 
 /// Bind before touching the module catalog. Parameter types are available

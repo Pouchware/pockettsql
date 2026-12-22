@@ -388,6 +388,11 @@ pub fn find_table_in_catalog(
     };
 
     let columns = load_catalog_columns(conn, alias, object_id)?;
+    // A key that was added later does not hand the counter over to SQLite.
+    let counts_identity = columns.iter().any(|c| c.is_identity) && conn
+        .prepare_cached(&catalog_sql(alias, "SELECT EXISTS(SELECT 1 FROM main.__sys_identity_state WHERE object_id=?1)"))
+        .and_then(|mut stmt| stmt.query_row([object_id], |r| r.get(0)))
+        .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(Some(TableMeta {
         object_id,
         schema_id,
@@ -396,6 +401,7 @@ pub fn find_table_in_catalog(
         physical_name,
         filegroup,
         columns,
+        counts_identity,
     }))
 }
 
@@ -455,17 +461,18 @@ pub fn require_unreferenced_key(
     object_id: i64,
     index_name: &str,
 ) -> Result<(), SqlError> {
-    let dependent: Option<String> = conn.query_row(
-        "SELECT f.name FROM __sys_indexes i JOIN __sys_fks f
+    let dependent: Option<(String, String)> = conn.query_row(
+        "SELECT f.name, COALESCE(t.name,'') FROM __sys_indexes i JOIN __sys_fks f
          ON f.referenced_object_id=i.object_id
          AND (f.key_index_id=i.index_id OR f.key_index_id IS NULL)
+         LEFT JOIN __sys_tables t ON t.object_id=f.parent_object_id
          WHERE i.object_id=?1 AND i.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS
            AND i.is_unique=1 ORDER BY f.object_id LIMIT 1",
-        params![object_id, index_name], |r| r.get(0),
+        params![object_id, index_name], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional().map_err(|e| SqlError::internal(e.to_string()))?;
-    if let Some(fk) = dependent {
-        return Err(SqlError::new(3725, 16, 1, format!(
-            "Key '{index_name}' is referenced by foreign key '{fk}'."
+    if let Some((fk, table)) = dependent {
+        return Err(SqlError::new(3725, 16, 0, format!(
+            "The constraint '{index_name}' is being referenced by table '{table}', foreign key constraint '{fk}'."
         )));
     }
     Ok(())

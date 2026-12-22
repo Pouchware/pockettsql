@@ -573,7 +573,7 @@ fn dependent_schema_expressions_block_collation_changes() {
         s.execute_batch(dependency).unwrap();
         let err = s.execute_batch("ALTER TABLE Dependencies ALTER COLUMN k NVARCHAR(8) COLLATE Turkish_CI_AS")
             .expect_err(dependency);
-        assert_eq!(err.number, 4922, "{dependency}: {err:?}");
+        assert_eq!((err.number, err.clone().caught().number), (5074, 4922), "{dependency}: {err:?}");
         assert_eq!(rows(&mut s, "SELECT id FROM Dependencies WHERE k=N'a'"), vec![vec![SqlValue::Int(2)]]);
         s.execute_batch("ALTER TABLE Dependencies ALTER COLUMN spare NVARCHAR(8) COLLATE Latin1_General_BIN2;
             DROP TABLE Dependencies").unwrap();

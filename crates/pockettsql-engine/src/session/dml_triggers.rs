@@ -604,6 +604,7 @@ impl Session {
                         physical_name: String::new(),
                         filegroup: "PRIMARY".into(),
                         columns: cols,
+                        counts_identity: false,
                     })
                 } else {
                     None

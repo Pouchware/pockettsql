@@ -1246,6 +1246,7 @@ impl Session {
 
     fn execute_batch_request(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         self.cancel_pending_bulk();
+        self.batch_temp_mark = self.temp_counter;
         let started = std::time::Instant::now();
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();

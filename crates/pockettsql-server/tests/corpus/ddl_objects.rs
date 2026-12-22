@@ -720,6 +720,29 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "drop_existing_makes_the_index_of_a_constraint_clustered",
+            setup: "CREATE TABLE DcP (id INT NOT NULL CONSTRAINT DcK PRIMARY KEY NONCLUSTERED, a INT NOT NULL CONSTRAINT DcU UNIQUE); CREATE TABLE DcC (id INT CONSTRAINT DcF REFERENCES DcP (id)); INSERT DcP VALUES (2, 1), (1, 2); INSERT DcC VALUES (1);",
+            query: "BEGIN TRY EXEC ('CREATE UNIQUE CLUSTERED INDEX DcK ON DcP (id) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 0, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    ALTER TABLE DcC DROP CONSTRAINT DcF; CREATE UNIQUE CLUSTERED INDEX DcK ON DcP (id) WITH (DROP_EXISTING = ON);
+                    SELECT i.name, i.index_id, i.type_desc, CAST(i.is_primary_key AS INT), c.column_id FROM sys.indexes i JOIN sys.index_columns c ON c.object_id = i.object_id AND c.index_id = i.index_id WHERE i.object_id = OBJECT_ID('DcP') AND i.name = 'DcK';
+                    ALTER TABLE DcC ADD CONSTRAINT DcF FOREIGN KEY (id) REFERENCES DcP (id); SELECT f.key_index_id, k.unique_index_id FROM sys.foreign_keys f JOIN sys.key_constraints k ON k.name = 'DcK' WHERE f.name = 'DcF';
+                    BEGIN TRY EXEC ('CREATE UNIQUE CLUSTERED INDEX DcU ON DcP (a) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE INDEX DcK ON DcP (id) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE INDEX DcK ON DcP (a) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE INDEX DcU ON DcP (a) INCLUDE (id) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE()) END CATCH;
+                    BEGIN TRY EXEC ('INSERT DcP VALUES (1, 3)') END TRY BEGIN CATCH SELECT 5, ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["0", "1930 1 Cannot convert a nonclustered index to a clustered index because a foreign key constraint references the index. Remove the foreign key constraint and then retry the operation."],
+                vec!["DcK", "1", "CLUSTERED", "1", "1"],
+                vec!["1", "1"],
+                vec!["1", "1902 3 Cannot create more than one clustered index on table 'DcP'. Drop the existing clustered index 'DcK' before creating another."],
+                vec!["2", "1925 2"],
+                vec!["3", "1907 2"],
+                vec!["4", "1907 1"],
+                vec!["5", "2627"],
+            ],
+        },
+        Scenario {
             name: "drop_existing_replaces_an_index",
             setup: "CREATE TABLE DeT (id INT NOT NULL CONSTRAINT DePk PRIMARY KEY, a INT, b INT); INSERT DeT VALUES (1, 1, 1), (2, 1, 2); CREATE INDEX DeI ON DeT (a); CREATE INDEX DeJ ON DeT (b);",
             query: "CREATE INDEX DeI ON DeT (b, a) WITH (DROP_EXISTING = ON); CREATE UNIQUE CLUSTERED INDEX DePk ON DeT (id) WITH (DROP_EXISTING = ON); SELECT i.name, i.index_id, c.column_id, c.key_ordinal FROM sys.indexes i JOIN sys.index_columns c ON c.object_id = i.object_id AND c.index_id = i.index_id WHERE i.object_id = OBJECT_ID('DeT') ORDER BY 2, 4;
@@ -735,7 +758,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["DeJ", "3", "3", "1"],
                 vec!["1", "7999 9 Could not find any index named 'nope' for table 'DeT'."],
                 vec!["2", "1505 1 The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name 'dbo.DeT' and the index name 'DeI'. The duplicate key value is (1)."],
-                vec!["3", "1925 2 Cannot convert a clustered index to a nonclustered index by using the DROP_EXISTING option. To change the index type from clustered to nonclustered, delete the clustered index, and then create a nonclustered index by using two separate statements."],
+                vec!["3", "1907 1 Cannot recreate index 'DePk'. The new index definition does not match the constraint being enforced by the existing index."],
                 vec!["4", "1907 2 Cannot recreate index 'DePk'. The new index definition does not match the constraint being enforced by the existing index."],
                 vec!["DePk"],
             ],

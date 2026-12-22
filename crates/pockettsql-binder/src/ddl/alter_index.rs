@@ -1091,11 +1091,7 @@ fn create_index_inner(
     }
     let next_idx = match kept {
         Some(id) => id,
-        None if record_catalog => keys::allocate_index_id(conn, meta, stmt.clustered).map_err(|mut error| {
-            // The server repeats the name of the table as the statement wrote it.
-            error.message = error.message.replacen(&format!("'{}.{}'", meta.schema_name, meta.table_name), &format!("'{}'", stmt.table.display()), 1);
-            error
-        })?,
+        None if record_catalog => special_indexes::allocate_id(conn, meta, stmt)?,
         None => 0,
     };
     let mut cols = Vec::with_capacity(stmt.columns.len());

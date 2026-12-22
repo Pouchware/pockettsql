@@ -42,6 +42,34 @@ pub(super) fn require_new_name(conn: &Connection, meta: &TableMeta, stmt: &Creat
         stmt.name, stmt.table.display())))
 }
 
+/// The id of the index that a CREATE INDEX statement makes.
+pub(super) fn allocate_id(conn: &Connection, meta: &TableMeta, stmt: &CreateIndexStmt) -> Result<i32, SqlError> {
+    keys::allocate_index_id(conn, meta, stmt.clustered).map_err(|mut error| {
+        // The server repeats the name of the table as the statement wrote it.
+        error.message = error.message.replacen(&format!("'{}.{}'", meta.schema_name, meta.table_name), &format!("'{}'", stmt.table.display()), 1);
+        error
+    })
+}
+
+/// Make the index of a constraint the clustered index of its table.
+fn make_clustered(conn: &Connection, object_id: i64, from: i32, to: i32) -> Result<(), SqlError> {
+    let referenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE referenced_object_id = ?1 AND key_index_id = ?2)", params![object_id, from], |r| r.get(0))
+        .map_err(storage_error)?;
+    if referenced {
+        return Err(SqlError::new(1930, 16, 1,
+            "Cannot convert a nonclustered index to a clustered index because a foreign key constraint references the index. Remove the foreign key constraint and then retry the operation."));
+    }
+    for sql in [
+        "UPDATE __sys_indexes SET index_id = ?3, is_clustered = 1 WHERE object_id = ?1 AND index_id = ?2",
+        "UPDATE __sys_index_columns SET index_id = ?3 WHERE object_id = ?1 AND index_id = ?2",
+        "UPDATE __sys_fulltext_indexes SET unique_index_id = ?3 WHERE object_id = ?1 AND unique_index_id = ?2",
+    ] {
+        conn.execute(sql, params![object_id, from, to]).map_err(storage_error)?;
+    }
+    Ok(())
+}
+
 /// What DROP_EXISTING leaves to do.
 pub(super) enum Replaced {
     /// The new index takes this id when it stays on the same side of the
@@ -68,25 +96,37 @@ pub(super) fn replace(
         return Err(SqlError::new(7999, 16, 9, format!(
             "Could not find any index named '{}' for table '{}'.", stmt.name, stmt.table.display())));
     };
-    if clustered && !stmt.clustered {
-        return Err(SqlError::new(1925, 16, 2,
-            "Cannot convert a clustered index to a nonclustered index by using the DROP_EXISTING option. To change the index type from clustered to nonclustered, delete the clustered index, and then create a nonclustered index by using two separate statements."));
-    }
+    let mismatch = |state| Err(SqlError::new(1907, 16, state, format!(
+        "Cannot recreate index '{name}'. The new index definition does not match the constraint being enforced by the existing index.")));
+    let mut moved = None;
     if constraint {
+        if stmt.kind != IndexKind::Rows || !stmt.unique || !stmt.included_columns.is_empty() || stmt.where_clause.is_some() {
+            return mismatch(1);
+        }
+        if stmt.clustered && !clustered {
+            moved = Some(allocate_id(conn, meta, stmt)?);
+        }
         let keys: Vec<(String, bool)> = conn.prepare(
             "SELECT c.name, NOT k.is_descending_key FROM __sys_index_columns k
              JOIN __sys_columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
              WHERE k.object_id = ?1 AND k.index_id = ?2 AND k.key_ordinal > 0 ORDER BY k.key_ordinal")
             .and_then(|mut st| st.query_map(params![meta.object_id, id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .map_err(storage_error)?;
-        let same = stmt.kind == IndexKind::Rows && stmt.unique && clustered == stmt.clustered && stmt.where_clause.is_none()
-            && named_columns(stmt).count() == keys.len()
+        let same = named_columns(stmt).count() == keys.len()
             && named_columns(stmt).zip(&keys).all(|((name, asc), (known, known_asc))| known.same_name(name) && asc == *known_asc);
-        if same {
-            return Ok(Replaced::Constraint);
+        if !same {
+            return mismatch(2);
         }
-        return Err(SqlError::new(1907, 16, 2, format!(
-            "Cannot recreate index '{name}'. The new index definition does not match the constraint being enforced by the existing index.")));
+    }
+    if clustered && !stmt.clustered {
+        return Err(SqlError::new(1925, 16, 2,
+            "Cannot convert a clustered index to a nonclustered index by using the DROP_EXISTING option. To change the index type from clustered to nonclustered, delete the clustered index, and then create a nonclustered index by using two separate statements."));
+    }
+    if constraint {
+        if let Some(to) = moved {
+            make_clustered(conn, meta.object_id, id, to)?;
+        }
+        return Ok(Replaced::Constraint);
     }
     super::alter_index::drop_index_inner(conn, meta, &stmt.name, true)?;
     Ok(Replaced::Index((clustered == stmt.clustered).then_some(id)))

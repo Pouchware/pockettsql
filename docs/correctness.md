@@ -4715,6 +4715,7 @@ Known differences:
 
 - `sys.column_store_row_groups` and the other views of the storage are missing (208).
 - A cursor over a table with a clustered columnstore index works here (35370 on the server).
-- `DROP_EXISTING` cannot make a nonclustered primary key clustered (1907).
+- `CREATE TABLE` and `ALTER TABLE ... ADD` number the nonclustered indexes of one statement in
+  the order in which it declares them, SQL Server in the reverse order. Only `index_id` differs.
 - `tempdb.sys.indexes` does not list the indexes of local temporary tables.
 - `ORDER (...)` of a columnstore index, compression and other storage options are read and not kept.

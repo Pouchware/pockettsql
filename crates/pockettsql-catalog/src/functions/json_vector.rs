@@ -538,6 +538,14 @@ pub(super) fn register_json_format_udfs(
         })
     })?;
 
+    let rt_dup = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_ignore_duplicate", 0, move |_| {
+        let mut rt = rt_dup.write();
+        let ignore = rt.ignore_duplicates;
+        rt.duplicates_ignored += u64::from(ignore);
+        Ok(ignore)
+    })?;
+
     // Rows of a table, or of the part that a filtered index covers.
     reg_fn(conn, "tsql_table_rows", 2, |ctx| {
         let object: i64 = ctx.get(0)?;

@@ -520,6 +520,8 @@ pub enum Stmt {
         index_name: Option<String>,
         table: ObjectName,
         action: AlterIndexAction,
+        /// The value of IGNORE_DUP_KEY, if the statement sets it.
+        ignore_dup_key: Option<bool>,
     },
     AlterPartitionFunction {
         name: String,
@@ -929,6 +931,7 @@ pub enum AlterIndexAction {
     Rebuild,
     Reorganize,
     Disable,
+    Set,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1244,6 +1247,8 @@ pub struct ColumnDef {
     pub uq_clustered: bool,
     pub pk_constraint_name: Option<String>,
     pub uq_constraint_name: Option<String>,
+    /// An INSERT skips the rows that repeat the key of this column.
+    pub ignore_dup_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1271,12 +1276,14 @@ pub enum TableConstraint {
         columns: Vec<String>,
         clustered: Option<bool>,
         descending: Vec<bool>,
+        ignore_dup_key: bool,
     },
     Unique {
         name: Option<String>,
         columns: Vec<String>,
         clustered: Option<bool>,
         descending: Vec<bool>,
+        ignore_dup_key: bool,
     },
     ForeignKey {
         name: Option<String>,
@@ -1358,6 +1365,7 @@ pub struct CreateIndexStmt {
     pub columns: Vec<OrderByExpr>,
     pub included_columns: Vec<String>,
     pub where_clause: Option<Expr>,
+    pub ignore_dup_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

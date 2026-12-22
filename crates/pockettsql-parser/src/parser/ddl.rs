@@ -859,20 +859,13 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            let mut ignore_dup_key = false;
             if self.eat_kw("WITH") {
                 if self.eat_tok(&TokenKind::LParen) {
-                    let mut depth = 1usize;
-                    while depth > 0 && !self.is_eof() {
-                        if self.check_tok(&TokenKind::LParen) {
-                            depth += 1;
-                        } else if self.check_tok(&TokenKind::RParen) {
-                            depth -= 1;
-                        }
-                        self.advance();
-                    }
+                    ignore_dup_key = self.parse_index_options()? == Some(true);
                 } else {
                     loop {
-                        let _ = self.parse_identifier()?;
+                        ignore_dup_key |= self.parse_identifier()?.eq_ignore_ascii_case("IGNORE_DUP_KEY");
                         if self.eat_tok(&TokenKind::Eq)
                             && !self.eat_kw("ON")
                             && !self.eat_kw("OFF")
@@ -900,6 +893,7 @@ impl<'a> Parser<'a> {
                 columns,
                 included_columns,
                 where_clause,
+                ignore_dup_key,
             }));
         }
 
@@ -1059,6 +1053,7 @@ impl<'a> Parser<'a> {
             uq_clustered: false,
             pk_constraint_name: None,
             uq_constraint_name: None,
+            ignore_dup_key: false,
         }
     }
 
@@ -1127,7 +1122,7 @@ impl<'a> Parser<'a> {
                     col.is_primary_key = true;
                     col.pk_clustered = clustered;
                     col.pk_constraint_name = Some(cname);
-                    self.skip_index_constraint_tail()?;
+                    col.ignore_dup_key |= self.parse_index_constraint_tail()?;
                 } else if self.eat_kw("UNIQUE") {
                     let clustered = self.parse_clustering();
                     if self.check_tok(&TokenKind::LParen) {
@@ -1137,7 +1132,7 @@ impl<'a> Parser<'a> {
                     col.is_unique = true;
                     col.uq_clustered = clustered.unwrap_or(false);
                     col.uq_constraint_name = Some(cname);
-                    self.skip_index_constraint_tail()?;
+                    col.ignore_dup_key |= self.parse_index_constraint_tail()?;
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     if self.check_tok(&TokenKind::LParen) {
@@ -1169,11 +1164,11 @@ impl<'a> Parser<'a> {
                 self.expect_kw("KEY")?;
                 col.pk_clustered = self.parse_clustering();
                 col.is_primary_key = true;
-                self.skip_index_constraint_tail()?;
+                col.ignore_dup_key |= self.parse_index_constraint_tail()?;
             } else if self.eat_kw("UNIQUE") {
                 col.uq_clustered = self.parse_clustering().unwrap_or(false);
                 col.is_unique = true;
-                self.skip_index_constraint_tail()?;
+                col.ignore_dup_key |= self.parse_index_constraint_tail()?;
             } else if self.eat_kw("CHECK") {
                 let _ = self.eat_not_for_replication();
                 self.expect_tok(&TokenKind::LParen)?;
@@ -1299,8 +1294,8 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let (columns, descending) = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
-            self.skip_index_constraint_tail()?;
-            Ok(TableConstraint::PrimaryKey { name, columns, clustered, descending })
+            let ignore_dup_key = self.parse_index_constraint_tail()?;
+            Ok(TableConstraint::PrimaryKey { name, columns, clustered, descending, ignore_dup_key })
         } else if name.is_none() && self.eat_kw("INDEX") {
             self.parse_inline_index(None)
         } else if self.eat_kw("UNIQUE") {
@@ -1308,8 +1303,8 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let (columns, descending) = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
-            self.skip_index_constraint_tail()?;
-            Ok(TableConstraint::Unique { name, columns, clustered, descending })
+            let ignore_dup_key = self.parse_index_constraint_tail()?;
+            Ok(TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key })
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -1341,10 +1336,31 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn skip_index_constraint_tail(&mut self) -> Result<(), SqlError> {
+    /// The options of an index after the opening parenthesis. Return the
+    /// value of IGNORE_DUP_KEY, the only option that changes any result.
+    pub(super) fn parse_index_options(&mut self) -> Result<Option<bool>, SqlError> {
+        let start = self.pos;
+        self.skip_paren_contents()?;
+        let end = std::mem::replace(&mut self.pos, start);
+        let mut ignore_dup_key = None;
+        while self.pos < end {
+            if self.eat_kw("IGNORE_DUP_KEY") {
+                self.expect_tok(&TokenKind::Eq)?;
+                ignore_dup_key = Some(self.eat_kw("ON"));
+            } else {
+                self.advance();
+            }
+        }
+        Ok(ignore_dup_key)
+    }
+
+    /// The clauses after the columns of a key. Return whether the key ignores
+    /// the rows of an INSERT that repeat it.
+    fn parse_index_constraint_tail(&mut self) -> Result<bool, SqlError> {
+        let mut ignore_dup_key = false;
         if self.eat_kw("WITH") {
             if self.eat_tok(&TokenKind::LParen) {
-                self.skip_paren_contents()?;
+                ignore_dup_key = self.parse_index_options()? == Some(true);
             } else if self.eat_kw("FILLFACTOR") {
                 self.expect_tok(&TokenKind::Eq)?;
                 let _ = self.advance();
@@ -1359,7 +1375,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("FILESTREAM_ON") {
             let _ = self.parse_ident_or_string()?;
         }
-        Ok(())
+        Ok(ignore_dup_key)
     }
 
     /// An index inside a table declaration, after the word INDEX. A column that
@@ -1390,10 +1406,11 @@ impl<'a> Parser<'a> {
             where_clause = Some(self.parse_expr()?);
             filter = Some(self.slice_raw(start, self.pos));
         }
-        self.skip_index_constraint_tail()?;
+        let ignore_dup_key = self.parse_index_constraint_tail()?;
         Ok(TableConstraint::Index(Box::new(InlineIndex {
             index: CreateIndexStmt {
                 clustered, name, table: ObjectName { parts: Vec::new() }, unique, columns, included_columns, where_clause,
+                ignore_dup_key,
             },
             column: column.map(str::to_owned),
             filter,

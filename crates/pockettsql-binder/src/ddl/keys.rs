@@ -8,6 +8,7 @@ pub(super) struct NewKey<'a> {
     pub descending: &'a [bool],
     pub clustered: Option<bool>,
     pub primary: bool,
+    pub ignore_dup_key: bool,
 }
 
 fn storage_error(e: rusqlite::Error) -> SqlError {
@@ -168,9 +169,9 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
         create_null_guard(conn, meta, &key.name, key.columns, None, true).map_err(as_constraint)?;
     }
     conn.execute(
-        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered)
-         VALUES (?1, ?2, ?3, 1, ?5, NOT ?5, ?4, ?2=1)",
-        params![meta.object_id, id, key.name, key.columns.join(","), key.primary],
+        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered, ignore_dup_key)
+         VALUES (?1, ?2, ?3, 1, ?5, NOT ?5, ?4, ?2=1, ?6)",
+        params![meta.object_id, id, key.name, key.columns.join(","), key.primary, key.ignore_dup_key],
     ).map_err(storage_error)?;
     for (i, name) in key.columns.iter().enumerate() {
         conn.execute(
@@ -186,6 +187,9 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
                 params![meta.object_id, name],
             ).map_err(storage_error)?;
         }
+    }
+    if key.ignore_dup_key {
+        refresh_ignored_keys(conn, meta)?;
     }
     Ok(())
 }

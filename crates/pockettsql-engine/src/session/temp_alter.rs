@@ -516,6 +516,15 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn refresh_temp_ignored_keys(&self, table: &TableMeta) -> Result<(), SqlError> {
+        let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
+            return Ok(());
+        };
+        let indexes = self.live_temp_indexes(table, &definition.indexes)?;
+        let keys = pockettsql_binder::ddl::declared_ignored_keys(&definition.columns, &definition.constraints, &indexes);
+        pockettsql_binder::ddl::install_ignored_keys(&self.conn, table, &keys)
+    }
+
     fn live_temp_indexes(&self, table: &TableMeta, indexes: &[CreateIndexStmt]) -> Result<Vec<CreateIndexStmt>, SqlError> {
         let mut live: Vec<CreateIndexStmt> = Vec::new();
         for index in indexes.iter().rev() {
@@ -541,6 +550,7 @@ impl Session {
         if let Some(stored) = self.temp_definitions.get_mut(&new.physical_name) {
             stored.indexes.clone_from(&definition.indexes);
         }
+        self.refresh_temp_ignored_keys(&new)?;
         let table = sqlite_ident(&new.physical_name);
         for (column, origin) in definition.columns.iter().zip(&edit.origins) {
             if origin.is_none() && column.sql_type == SqlType::RowVersion {

@@ -591,7 +591,9 @@ impl Session {
                     || ins.table.table_name().starts_with("##")
                     || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
                         .is_some_and(|t| t.custom_identity().is_some());
-                let res = self.guarded_insert(ins, target_meta_opt.as_ref(), allocate, outputs);
+                let res = self.skipping_duplicates(outputs, |s, out| {
+                    s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out)
+                });
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;

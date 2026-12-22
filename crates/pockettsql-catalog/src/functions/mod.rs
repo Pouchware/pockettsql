@@ -60,6 +60,10 @@ pub struct SessionRuntimeInfo {
     pub arithabort: bool,
     pub arithignore: bool,
     pub arithmetic_notice: Option<i32>,
+    /// The current INSERT skips rows that repeat a key with IGNORE_DUP_KEY.
+    pub ignore_duplicates: bool,
+    /// The rows that the current INSERT has skipped.
+    pub duplicates_ignored: u64,
     pub clock: Arc<SessionClock>,
     pub ansi_warnings: bool,
     pub context_info: Option<Vec<u8>>,
@@ -142,6 +146,8 @@ impl Default for SessionRuntimeInfo {
             arithabort: true,
             arithignore: false,
             arithmetic_notice: None,
+            ignore_duplicates: false,
+            duplicates_ignored: 0,
             clock: Arc::default(),
             ansi_warnings: true,
             context_info: None,

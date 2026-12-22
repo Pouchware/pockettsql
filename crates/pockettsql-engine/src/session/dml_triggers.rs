@@ -135,6 +135,7 @@ impl Session {
                 uq_clustered: false,
                 pk_constraint_name: None,
                 uq_constraint_name: None,
+                ignore_dup_key: false,
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
@@ -745,6 +746,7 @@ impl Session {
             let mut last_id = None;
             let mut full_rows = Vec::new();
             let mut written = 0i64;
+            let mut skipped = 0i32;
             let capture = meta_opt.as_ref().map(InsertImages::new).transpose()?;
             let returning = if let Some(images) = &capture {
                 images.returning.clone()
@@ -761,8 +763,12 @@ impl Session {
                     let generated = range.as_ref().map(|r| r.at(written).map(SqlValue::BigInt)).transpose()?;
                     let args = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
                     let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
-                    let inserted = result.next().map_err(|e| self.map_sqlite_err(e))?
-                        .ok_or_else(|| SqlError::internal("Missing INSERT EXEC row."))?;
+                    written += 1;
+                    // A key with IGNORE_DUP_KEY can skip the row.
+                    let Some(inserted) = result.next().map_err(|e| self.map_sqlite_err(e))? else {
+                        skipped += 1;
+                        continue;
+                    };
                     if let Some(images) = &capture {
                         let values = images.read(self, &tmeta, inserted)?;
                         if let Some(pos) = identity {
@@ -776,7 +782,6 @@ impl Session {
                     if result.next().map_err(|e| self.map_sqlite_err(e))?.is_some() {
                         return Err(SqlError::internal("Unexpected extra INSERT EXEC row."));
                     }
-                    written += 1;
                 }
             }
             if let Some(id) = last_id {
@@ -784,10 +789,10 @@ impl Session {
             } else if identity.is_none() {
                 self.clear_insert_identity();
             }
-            self.rowcount = rowcount;
+            self.rowcount = rowcount - skipped;
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
-                    count,
+                    count: count - u64::from(skipped.unsigned_abs()),
                     is_select: false,
                 });
             }
@@ -1312,6 +1317,7 @@ impl Session {
                 uq_clustered: false,
                 pk_constraint_name: None,
                 uq_constraint_name: None,
+                ignore_dup_key: false,
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,

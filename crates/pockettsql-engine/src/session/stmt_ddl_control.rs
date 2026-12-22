@@ -35,9 +35,11 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "MERGE";
                 self.current_dml_target_oid = target_oid;
+                let skips = std::mem::replace(&mut self.runtime.write().ignore_duplicates, false);
                 let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
                     crate::merge::execute_merge(session, m, &target, out)
                 });
+                self.runtime.write().ignore_duplicates = skips;
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
@@ -105,6 +107,9 @@ impl Session {
                     if let Some(definition) = self.temp_definitions.get_mut(&meta.physical_name) {
                         definition.indexes.push(ci.clone());
                     }
+                    if ci.ignore_dup_key {
+                        self.refresh_temp_ignored_keys(&meta)?;
+                    }
                 } else {
                     let sch = ci.table.schema_name().unwrap_or("dbo");
                     let cmd_txt = format!("CREATE INDEX {} ON {}", ci.name, ci.table.display());
@@ -138,6 +143,7 @@ impl Session {
                     } else if tbl.starts_with('#') {
                         if let Some(meta) = self.find_temp_table(tbl) {
                             execute_drop_index_on_meta(&self.conn, &meta, name, false)?;
+                            self.refresh_temp_ignored_keys(&meta)?;
                         } else if !*if_exists {
                             return Err(SqlError::new(
                                 3701,
@@ -171,6 +177,7 @@ impl Session {
                 index_name,
                 table,
                 action,
+                ignore_dup_key,
             } => {
                 let sch = table.schema_name().unwrap_or("dbo").to_string();
                 let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());
@@ -182,7 +189,7 @@ impl Session {
                     "INDEX",
                     &cmd_txt,
                     outputs,
-                    |s| s.exec_alter_index(index_name.as_deref(), table, *action),
+                    |s| s.exec_alter_index(index_name.as_deref(), table, *action, *ignore_dup_key),
                 )?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)

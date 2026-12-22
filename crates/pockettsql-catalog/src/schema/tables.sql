@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS __sys_indexes (
     filter_definition TEXT NULL,
     tsql_filter TEXT NULL,
     is_disabled INTEGER NOT NULL DEFAULT 0,
+    ignore_dup_key INTEGER NOT NULL DEFAULT 0,
     columns_json TEXT NOT NULL,
     PRIMARY KEY (object_id, index_id)
 );

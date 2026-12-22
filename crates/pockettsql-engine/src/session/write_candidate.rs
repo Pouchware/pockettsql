@@ -41,6 +41,30 @@ impl Session {
         }))
     }
 
+    /// Run an INSERT that skips the rows that repeat a key with
+    /// IGNORE_DUP_KEY, and tell the client if there were any.
+    pub(super) fn skipping_duplicates(
+        &mut self,
+        outputs: &mut Vec<ExecOutput>,
+        insert: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let swap = |s: &Self, ignore, ignored| {
+            let mut rt = s.runtime.write();
+            (std::mem::replace(&mut rt.ignore_duplicates, ignore), std::mem::replace(&mut rt.duplicates_ignored, ignored))
+        };
+        let (ignore, ignored) = swap(self, true, 0);
+        let first = outputs.len();
+        let result = insert(self, outputs);
+        let (_, skipped) = swap(self, ignore, ignored);
+        if skipped > 0 && result.is_ok() {
+            // The message comes before the row count of the statement.
+            let counted = outputs.len() > first && matches!(outputs.last(), Some(ExecOutput::RowCount { is_select: false, .. }));
+            let at = outputs.len() - usize::from(counted);
+            outputs.insert(at, ExecOutput::info(3604, 0, 0, "Duplicate key was ignored."));
+        }
+        result
+    }
+
     pub(super) fn guarded_insert(
         &mut self,
         ins: &InsertStmt,

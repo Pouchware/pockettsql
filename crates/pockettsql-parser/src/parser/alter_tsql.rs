@@ -138,25 +138,23 @@ impl<'a> Parser<'a> {
                 AlterIndexAction::Reorganize
             } else if self.eat_kw("DISABLE") {
                 AlterIndexAction::Disable
+            } else if self.eat_kw("SET") {
+                AlterIndexAction::Set
             } else {
                 return Err(self.unexpected());
             };
-            if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
-                let mut depth = 1usize;
-                while depth > 0 && self.peek().is_some() {
-                    if self.eat_tok(&TokenKind::LParen) {
-                        depth += 1;
-                    } else if self.eat_tok(&TokenKind::RParen) {
-                        depth -= 1;
-                    } else {
-                        self.advance();
-                    }
-                }
+            let mut ignore_dup_key = None;
+            if action == AlterIndexAction::Set {
+                self.expect_tok(&TokenKind::LParen)?;
+                ignore_dup_key = self.parse_index_options()?;
+            } else if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+                ignore_dup_key = self.parse_index_options()?;
             }
             return Ok(Stmt::AlterIndex {
                 index_name,
                 table,
                 action,
+                ignore_dup_key,
             });
         }
         if self.eat_kw("PARTITION") {
@@ -606,6 +604,7 @@ impl<'a> Parser<'a> {
                     uq_clustered: false,
                     pk_constraint_name: None,
                     uq_constraint_name: None,
+                    ignore_dup_key: false,
                 };
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);

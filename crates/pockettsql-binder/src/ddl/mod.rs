@@ -22,10 +22,12 @@ pub use declaration::{check_indexes, check_batch, check_statement};
 mod dependents;
 mod determinism;
 mod foreign_keys;
+mod ignored_keys;
 mod keys;
 pub use keys::key_size_limit;
 mod nullable_keys;
 mod rename;
+pub use ignored_keys::{declared_ignored_keys, install_ignored_keys, refresh_ignored_keys};
 pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
 pub use constraint_names::generated_name;
@@ -470,9 +472,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     if !table_pk_cols.is_empty() {
         let pk_id = allocate_index(pk_clustered);
         let pk_name = constraint_name(&pk_custom_name)?;
+        let pk_ignores = stmt.columns.iter().any(|c| c.is_primary_key && c.ignore_dup_key)
+            || stmt.constraints.iter().any(|c| matches!(c, TableConstraint::PrimaryKey { ignore_dup_key: true, .. }));
         conn.execute(
-            "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?4, ?2, 1, 1, 0, ?3, ?5)",
-            params![object_id, pk_name, table_pk_cols.join(","), pk_id, pk_clustered],
+            "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered, ignore_dup_key) VALUES (?1, ?4, ?2, 1, 1, 0, ?3, ?5, ?6)",
+            params![object_id, pk_name, table_pk_cols.join(","), pk_id, pk_clustered, pk_ignores],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
 
@@ -524,8 +528,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             }
             let idx_id = allocate_index(col.uq_clustered);
             conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
-                params![object_id, idx_id, uq_name, col.name],
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered, ignore_dup_key) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1, ?5)",
+                params![object_id, idx_id, uq_name, col.name, col.ignore_dup_key],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
             conn.execute(
@@ -537,15 +541,15 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
     for constraint in &stmt.constraints {
-        if let TableConstraint::Unique { name, columns, clustered, descending } = constraint {
+        if let TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key } = constraint {
             let uq_name = constraint_name(name)?;
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, columns, None, true)?;
             }
             let idx_id = allocate_index(clustered.unwrap_or(false));
             conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
-                params![object_id, idx_id, uq_name, columns.join(",")],
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered, ignore_dup_key) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1, ?5)",
+                params![object_id, idx_id, uq_name, columns.join(","), ignore_dup_key],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
             for (ord, uq_col) in columns.iter().enumerate() {
@@ -661,6 +665,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 uq_clustered: false,
                 pk_constraint_name: None,
                 uq_constraint_name: None,
+                ignore_dup_key: false,
             })
             .collect();
         let hist_ct = CreateTableStmt {
@@ -702,6 +707,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         let table = find_table(conn, schema_name, table_name)?
             .ok_or_else(|| SqlError::invalid_object(table_name))?;
         pockettsql_catalog::schema::install_identity_state(conn, &table)?;
+    }
+    if !declared_ignored_keys(&stmt.columns, &stmt.constraints, None).is_empty() {
+        let table = find_table(conn, schema_name, table_name)?
+            .ok_or_else(|| SqlError::invalid_object(table_name))?;
+        refresh_ignored_keys(conn, &table)?;
     }
     Ok(())
 }

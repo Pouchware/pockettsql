@@ -570,7 +570,9 @@ impl Session {
             for index in named.iter().flat_map(|definition| &definition.indexes) {
                 execute_create_index_on_meta(&self.conn, &meta, index, false)?;
             }
-            Ok(())
+            let ignored = pockettsql_binder::ddl::declared_ignored_keys(
+                columns, constraints, named.iter().flat_map(|definition| &definition.indexes));
+            pockettsql_binder::ddl::install_ignored_keys(&self.conn, &meta, &ignored)
         })?;
         if key.starts_with('#') {
             self.runtime.write().temp_object_ids.insert(key.clone(), -next);
@@ -1239,9 +1241,10 @@ impl Session {
         index_name: Option<&str>,
         table: &ObjectName,
         action: AlterIndexAction,
+        ignore_dup_key: Option<bool>,
     ) -> Result<(), SqlError> {
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
-            self.alter_index_inner(index_name, table, action)
+            self.alter_index_inner(index_name, table, action, ignore_dup_key)
         })
     }
 
@@ -1250,6 +1253,7 @@ impl Session {
         index_name: Option<&str>,
         table: &ObjectName,
         action: AlterIndexAction,
+        ignore_dup_key: Option<bool>,
     ) -> Result<(), SqlError> {
         let tm = self.resolve_user_table(table)?;
         let mut stmt = self
@@ -1285,6 +1289,9 @@ impl Session {
             })
             .collect();
         if index_name.is_some() && matching.is_empty() {
+            if action == AlterIndexAction::Set {
+                return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{}'.", index_name.unwrap_or(""))));
+            }
             return Err(SqlError::new(
                 1088,
                 16,
@@ -1296,6 +1303,20 @@ impl Session {
             ));
         }
 
+        if let Some(ignore) = ignore_dup_key {
+            for (id, name, unique, _, _, _, constraint, primary, _) in &matching {
+                if *constraint || *primary {
+                    return Err(SqlError::new(1979, 16, 1, format!(
+                        "Cannot use index option ignore_dup_key to alter index '{name}' as it enforces a primary or unique constraint.")));
+                }
+                if ignore && !unique {
+                    return Err(SqlError::new(1915, 16, 1, format!(
+                        "Cannot alter a non-unique index with ignore_dup_key index option. Index '{name}' is non-unique.")));
+                }
+                self.conn.execute("UPDATE __sys_indexes SET ignore_dup_key=?3 WHERE object_id=?1 AND index_id=?2",
+                    params![tm.object_id, id, ignore]).map_err(|e| self.map_sqlite_err(e))?;
+            }
+        }
         for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint, primary, clustered) in matching {
             let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
             let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
@@ -1435,6 +1456,7 @@ impl Session {
                         )
                         .map_err(|e| SqlError::internal(e.to_string()))?;
                 }
+                AlterIndexAction::Set => {}
                 AlterIndexAction::Reorganize => {
                     if is_disabled && index_name.is_some() {
                         return Err(SqlError::new(
@@ -1451,6 +1473,7 @@ impl Session {
                 }
             }
         }
+        pockettsql_binder::ddl::refresh_ignored_keys(&self.conn, &tm)?;
         Ok(())
     }
 

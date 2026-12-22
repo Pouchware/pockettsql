@@ -479,7 +479,7 @@ impl Session {
                 r#"
                 SELECT i.index_id, i.name,
                        CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
-                       i.is_unique, i.is_primary_key + 2 * i.is_unique_constraint
+                       i.is_unique + 2 * i.ignore_dup_key, i.is_primary_key + 2 * i.is_unique_constraint
                 FROM __sys_indexes i
                 WHERE i.object_id = ?1
                 ORDER BY i.name
@@ -521,7 +521,10 @@ impl Session {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             let mut desc_parts = vec![tdesc.to_ascii_lowercase()];
-            if uniq != 0 {
+            if uniq & 2 != 0 {
+                desc_parts.push("ignore duplicate keys".into());
+            }
+            if uniq & 1 != 0 {
                 desc_parts.push("unique".into());
             }
             match pk {

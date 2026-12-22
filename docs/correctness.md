@@ -4245,3 +4245,35 @@ text, so `WHERE ssn = @ssn` found no row.
 is Unicode, so `'U  ' LIKE 'U'` is true for a CHAR(3) column. Earlier versions
 returned no row. Blanks of the pattern and of Unicode values stay significant.
 A CHECK constraint that an earlier version stored keeps its old comparison.
+
+### Keys with IGNORE_DUP_KEY
+
+Measured on SQL Server 2022 and 2025. An `INSERT` skips every row that repeats a key
+with `IGNORE_DUP_KEY = ON`, inserts the others, and ends with message 3604. The skipped
+rows are missing from the row count, from `OUTPUT` and from the trigger tables, and they
+use up identity values. `UPDATE` and `MERGE` still fail with 2601 or 2627. One
+`BEFORE INSERT` trigger for each table implements this, so `CHECK`, `NOT NULL` and
+foreign key errors of other rows stay visible. The option works for permanent tables,
+temporary tables and table variables, and for `INSERT ... EXEC` and bulk loads.
+
+- `ALTER INDEX ... SET (...)` is accepted. Only `IGNORE_DUP_KEY` has an effect. Errors:
+  1979 for the index of a constraint, 1915 and 1916 for a nonunique index, 10618 for a
+  filtered index, 2727 for a missing index.
+- Difference: when a row repeats two such keys, SQL Server can also skip a later row that
+  shares only the second value with the skipped row. PocketTSQL inserts the later row.
+- Difference: a bulk load does not send message 3604. The row count is right.
+- Difference: with an `AFTER INSERT` trigger, SQL Server names the trigger as the source
+  of message 3604.
+
+### Server properties, row counts and STRING_AGG
+
+- `SERVERPROPERTY` and `DATABASEPROPERTYEX` return `sql_variant` with the base type of
+  each property. An unknown database gives NULL. The version, the host name, the file
+  paths and the update level describe PocketTSQL and differ from a real server. File
+  paths, `ProductBuildType` and the update properties are NULL.
+- `sys.partitions.rows`, `sys.dm_db_partition_stats.row_count` and `sys.sysindexes`
+  count the stored rows, and the rows of the filter for a filtered index. Every read
+  counts again, so these views are slow on large tables.
+- `STRING_AGG` returns `varchar(8000)`, `nvarchar(4000)` or the `max` type of its input.
+  More than 8000 bytes without a `max` input is error 9829.
+- `sp_helpindex` uses the texts and the order of the server. A missing table is 15009.

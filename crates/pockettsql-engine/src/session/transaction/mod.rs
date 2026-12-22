@@ -293,6 +293,10 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let _clock = self.hold_clock(true);
+        {
+            let mut rt = self.runtime.write();
+            (rt.ignore_duplicates, rt.duplicates_ignored) = (true, 0);
+        }
         let result = self.transaction.require_usable()
             .and_then(|()| self.require_committable())
             .and_then(|()| self.check_attention()).and_then(|()| {
@@ -309,6 +313,12 @@ impl Session {
             BulkOutcome::Inserted(count) => Ok(count),
             BulkOutcome::Conflict(error) => Err(error),
         });
+        let skipped = {
+            let mut rt = self.runtime.write();
+            rt.ignore_duplicates = false;
+            std::mem::take(&mut rt.duplicates_ignored)
+        };
+        let result = result.map(|count| count.saturating_sub(skipped));
         let result = result.or_else(|error| {
             self.observe_storage_error();
             let failure = self.statement_failure(&error, true);

@@ -34,6 +34,7 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_check_constraints ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_check_constraints ADD COLUMN tsql_definition TEXT NULL",
         "ALTER TABLE __sys_indexes ADD COLUMN tsql_filter TEXT NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN ignore_dup_key INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_parameters ADD COLUMN is_readonly INTEGER NOT NULL DEFAULT 0",
     ];
     for ddl in MIGRATIONS {

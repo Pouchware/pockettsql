@@ -312,6 +312,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         name: constraint_name(named)?,
                         columns, descending: &[], primary: col.is_primary_key,
                         clustered: if col.is_primary_key { col.pk_clustered } else { Some(col.uq_clustered) },
+                        ignore_dup_key: col.ignore_dup_key,
                     })?;
                     meta = reload(conn, stmt)?;
                 }
@@ -593,6 +594,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         params![meta.object_id, cname],
                     )
                     .map_err(|e| SqlError::internal(e.to_string()))?;
+                    refresh_ignored_keys(conn, &reload(conn, stmt)?)?;
                 }
                 conn.execute(
                     "DELETE FROM __sys_fk_columns WHERE constraint_object_id IN (SELECT object_id FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
@@ -735,13 +737,14 @@ fn execute_add_constraint(
     let constraint = &constraint;
     match constraint {
         TableConstraint::Index(_) => return Err(index_not_allowed()),
-        TableConstraint::Unique { name, columns, clustered, descending }
-        | TableConstraint::PrimaryKey { name, columns, clustered, descending } => {
+        TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key }
+        | TableConstraint::PrimaryKey { name, columns, clustered, descending, ignore_dup_key } => {
             let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });
             keys::add_key(conn, meta, &keys::NewKey {
                 name: constraint_name(name)?,
                 columns, descending, primary,
                 clustered: if primary { *clustered } else { Some(clustered.unwrap_or(false)) },
+                ignore_dup_key: *ignore_dup_key,
             })?;
         }
         TableConstraint::ForeignKey {
@@ -959,6 +962,14 @@ fn create_index_inner(
         _ => None,
     }).filter_map(|name| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))).map(|c| c.sql_type.clone());
     keys::check_key_size(&stmt.name, keyed, stmt.clustered).map_err(|e| SqlError::new(e.number, e.severity, e.state, e.message))?;
+    if stmt.ignore_dup_key && !stmt.unique {
+        return Err(SqlError::new(1916, 16, 4, "CREATE INDEX options nonunique and ignore_dup_key are mutually exclusive."));
+    }
+    if stmt.ignore_dup_key && stmt.where_clause.is_some() {
+        return Err(SqlError::new(10618, 16, 1, format!(
+            "Cannot create filtered index '{}' on table '{}' because the statement sets the IGNORE_DUP_KEY option to ON. Rewrite the statement so that it does not use the IGNORE_DUP_KEY option.",
+            stmt.name, stmt.table.display())));
+    }
     let next_idx = if record_catalog { keys::allocate_index_id(conn, meta, stmt.clustered)? } else { 0 };
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
@@ -1041,7 +1052,7 @@ fn create_index_inner(
         return Ok(());
     }
     conn.execute(
-        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json, is_clustered, tsql_filter) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7, ?2=1, ?8)",
+        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json, is_clustered, tsql_filter, ignore_dup_key) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7, ?2=1, ?8, ?9)",
         params![
             meta.object_id,
             next_idx,
@@ -1051,6 +1062,7 @@ fn create_index_inner(
             filter_def,
             col_names.join(","),
             stmt.where_clause.as_ref().and_then(definition::filter_definition),
+            stmt.ignore_dup_key,
         ],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1096,6 +1108,9 @@ fn create_index_inner(
             .map_err(|e| SqlError::internal(e.to_string()))?;
             next_ic_id += 1;
         }
+    }
+    if stmt.ignore_dup_key {
+        refresh_ignored_keys(conn, meta)?;
     }
     Ok(())
 }
@@ -1263,6 +1278,7 @@ fn drop_index_inner(
         params![meta.object_id, name],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
+    refresh_ignored_keys(conn, meta)?;
     Ok(())
 }
 

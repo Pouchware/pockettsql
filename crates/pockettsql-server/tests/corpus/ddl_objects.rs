@@ -417,12 +417,12 @@ pub fn scenarios() -> Vec<Scenario> {
             setup: "CREATE TABLE BitOrder (a INT, b AS a | 1 & 6, CHECK (a | 1 & 6 >= 0)); INSERT BitOrder (a) VALUES (1), (6), (9);",
             query: "SELECT 1|2&4, 1^3&2, 1|2^3, 4|1+1, 5&6|1, 2*3&5, -7*2&3;
                     SELECT a, b, a^a&3 FROM BitOrder WHERE a|2&3 > 2 ORDER BY a;
-                    SELECT 1.+2, 1.*3, .5, 10./4, {d '2020-01-02'}, {ts '2020-01-02 03:04:05'}, {fn UCASE('a')};",
+                    SELECT 1.+2, 1.*3, .5, 10./4, CONVERT(VARCHAR(23), {d '2020-01-02'}, 121), CONVERT(VARCHAR(23), {ts '2020-01-02 03:04:05'}, 121), {fn UCASE('a')};",
             expected_rows: vec![
                 vec!["0", "2", "0", "6", "5", "4", "2"],
                 vec!["1", "0", "0"],
                 vec!["9", "0", "0"],
-                vec!["3", "3", "0.5", "2.500000", "2020-01-02 00:00:00", "2020-01-02 03:04:05", "A"],
+                vec!["3", "3", "0.5", "2.500000", "2020-01-02 00:00:00.000", "2020-01-02 03:04:05.000", "A"],
             ],
         },
         Scenario {
@@ -459,7 +459,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["(getdate())"],
                 vec!["([a]=(7) OR [a]=(2) OR [a]=(1) OR [b]>=(1) AND [b]<=((5)+(1)))"],
                 vec!["(NOT ([c] like 'z%' AND ([a]+(1))=(3)) AND ([a]>(0) OR [b]>(0)))"],
-                vec!["([a]>(1) AND [c] IS NOT NULL AND [b] IN ((1), (-1)))"],
+                vec!["([a]>(1) AND [c] IS NOT NULL AND ([b] IN ((1), (-1))))"],
                 vec!["7", "-1", "it'sx", "17", "70", "0"],
                 vec!["7", "-1", "it'sx", "17", "70", "0"],
                 vec!["2"],
@@ -467,6 +467,69 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["4936"],
                 vec!["Cannot DROP FUNCTION 'dbo.DefTen' because it is being referenced by object 'DefText'."],
                 vec!["3729"],
+            ],
+        },
+        Scenario {
+            name: "ignore_dup_key_skips_rows",
+            setup: "CREATE TABLE SkipKey (id INT IDENTITY, a INT CONSTRAINT sk_p PRIMARY KEY WITH (IGNORE_DUP_KEY = ON), b VARCHAR(10) NULL);
+                    CREATE UNIQUE INDEX sk_b ON SkipKey (b) WITH (IGNORE_DUP_KEY = ON);
+                    CREATE TABLE SkipLog (a INT);",
+            query: "INSERT SkipKey (a, b) VALUES (1, 'x'), (1, 'y'), (2, 'X'), (3, NULL), (4, NULL), (5, 'z'); SELECT @@ROWCOUNT, @@ERROR;
+                    INSERT SkipKey (a, b) OUTPUT inserted.a INTO SkipLog SELECT 5, 'n' UNION ALL SELECT 6, 'n'; SELECT @@ROWCOUNT;
+                    INSERT SkipKey (a, b) EXEC ('SELECT 6, ''q'' UNION ALL SELECT 7, ''r'''); SELECT @@ROWCOUNT;
+                    SELECT id, a, b FROM SkipKey ORDER BY a; SELECT a FROM SkipLog; SELECT IDENT_CURRENT('SkipKey');
+                    BEGIN TRY UPDATE SkipKey SET a = 1 WHERE a = 3 END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY MERGE SkipKey t USING (VALUES (1)) s(a) ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a); END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT SkipKey (a, b) VALUES (1, 'x'); SELECT 'skipped' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT name, ignore_dup_key FROM sys.indexes WHERE object_id = OBJECT_ID('SkipKey') ORDER BY name;
+                    ALTER INDEX sk_b ON SkipKey SET (IGNORE_DUP_KEY = OFF);
+                    BEGIN TRY INSERT SkipKey (a, b) VALUES (9, 'x') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX sk_p ON SkipKey SET (IGNORE_DUP_KEY = OFF)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('CREATE INDEX sk_n ON SkipKey (id) WITH (IGNORE_DUP_KEY = ON)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE INDEX sk_f ON SkipKey (id) WHERE id > 1 WITH (IGNORE_DUP_KEY = ON)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    DECLARE @t TABLE (a INT PRIMARY KEY WITH (IGNORE_DUP_KEY = ON)); INSERT @t VALUES (1), (1), (2); SELECT a FROM @t ORDER BY a;",
+            expected_rows: vec![
+                vec!["3", "0"],
+                vec!["1"],
+                vec!["1"],
+                vec!["1", "1", "x"],
+                vec!["4", "3", "NULL"],
+                vec!["6", "5", "z"],
+                vec!["8", "6", "n"],
+                vec!["10", "7", "r"],
+                vec!["6"],
+                vec!["10"],
+                vec!["2627"],
+                vec!["2601"],
+                vec!["skipped"],
+                vec!["sk_b", "1"],
+                vec!["sk_p", "1"],
+                vec!["2601"],
+                vec!["1979"],
+                vec!["1916"],
+                vec!["10618"],
+                vec!["1"],
+                vec!["2"],
+            ],
+        },
+        Scenario {
+            name: "properties_and_row_counts_have_their_types",
+            setup: "CREATE TABLE RowPart (a INT PRIMARY KEY, b VARCHAR(20)); CREATE INDEX rp_b ON RowPart (b) WHERE b > 'b'; INSERT RowPart VALUES (1, 'a'), (2, 'b'), (3, 'c'); DELETE RowPart WHERE a = 2;",
+            query: "SELECT index_id, rows FROM sys.partitions WHERE object_id = OBJECT_ID('RowPart') ORDER BY index_id;
+                    SELECT SUM(row_count) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('RowPart') AND index_id < 2;
+                    SELECT SQL_VARIANT_PROPERTY(SERVERPROPERTY('EngineEdition'), 'BaseType'), SQL_VARIANT_PROPERTY(SERVERPROPERTY('Edition'), 'BaseType'),
+                      SQL_VARIANT_PROPERTY(SERVERPROPERTY('SqlCharSet'), 'BaseType'), SQL_VARIANT_PROPERTY(DATABASEPROPERTYEX(DB_NAME(), 'IsAutoCreateStatistics'), 'BaseType');
+                    SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT) + 1, DATABASEPROPERTYEX('no such database', 'Status'), DATABASEPROPERTYEX(DB_NAME(), 'LCID');
+                    SELECT SQL_VARIANT_PROPERTY(STRING_AGG(b, ','), 'BaseType'), SQL_VARIANT_PROPERTY(STRING_AGG(a, ','), 'BaseType'), STRING_AGG(b, ',') WITHIN GROUP (ORDER BY a DESC) FROM RowPart;
+                    BEGIN TRY SELECT LEN(STRING_AGG(REPLICATE(b, 5000), ',')) FROM RowPart END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["1", "2"],
+                vec!["2", "1"],
+                vec!["2"],
+                vec!["int", "nvarchar", "tinyint", "int"],
+                vec!["4", "NULL", "1033"],
+                vec!["varchar", "nvarchar", "c,a"],
+                vec!["9829"],
             ],
         },
     ]

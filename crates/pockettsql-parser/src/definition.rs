@@ -135,6 +135,11 @@ impl Writer {
         }
     }
 
+    /// A list of several values keeps its form in the filter of an index.
+    fn is_choice(&self, expr: &Expr) -> bool {
+        self.filter && matches!(expr, Expr::InList { list, .. } if list.len() > 1)
+    }
+
     fn is_and(&self, expr: &Expr) -> bool {
         matches!(expr, Expr::BinaryOp { op: BinaryOp::And, .. } | Expr::Between { negated: false, .. })
     }
@@ -181,6 +186,8 @@ impl Writer {
             }
             Expr::IsDistinctFrom { left, right, negated } => format!("{} IS {}DISTINCT FROM {}",
                 self.operand(left)?, if *negated { "NOT " } else { "" }, self.operand(right)?),
+            Expr::InList { expr, list, negated: false } if self.filter && list.len() == 1 =>
+                format!("{}={}", self.operand(expr)?, self.operand(&list[0])?),
             Expr::InList { expr, list, negated } if self.filter => format!("{} {}IN ({})",
                 self.operand(expr)?, if *negated { "NOT " } else { "" }, self.list(list, ", ")?),
             Expr::InList { expr, list, negated } => {
@@ -252,8 +259,8 @@ impl Writer {
             BinaryOp::Le => comparison("<="),
             BinaryOp::Gt => comparison(">"),
             BinaryOp::Ge => comparison(">="),
-            BinaryOp::And => Some(format!("{} AND {}", self.wrapped(left, self.is_or(left))?,
-                self.wrapped(right, self.is_or(right) || self.is_and(right))?)),
+            BinaryOp::And => Some(format!("{} AND {}", self.wrapped(left, self.is_or(left) || self.is_choice(left))?,
+                self.wrapped(right, self.is_or(right) || self.is_and(right) || self.is_choice(right))?)),
             BinaryOp::Or => Some(format!("{} OR {}", self.expr(left)?, self.wrapped(right, self.is_or(right))?)),
             #[allow(unreachable_patterns)]
             _ => None,

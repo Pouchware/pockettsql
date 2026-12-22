@@ -74,12 +74,11 @@ impl<'a> RowWriter<'a> {
             let mut result = returning
                 .query(rusqlite::params_from_iter(values.clone()))
                 .map_err(diagnose)?;
-            let returned = result
-                .next()
-                .map_err(diagnose)?
-                .ok_or_else(|| SqlError::internal("Bulk identity row missing."))?;
-            let cell = returned.get_ref(0).map_err(diagnose)?;
-            last = sqlite_value_to_sql_value(cell, &id.sql_type)?.as_i64()?;
+            // A key with IGNORE_DUP_KEY can skip the row.
+            if let Some(returned) = result.next().map_err(diagnose)? {
+                let cell = returned.get_ref(0).map_err(diagnose)?;
+                last = sqlite_value_to_sql_value(cell, &id.sql_type)?.as_i64()?;
+            }
             if result
                 .next()
                 .map_err(diagnose)?
@@ -123,6 +122,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let mut count = 0i32;
+        let mut skipped = 0i64;
         let mut identity = None;
         {
             let sql = explicit.map(|c| format!("{}, {}", flow.write, sqlite_ident(&c.name)));
@@ -156,16 +156,17 @@ impl Session {
                 if let Some(range) = &flow.identity {
                     // The destination advances this offset only after success.
                     // A shared counter uses even and odd allocations in turn.
-                    let id = range.at(destination.offset)?;
+                    let id = range.at(destination.offset + skipped)?;
                     write
                         .raw_bind_parameter(params.len() + flow.width + 1, id)
                         .map_err(storage)?;
                 }
                 let mut result = write.raw_query();
-                let row = result
-                    .next()
-                    .map_err(storage)?
-                    .ok_or_else(|| SqlError::internal("Missing INSERT row."))?;
+                // A key with IGNORE_DUP_KEY can skip the row.
+                let Some(row) = result.next().map_err(storage)? else {
+                    skipped += 1;
+                    continue;
+                };
                 projected.clear();
                 for (idx, col) in bound.output_columns.iter().enumerate() {
                     let ty = if col.crypto_meta.is_some() {

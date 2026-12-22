@@ -1,6 +1,24 @@
 use super::*;
 
 impl<'a> Parser<'a> {
+    /// `PARTITION = number`, or None for all of them.
+    fn parse_partition_choice(&mut self) -> Result<Option<Expr>, SqlError> {
+        if !self.eat_kw("PARTITION") {
+            return Ok(None);
+        }
+        self.expect_tok(&TokenKind::Eq)?;
+        if self.eat_kw("ALL") { Ok(None) } else { self.parse_expr().map(Some) }
+    }
+
+    /// WITH and a list of options that only change the storage of the server.
+    fn skip_with_options(&mut self) -> Result<(), SqlError> {
+        if self.check_kw("WITH") && self.check_tok_at(1, &TokenKind::LParen) {
+            self.pos += 2;
+            self.skip_paren_contents()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_alter(&mut self) -> Result<Stmt, SqlError> {
         let start_tok_idx = self.pos;
         self.expect_kw("ALTER")?;
@@ -151,6 +169,9 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(self.unexpected());
             };
+            if matches!(action, AlterIndexAction::Rebuild | AlterIndexAction::Reorganize) {
+                let _ = self.parse_partition_choice()?;
+            }
             let mut ignore_dup_key = None;
             if action == AlterIndexAction::Set {
                 self.expect_tok(&TokenKind::LParen)?;
@@ -650,6 +671,17 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(self.unexpected());
             }
+        } else if self.eat_kw("REBUILD") {
+            let partition = self.parse_partition_choice()?;
+            self.skip_with_options()?;
+            actions.push(AlterTableAction::Rebuild { partition });
+        } else if self.eat_kw("SWITCH") {
+            let source = if self.eat_kw("PARTITION") { Some(self.parse_expr()?) } else { None };
+            self.expect_kw("TO")?;
+            let target = self.parse_object_name()?;
+            let target_partition = if self.eat_kw("PARTITION") { Some(self.parse_expr()?) } else { None };
+            self.skip_with_options()?;
+            actions.push(AlterTableAction::SwitchPartition { source, target, target_partition });
         } else if self.eat_kw("SET") {
             self.expect_tok(&TokenKind::LParen)?;
             if self.eat_kw("SYSTEM_VERSIONING") {

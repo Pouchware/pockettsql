@@ -30,6 +30,7 @@ mod ignored_keys;
 mod keys;
 pub use keys::key_size_limit;
 mod nullable_keys;
+pub mod partitions;
 mod rename;
 mod system_versioning;
 pub use system_versioning::{period_default, refused};
@@ -558,7 +559,7 @@ fn create_table_inner(
         }
     }
     for constraint in &stmt.constraints {
-        if let TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key } = constraint {
+        if let TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key, .. } = constraint {
             let uq_name = constraint_name(name)?;
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, columns, None, true)?;
@@ -613,6 +614,15 @@ fn create_table_inner(
             pockettsql_catalog::schema::install_rowversion(conn, &phys, &col.name, key, false)?;
             seed_copied_stamps(conn, false, rows, index)?;
         }
+    }
+
+    if stmt.partitioned_on.is_some() || stmt.filegroup.is_some()
+        || stmt.columns.iter().any(|c| c.pk_data_space.is_some() || c.uq_data_space.is_some())
+        || stmt.constraints.iter().any(|c| matches!(c,
+            TableConstraint::PrimaryKey { data_space: Some(_), .. } | TableConstraint::Unique { data_space: Some(_), .. }))
+    {
+        let meta = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
+        partitions::place_table(conn, &meta, stmt)?;
     }
 
     // The server numbers the indexes from the last to the first.

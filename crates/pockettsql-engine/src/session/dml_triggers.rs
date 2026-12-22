@@ -10,7 +10,7 @@ fn create_copy(
 ) -> Result<(), SqlError> {
     let ct = CreateTableStmt {
         name: dest.clone(), columns, constraints: Vec::new(),
-        period_system_time: None, system_versioning: false, history_table: None, filegroup: None,
+        period_system_time: None, system_versioning: false, history_table: None, partitioned_on: None, filegroup: None,
     };
     pockettsql_binder::ddl::create_table_with_initial_rows(conn, &ct, rows)
 }

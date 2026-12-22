@@ -513,6 +513,22 @@ pub(super) fn register_json_format_udfs(
         Ok(conn.query_row(&format!("SELECT COUNT(*) FROM main.{storage}{filter}"), [], |r| r.get(0)).unwrap_or(0))
     })?;
 
+    // Rows of one partition. The expression numbers the partition of a value.
+    reg_fn(conn, "tsql_partition_rows", 5, |ctx| {
+        let object: i64 = ctx.get(0)?;
+        let filter: Option<String> = ctx.get(1)?;
+        let (column, expression, number): (String, Option<String>, i64) = (ctx.get(2)?, ctx.get(3)?, ctx.get(4)?);
+        // SAFETY: the borrowed connection stays inside this synchronous call.
+        let conn = unsafe { ctx.get_connection()? };
+        let table: Option<String> = conn.query_row(
+            "SELECT physical_name FROM __sys_tables WHERE object_id=?1 AND is_user_table=1", [object], |r| r.get(0)).optional()?;
+        let (Some(table), Some(expression)) = (table, expression) else { return Ok(0i64) };
+        let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        conn.query_row(&format!(
+            "SELECT COUNT(*) FROM (SELECT {} AS __partition_key FROM main.{}{filter}) WHERE ({expression}) = {number}",
+            pockettsql_types::sqlite_ident(&column), pockettsql_types::sqlite_ident(&table)), [], |r| r.get(0))
+    })?;
+
     // STRING_AGG has a limit unless its result is a LOB.
     reg_det(conn, "tsql_string_agg_limit", 2, |ctx| {
         let unicode: bool = ctx.get(1)?;

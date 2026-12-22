@@ -61,6 +61,7 @@ mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
+mod partitions;
 mod rename;
 mod table_scope;
 mod temp_alter;

@@ -15,3 +15,4 @@ pockettsql-catalog = { workspace = true }
 pockettsql-parser = { workspace = true }
 pockettsql-types = { workspace = true }
 rusqlite = { workspace = true }
+serde_json = { workspace = true }

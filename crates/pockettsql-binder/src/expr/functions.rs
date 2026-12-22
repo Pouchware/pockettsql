@@ -401,22 +401,12 @@ fn lower_call_body(
         return lower_fulltext_predicate(&fn_upper, args, ctx, scope);
     }
     if name.parts.len() == 2 && name.parts[0].eq_ignore_ascii_case("$PARTITION") {
-        let val_e = match args.first() {
-            Some(FunctionArg::Expr(e)) => lower_expr(e, ctx, scope)?,
+        let (sql_type, call) = crate::ddl::partitions::partition_call(ctx.conn, &name.parts[1])?;
+        let value = match args {
+            [FunctionArg::Expr(e)] => lower_expr(&Expr::Cast { expr: Box::new(e.clone()), sql_type, is_try: false }, ctx, scope)?,
             _ => return Err(SqlError::invalid_syntax("$PARTITION requires 1 argument.")),
         };
-        let pf_idx = ctx.push_param(SqlValue::String(name.parts[1].clone()));
-        return Ok(BoundExpr {
-            sql: format!(
-                "COALESCE((SELECT CASE WHEN pf.boundary_value_on_right = 1 \
-                    THEN (SELECT COUNT(*) + 1 FROM __sys_partition_range_values rv WHERE rv.function_id = pf.function_id AND (({v}) IS NOT NULL AND ((rv.value_num IS NOT NULL AND CAST(({v}) AS REAL) >= rv.value_num) OR (rv.value_num IS NULL AND ({v}) >= rv.value_text COLLATE SQL_Latin1_General_CP1_CI_AS)))) \
-                    ELSE (SELECT COUNT(*) + 1 FROM __sys_partition_range_values rv WHERE rv.function_id = pf.function_id AND (({v}) IS NOT NULL AND ((rv.value_num IS NOT NULL AND CAST(({v}) AS REAL) > rv.value_num) OR (rv.value_num IS NULL AND ({v}) > rv.value_text COLLATE SQL_Latin1_General_CP1_CI_AS)))) \
-                    END FROM __sys_partition_functions pf WHERE pf.name = ?{pf_idx} COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1)",
-                v = val_e.sql
-            ),
-            sql_type: SqlType::Int,
-            nullable: false,
-        });
+        return Ok(BoundExpr { sql: call(&value.sql), sql_type: SqlType::Int, nullable: false });
     }
 
     // Fallback: `col.method(args)` or `t.col.method(args)` parsed as FunctionCall

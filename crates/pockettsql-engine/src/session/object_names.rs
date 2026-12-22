@@ -343,7 +343,7 @@ impl Session {
             Stmt::CreateTypeTable { name, .. } | Stmt::CreateTypeAlias { name, .. } => self.require_schema(name),
             Stmt::AlterTable(table) => self.check_altered_table(table),
             Stmt::CreateIndex(index) => self.check_new_index(index),
-            Stmt::TruncateTable { name } if !name.table_name().starts_with("##") => match self.target_kind(name)? {
+            Stmt::TruncateTable { name, .. } if !name.table_name().starts_with("##") => match self.target_kind(name)? {
                 None => Err(missing(4701, 1, name.table_name())),
                 Some(Kind::Table) => Ok(()),
                 Some(_) => Err(SqlError::new(4708, 16, 2, format!(

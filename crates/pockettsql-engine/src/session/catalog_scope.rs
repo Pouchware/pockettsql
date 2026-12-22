@@ -150,7 +150,7 @@ impl Session {
             | Stmt::CreateSequence { name, .. }
             | Stmt::AlterSequence { name, .. }
             | Stmt::DropSequence { name, .. }
-            | Stmt::TruncateTable { name }
+            | Stmt::TruncateTable { name, .. }
             | Stmt::CreateService { queue: name, .. }
             | Stmt::ReceiveFromQueue { queue: name, .. }
             | Stmt::PermissionStmt {

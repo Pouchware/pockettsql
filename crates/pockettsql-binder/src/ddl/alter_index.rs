@@ -11,7 +11,7 @@ pub fn execute_alter_table_in_database(
     atomic_ddl(conn, || alter_table_inner(conn, stmt, database, compatibility, false))
 }
 
-fn storage_error(e: rusqlite::Error) -> SqlError {
+pub(super) fn storage_error(e: rusqlite::Error) -> SqlError {
     let msg = e.to_string();
     SqlError::from_storage_function(&msg).unwrap_or_else(|| SqlError::internal(msg))
 }
@@ -341,6 +341,7 @@ fn alter_table_inner(
                         columns, descending: &[], primary: col.is_primary_key,
                         clustered: if col.is_primary_key { col.pk_clustered } else { Some(col.uq_clustered) },
                         ignore_dup_key: col.ignore_dup_key,
+                        data_space: if col.is_primary_key { col.pk_data_space.as_ref() } else { col.uq_data_space.as_ref() },
                     })?;
                     meta = reload(conn, stmt)?;
                 }
@@ -660,6 +661,8 @@ fn alter_table_inner(
                 system_versioning::drop_period(conn, database, &meta)?;
                 meta = reload(conn, stmt)?;
             }
+            // The session moves the rows.
+            AlterTableAction::Rebuild { .. } | AlterTableAction::SwitchPartition { .. } => {}
             AlterTableAction::SetColumnHidden { column, hidden } => {
                 let col = meta.columns.iter().find(|c| c.name.same_name(column))
                     .ok_or_else(|| missing_column("ALTER", column, table))?;
@@ -837,14 +840,15 @@ fn execute_add_constraint(
     let constraint = &constraint;
     match constraint {
         TableConstraint::Index(_) => return Err(index_not_allowed()),
-        TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key }
-        | TableConstraint::PrimaryKey { name, columns, clustered, descending, ignore_dup_key } => {
+        TableConstraint::Unique { name, columns, clustered, descending, ignore_dup_key, data_space }
+        | TableConstraint::PrimaryKey { name, columns, clustered, descending, ignore_dup_key, data_space } => {
             let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });
             keys::add_key(conn, meta, &keys::NewKey {
                 name: constraint_name(name)?,
                 columns, descending, primary,
                 clustered: if primary { *clustered } else { Some(clustered.unwrap_or(false)) },
                 ignore_dup_key: *ignore_dup_key,
+                data_space: data_space.as_ref(),
             })?;
         }
         TableConstraint::ForeignKey {
@@ -1224,6 +1228,7 @@ fn create_index_inner(
             next_ic_id += 1;
         }
     }
+    super::partitions::place_index(conn, meta, &stmt.name, stmt.data_space.as_ref())?;
     if stmt.ignore_dup_key {
         refresh_ignored_keys(conn, meta)?;
     }

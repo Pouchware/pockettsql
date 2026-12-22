@@ -269,10 +269,12 @@ fn create_history(conn: &Connection, meta: &TableMeta, name: &ObjectName, start:
         system_versioning: false,
         history_table: None,
         filegroup: None,
+        partitioned_on: None,
     };
     create_table_inner(conn, &stmt, &[], "")?;
     let key = |name: &str| OrderByExpr { expr: Expr::Ident(name.to_owned()), asc: true };
     let index = CreateIndexStmt {
+        data_space: None,
         clustered: true,
         name: format!("ix_{}", name.table_name()),
         table: name.clone(),

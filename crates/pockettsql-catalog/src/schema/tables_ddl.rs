@@ -44,6 +44,12 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_parameters ADD COLUMN is_readonly INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_columns ADD COLUMN is_rowguidcol INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_columns ADD COLUMN is_sparse INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE __sys_tables ADD COLUMN partition_scheme INTEGER NULL",
+        "ALTER TABLE __sys_tables ADD COLUMN partition_column INTEGER NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN partition_scheme INTEGER NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN partition_column INTEGER NULL",
+        "ALTER TABLE __sys_partition_functions ADD COLUMN type_spec TEXT NULL",
+        "ALTER TABLE __sys_partition_functions ADD COLUMN expression TEXT NULL",
     ];
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);

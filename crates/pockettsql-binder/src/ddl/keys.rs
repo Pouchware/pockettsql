@@ -10,6 +10,7 @@ pub(super) struct NewKey<'a> {
     pub clustered: Option<bool>,
     pub primary: bool,
     pub ignore_dup_key: bool,
+    pub data_space: Option<&'a pockettsql_parser::DataSpace>,
 }
 
 fn storage_error(e: rusqlite::Error) -> SqlError {
@@ -122,8 +123,8 @@ pub(super) fn duplicate_key(
 }
 
 /// The same error for a constraint also reports that no constraint was created.
-fn as_constraint(error: SqlError) -> SqlError {
-    if matches!(error.number, 1505 | 1902) {
+pub(super) fn as_constraint(error: SqlError) -> SqlError {
+    if matches!(error.number, 1505 | 1902 | 1908) {
         SqlError::constraint_creation(error.number, error.state, error.message)
     } else {
         error
@@ -189,6 +190,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
             ).map_err(storage_error)?;
         }
     }
+    partitions::place_index(conn, meta, &key.name, key.data_space).map_err(as_constraint)?;
     if key.ignore_dup_key {
         refresh_ignored_keys(conn, meta)?;
     }

@@ -564,6 +564,8 @@ pub enum Stmt {
     },
     TruncateTable {
         name: ObjectName,
+        /// The partitions to empty, or none for the whole table.
+        partitions: Vec<PartitionRange>,
     },
     DbccCheckIdent {
         table: ObjectName,
@@ -654,6 +656,8 @@ pub enum Stmt {
     CreatePartitionScheme {
         name: String,
         function_name: String,
+        /// One filegroup takes every partition.
+        all: bool,
         filegroups: Vec<String>,
     },
     DropPartitionScheme {
@@ -1266,7 +1270,20 @@ pub struct CreateTableStmt {
     pub system_versioning: bool,
     pub history_table: Option<ObjectName>,
     pub filegroup: Option<String>,
+    /// The partition scheme and column that spread the rows.
+    pub partitioned_on: Option<DataSpace>,
 }
+
+/// The place of a table or an index: a filegroup, or a partition scheme with
+/// the column that chooses the partition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataSpace {
+    pub name: String,
+    pub column: Option<String>,
+}
+
+/// The partitions from the first expression to the second one.
+pub type PartitionRange = (Expr, Option<Expr>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DefaultMetadata {
@@ -1308,6 +1325,8 @@ pub struct ColumnDef {
     pub uq_constraint_name: Option<String>,
     /// An INSERT skips the rows that repeat the key of this column.
     pub ignore_dup_key: bool,
+    pub pk_data_space: Option<DataSpace>,
+    pub uq_data_space: Option<DataSpace>,
 }
 
 impl ColumnDef {
@@ -1342,6 +1361,8 @@ impl ColumnDef {
             pk_constraint_name: None,
             uq_constraint_name: None,
             ignore_dup_key: false,
+            pk_data_space: None,
+            uq_data_space: None,
         }
     }
 }
@@ -1372,6 +1393,7 @@ pub enum TableConstraint {
         clustered: Option<bool>,
         descending: Vec<bool>,
         ignore_dup_key: bool,
+        data_space: Option<DataSpace>,
     },
     Unique {
         name: Option<String>,
@@ -1379,6 +1401,7 @@ pub enum TableConstraint {
         clustered: Option<bool>,
         descending: Vec<bool>,
         ignore_dup_key: bool,
+        data_space: Option<DataSpace>,
     },
     ForeignKey {
         name: Option<String>,
@@ -1435,6 +1458,10 @@ pub enum AlterTableAction {
     },
     AddPeriod { start: String, end: String },
     DropPeriod,
+    /// REBUILD, whose options only change the storage of the server.
+    Rebuild { partition: Option<Expr> },
+    /// SWITCH moves the rows of one partition to another table.
+    SwitchPartition { source: Option<Expr>, target: ObjectName, target_partition: Option<Expr> },
     SetColumnHidden { column: String, hidden: bool },
     SetColumnRowGuid { column: String, on: bool },
     SetColumnSparse { column: String, on: bool },
@@ -1467,6 +1494,7 @@ pub struct CreateIndexStmt {
     pub included_columns: Vec<String>,
     pub where_clause: Option<Expr>,
     pub ignore_dup_key: bool,
+    pub data_space: Option<DataSpace>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

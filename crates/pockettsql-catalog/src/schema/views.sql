@@ -279,7 +279,7 @@ SELECT object_id, name, index_id,
        CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END AS type,
        CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
        is_unique,
-       1 AS data_space_id,
+       COALESCE(partition_scheme + 65600, 1) AS data_space_id,
        ignore_dup_key,
        is_primary_key,
        is_unique_constraint,
@@ -294,7 +294,7 @@ SELECT object_id, name, index_id,
        0 AS auto_created
 FROM __sys_indexes
 UNION ALL
-SELECT t.object_id, NULL, 0, 0, 'HEAP', 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, NULL, 0
+SELECT t.object_id, NULL, 0, 0, 'HEAP', 0, COALESCE(t.partition_scheme + 65600, 1), 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, NULL, 0
 FROM __sys_tables t
 WHERE t.is_user_table=1 AND NOT EXISTS (
     SELECT 1 FROM __sys_indexes i WHERE i.object_id=t.object_id
@@ -551,8 +551,25 @@ JOIN __sys_schemas s ON s.schema_id = t.schema_id;
 DROP VIEW IF EXISTS __view_sys_index_columns;
 CREATE VIEW __view_sys_index_columns AS
 SELECT object_id, index_id, index_column_id, column_id, key_ordinal,
-       0 AS partition_ordinal, is_descending_key, is_included_column
-FROM __sys_index_columns;
+       COALESCE((SELECT i.partition_column = c.column_id FROM __sys_indexes i
+                 WHERE i.object_id = c.object_id AND i.index_id = c.index_id), 0) AS partition_ordinal,
+       is_descending_key, is_included_column
+FROM __sys_index_columns c
+UNION ALL
+-- A partitioned index also holds the column of its partitions.
+SELECT i.object_id, i.index_id,
+       1 + (SELECT COUNT(*) FROM __sys_index_columns c WHERE c.object_id = i.object_id AND c.index_id = i.index_id),
+       i.partition_column, 0, 1, 0, 0
+FROM __sys_indexes i
+WHERE i.partition_column IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM __sys_index_columns c
+    WHERE c.object_id = i.object_id AND c.index_id = i.index_id AND c.column_id = i.partition_column
+)
+UNION ALL
+SELECT t.object_id, 0, 1, t.partition_column, 0, 1, 0, 0
+FROM __sys_tables t
+WHERE t.partition_column IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1);
 
 DROP VIEW IF EXISTS __view_sys_foreign_key_columns;
 CREATE VIEW __view_sys_foreign_key_columns AS
@@ -1088,7 +1105,7 @@ FROM __sys_partition_range_values;
 
 DROP VIEW IF EXISTS __view_sys_partition_schemes;
 CREATE VIEW __view_sys_partition_schemes AS
-SELECT name, data_space_id, 'PS' AS type, 'PARTITION_SCHEME' AS type_desc, function_id
+SELECT name, data_space_id + 65600 AS data_space_id, 'PS' AS type, 'PARTITION_SCHEME' AS type_desc, function_id
 FROM __sys_partition_schemes;
 
 DROP VIEW IF EXISTS __view_sys_triggers;
@@ -1215,36 +1232,41 @@ FROM __sys_extended_properties;
 
 DROP VIEW IF EXISTS __view_sys_partitions;
 CREATE VIEW __view_sys_partitions AS
-SELECT
-    (4000000 + t.object_id * 10) AS partition_id,
-    t.object_id AS object_id,
-    0 AS index_id,
-    1 AS partition_number,
-    (4000000 + t.object_id * 10) AS hobt_id,
-    tsql_table_rows(t.object_id, NULL) AS rows,
-    0 AS filestream_filegroup_id,
-    0 AS data_compression,
-    'NONE' AS data_compression_desc,
-    0 AS xml_compression,
-    'OFF' AS xml_compression_desc
-FROM __sys_tables t
-WHERE NOT EXISTS (
-    SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
+WITH places AS (
+    SELECT t.object_id, 0 AS index_id, NULL AS filter_definition, t.partition_scheme, t.partition_column
+    FROM __sys_tables t
+    WHERE NOT EXISTS (
+        SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
+    )
+    UNION ALL
+    SELECT object_id, index_id, filter_definition, partition_scheme, partition_column FROM __sys_indexes
+),
+numbered AS (
+    SELECT object_id, index_id, 1 AS partition_number, tsql_table_rows(object_id, filter_definition) AS rows
+    FROM places WHERE partition_scheme IS NULL
+    UNION ALL
+    SELECT p.object_id, p.index_id, n.partition_number,
+           tsql_partition_rows(p.object_id, p.filter_definition, c.name, f.expression, n.partition_number) AS rows
+    FROM places p
+    JOIN __sys_partition_schemes s ON s.data_space_id = p.partition_scheme
+    JOIN __sys_partition_functions f ON f.function_id = s.function_id
+    JOIN __sys_columns c ON c.object_id = p.object_id AND c.column_id = p.partition_column
+    JOIN (SELECT function_id, 1 AS partition_number FROM __sys_partition_functions
+          UNION ALL SELECT function_id, boundary_id + 1 FROM __sys_partition_range_values) n ON n.function_id = f.function_id
 )
-UNION ALL
 SELECT
-    (4000000 + i.object_id * 10 + i.index_id) AS partition_id,
-    i.object_id AS object_id,
-    i.index_id AS index_id,
-    1 AS partition_number,
-    (4000000 + i.object_id * 10 + i.index_id) AS hobt_id,
-    tsql_table_rows(i.object_id, i.filter_definition) AS rows,
+    (4000000 + object_id * 10 + index_id + (partition_number - 1) * 1000000000000) AS partition_id,
+    object_id,
+    index_id,
+    partition_number,
+    (4000000 + object_id * 10 + index_id + (partition_number - 1) * 1000000000000) AS hobt_id,
+    rows,
     0 AS filestream_filegroup_id,
     0 AS data_compression,
     'NONE' AS data_compression_desc,
     0 AS xml_compression,
     'OFF' AS xml_compression_desc
-FROM __sys_indexes i;
+FROM numbered;
 
 DROP VIEW IF EXISTS __view_sys_allocation_units;
 CREATE VIEW __view_sys_allocation_units AS
@@ -1582,7 +1604,9 @@ JOIN __sys_schemas s ON s.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_data_spaces;
 CREATE VIEW __view_sys_data_spaces AS
-SELECT 1 AS data_space_id, 'PRIMARY' AS name, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default, 0 AS is_system;
+SELECT data_space_id, name, type, type_desc, is_default, 0 AS is_system FROM __view_sys_filegroups
+UNION ALL
+SELECT data_space_id, name, type, type_desc, 0, 0 FROM __view_sys_partition_schemes;
 
 DROP VIEW IF EXISTS __view_sys_messages;
 CREATE VIEW __view_sys_messages AS
@@ -2085,8 +2109,9 @@ FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_destination_data_spaces;
 CREATE VIEW __view_sys_destination_data_spaces AS
-SELECT data_space_id AS partition_scheme_id, 1 AS destination_id, 1 AS data_space_id
-FROM __sys_partition_schemes;
+SELECT s.data_space_id + 65600 AS partition_scheme_id, g.key + 1 AS destination_id,
+       COALESCE((SELECT f.data_space_id FROM __view_sys_filegroups f WHERE LOWER(f.name) = LOWER(g.value)), 1) AS data_space_id
+FROM __sys_partition_schemes s, json_each(s.filegroups_json) g;
 
 DROP VIEW IF EXISTS __view_sys_dm_hadr_cluster;
 CREATE VIEW __view_sys_dm_hadr_cluster AS

@@ -951,19 +951,23 @@ impl<'a> Parser<'a> {
         if self.eat_kw("TRUNCATE") {
             self.expect_kw("TABLE")?;
             let name = self.parse_object_name()?;
-            if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
-                let mut depth = 1usize;
-                while depth > 0 && self.peek().is_some() {
-                    if self.eat_tok(&TokenKind::LParen) {
-                        depth += 1;
-                    } else if self.eat_tok(&TokenKind::RParen) {
-                        depth -= 1;
-                    } else {
-                        self.advance();
+            let mut partitions = Vec::new();
+            if self.check_kw("WITH") && self.check_tok_at(1, &TokenKind::LParen) {
+                self.pos += 2;
+                self.expect_kw("PARTITIONS")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                loop {
+                    let first = self.parse_expr()?;
+                    let last = if self.eat_kw("TO") { Some(self.parse_expr()?) } else { None };
+                    partitions.push((first, last));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
                     }
                 }
+                self.expect_tok(&TokenKind::RParen)?;
+                self.expect_tok(&TokenKind::RParen)?;
             }
-            return Ok(Stmt::TruncateTable { name });
+            return Ok(Stmt::TruncateTable { name, partitions });
         }
         if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER") {
             let enable = self.eat_kw("ENABLE");

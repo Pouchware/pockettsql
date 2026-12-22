@@ -62,8 +62,25 @@ impl Session {
         partitions::truncate_partitions(&self.conn, table, &ranges)
     }
 
+    /// Check the partition number of ALTER INDEX ... REBUILD or REORGANIZE.
+    pub(super) fn require_index_partition(&self, table: &ObjectName, index: Option<&str>, number: &Expr) -> Result<(), SqlError> {
+        let Ok(meta) = self.resolve_user_table(table) else { return Ok(()) };
+        partitions::require_index_partition(&self.conn, &meta, index, self.partition_number(number)?)
+    }
+
+    /// Check the partition number of ALTER TABLE ... REBUILD, if it has one.
+    pub(super) fn check_rebuilt_partition(&self, stmt: &pockettsql_parser::AlterTableStmt) -> Result<(), SqlError> {
+        for action in &stmt.actions {
+            let AlterTableAction::Rebuild { partition: Some(number) } = action else { continue };
+            let Ok(meta) = self.resolve_user_table(&stmt.name) else { continue };
+            partitions::require_table_partition(&self.conn, &meta, self.partition_number(number)?)?;
+        }
+        Ok(())
+    }
+
     /// Run the SWITCH of an ALTER TABLE, if it has one.
     pub(super) fn switch_partitions(&self, stmt: &pockettsql_parser::AlterTableStmt) -> Result<(), SqlError> {
+        self.check_rebuilt_partition(stmt)?;
         for action in &stmt.actions {
             let AlterTableAction::SwitchPartition { source, target, target_partition } = action else { continue };
             let number = |expr: &Option<Expr>| expr.as_ref().map(|e| self.partition_number(e)).transpose();

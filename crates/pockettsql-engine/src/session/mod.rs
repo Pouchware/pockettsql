@@ -67,6 +67,7 @@ mod rename;
 mod table_scope;
 mod temp_alter;
 mod row_writes;
+mod schema_binding;
 mod replay;
 mod execution_mode;
 pub mod mars;
@@ -1241,6 +1242,29 @@ impl Session {
         let Some(oid) = self.current_dml_target_oid else {
             return self.with_write_scope(multi_step, outputs, execute);
         };
+        // Fewer rows cannot repeat a key of a view.
+        if self.current_dml_verb != "DELETE" && oid > 0 && self.has_unique_view_index(oid)? {
+            let start = outputs.len();
+            let result = self.with_statement_boundary(self.transaction.depth() == 0, |session| {
+                session.with_selected_constraints(oid, target, multi_step, outputs, execute)?;
+                session.check_view_indexes(oid)
+            });
+            if result.is_err() {
+                outputs.truncate(start);
+            }
+            return result;
+        }
+        self.with_selected_constraints(oid, target, multi_step, outputs, execute)
+    }
+
+    fn with_selected_constraints(
+        &mut self,
+        oid: i64,
+        target: Option<&TableMeta>,
+        multi_step: bool,
+        outputs: &mut Vec<ExecOutput>,
+        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
         let delete = self.current_dml_verb == "DELETE";
         let update = matches!(self.current_dml_verb, "UPDATE" | "MERGE");
         let (disable_check, disable_fk): (bool, bool) = self.conn.query_row(

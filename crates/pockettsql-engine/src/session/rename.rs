@@ -96,6 +96,7 @@ impl Session {
                     "SELECT s.name, m.name FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id=m.schema_id WHERE m.object_id=?1",
                     [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| self.map_sqlite_err(e))?;
                 self.definition_calling(&schema, &name)?.is_some()
+                    || self.bound_module(&ObjectName { parts: vec![schema, name] })?.is_some()
             }
             _ => false,
         };

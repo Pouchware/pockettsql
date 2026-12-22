@@ -759,8 +759,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_schema_bound_reference", BIT, false), ("referenced_class", TINYINT, true),
             ("referenced_class_desc", NV60, true), ("referenced_server_name", NV128, true),
             ("referenced_database_name", NV128, true), ("referenced_schema_name", NV128, true),
-            ("referenced_entity_name", NV128, false), ("referenced_id", INT, true),
-            ("referenced_minor_id", INT, true), ("is_caller_dependent", BIT, false),
+            ("referenced_entity_name", NV128, true), ("referenced_id", INT, true),
+            ("referenced_minor_id", INT, false), ("is_caller_dependent", BIT, false),
             ("is_ambiguous", BIT, false),
         ])),
         ("SYS", "DATA_SPACES") => Some(view("__view_sys_data_spaces", &[

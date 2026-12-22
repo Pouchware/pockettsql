@@ -1130,6 +1130,8 @@ pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetyp
             WHEN 'TABLEHASFOREIGNKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_fks f WHERE f.parent_object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASINDEX' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'TABLETEMPORALTYPE' THEN (SELECT t.temporal_type FROM __view_sys_tables t WHERE t.object_id = ({id_e})) \
+            WHEN 'ISSCHEMABOUND' THEN (SELECT tsql_module_option(m.definition, 'SCHEMABINDING') FROM __sys_modules m WHERE m.object_id = ({id_e})) \
+            WHEN 'ISINDEXED' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'ISMSSHIPPED' THEN 0 \
             WHEN 'EXECISQUOTEDIDENTON' THEN 1 \
             WHEN 'EXECISANSINULLSON' THEN 1 \

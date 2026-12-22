@@ -686,7 +686,9 @@ pub fn drop_module(
     if_exists: bool,
 ) -> Result<(), SqlError> {
     if let Some(m) = find_module(conn, schema_name, name, Some(expected_type))? {
-        for sql in ["DELETE FROM __sys_modules WHERE object_id = ?1", "DELETE FROM __sys_columns WHERE object_id = ?1"] {
+        for sql in ["DELETE FROM __sys_modules WHERE object_id = ?1", "DELETE FROM __sys_columns WHERE object_id = ?1",
+            "DELETE FROM __sys_module_dependencies WHERE object_id = ?1", "DELETE FROM __sys_indexes WHERE object_id = ?1",
+            "DELETE FROM __sys_index_columns WHERE object_id = ?1"] {
             conn.execute(sql, params![m.object_id]).map_err(|e| SqlError::internal(e.to_string()))?;
         }
         return Ok(());

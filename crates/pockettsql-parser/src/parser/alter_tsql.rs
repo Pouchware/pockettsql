@@ -169,9 +169,11 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(self.unexpected());
             };
-            if matches!(action, AlterIndexAction::Rebuild | AlterIndexAction::Reorganize) {
-                let _ = self.parse_partition_choice()?;
-            }
+            let partition = if matches!(action, AlterIndexAction::Rebuild | AlterIndexAction::Reorganize) {
+                self.parse_partition_choice()?
+            } else {
+                None
+            };
             let mut ignore_dup_key = None;
             if action == AlterIndexAction::Set {
                 self.expect_tok(&TokenKind::LParen)?;
@@ -183,6 +185,7 @@ impl<'a> Parser<'a> {
                 index_name,
                 table,
                 action,
+                partition,
                 ignore_dup_key,
             });
         }
@@ -1229,10 +1232,11 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Dbcc(DbccStmt::DropCleanBuffers { no_infomsgs }))
             }
             "USEROPTIONS" => {
-                if self.eat_kw("WITH") {
+                let no_infomsgs = self.eat_kw("WITH");
+                if no_infomsgs {
                     self.expect_kw("NO_INFOMSGS")?;
                 }
-                Ok(Stmt::Dbcc(DbccStmt::UserOptions))
+                Ok(Stmt::Dbcc(DbccStmt::UserOptions { no_infomsgs }))
             }
             "SHOW_STATISTICS" => {
                 self.expect_tok(&TokenKind::LParen)?;

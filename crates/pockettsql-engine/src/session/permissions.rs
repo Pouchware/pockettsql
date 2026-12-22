@@ -9,10 +9,10 @@ use super::*;
 use crate::security::{Columns, check_columns};
 
 /// One object that a statement reads, with the ids of its columns.
-struct ReadObject {
-    id: i64,
+pub(super) struct ReadObject {
+    pub(super) id: i64,
     all: bool,
-    columns: BTreeSet<i64>,
+    pub(super) columns: BTreeSet<i64>,
 }
 
 impl Session {
@@ -62,7 +62,8 @@ impl Session {
         self.require(object_id, permission, if ids.is_empty() { Columns::All } else { Columns::Some(&ids) })
     }
 
-    fn check_reads(&self, reads: &Reads<'_>) -> Result<(), SqlError> {
+    /// The objects of this database that the queries read.
+    pub(super) fn read_objects(&self, reads: &Reads<'_>) -> Result<Vec<ReadObject>, SqlError> {
         let mut objects: Vec<ReadObject> = Vec::new();
         // The object of each table of each scope, with its columns.
         let mut scopes: Vec<Vec<Option<(usize, Vec<(i64, String)>)>>> = Vec::with_capacity(reads.scopes.len());
@@ -103,6 +104,11 @@ impl Session {
                 objects[*object].all |= star || !named[i] && !table.written && !read_below(reads, &scopes, index, i);
             }
         }
+        Ok(objects)
+    }
+
+    fn check_reads(&self, reads: &Reads<'_>) -> Result<(), SqlError> {
+        let objects = self.read_objects(reads)?;
         let mut denied: Option<SqlError> = None;
         let mut add = |result: Result<(), SqlError>| if let Err(e) = result {
             denied = Some(match denied.take() {

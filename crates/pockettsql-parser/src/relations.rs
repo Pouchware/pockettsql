@@ -20,6 +20,8 @@ pub struct Reads<'a> {
     /// Functions that the statement calls by a name with a schema, and
     /// whether they are the source of rows.
     pub calls: Vec<(&'a ObjectName, bool)>,
+    /// Each `*` of a SELECT list, and whether it has a table.
+    pub wildcards: Vec<bool>,
 }
 
 /// The tables of one query and the columns that it names. A name that none of
@@ -74,6 +76,42 @@ impl Stmt {
             _ => r.enter(|r| r.statement(self)),
         }
         r.reads
+    }
+
+    /// What a view or function reads, one entry for each of its statements.
+    pub fn module_reads(&self) -> Vec<Reads<'_>> {
+        fn collect<'a>(list: &'a StmtList, out: &mut Vec<Reads<'a>>) {
+            for stmt in list.iter() {
+                out.push(stmt.reads());
+                match stmt {
+                    Stmt::If { then_branch, else_branch, .. } => {
+                        collect(then_branch, out);
+                        if let Some(list) = else_branch {
+                            collect(list, out);
+                        }
+                    }
+                    Stmt::While { body, .. } | Stmt::BeginEnd(body) => collect(body, out),
+                    _ => {}
+                }
+            }
+        }
+        let query = |q| {
+            let mut r = Relations::default();
+            r.select(q);
+            vec![r.reads]
+        };
+        match self {
+            Stmt::CreateView(view) => query(&view.query),
+            Stmt::CreateFunction(function) => match &function.kind {
+                FunctionKind::InlineTable { query: q } => query(q),
+                FunctionKind::Scalar { body, .. } | FunctionKind::MultiStatementTable { body, .. } => {
+                    let mut out = Vec::new();
+                    collect(body, &mut out);
+                    out
+                }
+            },
+            _ => Vec::new(),
+        }
     }
 
     pub fn query_table_references(&self) -> Vec<&ObjectName> {
@@ -260,8 +298,14 @@ impl<'a> Relations<'a> {
         for item in items {
             match item {
                 SelectItem::Expr { expr, .. } => self.expr(expr),
-                SelectItem::Wildcard => self.star(None),
-                SelectItem::QualifiedWildcard(name) => self.star(Some(name.table_name())),
+                SelectItem::Wildcard => {
+                    self.reads.wildcards.push(false);
+                    self.star(None);
+                }
+                SelectItem::QualifiedWildcard(name) => {
+                    self.reads.wildcards.push(true);
+                    self.star(Some(name.table_name()));
+                }
             }
         }
     }

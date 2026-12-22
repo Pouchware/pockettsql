@@ -627,6 +627,15 @@ CREATE TABLE IF NOT EXISTS __sys_permissions (
     PRIMARY KEY (class_desc, major_id, grantee_principal_id, permission_name)
 );
 
+-- What a module WITH SCHEMABINDING uses. Column 0 is the object itself.
+CREATE TABLE IF NOT EXISTS __sys_module_dependencies (
+    object_id INTEGER NOT NULL,
+    referenced_id INTEGER NOT NULL,
+    column_id INTEGER NOT NULL,
+    PRIMARY KEY (object_id, referenced_id, column_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS __ix_module_dependencies ON __sys_module_dependencies (referenced_id, column_id);
+
 -- A permission on one column. State R takes the column out of a permission on
 -- the whole object.
 CREATE TABLE IF NOT EXISTS __sys_column_permissions (

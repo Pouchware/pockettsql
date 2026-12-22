@@ -617,7 +617,8 @@ SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
        ('V ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'VIEW' AS type_desc,
        m.create_date AS create_date, m.modify_date AS modify_date,
        0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
-       0 AS is_replicated, 0 AS has_replication_filter, 0 AS has_opaque_metadata,
+       0 AS is_replicated, 0 AS has_replication_filter,
+       tsql_module_option(m.definition, 'VIEW_METADATA') AS has_opaque_metadata,
        0 AS has_unchecked_assembly_data,
        CASE WHEN UPPER(COALESCE(m.definition, '')) LIKE '%WITH CHECK OPTION%' THEN 1 ELSE 0 END AS with_check_option,
        0 AS is_date_correlation_view, 0 AS is_tracked_by_cdc, 0 AS has_snapshot,
@@ -662,7 +663,7 @@ SELECT object_id,
        definition,
        1 AS uses_ansi_nulls,
        1 AS uses_quoted_identifier,
-       0 AS is_schema_bound,
+       tsql_module_option(definition, 'SCHEMABINDING') AS is_schema_bound,
        0 AS uses_database_collation,
        0 AS is_recompiled,
        0 AS null_on_null_input,
@@ -739,7 +740,7 @@ SELECT CASE class_desc WHEN 'DATABASE' THEN 0 WHEN 'OBJECT_OR_COLUMN' THEN 1 WHE
                        WHEN 'DATABASE_PRINCIPAL' THEN 4 WHEN 'TYPE' THEN 6 ELSE 0 END AS class,
        class_desc, major_id, minor_id, grantee_principal_id,
        1 AS grantor_principal_id,
-       CASE permission_name
+       SUBSTR(CASE permission_name
            WHEN 'SELECT' THEN 'SL' WHEN 'INSERT' THEN 'IN' WHEN 'UPDATE' THEN 'UP' WHEN 'DELETE' THEN 'DL'
            WHEN 'EXECUTE' THEN 'EX' WHEN 'REFERENCES' THEN 'RF' WHEN 'CONTROL' THEN 'CL' WHEN 'ALTER' THEN 'AL'
            WHEN 'CONNECT' THEN 'CO' WHEN 'IMPERSONATE' THEN 'IM' WHEN 'TAKE OWNERSHIP' THEN 'TO'
@@ -747,7 +748,7 @@ SELECT CASE class_desc WHEN 'DATABASE' THEN 0 WHEN 'OBJECT_OR_COLUMN' THEN 1 WHE
            WHEN 'UNMASK' THEN 'UMSK' WHEN 'CREATE TABLE' THEN 'CRTB' WHEN 'CREATE VIEW' THEN 'CRVW'
            WHEN 'CREATE PROCEDURE' THEN 'CRPR' WHEN 'CREATE FUNCTION' THEN 'CRFN' WHEN 'CREATE SCHEMA' THEN 'CRSM'
            WHEN 'CREATE TYPE' THEN 'CRTY' WHEN 'CREATE ROLE' THEN 'CRRL' WHEN 'CREATE SYNONYM' THEN 'CRSN'
-           ELSE SUBSTR(permission_name, 1, 4) END AS type,
+           ELSE permission_name END || '    ', 1, 4) AS type,
        permission_name, state,
        CASE state WHEN 'G' THEN 'GRANT' WHEN 'W' THEN 'GRANT_WITH_GRANT_OPTION' WHEN 'D' THEN 'DENY' ELSE 'REVOKE' END AS state_desc
 FROM (SELECT class_desc, major_id, 0 AS minor_id, grantee_principal_id, permission_name, state FROM __sys_permissions
@@ -1591,27 +1592,23 @@ JOIN __sys_tables t
 
 DROP VIEW IF EXISTS __view_sys_sql_expression_dependencies;
 CREATE VIEW __view_sys_sql_expression_dependencies AS
-SELECT DISTINCT
-    m.object_id AS referencing_id,
-    0 AS referencing_minor_id,
-    1 AS referencing_class,
-    'OBJECT_OR_COLUMN' AS referencing_class_desc,
-    0 AS is_schema_bound_reference,
-    1 AS referenced_class,
-    'OBJECT_OR_COLUMN' AS referenced_class_desc,
-    NULL AS referenced_server_name,
-    NULL AS referenced_database_name,
-    s.name AS referenced_schema_name,
-    t.name AS referenced_entity_name,
-    t.object_id AS referenced_id,
-    0 AS referenced_minor_id,
-    0 AS is_caller_dependent,
-    0 AS is_ambiguous
+SELECT d.object_id AS referencing_id, 0 AS referencing_minor_id, 1 AS referencing_class,
+       'OBJECT_OR_COLUMN' AS referencing_class_desc, 1 AS is_schema_bound_reference, 1 AS referenced_class,
+       'OBJECT_OR_COLUMN' AS referenced_class_desc, NULL AS referenced_server_name, NULL AS referenced_database_name,
+       s.name AS referenced_schema_name, o.name AS referenced_entity_name, d.referenced_id AS referenced_id,
+       d.column_id AS referenced_minor_id, 0 AS is_caller_dependent, 0 AS is_ambiguous
+FROM __sys_module_dependencies d
+JOIN (SELECT object_id, schema_id, name FROM __sys_tables UNION ALL SELECT object_id, schema_id, name FROM __sys_modules) o
+  ON o.object_id = d.referenced_id
+JOIN __sys_schemas s ON s.schema_id = o.schema_id
+UNION ALL
+SELECT m.object_id, 0, 1, 'OBJECT_OR_COLUMN', 0, 1, 'OBJECT_OR_COLUMN', NULL, NULL, s.name, t.name, t.object_id, 0, 0, 0
 FROM __sys_modules m
 JOIN __sys_tables t
   ON t.is_user_table = 1
  AND instr(LOWER(m.definition), LOWER(t.name)) > 0
-JOIN __sys_schemas s ON s.schema_id = t.schema_id;
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE NOT EXISTS (SELECT 1 FROM __sys_module_dependencies d WHERE d.object_id = m.object_id);
 
 DROP VIEW IF EXISTS __view_sys_data_spaces;
 CREATE VIEW __view_sys_data_spaces AS

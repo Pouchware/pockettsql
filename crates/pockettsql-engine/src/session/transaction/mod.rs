@@ -546,7 +546,13 @@ impl Session {
                     write(s, out)
                 }
             };
-            let result = if retain || unchecked {
+            let viewed = !pending.is_temp && session.has_unique_view_index(tm.object_id)?;
+            let result = if viewed {
+                session.with_statement_boundary(session.transaction.depth() == 0, |s| {
+                    execute(s, outputs)?;
+                    s.check_view_indexes(tm.object_id)
+                })
+            } else if retain || unchecked {
                 session.with_write_scope(true, outputs, execute)
             } else {
                 execute(session, outputs)

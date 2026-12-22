@@ -28,6 +28,7 @@ mod determinism;
 mod foreign_keys;
 mod ignored_keys;
 mod keys;
+pub(crate) use keys::is_key_type;
 pub use keys::key_size_limit;
 mod nullable_keys;
 pub mod partitions;

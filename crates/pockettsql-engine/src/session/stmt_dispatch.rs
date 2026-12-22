@@ -965,6 +965,7 @@ impl Session {
                 let source = bind_select(&cv.query, &self.conn, self)?;
                 pockettsql_binder::binder::validate_view_projection(cv, &source.columns)?;
                 let columns = view_columns(cv, source.columns);
+                let bound = self.bind_to_schema(stmt)?;
                 let schema = cv.name.schema_name().unwrap_or("dbo");
                 self.run_with_ddl_trigger(
                     "CREATE_VIEW",
@@ -975,6 +976,8 @@ impl Session {
                     outputs,
                     |s| {
                         let id = upsert_module(&s.conn, schema, cv.name.table_name(), "V", &cv.raw_sql, cv.write.replaces())?;
+                        s.drop_view_indexes(id, None)?;
+                        s.save_dependencies(id, &bound)?;
                         pockettsql_catalog::schema::save_view_columns(&s.conn, id, &columns)
                     },
                 )?;
@@ -1047,6 +1050,7 @@ impl Session {
                         pockettsql_binder::binder::validate_inline_function(cf, query, &self.conn, self)?;
                     }
                 }
+                let bound = self.bind_to_schema(stmt)?;
                 let schema = cf.name.schema_name().unwrap_or("dbo");
                 let obj_ty = match &cf.kind {
                     FunctionKind::Scalar { .. } => "FN",
@@ -1075,7 +1079,7 @@ impl Session {
                         };
                         let pmeta = params_to_catalog_meta(&s.conn, &cf.params, ret_ty);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
-                        Ok(())
+                        s.save_dependencies(oid, &bound)
                     },
                 )?;
                 outputs.push(ExecOutput::Done);
@@ -1996,6 +2000,9 @@ impl Session {
                         ),
                     ));
                 };
+                if self.bound_module(object)?.is_some() {
+                    return Err(SqlError::new(15348, 16, 1, "Cannot transfer a schemabound object."));
+                }
                 let src_schema = object.schema_name().unwrap_or("dbo");
                 let obj_name = object.table_name();
                 if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {

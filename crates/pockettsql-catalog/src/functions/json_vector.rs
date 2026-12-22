@@ -513,6 +513,11 @@ pub(super) fn register_json_format_udfs(
         Ok(conn.query_row(&format!("SELECT COUNT(*) FROM main.{storage}{filter}"), [], |r| r.get(0)).unwrap_or(0))
     })?;
 
+    reg_det(conn, "tsql_module_option", 2, |ctx| {
+        let (definition, option): (Option<String>, String) = (ctx.get(0)?, ctx.get(1)?);
+        Ok(definition.is_some_and(|text| pockettsql_parser::definition::has_option(&text, &option)))
+    })?;
+
     // Rows of one partition. The expression numbers the partition of a value.
     reg_fn(conn, "tsql_partition_rows", 5, |ctx| {
         let object: i64 = ctx.get(0)?;

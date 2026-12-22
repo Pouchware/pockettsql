@@ -522,6 +522,7 @@ pub enum Stmt {
         index_name: Option<String>,
         table: ObjectName,
         action: AlterIndexAction,
+        partition: Option<Expr>,
         /// The value of IGNORE_DUP_KEY, if the statement sets it.
         ignore_dup_key: Option<bool>,
     },
@@ -722,7 +723,7 @@ pub enum DbccStmt {
     DropCleanBuffers {
         no_infomsgs: bool,
     },
-    UserOptions,
+    UserOptions { no_infomsgs: bool },
     ShowStatistics {
         table: ObjectName,
         target: String,

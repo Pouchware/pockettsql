@@ -512,6 +512,56 @@ pub(super) fn place_table(conn: &Connection, table: &TableMeta, stmt: &CreateTab
     Ok(())
 }
 
+fn require_number(place: &Partitioning, kind: &str, name: &str, number: i64) -> Result<(), SqlError> {
+    if (1..=place.fanout).contains(&number) {
+        return Ok(());
+    }
+    Err(SqlError::new(7722, 16, 2, format!(
+        "Invalid partition number {number} specified for {kind} '{name}', partition number can range from 1 to {}.", place.fanout)))
+}
+
+fn not_partitioned(index: &str) -> SqlError {
+    SqlError::new(7729, 16, 1, format!(
+        "Cannot specify partition number in the alter index statement as the index '{index}' is not partitioned."))
+}
+
+/// Check the partition number of ALTER INDEX for one index or for all.
+pub fn require_index_partition(conn: &Connection, table: &TableMeta, index: Option<&str>, number: i64) -> Result<(), SqlError> {
+    let indexes: Vec<(String, Option<i64>)> = conn
+        .prepare("SELECT name, partition_scheme FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id")
+        .and_then(|mut st| st.query_map([table.object_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(storage_error)?;
+    let place = table_partitioning(conn, table.object_id)?;
+    match index {
+        Some(name) => match indexes.iter().find(|(found, _)| found.same_name(name)) {
+            None => Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{name}'."))),
+            Some((_, None)) => Err(not_partitioned(name)),
+            Some((_, Some(_))) => place.map_or(Ok(()), |place| require_number(&place, "index", name, number)),
+        },
+        None => match indexes.iter().find(|(_, scheme)| scheme.is_none()) {
+            Some((name, _)) => Err(SqlError::new(7735, 16, 1, format!(
+                "Cannot specify partition number in alter index statement to rebuild or reorganize a partition of index '{name}' as index is not partitioned."))),
+            None => place.map_or(Ok(()), |place| require_number(&place, "table", &table.table_name, number)),
+        },
+    }
+}
+
+/// Check the partition number of ALTER TABLE ... REBUILD.
+pub fn require_table_partition(conn: &Connection, table: &TableMeta, number: i64) -> Result<(), SqlError> {
+    if let Some(place) = table_partitioning(conn, table.object_id)? {
+        return require_number(&place, "table", &table.table_name, number);
+    }
+    let clustered: Option<String> = conn.query_row(
+        "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND COALESCE(is_clustered, is_primary_key) = 1", [table.object_id], |r| r.get(0))
+        .optional().map_err(storage_error)?;
+    Err(match clustered {
+        Some(index) => not_partitioned(&index),
+        None => SqlError::new(7735, 16, 1, format!(
+            "Cannot specify partition number in alter table statement to rebuild or reorganize a partition of table '{}' as table is not partitioned.",
+            table.table_name)),
+    })
+}
+
 /// Empty the partitions whose numbers are in the ranges.
 pub fn truncate_partitions(conn: &Connection, table: &TableMeta, ranges: &[(i64, i64)]) -> Result<(), SqlError> {
     let name = &table.table_name;

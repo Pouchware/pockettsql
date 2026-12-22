@@ -817,6 +817,7 @@ impl Session {
                     return Ok(None);
                 }
                 if !find_triggers_for_table(&self.conn, tm.object_id)?.is_empty()
+                    || self.has_unique_view_index(tm.object_id)?
                     || find_temporal_meta(&self.conn, tm.object_id)?.is_some()
                     || !find_active_rls_policies(&self.conn, tm.object_id)?.is_empty()
                 {

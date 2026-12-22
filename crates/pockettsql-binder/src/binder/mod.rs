@@ -28,6 +28,8 @@ mod dml;
 mod from;
 pub use from::is_value_rowset;
 mod group_windows;
+mod indexed_views;
+pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 mod row_limit;
 pub use row_limit::RowLimit;

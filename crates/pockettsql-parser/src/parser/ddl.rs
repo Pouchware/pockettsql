@@ -1783,14 +1783,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        if self.eat_kw("WITH") {
-            loop {
-                let _ = self.parse_identifier()?;
-                if !self.eat_tok(&TokenKind::Comma) {
-                    break;
-                }
-            }
-        }
+        self.module_options("VIEW")?;
         self.expect_kw("AS")?;
         let query = Box::new(self.parse_subquery()?);
         let check_option = self.check_kw("WITH") && self.check_kw_at(1, "CHECK");
@@ -1884,7 +1877,7 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
             }
         }
-        self.skip_module_with_options();
+        self.module_options("PROCEDURE")?;
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
             {
@@ -1950,7 +1943,7 @@ impl<'a> Parser<'a> {
         self.expect_tok(&TokenKind::RParen)?;
         self.expect_kw("RETURNS")?;
         let kind = if self.eat_kw("TABLE") {
-            self.skip_module_with_options();
+            self.module_options("FUNCTION")?;
             self.expect_kw("AS")?;
             self.expect_kw("RETURN")?;
             let query = if self.eat_tok(&TokenKind::LParen) {
@@ -1972,7 +1965,7 @@ impl<'a> Parser<'a> {
             self.mark_variable(Role::Parameter);
             self.expect_kw("TABLE")?;
             let (columns, constraints, _) = self.parse_table_body()?;
-            self.skip_module_with_options();
+            self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
                 {
@@ -1990,7 +1983,7 @@ impl<'a> Parser<'a> {
             }
         } else {
             let return_type = self.parse_sql_type_or_alias()?;
-            self.skip_module_with_options();
+            self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
                 {
@@ -2033,7 +2026,7 @@ impl<'a> Parser<'a> {
             TriggerScope::Database => ObjectName::single("DATABASE"),
             TriggerScope::AllServer => ObjectName::single("ALL SERVER"),
         };
-        self.skip_module_with_options();
+        self.module_options("TRIGGER")?;
         let mut is_instead_of = false;
         if self.eat_kw("AFTER") || self.eat_kw("FOR") {
             // accepted
@@ -2095,7 +2088,7 @@ impl<'a> Parser<'a> {
             }
         }
         let _ = self.eat_not_for_replication();
-        self.skip_module_with_options();
+        self.module_options("TRIGGER")?;
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
             {

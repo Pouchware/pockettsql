@@ -114,6 +114,7 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
+            Stmt::CreateIndex(_) | Stmt::DropIndex { .. } | Stmt::AlterIndex { .. } if self.exec_view_index(stmt, outputs)? => Ok(FlowSignal::None),
             Stmt::CreateIndex(ci) => {
                 let tbl = ci.table.table_name();
                 if tbl.starts_with("##") {
@@ -201,8 +202,12 @@ impl Session {
                 index_name,
                 table,
                 action,
+                partition,
                 ignore_dup_key,
             } => {
+                if let Some(partition) = partition {
+                    self.require_index_partition(table, index_name.as_deref(), partition)?;
+                }
                 let sch = table.schema_name().unwrap_or("dbo").to_string();
                 let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());
                 let cmd_txt = format!("ALTER INDEX {target_nm} ON {}", table.display());

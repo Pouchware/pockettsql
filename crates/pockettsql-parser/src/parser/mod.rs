@@ -1169,38 +1169,48 @@ impl<'a> Parser<'a> {
             && !self.check_kw_at(1, "DIALOG")
     }
 
-    fn skip_module_with_options(&mut self) {
+    /// The options of a module after WITH. The kind is the word of CREATE.
+    fn module_options(&mut self, kind: &str) -> Result<(), SqlError> {
         if !self.eat_kw("WITH") {
-            return;
+            return Ok(());
         }
-        while !self.is_eof() {
-            if self.eat_kw("EXECUTE") {
-                if self.eat_kw("AS") && !self.is_eof() {
+        loop {
+            let name = self.parse_identifier()?;
+            let option = name.to_ascii_uppercase();
+            match option.as_str() {
+                "EXECUTE" | "EXEC" if kind != "VIEW" => {
+                    self.expect_kw("AS")?;
                     self.advance(); // CALLER | SELF | OWNER | 'user' | N'user'
                 }
-            } else if self.eat_kw("RETURNS") {
-                if self.eat_kw("NULL") && self.eat_kw("ON") && self.eat_kw("NULL") {
-                    let _ = self.eat_kw("INPUT");
+                "RETURNS" if kind == "FUNCTION" => {
+                    self.expect_kw("NULL")?;
+                    self.expect_kw("ON")?;
+                    self.expect_kw("NULL")?;
+                    self.expect_kw("INPUT")?;
                 }
-            } else if self.eat_kw("CALLED") {
-                if self.eat_kw("ON") && self.eat_kw("NULL") {
-                    let _ = self.eat_kw("INPUT");
+                "CALLED" if kind == "FUNCTION" => {
+                    self.expect_kw("ON")?;
+                    self.expect_kw("NULL")?;
+                    self.expect_kw("INPUT")?;
                 }
-            } else if self.eat_kw("INLINE") {
-                if self.eat_tok(&TokenKind::Eq) && !self.is_eof() {
-                    self.advance();
+                "INLINE" if kind == "FUNCTION" => {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    self.advance(); // ON | OFF
                 }
-            } else if self.eat_kw("RECOMPILE")
-                || self.eat_kw("ENCRYPTION")
-                || self.eat_kw("SCHEMABINDING")
-                || self.eat_kw("NATIVE_COMPILATION")
-                || self.eat_kw("VIEW_METADATA")
-            {
-            } else {
-                break;
+                "ENCRYPTION" => {}
+                "RECOMPILE" if kind == "PROCEDURE" => {}
+                "SCHEMABINDING" if kind != "PROCEDURE" => {}
+                // Only natively compiled procedures are schema bound.
+                "SCHEMABINDING" | "NATIVE_COMPILATION" => {}
+                "VIEW_METADATA" if kind == "VIEW" => {}
+                "VIEW_METADATA" | "RECOMPILE" if kind != "FUNCTION" => {
+                    return Err(SqlError::new(487, 16, 1, format!(
+                        "An invalid option was specified for the statement \"CREATE/ALTER {kind}\".")));
+                }
+                _ => return Err(SqlError::new(195, 15, 1, format!("'{name}' is not a recognized option."))),
             }
             if !self.eat_tok(&TokenKind::Comma) {
-                break;
+                return Ok(());
             }
         }
     }

@@ -1152,7 +1152,7 @@ impl Session {
                 }
                 Ok(())
             }
-            DbccStmt::UserOptions => {
+            DbccStmt::UserOptions { no_infomsgs } => {
                 let iso_str = match self.isolation_level {
                     IsolationLevel::ReadUncommitted => "read uncommitted",
                     IsolationLevel::ReadCommitted => "read committed",
@@ -1161,34 +1161,50 @@ impl Session {
                     IsolationLevel::Serializable => "serializable",
                     IsolationLevel::Snapshot => "snapshot",
                 };
-                let on_off = |b: bool| if b { "SET" } else { "OFF" };
-                let entries: Vec<(&str, String)> = vec![
-                    ("textsize", self.textsize.to_string()),
+                let mut entries: Vec<(&str, String)> = vec![("textsize", self.textsize.to_string())];
+                if self.rowcount_limit != 0 {
+                    entries.push(("rowcount", self.rowcount_limit.to_string()));
+                }
+                entries.extend([
                     ("language", self.language.clone()),
                     ("dateformat", self.dateformat.clone()),
                     ("datefirst", self.datefirst.to_string()),
                     ("lock_timeout", self.lock_timeout_ms.to_string()),
-                    ("quoted_identifier", on_off(self.quoted_identifier).into()),
-                    ("arithabort", on_off(self.arithabort).into()),
-                    ("ansi_null_dflt_on", on_off(self.ansi_null_dflt_on).into()),
-                    ("ansi_warnings", on_off(self.ansi_warnings).into()),
-                    ("ansi_padding", on_off(self.ansi_padding).into()),
-                    ("ansi_nulls", on_off(self.ansi_nulls).into()),
-                    ("concat_null_yields_null", on_off(self.concat_null_yields_null).into()),
-                    ("isolation level", iso_str.into()),
-                    ("deadlock_priority", self.deadlock_priority.to_string()),
-                ];
+                ]);
+                // An option that is off has no row.
+                entries.extend([
+                    ("quoted_identifier", self.quoted_identifier),
+                    ("arithabort", self.arithabort),
+                    ("arithignore", self.arithignore),
+                    ("numeric_roundabort", self.numeric_roundabort),
+                    ("nocount", self.nocount),
+                    ("ansi_null_dflt_on", self.ansi_null_dflt_on),
+                    ("ansi_null_dflt_off", !self.ansi_null_dflt_on),
+                    ("ansi_warnings", self.ansi_warnings),
+                    ("xact_abort", self.xact_abort),
+                    ("ansi_padding", self.ansi_padding),
+                    ("ansi_nulls", self.ansi_nulls),
+                    ("concat_null_yields_null", self.concat_null_yields_null),
+                    ("cursor_close_on_commit", self.cursor_close_on_commit),
+                    ("implicit_transactions", self.implicit_transactions),
+                ].into_iter().filter(|(_, on)| *on).map(|(name, _)| (name, "SET".to_owned())));
+                entries.push(("isolation level", iso_str.into()));
                 let rows = entries
                     .into_iter()
                     .map(|(k, v)| vec![SqlValue::String(k.into()), SqlValue::String(v)])
                     .collect();
                 outputs.push(ExecOutput::ResultSet(ResultSet {
                     columns: vec![
-                        ColumnMeta::new("Set Option", SqlType::NVarChar(Some(64)), false, false),
-                        ColumnMeta::new("Value", SqlType::NVarChar(Some(128)), false, false),
+                        ColumnMeta::new("Set Option", SqlType::NVarChar(Some(128)), true, false),
+                        ColumnMeta::new("Value", SqlType::NVarChar(Some(46)), true, false),
                     ],
                     rows,
                 }));
+                if !no_infomsgs {
+                    outputs.push(ExecOutput::info(
+                        2528, 0, 1, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.",
+                    ));
+                }
                 Ok(())
             }
             DbccStmt::ShowStatistics {

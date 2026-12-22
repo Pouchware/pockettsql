@@ -715,7 +715,7 @@ fn lower_call_body(
         "SUSER_SNAME" | "SUSER_NAME" => BoundExpr {
             sql: format!("tsql_suser_sname({})", arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: !arg_sqls.is_empty(),
+            nullable: true,
         },
         "FILEGROUP_NAME" => {
             let fg_id = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
@@ -1822,7 +1822,7 @@ fn lower_call_body(
                 BoundExpr {
                     sql: format!("?{u_idx}"),
                     sql_type: SqlType::NVarChar(Some(128)),
-                    nullable: false,
+                    nullable: true,
                 }
             } else {
                 BoundExpr {

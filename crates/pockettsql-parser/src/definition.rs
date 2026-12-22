@@ -310,6 +310,18 @@ impl Writer {
     }
 }
 
+/// Whether the options of a module name this one.
+pub fn has_option(definition: &str, option: &str) -> bool {
+    let Ok(tokens) = tokenize(definition) else { return false };
+    let word = |kind: Option<&TokenKind>, text: &str| matches!(kind, Some(TokenKind::Ident(w)) if w.eq_ignore_ascii_case(text));
+    tokens.iter().enumerate()
+        .take_while(|(_, t)| !word(Some(&t.kind), "SELECT") && !word(Some(&t.kind), "BEGIN"))
+        .any(|(i, token)| {
+            let before = i.checked_sub(1).map(|b| &tokens[b].kind);
+            word(Some(&token.kind), option) && (word(before, "WITH") || before == Some(&TokenKind::Comma))
+        })
+}
+
 /// Functions with a schema that a stored definition calls.
 pub fn called_functions(definition: &str) -> Vec<(String, String)> {
     let Ok(tokens) = tokenize(definition) else { return Vec::new() };
@@ -326,8 +338,13 @@ pub fn called_functions(definition: &str) -> Vec<(String, String)> {
 /// Whether a stored definition or a function body calls a built-in function
 /// that can return another value for the same arguments.
 pub fn calls_nondeterministic(definition: &str) -> bool {
-    let Ok(tokens) = tokenize(definition) else { return false };
-    tokens.iter().enumerate().any(|(i, token)| {
+    nondeterministic_call(definition).is_some()
+}
+
+/// The first such call.
+pub fn nondeterministic_call(definition: &str) -> Option<String> {
+    let tokens = tokenize(definition).ok()?;
+    tokens.iter().enumerate().find(|(i, token)| {
         let next = |n: usize| tokens.get(i + n).map(|t| &t.kind);
         match &token.kind {
             TokenKind::Ident(name) => match name.to_ascii_lowercase().as_str() {
@@ -343,5 +360,9 @@ pub fn calls_nondeterministic(definition: &str) -> bool {
             TokenKind::SysVar(_) => true,
             _ => false,
         }
+    }).map(|(_, token)| match &token.kind {
+        TokenKind::Ident(name) => name.to_ascii_lowercase(),
+        TokenKind::SysVar(name) => format!("@@{name}"),
+        _ => String::new(),
     })
 }

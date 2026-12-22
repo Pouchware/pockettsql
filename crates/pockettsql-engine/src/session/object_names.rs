@@ -171,7 +171,7 @@ impl Session {
             self.require_schema(name)?;
         }
         match self.object_kind(name)? {
-            Some(found) if found == kind => match self.function_user(kind, name)? {
+            Some(found) if found == kind => match self.referencing(kind, name)? {
                 Some(user) => Err(SqlError::new(3729, 16, 3, format!(
                     "Cannot ALTER '{}' because it is being referenced by object '{user}'.", name.display()))),
                 None => Ok(()),
@@ -188,6 +188,14 @@ impl Session {
     }
 
     /// The table or constraint whose definition calls the function.
+    /// The object that keeps this one from being dropped or altered.
+    fn referencing(&self, kind: Kind, name: &ObjectName) -> Result<Option<String>, SqlError> {
+        match self.function_user(kind, name)? {
+            Some(user) => Ok(Some(user)),
+            None => self.bound_user(kind, name),
+        }
+    }
+
     fn function_user(&self, kind: Kind, name: &ObjectName) -> Result<Option<String>, SqlError> {
         if kind != Kind::Function {
             return Ok(None);
@@ -217,9 +225,9 @@ impl Session {
         }
         let shown = name.display();
         match self.object_kind(name)? {
-            Some(found) if found == kind => match self.function_user(kind, name)? {
+            Some(found) if found == kind => match self.referencing(kind, name)? {
                 Some(user) => Err(SqlError::new(3729, 16, 1, format!(
-                    "Cannot DROP FUNCTION '{shown}' because it is being referenced by object '{user}'."))),
+                    "Cannot DROP {} '{shown}' because it is being referenced by object '{user}'.", kind.word().to_uppercase()))),
                 None => Ok(()),
             },
             Some(found) => {
@@ -250,8 +258,14 @@ impl Session {
         match self.target_kind(&index.table)? {
             None => return Err(missing(1088, 12, &shown)),
             Some(Kind::Table) => {}
-            Some(Kind::View) => return Err(SqlError::new(1939, 16, 1, format!(
-                "Cannot create index on view '{}' because the view is not schema bound.", index.table.table_name()))),
+            Some(Kind::View) => {
+                let view = self.find_module_cached(index.table.schema_name().unwrap_or("dbo"), index.table.table_name(), Some("V"))?;
+                if view.is_some_and(|view| pockettsql_parser::definition::has_option(&view.definition, "SCHEMABINDING")) {
+                    return Ok(());
+                }
+                return Err(SqlError::new(1939, 16, 1, format!(
+                    "Cannot create index on view '{}' because the view is not schema bound.", index.table.table_name())));
+            }
             Some(_) => return Err(SqlError::new(1914, 16, 2, format!(
                 "Index cannot be created on object '{shown}' because the object is not a user table or view."))),
         }
@@ -345,7 +359,13 @@ impl Session {
             Stmt::CreateIndex(index) => self.check_new_index(index),
             Stmt::TruncateTable { name, .. } if !name.table_name().starts_with("##") => match self.target_kind(name)? {
                 None => Err(missing(4701, 1, name.table_name())),
-                Some(Kind::Table) => Ok(()),
+                Some(Kind::Table) => match self.resolve_user_table(name).ok()
+                    .map_or(Ok(None), |table| self.indexed_view_of(table.object_id))?
+                {
+                    Some(view) => Err(SqlError::new(3729, 16, 2, format!(
+                        "Cannot TRUNCATE TABLE '{}' because it is being referenced by object '{view}'.", name.display()))),
+                    None => Ok(()),
+                },
                 Some(_) => Err(SqlError::new(4708, 16, 2, format!(
                     "Could not truncate object '{}' because it is not a table.", name.display()))),
             },

@@ -46,6 +46,8 @@ impl ColumnChange {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    /// A module WITH SCHEMABINDING.
+    Module,
     Default,
     Computed,
     PrimaryKey,
@@ -58,6 +60,7 @@ enum Kind {
 fn blocks(kind: Kind, change: Option<ColumnChange>) -> bool {
     let Some(change) = change else { return true };
     match kind {
+        Kind::Module => true,
         Kind::Computed => true,
         Kind::Default => !change.same_family,
         Kind::Check => !change.same_family || !change.same_collation,
@@ -128,6 +131,12 @@ fn dependents(conn: &Connection, meta: &TableMeta, column: &ColumnCatalogMeta) -
         if uses(&definition, name)? {
             found.push((Kind::Check, object(&check)));
         }
+    }
+    for (module, _) in strings(conn,
+        "SELECT m.name, '' FROM __sys_module_dependencies d JOIN __sys_modules m ON m.object_id=d.object_id
+         WHERE d.referenced_id=?1 AND d.column_id=?2 ORDER BY m.object_id", params![oid, id])?
+    {
+        found.push((Kind::Module, object(&module)));
     }
     for (key, _) in strings(conn,
         "SELECT f.name, '' FROM __sys_fks f WHERE EXISTS(SELECT 1 FROM __sys_fk_columns k WHERE k.constraint_object_id=f.object_id

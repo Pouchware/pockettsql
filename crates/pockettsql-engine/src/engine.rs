@@ -1083,9 +1083,10 @@ impl Engine {
         Ok(batches)
     }
 
+    /// Another session may hold the catalog while this one reads it.
     pub fn open_session(&self, db_name: &str, login_name: &str) -> Result<Session, SqlError> {
         let sid = self.instance.allocate_session_id();
-        Session::new_with_shared(
+        pockettsql_catalog::schema::retry_locked(|| Session::new_with_shared(
             Arc::clone(&self.instance),
             sid,
             db_name,
@@ -1095,7 +1096,7 @@ impl Engine {
             Arc::clone(&self.pdef_cache),
             Arc::clone(&self.plan_cache),
             Arc::clone(&self.write_plan_cache),
-        )
+        ))
     }
 
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {

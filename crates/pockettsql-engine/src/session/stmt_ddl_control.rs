@@ -13,11 +13,11 @@ impl Session {
         match stmt {
             Stmt::BackupDatabase { .. } | Stmt::BackupLog { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. } => self.exec_backup_restore_stmt(stmt, outputs),
             Stmt::Merge(m) => {
-                let target = self.resolve_user_table(&m.target)?;
-                let target_oid = (!is_temp_or_var_obj(&m.target)).then_some(target.object_id);
+                let (target, planned) = self.merge_target(m)?;
+                let target_oid = (target.object_id > 0).then_some(target.object_id);
                 if let Some(oid) = target_oid {
                     self.check_table_clustered_index_enabled(oid, &m.target.display())?;
-                    if !self.is_current_principal_sysadmin() {
+                    if !planned.as_ref().is_some_and(|p| p.base.through_view) && !self.is_current_principal_sysadmin() {
                         for event in crate::merge::action_events(m) {
                             let permission = match event {
                                 TriggerEvent::Insert => "INSERT",
@@ -37,7 +37,7 @@ impl Session {
                 self.current_dml_target_oid = target_oid;
                 let skips = std::mem::replace(&mut self.runtime.write().ignore_duplicates, false);
                 let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
-                    crate::merge::execute_merge(session, m, &target, out)
+                    crate::merge::execute_merge(session, m, &target, planned.as_ref(), out)
                 });
                 self.runtime.write().ignore_duplicates = skips;
                 self.current_dml_verb = prev_verb;

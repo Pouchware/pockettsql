@@ -4303,8 +4303,18 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
   on the server. The server finds this error at compile time, so a `TRY` block in the
   same batch cannot catch it there.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
-  runs the trigger. PocketTSQL gives error 50000 and writes nothing. `MERGE` into a
-  view gives 208.
+  runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
+
+### MERGE
+
+Measured on SQL Server 2022 and 2025. The target can be a CTE or an updatable view, the
+source can be a join in parentheses, `WITH` applies to the whole statement, and `TOP` and
+`SET ROWCOUNT` limit the changed rows. Earlier versions ignored `TOP` and the CTEs.
+Differences that remain:
+
+- The order of `OUTPUT` rows, and the rows that `TOP` selects, follow the plan of the server.
+- `OUTPUT inserted.*` or `deleted.*` for a view or CTE with a computed column gives 404.
+- `DELETE` through a view or CTE that joins gives 4405.
 
 ### Rows that repeat several unique keys
 

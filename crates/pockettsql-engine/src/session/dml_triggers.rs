@@ -825,7 +825,7 @@ impl Session {
             let projection = if has_triggers {
                 TransitionOutput::for_trigger(self, Some(out), meta, TriggerEvent::Insert, &ins.table.display(), None)?
             } else {
-                Some(TransitionOutput::bind(self, out, meta, None, Some(TriggerEvent::Insert), None)?)
+                Some(TransitionOutput::bind(self, out, meta, None, Some(TriggerEvent::Insert), None, None)?)
             };
             plain = ins.clone();
             plain.output = None;
@@ -907,6 +907,15 @@ impl Session {
             Vec::new()
         };
         self.fire_triggers_for_event_with_cols(meta, ev, inserted_rows, deleted_rows, &default_cols, outputs)
+    }
+
+    pub(crate) fn refuse_instead_of(&self, view: &ObjectName, events: &[TriggerEvent]) -> Result<(), SqlError> {
+        for event in events {
+            if self.resolve_instead_of_target(view, *event)?.is_some() {
+                return Err(super::row_writes::skipped_trigger(view));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn merge_trigger_events(

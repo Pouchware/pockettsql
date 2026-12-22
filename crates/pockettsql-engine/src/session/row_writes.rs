@@ -46,6 +46,12 @@ pub(super) fn sole_delete(del: &DeleteStmt) -> Option<DeleteStmt> {
     Some(DeleteStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..del.clone() })
 }
 
+pub(super) fn skipped_trigger(view: &ObjectName) -> SqlError {
+    SqlError::new(50000, 16, 1, format!(
+        "PocketTSQL cannot run the INSTEAD OF trigger of view '{}' for MERGE, or for a statement that names the view through a CTE or another view.",
+        view.display()))
+}
+
 fn joined_view(event: TriggerEvent, view: &ObjectName) -> SqlError {
     let (number, verb) = if event == TriggerEvent::Update { (414, "UPDATE") } else { (415, "DELETE") };
     SqlError::new(number, 16, 1, format!(
@@ -105,11 +111,7 @@ impl Session {
         for (view, joined) in &written.views {
             if self.resolve_instead_of_target(view, event)?.is_some() {
                 // Writing the table would bypass the trigger.
-                return Err(if *joined { joined_view(event, view) } else {
-                    SqlError::new(50000, 16, 1, format!(
-                        "PocketTSQL cannot run the INSTEAD OF trigger of view '{}' for a statement that names the view through a CTE or another view.",
-                        view.display()))
-                });
+                return Err(if *joined { joined_view(event, view) } else { skipped_trigger(view) });
             }
         }
         found.planned = true;
@@ -289,7 +291,8 @@ impl Session {
         if has_triggers {
             return TransitionOutput::for_trigger(self, output, table, event, shown, plan);
         }
-        output.map(|out| TransitionOutput::bind(self, out, table, None, Some(event), plan)).transpose()
+        output.map(|out| TransitionOutput::bind(
+            self, out, table, None, Some(event), plan, plan.and_then(|p| p.visible.as_deref()))).transpose()
     }
 
     fn update_instead_of(

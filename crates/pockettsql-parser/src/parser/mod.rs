@@ -516,7 +516,8 @@ impl<'a> Parser<'a> {
                     return Ok(Stmt::Delete(del));
                 }
                 if self.check_kw("MERGE") {
-                    let m = self.parse_merge()?;
+                    let mut m = self.parse_merge()?;
+                    m.ctes = ctes;
                     return Ok(Stmt::Merge(m));
                 }
                 if self.check_kw("SELECT") {

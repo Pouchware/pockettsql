@@ -683,3 +683,46 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
         source: rows.source,
     })
 }
+
+/// A target of MERGE that is a view or a CTE.
+pub struct MergeTarget {
+    pub base: WrittenTable,
+    /// The visible columns, each with its base column. None is a computed column.
+    pub columns: Vec<(ScopeColumn, Option<String>)>,
+    /// Reads the key of every visible row, and its computed columns.
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+}
+
+/// `written` has the columns that the statement sets.
+pub fn plan_merge(
+    target: &ObjectName, alias: Option<&str>, ctes: &[Cte], written: &[String], conn: &Connection, vars: &dyn SessionVarsView,
+) -> Result<MergeTarget, SqlError> {
+    let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
+    let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, output: None };
+    let rows = read.read((!written.is_empty()).then_some(written), &mut ctx)?;
+    let columns: Vec<_> = rows.access.columns.iter().filter_map(|(name, base)| {
+        let column = rows.scope.iter().find(|c| c.display_name.eq_ignore_ascii_case(name))?;
+        Some((column.clone(), base.clone()))
+    }).collect();
+    let list: Vec<String> = std::iter::once(rows.key)
+        .chain(columns.iter().filter(|(_, base)| base.is_none()).map(|(c, _)| c.sql_ref())).collect();
+    Ok(MergeTarget {
+        sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        base: rows.access.base, columns, params: ctx.params,
+    })
+}
+
+/// Give every subquery of an expression the common table expressions of its
+/// statement.
+pub fn give_ctes(e: &mut Expr, ctes: &[Cte]) {
+    if let Expr::Subquery(query) | Expr::Exists { subquery: query, .. } | Expr::InSubquery { subquery: query, .. }
+        | Expr::QuantifiedCompare { subquery: query, .. } = e
+    {
+        query.ctes.splice(0..0, ctes.iter().cloned());
+    }
+    for child in children(e) {
+        give_ctes(child, ctes);
+    }
+}

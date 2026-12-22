@@ -1,7 +1,7 @@
 //! Evaluate OUTPUT over materialized transition rows using the ordinary
 //! expression binder. Row images are parameters, never reads of the live table.
 use crate::Session;
-use pockettsql_binder::binder::{BoundOutputInto, bind_output_into};
+use pockettsql_binder::binder::{BoundOutputInto, bind_output_into, names_identity};
 use pockettsql_binder::{
     BindContext, RowPlan, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
 };
@@ -29,9 +29,11 @@ impl TransitionOutput {
         session: &Session,
         out: &OutputClause,
         meta: &TableMeta,
-        source: Option<(&str, &[ColumnMeta], &pockettsql_parser::MergeStmt)>,
+        source: Option<(&[ScopeColumn], &pockettsql_parser::MergeStmt)>,
         event: Option<TriggerEvent>,
         joined: Option<&RowPlan>,
+        // The names that a view, CTE or derived table shows for its base columns.
+        visible: Option<&[(String, Option<String>)]>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
         let target = &meta.columns;
@@ -54,14 +56,14 @@ impl TransitionOutput {
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
-        let actions = source.map(|(_, _, merge)| crate::merge::action_events(merge)).unwrap_or_default();
+        let actions = source.map(|(_, merge)| crate::merge::action_events(merge)).unwrap_or_default();
         for (alias, absent) in [
             ("inserted", TriggerEvent::Delete),
             ("deleted", TriggerEvent::Insert),
         ] {
             for c in target {
                 // A view, CTE or derived table shows its own names.
-                let name = match joined.and_then(|plan| plan.visible.as_ref()) {
+                let name = match visible {
                     Some(names) => names.iter().find(|(_, base)| base.as_ref() == Some(&c.name)).map(|(name, _)| name),
                     None => Some(&c.name),
                 };
@@ -77,13 +79,14 @@ impl TransitionOutput {
         for c in joined.map(|plan| plan.source.as_slice()).unwrap_or_default() {
             add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false);
         }
-        if let Some((alias, cols, merge)) = source {
+        if let Some((cols, merge)) = source {
             let missing = |clause: &pockettsql_parser::MergeWhen|
                 matches!(clause, pockettsql_parser::MergeWhen::NotMatchedBySource { .. });
             let nullable = merge.when_clauses.iter().any(missing);
-            let qualifier = if merge.when_clauses.iter().all(missing) { "" } else { alias };
+            let absent = merge.when_clauses.iter().all(missing);
             for c in cols {
-                add(qualifier, &c.name, &c.sql_type, nullable || c.nullable, c.is_identity);
+                let qualifier = if absent { "" } else { c.qualifier.as_deref().unwrap_or_default() };
+                add(qualifier, &c.display_name, &c.sql_type, nullable || c.nullable, c.is_identity);
             }
             ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
         }
@@ -101,7 +104,7 @@ impl TransitionOutput {
                         _ => String::new(),
                     });
                     projections.push(bound.sql);
-                    columns.push(ColumnMeta::new(name, bound.sql_type, bound.nullable, false));
+                    columns.push(ColumnMeta::new(name, bound.sql_type, bound.nullable, names_identity(expr, &scope)));
                 }
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                     let alias = match item {
@@ -169,7 +172,7 @@ impl TransitionOutput {
         if out.into_table.is_none() {
             return Err(output_without_into(shown));
         }
-        Self::bind(session, out, meta, None, Some(event), joined).map(Some)
+        Self::bind(session, out, meta, None, Some(event), joined, joined.and_then(|p| p.visible.as_deref())).map(Some)
     }
 
     pub(crate) fn emit(

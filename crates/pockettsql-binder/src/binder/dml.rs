@@ -960,7 +960,7 @@ fn lower_output_clause(
                 } else {
                     ret_parts.push(format!("{} AS {}", be.sql, sqlite_ident(&cname)));
                 }
-                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, false));
+                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, names_identity(expr, &scope)));
             }
         }
     }

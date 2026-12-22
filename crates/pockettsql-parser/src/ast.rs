@@ -956,6 +956,8 @@ pub enum TriggerEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeStmt {
+    pub ctes: Vec<Cte>,
+    pub top: Option<TopClause>,
     pub target: ObjectName,
     pub target_alias: Option<String>,
     pub source: TableFactor,

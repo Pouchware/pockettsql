@@ -48,7 +48,9 @@ impl Stmt {
                 r.exprs(&d.where_clause);
             }
             Stmt::Merge(m) => {
-                r.names.push(&m.target);
+                r.with(&m.ctes);
+                r.table(&m.target);
+                r.top(&m.top);
                 r.factor(&m.source);
                 r.expr(&m.on);
                 r.output(&m.output);

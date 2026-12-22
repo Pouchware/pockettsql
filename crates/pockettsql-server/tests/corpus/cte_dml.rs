@@ -176,5 +176,40 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["13", "208 Invalid object name 'q'."],
             ],
         },
+        Scenario {
+            name: "merge_reads_ctes_views_and_joined_sources",
+            setup: "CREATE TABLE MgT (id INT IDENTITY PRIMARY KEY, k VARCHAR(9) UNIQUE, q INT); INSERT MgT (k, q) VALUES ('a', 1), ('b', 2), ('c', 3); CREATE TABLE MgS (k VARCHAR(9), q INT); INSERT MgS VALUES ('A', 10), ('x', 20), ('y', 30);
+                    EXEC ('CREATE VIEW MgV AS SELECT id AS gid, k AS kk, q, q + 1 AS q1 FROM MgT WHERE q >= 10');",
+            query: "WITH src AS (SELECT k, SUM(q) AS q FROM MgS GROUP BY k), lim AS (SELECT 15 AS m) MERGE MgT AS t USING src AS s ON t.k = s.k WHEN MATCHED THEN UPDATE SET q = s.q + (SELECT m FROM lim) WHEN NOT MATCHED THEN INSERT (k, q) VALUES (s.k, s.q); SELECT * FROM MgT ORDER BY id;
+                    MERGE MgV v USING (VALUES ('a', 1), ('n', 50)) s(k, q) ON v.kk = s.k WHEN MATCHED AND v.q1 = 26 THEN UPDATE SET q = v.q1 + s.q WHEN NOT MATCHED THEN INSERT (kk, q) VALUES (s.k, s.q); SELECT * FROM MgT ORDER BY id;
+                    WITH c AS (SELECT * FROM MgT WHERE q < 10) MERGE c USING MgS s ON s.k = c.k WHEN NOT MATCHED BY SOURCE THEN DELETE; SELECT * FROM MgT ORDER BY id;
+                    MERGE MgT t USING (MgS s LEFT JOIN MgT g ON g.k = s.k) ON t.k = s.k WHEN MATCHED THEN UPDATE SET q = g.id; SELECT * FROM MgT ORDER BY id;
+                    MERGE TOP (2) MgT t USING MgS s ON t.k = s.k WHEN MATCHED THEN UPDATE SET q = 77; SELECT @@ROWCOUNT; SELECT COUNT(*) FROM MgT WHERE q = 77;
+                    BEGIN TRY EXEC ('MERGE MgV USING MgS s ON kk = s.k WHEN MATCHED THEN UPDATE SET q1 = 1;') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["1", "a", "25"],
+                vec!["2", "b", "2"],
+                vec!["3", "c", "3"],
+                vec!["4", "x", "20"],
+                vec!["5", "y", "30"],
+                vec!["1", "a", "27"],
+                vec!["2", "b", "2"],
+                vec!["3", "c", "3"],
+                vec!["4", "x", "20"],
+                vec!["5", "y", "30"],
+                vec!["6", "n", "50"],
+                vec!["1", "a", "27"],
+                vec!["4", "x", "20"],
+                vec!["5", "y", "30"],
+                vec!["6", "n", "50"],
+                vec!["1", "a", "1"],
+                vec!["4", "x", "4"],
+                vec!["5", "y", "5"],
+                vec!["6", "n", "50"],
+                vec!["2"],
+                vec!["2"],
+                vec!["4406"],
+            ],
+        },
     ]
 }

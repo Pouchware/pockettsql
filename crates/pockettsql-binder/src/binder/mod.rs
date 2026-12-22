@@ -26,7 +26,7 @@ mod from;
 pub use from::is_value_rowset;
 mod group_windows;
 mod row_writes;
-pub use row_writes::{RowPlan, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
+pub use row_writes::{MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
@@ -168,6 +168,20 @@ pub struct ScopeColumn {
     pub nullable: bool,
     pub is_identity: bool,
     pub computed_sql: Option<String>,
+}
+
+/// Whether an expression is only a reference to an identity column.
+pub fn names_identity(expr: &Expr, scope: &[ScopeColumn]) -> bool {
+    let (qualifier, name) = match expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+        Expr::CompoundIdent(parts) => match parts.as_slice() {
+            [.., q, name] => (Some(q), name),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    scope.iter().any(|c| c.is_identity && c.display_name.eq_ignore_ascii_case(name)
+        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.eq_ignore_ascii_case(q))))
 }
 
 impl ScopeColumn {

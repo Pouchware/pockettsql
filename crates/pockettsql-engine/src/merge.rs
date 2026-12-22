@@ -1,15 +1,16 @@
 use std::collections::HashSet;
 
+use pockettsql_binder::binder::{MergeTarget, give_ctes, plan_merge};
 use pockettsql_binder::{
     BindContext, Clause, ScopeColumn, column_default, lower_in, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::TableMeta;
 use pockettsql_parser::{
-    Expr, MergeMatchedAction, MergeStmt, MergeWhen, QuerySpec, SelectItem,
+    Expr, MergeMatchedAction, MergeStmt, MergeWhen, ObjectName, QuerySpec, SelectItem, TopClause,
     SelectStmt, SetExpr, TableFactor, TableRef, TriggerEvent,
 };
-use pockettsql_types::{ColumnMeta, ExecOutput, SqlError, SqlType, SqlValue};
+use pockettsql_types::{ExecOutput, SqlError, SqlType, SqlValue};
 
 use crate::session::Session;
 
@@ -30,13 +31,220 @@ pub(crate) fn action_events(m: &MergeStmt) -> Vec<TriggerEvent> {
     events
 }
 
+impl Session {
+    /// The table that a MERGE writes, and how to read it through a view or CTE.
+    pub(crate) fn merge_target(&self, m: &MergeStmt) -> Result<(TableMeta, Option<MergeTarget>), SqlError> {
+        let cte = m.target.parts.len() == 1 && m.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(m.target.table_name()));
+        if !cte {
+            match self.resolve_user_table(&m.target) {
+                Err(e) if e.number == 208 => {}
+                found => return Ok((found?, None)),
+            }
+        }
+        let mut written: Vec<String> = Vec::new();
+        for clause in &m.when_clauses {
+            let columns: Vec<&String> = match clause {
+                MergeWhen::NotMatchedByTarget { columns, .. } => columns.iter().collect(),
+                MergeWhen::Matched { action: MergeMatchedAction::Update(sets), .. }
+                | MergeWhen::NotMatchedBySource { action: MergeMatchedAction::Update(sets), .. } => sets.iter().map(|(c, _)| c).collect(),
+                _ => Vec::new(),
+            };
+            written.extend(columns.into_iter().cloned());
+        }
+        let plan = plan_merge(&m.target, m.target_alias.as_deref(), &m.ctes, &written, self.conn(), self)?;
+        for (view, _) in &plan.base.views {
+            self.refuse_instead_of(view, &action_events(m))?;
+        }
+        Ok((plan.base.table.clone(), Some(plan)))
+    }
+}
+
+/// The statement with the column names of the base table, and with the
+/// common table expressions in every subquery.
+fn on_base_table(m: &MergeStmt, target: &TableMeta, planned: Option<&MergeTarget>) -> Result<MergeStmt, SqlError> {
+    let mut m = m.clone();
+    let base = |name: &mut String| -> Result<(), SqlError> {
+        if let Some(plan) = planned {
+            *name = plan.columns.iter().find(|(c, _)| c.display_name.eq_ignore_ascii_case(name))
+                .and_then(|(_, base)| base.clone()).ok_or_else(|| SqlError::invalid_column(name))?;
+        }
+        Ok(())
+    };
+    let ctes = std::mem::take(&mut m.ctes);
+    let give = |e: &mut Expr| if !ctes.is_empty() { give_ctes(e, &ctes) };
+    give(&mut m.on);
+    for clause in &mut m.when_clauses {
+        match clause {
+            MergeWhen::NotMatchedByTarget { condition, columns, values } => {
+                condition.iter_mut().chain(values).for_each(give);
+                columns.iter_mut().try_for_each(base)?;
+                if let Some(plan) = planned.filter(|_| columns.is_empty()) {
+                    let assigned = |name: &String| target.columns.iter()
+                        .any(|c| &c.name == name && !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion);
+                    *columns = plan.columns.iter().filter_map(|(_, base)| base.clone()).filter(assigned).collect();
+                }
+            }
+            MergeWhen::Matched { condition, action } | MergeWhen::NotMatchedBySource { condition, action } => {
+                condition.iter_mut().for_each(give);
+                if let MergeMatchedAction::Update(sets) = action {
+                    for (name, value) in sets {
+                        give(value);
+                        base(name)?;
+                    }
+                }
+            }
+        }
+    }
+    m.ctes = ctes;
+    Ok(m)
+}
+
+/// How the statement sees the target.
+struct Target<'a> {
+    table: &'a TableMeta,
+    alias: &'a str,
+    /// A TEMP table with the visible rows of a view or CTE.
+    capture: Option<String>,
+    /// Name, position in a row, type, nullability and identity.
+    columns: Vec<TargetColumn>,
+    /// The types of the computed columns. Their values follow the table columns.
+    computed: Vec<SqlType>,
+}
+
+struct TargetColumn {
+    name: String,
+    at: usize,
+    sql_type: SqlType,
+    nullable: bool,
+    is_identity: bool,
+}
+
+impl<'a> Target<'a> {
+    fn new(sess: &Session, table: &'a TableMeta, alias: &'a str, planned: Option<&MergeTarget>) -> Result<Self, SqlError> {
+        let column = |name: &str, at: usize| {
+            let c = &table.columns[at];
+            TargetColumn { name: name.to_owned(), at, sql_type: c.sql_type.clone(), nullable: c.nullable, is_identity: c.is_identity }
+        };
+        let mut target = Target { table, alias, capture: None, columns: Vec::new(), computed: Vec::new() };
+        let Some(plan) = planned else {
+            target.columns = table.columns.iter().enumerate().map(|(at, c)| column(&c.name, at)).collect();
+            return Ok(target);
+        };
+        for (shown, base) in &plan.columns {
+            let position = base.as_ref().and_then(|b| table.columns.iter().position(|c| &c.name == b));
+            target.columns.push(match position {
+                Some(at) => column(&shown.display_name, at),
+                None => {
+                    target.computed.push(shown.sql_type.clone());
+                    TargetColumn {
+                        name: shown.display_name.clone(), at: table.columns.len() + target.computed.len() - 1,
+                        sql_type: shown.sql_type.clone(), nullable: shown.nullable, is_identity: false,
+                    }
+                }
+            });
+        }
+        let capture = format!("__pql_rows_{}", uuid::Uuid::new_v4().simple());
+        let columns: String = (0..target.computed.len()).map(|i| format!(", c{i}")).collect();
+        sess.conn().execute_batch(&format!("CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY{columns})")).map_err(|e| sess.map_err(e))?;
+        // A view that joins can show a row of the table several times.
+        sess.conn().execute(&format!("INSERT OR IGNORE INTO temp.{capture} {}", plan.sql),
+            rusqlite::params_from_iter(plan.params.iter().map(sql_value_to_sqlite_param))).map_err(|e| sess.map_err(e))?;
+        target.capture = Some(capture);
+        Ok(target)
+    }
+
+    fn drop_capture(&self, sess: &Session) -> Result<(), SqlError> {
+        self.capture.as_ref().map_or(Ok(()), |capture| sess.conn().execute_batch(&format!("DROP TABLE temp.{capture}"))
+            .map_err(|e| sess.map_err(e)))
+    }
+
+    fn from(&self) -> Result<String, SqlError> {
+        let (alias, key) = (sqlite_ident(self.alias), self.table.storage_rowid()?);
+        let table = format!("{} AS {alias}", sqlite_ident(&self.table.physical_name));
+        Ok(match &self.capture {
+            Some(capture) => format!("({table} JOIN temp.{capture} ON {capture}.rid={alias}.{key})"),
+            None => table,
+        })
+    }
+
+    /// The key and the values of a row.
+    fn projection(&self) -> Result<String, SqlError> {
+        let alias = sqlite_ident(self.alias);
+        let mut list = vec![format!("{alias}.{}", self.table.storage_rowid()?)];
+        list.extend(self.table.columns.iter().map(|c| format!("{alias}.{}", sqlite_ident(&c.name))));
+        if let Some(capture) = &self.capture {
+            list.extend((0..self.computed.len()).map(|i| format!("{capture}.c{i}")));
+        }
+        Ok(list.join(", "))
+    }
+
+    fn types(&self) -> Vec<&SqlType> {
+        self.table.columns.iter().map(|c| &c.sql_type).chain(&self.computed).collect()
+    }
+
+    /// The columns in a query on the table, or in the common table expression
+    /// of one row.
+    fn scope(&self, one_row: bool) -> Vec<ScopeColumn> {
+        self.columns.iter().map(|c| {
+            let computed = c.at.checked_sub(self.table.columns.len());
+            ScopeColumn {
+                qualifier: Some(self.alias.to_owned()),
+                display_name: c.name.clone(),
+                physical_name: computed.map_or_else(|| self.table.columns[c.at].name.clone(), |i| format!("__computed_{i}")),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: computed.filter(|_| !one_row)
+                    .and_then(|i| self.capture.as_ref().map(|capture| format!("{capture}.c{i}"))),
+            }
+        }).collect()
+    }
+
+    fn row_cte(&self, values: &[SqlValue], params: &mut Vec<SqlValue>) -> String {
+        let names = self.table.columns.iter().map(|c| sqlite_ident(&c.name))
+            .chain((0..self.computed.len()).map(|i| sqlite_ident(&format!("__computed_{i}"))));
+        let list: Vec<String> = names.zip(values).map(|(name, value)| {
+            params.push(value.clone());
+            format!("?{} AS {name}", params.len())
+        }).collect();
+        format!("{} AS (SELECT {})", sqlite_ident(self.alias), list.join(", "))
+    }
+
+    fn rows(&self, sess: &Session, filter: &str, params: &[SqlValue]) -> Result<Vec<(i64, Vec<SqlValue>)>, SqlError> {
+        let sql = format!("SELECT {} FROM {}{filter}", self.projection()?, self.from()?);
+        query_rows(sess, &sql, params, &self.types())
+    }
+}
+
+/// The rows of the source. Every relation of a joined source keeps its name.
+struct Source {
+    columns: Vec<ScopeColumn>,
+    rows: Vec<Vec<SqlValue>>,
+}
+
+/// The name of the common table expression with one source row.
+const SOURCE_ROW: &str = "__pql_source";
+
+impl Source {
+    fn row_cte(&self, values: &[SqlValue], params: &mut Vec<SqlValue>) -> String {
+        let list: Vec<String> = values.iter().enumerate().map(|(i, value)| {
+            params.push(value.clone());
+            format!("?{} AS s{i}", params.len())
+        }).collect();
+        // A source always has a column.
+        format!("{SOURCE_ROW} AS (SELECT {})", list.join(", "))
+    }
+}
+
 pub fn execute_merge(
     sess: &mut Session,
     m: &MergeStmt,
     tgt_meta: &TableMeta,
+    planned: Option<&MergeTarget>,
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
     use pockettsql_binder::binder::validate_write_columns;
+    let m = &on_base_table(m, tgt_meta, planned)?;
     for clause in &m.when_clauses {
         match clause {
             MergeWhen::NotMatchedByTarget { columns, values, .. } => {
@@ -65,8 +273,25 @@ pub fn execute_merge(
         .unwrap_or_else(|| m.target.table_name().to_string());
 
     // The dispatcher establishes the statement savepoint before source reads.
-    let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
-    execute_merge_inner(sess, m, tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)
+    let source = read_source(sess, m)?;
+    let target = Target::new(sess, tgt_meta, &tgt_alias, planned)?;
+    execute_merge_inner(sess, m, &target, &source, outputs)?;
+    target.drop_capture(sess)
+}
+
+/// TOP and SET ROWCOUNT limit the rows that the statement changes.
+fn limit_changes(sess: &Session, top: Option<&TopClause>, count: usize) -> Result<usize, SqlError> {
+    let mut limit = count;
+    if let Some(top) = top {
+        let mut ctx = BindContext::new(sess.conn(), sess);
+        let value = lower_in(Clause::Top, &top.expr, &mut ctx, &[])?.sql;
+        let sql = if top.percent { format!("SELECT tsql_top_limit({value}, {count})") } else { format!("SELECT tsql_top_limit({value})") };
+        let rows: i64 = sess.conn().query_row(&sql, rusqlite::params_from_iter(ctx.params.iter().map(sql_value_to_sqlite_param)), |r| r.get(0))
+            .map_err(|e| sess.map_err(e))?;
+        limit = limit.min(usize::try_from(rows).unwrap_or(0));
+    }
+    let session = usize::try_from(pockettsql_binder::SessionVarsView::rowcount_limit(sess)).unwrap_or(0);
+    Ok(if session > 0 { limit.min(session) } else { limit })
 }
 
 struct TransitionRows {
@@ -104,17 +329,14 @@ enum PendingMerge<'a> {
 
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_merge_inner(
     sess: &mut Session,
     m: &MergeStmt,
-    tgt_meta: &TableMeta,
-    tgt_alias: &str,
-    src_alias: &str,
-    src_cols: &[ColumnMeta],
-    src_rows: &[Vec<SqlValue>],
+    target: &Target<'_>,
+    source: &Source,
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
+    let tgt_meta = target.table;
     let direct_output = m.output.as_ref().is_some_and(|o| o.into_table.is_none());
     let mut transitions: Vec<_> = sess.merge_trigger_events(tgt_meta, action_events(m), direct_output, m.target_alias.as_deref().unwrap_or(&m.target.display()))?
         .into_iter().map(|event| TransitionRows { event, inserted: Vec::new(), deleted: Vec::new() }).collect();
@@ -123,63 +345,39 @@ fn execute_merge_inner(
     // Freeze the join and action predicates before applying any mutation.
     // A source row cannot match a row inserted or changed by an earlier action.
     let mut modified = HashSet::new();
-    let empty_src = vec![SqlValue::Null; src_cols.len()];
+    let empty_src = vec![SqlValue::Null; source.columns.len()];
     let mut pending = Vec::new();
 
+    let visible: Option<Vec<(String, Option<String>)>> = target.capture.as_ref().map(|_| target.columns.iter()
+        .map(|c| (c.name.clone(), tgt_meta.columns.get(c.at).map(|base| base.name.clone()))).collect());
+    let image = |item: &SelectItem| matches!(item, SelectItem::QualifiedWildcard(q)
+        if q.table_name().eq_ignore_ascii_case("inserted") || q.table_name().eq_ignore_ascii_case("deleted"));
+    if let Some(hidden) = target.columns.iter().find(|c| c.at >= tgt_meta.columns.len())
+        && m.output.as_ref().is_some_and(|out| out.items.iter().any(image))
+    {
+        return Err(SqlError::new(404, 16, 1, format!(
+            "The column reference \"inserted.{}\" is not allowed because it refers to a base table that is not being modified in this statement.", hidden.name)));
+    }
     let mut output = m.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-        sess, out, tgt_meta, Some((src_alias, src_cols, m)), None, None,
+        sess, out, tgt_meta, Some((&source.columns, m)), None, None, visible.as_deref(),
     )).transpose()?;
 
-    let target_scope: Vec<ScopeColumn> = tgt_meta
-        .columns
-        .iter()
-        .map(|c| ScopeColumn {
-            qualifier: Some(tgt_alias.to_string()),
-            display_name: c.name.clone(),
-            physical_name: c.name.clone(),
-            sql_type: c.sql_type.clone(),
-            nullable: c.nullable,
-            is_identity: c.is_identity,
-            computed_sql: None,
-        })
-        .collect();
+    let target_scope = target.scope(false);
     // Use the same target policy for the match and anti-join. Filtering
     // only the former would expose excluded rows to NOT MATCHED BY SOURCE.
-    let policies = [(Some(tgt_alias.to_owned()), tgt_meta.clone())];
-    for srow in src_rows {
-        let (src_cte_sql, mut src_params, src_scope) =
-            build_single_source_row_cte(src_alias, src_cols, srow);
-
-        let mut tgt_scope = target_scope.clone();
-        tgt_scope.extend(src_scope);
-
-        let on_sql = {
-            let mut ctx = BindContext::new(sess.conn(), sess);
-            ctx.params = src_params;
-            let b_on = lower_expr(&m.on, &mut ctx, &tgt_scope)?;
-            let mut predicates = pockettsql_binder::binder::collect_rls_predicates(
-                &policies, &target_scope, &mut ctx)?;
-            predicates.push(format!("({})", b_on.sql));
-            src_params = ctx.params;
-            predicates.join(" AND ")
-        };
-
-        let tgt_col_list: Vec<String> = tgt_meta
-            .columns
-            .iter()
-            .map(|c| format!("{}.{}", sqlite_ident(tgt_alias), sqlite_ident(&c.name)))
-            .collect();
-
-        let match_sql = format!(
-            "WITH {src_cte_sql} SELECT {}.{key}, {} FROM {} AS {} INNER JOIN {} ON ({on_sql})",
-            sqlite_ident(tgt_alias),
-            tgt_col_list.join(", "),
-            sqlite_ident(&tgt_meta.physical_name),
-            sqlite_ident(tgt_alias),
-            sqlite_ident(src_alias),
-        );
-
-        let matched = query_target_rows(sess, &match_sql, &src_params, tgt_meta)?;
+    // The rows of a view or CTE already obey the policies.
+    let policies: Vec<_> = target.capture.is_none().then(|| (Some(target.alias.to_owned()), tgt_meta.clone())).into_iter().collect();
+    for srow in &source.rows {
+        let mut ctx = BindContext::new(sess.conn(), sess);
+        let source_cte = source.row_cte(srow, &mut ctx.params);
+        let mut scope = target_scope.clone();
+        scope.extend(source.columns.iter().cloned());
+        let b_on = lower_expr(&m.on, &mut ctx, &scope)?;
+        let mut predicates = pockettsql_binder::binder::collect_rls_predicates(&policies, &target_scope, &mut ctx)?;
+        predicates.push(format!("({})", b_on.sql));
+        let match_sql = format!("WITH {source_cte} SELECT {} FROM {} INNER JOIN {SOURCE_ROW} ON ({})",
+            target.projection()?, target.from()?, predicates.join(" AND "));
+        let matched = query_rows(sess, &match_sql, &ctx.params, &target.types())?;
 
         if !matched.is_empty() {
             for (rowid, old_vals) in matched {
@@ -187,16 +385,7 @@ fn execute_merge_inner(
                 for clause in &m.when_clauses {
                     if let MergeWhen::Matched { condition, action } = clause {
                         if let Some(cond) = condition
-                            && !eval_merge_condition(
-                                sess,
-                                cond,
-                                tgt_meta,
-                                tgt_alias,
-                                &old_vals,
-                                src_alias,
-                                src_cols,
-                                srow,
-                            )?
+                            && !eval_merge_condition(sess, cond, target, &old_vals, source, srow)?
                         {
                             continue;
                         }
@@ -225,15 +414,7 @@ fn execute_merge_inner(
                 {
                     if let Some(cond) = condition
                         && !eval_merge_condition(
-                            sess,
-                            cond,
-                            tgt_meta,
-                            tgt_alias,
-                            &vec![SqlValue::Null; tgt_meta.columns.len()],
-                            src_alias,
-                            src_cols,
-                            srow,
-                        )?
+                            sess, cond, target, &vec![SqlValue::Null; target.types().len()], source, srow)?
                     {
                         continue;
                     }
@@ -250,21 +431,10 @@ fn execute_merge_inner(
         .iter()
         .any(|c| matches!(c, MergeWhen::NotMatchedBySource { .. }));
     if has_by_source {
-        let tgt_col_list: Vec<String> = tgt_meta
-            .columns
-            .iter()
-            .map(|c| sqlite_ident(&c.name))
-            .collect();
         let mut filter = BindContext::new(sess.conn(), sess);
         let predicates = pockettsql_binder::binder::collect_rls_predicates(&policies, &target_scope, &mut filter)?;
-        let mut all_sql = format!(
-            "SELECT {key}, {} FROM {} AS {}",
-            tgt_col_list.join(", "), sqlite_ident(&tgt_meta.physical_name), sqlite_ident(tgt_alias)
-        );
-        if !predicates.is_empty() {
-            all_sql.push_str(&format!(" WHERE {}", predicates.join(" AND ")));
-        }
-        let all_rows = query_target_rows(sess, &all_sql, &filter.params, tgt_meta)?;
+        let filtered = if predicates.is_empty() { String::new() } else { format!(" WHERE {}", predicates.join(" AND ")) };
+        let all_rows = target.rows(sess, &filtered, &filter.params)?;
         for (rowid, old_vals) in all_rows {
             if matched_rowids.contains(&rowid) {
                 continue;
@@ -272,16 +442,7 @@ fn execute_merge_inner(
             for clause in &m.when_clauses {
                 if let MergeWhen::NotMatchedBySource { condition, action } = clause {
                     if let Some(cond) = condition
-                        && !eval_merge_condition(
-                            sess,
-                            cond,
-                            tgt_meta,
-                            tgt_alias,
-                            &old_vals,
-                            src_alias,
-                            src_cols,
-                            &empty_src,
-                        )?
+                        && !eval_merge_condition(sess, cond, target, &old_vals, source, &empty_src)?
                     {
                         continue;
                     }
@@ -292,33 +453,34 @@ fn execute_merge_inner(
         }
     }
 
+    pending.truncate(limit_changes(sess, m.top.as_ref(), pending.len())?);
     let affected = i32::try_from(pending.len()).map_err(|_| SqlError::arithmetic_overflow("MERGE row count exceeds INT."))?;
     let pending_count = pending.len() as u64;
     // Freeze all assignments before the first write. A scalar subquery can
     // read the target indirectly (e.g. through a view), even on INSERT.
     let mut writes = Vec::with_capacity(pending.len());
     for change in pending {
-        let (write, source) = match change {
-            PendingMerge::Existing { rowid, old, action, source } => {
+        let (write, row) = match change {
+            PendingMerge::Existing { rowid, mut old, action, source: row } => {
                 let update = match action {
-                    MergeMatchedAction::Update(sets) => Some(evaluate_merge_update(
-                        sess, tgt_meta, tgt_alias, &old, src_alias, src_cols, source, sets)?),
+                    MergeMatchedAction::Update(sets) => Some(evaluate_merge_update(sess, target, &old, source, row, sets)?),
                     MergeMatchedAction::Delete => None,
                 };
-                (MergeWrite::Existing { rowid, old, update }, source)
+                old.truncate(tgt_meta.columns.len());
+                (MergeWrite::Existing { rowid, old, update }, row)
             }
-            PendingMerge::Insert { columns, values, source } => {
-                let assignment = evaluate_merge_insert(sess, tgt_meta, src_alias, src_cols, source, columns, values)?;
-                (MergeWrite::Insert(assignment), source)
+            PendingMerge::Insert { columns, values, source: row } => {
+                let assignment = evaluate_merge_insert(sess, tgt_meta, source, row, columns, values)?;
+                (MergeWrite::Insert(assignment), row)
             }
         };
-        writes.push((write, source));
+        writes.push((write, row));
     }
     // The server checks references after the last row.
     sess.defer_foreign_keys(true)?;
     let mut stored = false;
     let applied = (|| {
-    for (write, source) in writes {
+    for (write, row) in writes {
         let (event, old, new) = match write {
             MergeWrite::Existing { rowid, old, update: Some(assignment) } => {
                 let new = apply_merge_update(sess, tgt_meta, rowid, assignment)?;
@@ -345,7 +507,7 @@ fn execute_merge_inner(
                 TriggerEvent::Update => "UPDATE",
                 TriggerEvent::Delete => "DELETE",
             };
-            out.push(sess, new.as_deref(), old.as_deref(), Some((source, verb)))?;
+            out.push(sess, new.as_deref(), old.as_deref(), Some((row, verb)))?;
         }
         stored |= event != TriggerEvent::Delete;
         if let Some(rows) = transitions.iter_mut().find(|t| t.event == event) {
@@ -377,39 +539,29 @@ fn execute_merge_inner(
     Ok(())
 }
 
-type MaterializedSource = (String, Vec<ColumnMeta>, Vec<Vec<SqlValue>>);
-
-fn materialize_merge_source(
-    sess: &mut Session,
-    factor: &TableFactor,
-) -> Result<MaterializedSource, SqlError> {
-    let alias = match factor {
-        TableFactor::Table { name, alias, .. } => alias
-            .clone()
-            .unwrap_or_else(|| name.table_name().to_string()),
-        TableFactor::Derived { alias, .. }
-        | TableFactor::Values { alias, .. }
-        | TableFactor::XmlNodes { alias, .. } => alias.clone(),
-        TableFactor::TableFunction { name, alias, .. } => alias
-            .clone()
-            .unwrap_or_else(|| name.table_name().to_string()),
+fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
+    let table = match &m.source {
+        TableFactor::Nested(inner) => (**inner).clone(),
+        factor => TableRef { factor: factor.clone(), joins: Vec::new() },
+    };
+    let name = |factor: &TableFactor| match factor {
+        TableFactor::Table { name, alias, .. } | TableFactor::TableFunction { name, alias, .. } =>
+            alias.clone().unwrap_or_else(|| name.table_name().to_string()),
+        TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } | TableFactor::XmlNodes { alias, .. } => alias.clone(),
         TableFactor::Pivot { alias, .. } => alias.clone().unwrap_or_else(|| "__piv".into()),
         TableFactor::Unpivot { alias, .. } => alias.clone().unwrap_or_else(|| "__unpiv".into()),
         TableFactor::Nested(_) => String::new(),
     };
-
-    let sel = SelectStmt {
-        ctes: Vec::new(),
+    let names: Vec<String> = table.relations().into_iter().map(name).collect();
+    let select = |projection: Vec<SelectItem>| SelectStmt {
+        ctes: m.ctes.clone(),
         xml_namespaces: Vec::new(),
         body: SetExpr::Query(QuerySpec {
             distinct: false,
             top: None,
-            projection: vec![SelectItem::Wildcard],
+            projection,
             into: None,
-            from: vec![TableRef {
-                factor: factor.clone(),
-                joins: Vec::new(),
-            }],
+            from: vec![table.clone()],
             where_clause: None,
             group_by: Vec::new(),
             group_by_sets: None,
@@ -424,144 +576,79 @@ fn materialize_merge_source(
         max_recursion: None,
         query_hints: Default::default(),
     };
+    let sel = select(vec![SelectItem::Wildcard]);
     sess.check_select_permissions(&sel)?;
     let bound = bind_select(&sel, sess.conn(), sess)?;
-    let rs = sess.run_bound_query_pub(&bound)?;
-    Ok((alias, rs.columns, rs.rows))
-}
-
-fn build_single_source_row_cte(
-    alias: &str,
-    cols: &[ColumnMeta],
-    row: &[SqlValue],
-) -> (String, Vec<SqlValue>, Vec<ScopeColumn>) {
-    let mut proj = Vec::with_capacity(cols.len());
-    let mut params = Vec::with_capacity(cols.len());
-    let mut scope = Vec::with_capacity(cols.len());
-    for (i, (col, val)) in cols.iter().zip(row.iter()).enumerate() {
-        params.push(val.clone());
-        proj.push(format!("?{} AS {}", i + 1, sqlite_ident(&col.name)));
-        scope.push(ScopeColumn {
-            qualifier: Some(alias.to_string()),
-            display_name: col.name.clone(),
-            physical_name: col.name.clone(),
-            sql_type: col.sql_type.clone(),
-            nullable: col.nullable,
-            is_identity: col.is_identity,
-            computed_sql: None,
-        });
+    let mut qualifiers = Vec::with_capacity(bound.columns.len());
+    for name in &names {
+        let count = if names.len() == 1 { bound.columns.len() } else {
+            let of_relation = SelectItem::QualifiedWildcard(ObjectName { parts: vec![name.clone()] });
+            bind_select(&select(vec![of_relation]), sess.conn(), sess)?.columns.len()
+        };
+        qualifiers.extend(std::iter::repeat_n(name, count));
     }
-    let cte = format!("{} AS (SELECT {})", sqlite_ident(alias), proj.join(", "));
-    (cte, params, scope)
+    let result = sess.run_bound_query_pub(&bound)?;
+    let columns = result.columns.into_iter().zip(qualifiers).enumerate().map(|(i, (c, qualifier))| ScopeColumn {
+        qualifier: Some(qualifier.clone()),
+        physical_name: c.name.clone(),
+        display_name: c.name,
+        sql_type: c.sql_type,
+        nullable: c.nullable,
+        is_identity: c.is_identity,
+        computed_sql: Some(format!("{SOURCE_ROW}.s{i}")),
+    }).collect();
+    Ok(Source { columns, rows: result.rows })
 }
 
-fn build_row_cte(
-    alias: &str,
-    cols: &[pockettsql_catalog::ColumnCatalogMeta],
-    vals: &[SqlValue],
-    param_offset: usize,
-) -> (String, Vec<SqlValue>, Vec<ScopeColumn>) {
-    let mut proj = Vec::with_capacity(cols.len());
-    let mut params = Vec::with_capacity(cols.len());
-    let mut scope = Vec::with_capacity(cols.len());
-    for (i, (col, val)) in cols.iter().zip(vals.iter()).enumerate() {
-        params.push(val.clone());
-        proj.push(format!(
-            "?{} AS {}",
-            param_offset + i + 1,
-            sqlite_ident(&col.name)
-        ));
-        scope.push(ScopeColumn {
-            qualifier: Some(alias.to_string()),
-            display_name: col.name.clone(),
-            physical_name: col.name.clone(),
-            sql_type: col.sql_type.clone(),
-            nullable: col.nullable,
-            is_identity: col.is_identity,
-            computed_sql: None,
-        });
-    }
-    let cte = format!("{} AS (SELECT {})", sqlite_ident(alias), proj.join(", "));
-    (cte, params, scope)
-}
-
-fn query_target_rows(
-    sess: &Session,
-    sql: &str,
-    params: &[SqlValue],
-    tgt_meta: &TableMeta,
+fn query_rows(
+    sess: &Session, sql: &str, params: &[SqlValue], types: &[&SqlType],
 ) -> Result<Vec<(i64, Vec<SqlValue>)>, SqlError> {
     let mut stmt = sess.conn().prepare(sql).map_err(|e| sess.map_err(e))?;
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        params.iter().map(sql_value_to_sqlite_param).collect();
-    let mut rows = stmt
-        .query(rusqlite::params_from_iter(sqlite_params.iter()))
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter().map(sql_value_to_sqlite_param)))
         .map_err(|e| sess.map_err(e))?;
     let mut out = Vec::new();
     while let Some(r) = rows.next().map_err(|e| sess.map_err(e))? {
         let rowid: i64 = r.get(0).map_err(|e| sess.map_err(e))?;
-        let mut vals = Vec::with_capacity(tgt_meta.columns.len());
-        for (i, col) in tgt_meta.columns.iter().enumerate() {
-            let raw = r.get_ref(i + 1).map_err(|e| sess.map_err(e))?;
-            vals.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
-        }
-        out.push((rowid, vals));
+        let values = types.iter().enumerate().map(|(i, ty)| {
+            sqlite_value_to_sql_value(r.get_ref(i + 1).map_err(|e| sess.map_err(e))?, ty)
+        }).collect::<Result<_, SqlError>>()?;
+        out.push((rowid, values));
     }
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_merge_condition(
-    sess: &Session,
-    cond: &Expr,
-    tgt_meta: &TableMeta,
-    tgt_alias: &str,
-    tgt_vals: &[SqlValue],
-    src_alias: &str,
-    src_cols: &[ColumnMeta],
-    src_vals: &[SqlValue],
-) -> Result<bool, SqlError> {
-    let (src_cte, mut params, mut scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);
-    let (tgt_cte, tparams, tscope) = build_row_cte(tgt_alias, &tgt_meta.columns, tgt_vals, params.len());
-    params.extend(tparams);
-    scope.extend(tscope);
+fn query_target_rows(
+    sess: &Session, sql: &str, params: &[SqlValue], tgt_meta: &TableMeta,
+) -> Result<Vec<(i64, Vec<SqlValue>)>, SqlError> {
+    query_rows(sess, sql, params, &tgt_meta.columns.iter().map(|c| &c.sql_type).collect::<Vec<_>>())
+}
 
+fn eval_merge_condition(
+    sess: &Session, cond: &Expr, target: &Target<'_>, tgt_vals: &[SqlValue], source: &Source, src_vals: &[SqlValue],
+) -> Result<bool, SqlError> {
     let mut ctx = BindContext::new(sess.conn(), sess);
-    ctx.params = params;
+    let source_cte = source.row_cte(src_vals, &mut ctx.params);
+    let target_cte = target.row_cte(tgt_vals, &mut ctx.params);
+    let mut scope = source.columns.clone();
+    scope.extend(target.scope(true));
     let b = lower_expr(cond, &mut ctx, &scope)?;
-    let sql = format!(
-        "WITH {src_cte}, {tgt_cte} SELECT CASE WHEN ({}) THEN 1 ELSE 0 END FROM {}, {}",
-        b.sql,
-        sqlite_ident(src_alias),
-        sqlite_ident(tgt_alias)
-    );
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        ctx.params.iter().map(sql_value_to_sqlite_param).collect();
-    let flag: i64 = sess
-        .conn()
-        .query_row(&sql, rusqlite::params_from_iter(sqlite_params.iter()), |r| r.get(0))
+    let sql = format!("WITH {source_cte}, {target_cte} SELECT CASE WHEN ({}) THEN 1 ELSE 0 END FROM {SOURCE_ROW}, {}",
+        b.sql, sqlite_ident(target.alias));
+    let flag: i64 = sess.conn()
+        .query_row(&sql, rusqlite::params_from_iter(ctx.params.iter().map(sql_value_to_sqlite_param)), |r| r.get(0))
         .map_err(|e| sess.map_err(e))?;
     Ok(flag != 0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_merge_update(
-    sess: &Session,
-    tgt_meta: &TableMeta,
-    tgt_alias: &str,
-    old_vals: &[SqlValue],
-    src_alias: &str,
-    src_cols: &[ColumnMeta],
-    src_vals: &[SqlValue],
-    sets: &[(String, Expr)],
+    sess: &Session, target: &Target<'_>, old_vals: &[SqlValue], source: &Source, src_vals: &[SqlValue], sets: &[(String, Expr)],
 ) -> Result<MergeAssignment, SqlError> {
-    let (src_cte, mut params, mut scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);
-    let (tgt_cte, tparams, tscope) = build_row_cte(tgt_alias, &tgt_meta.columns, old_vals, params.len());
-    params.extend(tparams);
-    scope.extend(tscope);
-
+    let tgt_meta = target.table;
     let mut ctx = BindContext::new(sess.conn(), sess);
-    ctx.params = params;
+    let src_cte = source.row_cte(src_vals, &mut ctx.params);
+    let tgt_cte = target.row_cte(old_vals, &mut ctx.params);
+    let mut scope = source.columns.clone();
+    scope.extend(target.scope(true));
 
     let mut eval_proj = Vec::with_capacity(sets.len());
     let mut target_col_indices = Vec::with_capacity(sets.len());
@@ -586,8 +673,8 @@ fn evaluate_merge_update(
     let eval_sql = format!(
         "WITH {src_cte}, {tgt_cte} SELECT {} FROM {}, {}",
         eval_proj.join(", "),
-        sqlite_ident(src_alias),
-        sqlite_ident(tgt_alias)
+        SOURCE_ROW,
+        sqlite_ident(target.alias)
     );
     evaluate_assignment(sess, tgt_meta, &eval_sql, &ctx.params, target_col_indices)
 }
@@ -664,8 +751,7 @@ fn apply_merge_update(
 fn evaluate_merge_insert(
     sess: &mut Session,
     tgt_meta: &TableMeta,
-    src_alias: &str,
-    src_cols: &[ColumnMeta],
+    source: &Source,
     src_vals: &[SqlValue],
     columns: &[String],
     values: &[Expr],
@@ -695,9 +781,8 @@ fn evaluate_merge_insert(
         return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
     }
 
-    let (src_cte, params, scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);
     let mut ctx = BindContext::new(sess.conn(), sess);
-    ctx.params = params;
+    let src_cte = source.row_cte(src_vals, &mut ctx.params);
     let mut eval_proj = Vec::with_capacity(values.len());
     for (v, &index) in values.iter().zip(&target_cols) {
         let col = &tgt_meta.columns[index];
@@ -709,7 +794,7 @@ fn evaluate_merge_insert(
             eval_proj.push(column_default(col, tgt_meta, &mut ctx)?.unwrap_or_else(|| "NULL".into()));
             continue;
         }
-        let be = lower_in(Clause::Values, v, &mut ctx, &scope)?;
+        let be = lower_in(Clause::Values, v, &mut ctx, &source.columns)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
     }
@@ -717,7 +802,7 @@ fn evaluate_merge_insert(
     let eval_sql = format!(
         "WITH {src_cte} SELECT {} FROM {}",
         eval_proj.join(", "),
-        sqlite_ident(src_alias)
+        SOURCE_ROW
     );
     evaluate_assignment(sess, tgt_meta, &eval_sql, &ctx.params, target_cols)
 }

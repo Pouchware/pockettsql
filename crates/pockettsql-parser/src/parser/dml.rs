@@ -323,7 +323,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_merge(&mut self) -> Result<MergeStmt, SqlError> {
         self.expect_kw("MERGE")?;
-        let _ = self.parse_top_clause()?;
+        let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;
         self.skip_table_hints()?;
@@ -404,6 +404,8 @@ impl<'a> Parser<'a> {
         let output = self.parse_output_clause()?;
         self.skip_dml_option_clause();
         Ok(MergeStmt {
+            ctes: Vec::new(),
+            top,
             target,
             target_alias,
             source,

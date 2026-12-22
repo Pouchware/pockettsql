@@ -1,5 +1,6 @@
 use pockettsql_types::collation::Name;
 use pockettsql_types::error::ErrorOrigin;
+use pockettsql_types::message;
 use pockettsql_parser::{IndexKind, SelectAssignStmt, SetOptionStmt};
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -1112,7 +1113,7 @@ impl Session {
                             ),
                         ));
                     }
-                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, msg)
+                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, message::throw_text(msg))
                         .with_origin(ErrorOrigin::Throw))
                 } else if let Some(err) = self.last_catch_error.clone() {
                     Err(err.with_origin(ErrorOrigin::Throw))
@@ -1140,32 +1141,23 @@ impl Session {
                     SqlValue::BigInt(n) => (*n as i32, true, String::new()),
                     _ => (50000, false, raw_val.to_display_string()),
                 };
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr_typed(a, None)?);
-                }
-                let (def_sev_opt, msg) = if is_msg_id {
-                    if let Some((def_sev, tmpl)) = self.instance.lookup_custom_message(err_num) {
-                        (Some(def_sev), format_raiserror_message(&tmpl, &eval_args))
-                    } else if err_num > 50000 {
-                        return Err(SqlError::new(
-                            18054,
-                            16,
-                            1,
-                            format!(
-                                "Error {err_num} was raised, but no message with that error number was found in sys.messages."
-                            ),
-                        ));
-                    } else if eval_args.is_empty() {
-                        (None, format!("Error {err_num}"))
-                    } else {
-                        let arg_strs: Vec<String> =
-                            eval_args.iter().map(|v| v.to_display_string()).collect();
-                        (None, format!("Error {err_num}: {}", arg_strs.join(", ")))
+                let mut values = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    if let Expr::Var(name) = arg
+                        && let Some((ty, _)) = self.vars.get(&name.name_key())
+                        && !message::accepts(ty)
+                    {
+                        return Err(pockettsql_binder::ddl::refused_substitution(ty, i));
                     }
-                } else {
-                    (None, format_raiserror_message(&raw_msg, &eval_args))
-                };
+                    values.push(message::Argument::from(&self.eval_expr_typed(arg, None)?));
+                }
+                if is_msg_id && (err_num < 13000 || err_num == 50000) {
+                    return Err(SqlError::new(2732, 16, 1, format!(
+                        "Error number {err_num} is invalid. The number must be from 13000 through 2147483647 and it cannot be 50000."))
+                        .with_origin(ErrorOrigin::RaiseError));
+                }
+                let custom = if is_msg_id { self.instance.lookup_custom_message(err_num) } else { None };
+                let def_sev_opt = custom.as_ref().map(|(severity, _)| *severity);
                 let sev_i64 = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?
                     .as_i64()?
@@ -1183,6 +1175,19 @@ impl Session {
                     1
                 } else {
                     st_i64.clamp(0, 255) as u8
+                };
+                let text = match &custom {
+                    Some((_, template)) => message::format(template, &values),
+                    None if !is_msg_id => message::format(&raw_msg, &values),
+                    None if err_num > 50000 => Err(SqlError::new(18054, 16, 1, format!(
+                        "Error {err_num}, severity {sev}, state {st} was raised, but no message with that error number was found in sys.messages. If error is larger than 50000, make sure the user-defined message is added using sp_addmessage."))),
+                    None => Ok(format!("Error {err_num}")),
+                };
+                let msg = match text {
+                    Ok(text) => text,
+                    // A TRY block only sees what has the severity of an error.
+                    Err(_) if sev < 11 && self.try_depth > 0 => return Ok(FlowSignal::None),
+                    Err(error) => return Err(error.with_origin(ErrorOrigin::RaiseError)),
                 };
                 if sev >= 11 {
                     Err(SqlError::user_error(err_num, sev, st, msg).with_origin(ErrorOrigin::RaiseError))

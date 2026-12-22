@@ -2,7 +2,8 @@
 //! it compiles the batch, so no statement of the batch runs.
 use pockettsql_types::collation::Name;
 use super::*;
-use pockettsql_parser::{InlineIndex, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList};
+use pockettsql_parser::{Expr, InlineIndex, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList, VarDecl};
+use pockettsql_types::message;
 
 /// Tells whether a table exists. The server compiles a statement on a missing
 /// table only when it runs.
@@ -10,26 +11,60 @@ pub type Exists<'a> = &'a dyn Fn(&ObjectName) -> bool;
 
 /// Check every statement, also in branches that do not run.
 pub fn check_batch(statements: &StmtList, exists: Exists<'_>) -> Result<(), SqlError> {
+    check_list(statements, exists, &mut Vec::new())
+}
+
+/// A variable that RAISERROR cannot print. `at` counts its values from zero.
+pub fn refused_substitution(ty: &SqlType, at: usize) -> SqlError {
+    let name = match ty {
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } =>
+            format!("{}({precision},{scale})", ty.sql_server_name()),
+        _ => ty.sql_server_name().to_owned(),
+    };
+    // The message, severity and state come first.
+    message::refused_type(&name, at + 4)
+}
+
+fn check_list<'a>(statements: &'a StmtList, exists: Exists<'_>, refused: &mut Vec<&'a VarDecl>) -> Result<(), SqlError> {
     for (i, stmt) in statements.iter().enumerate() {
         match stmt {
             Stmt::If { then_branch, else_branch, .. } => {
-                check_batch(then_branch, exists)?;
+                check_list(then_branch, exists, refused)?;
                 if let Some(branch) = else_branch {
-                    check_batch(branch, exists)?;
+                    check_list(branch, exists, refused)?;
                 }
             }
-            Stmt::While { body, .. } | Stmt::BeginEnd(body) => check_batch(body, exists)?,
+            Stmt::While { body, .. } | Stmt::BeginEnd(body) => check_list(body, exists, refused)?,
             Stmt::TryCatch { try_body, catch_body } => {
-                check_batch(try_body, exists)?;
-                check_batch(catch_body, exists)?;
+                check_list(try_body, exists, refused)?;
+                check_list(catch_body, exists, refused)?;
             }
-            _ => check_statement(stmt, exists).map_err(|mut error| {
+            _ => check_variables(stmt, refused).and_then(|()| check_statement(stmt, exists)).map_err(|mut error| {
                 if let Some(line) = statements.line(i) {
                     error.locate(line, None);
                 }
                 error
             })?,
         }
+    }
+    Ok(())
+}
+
+/// Only the declarations of the batch tell the types before it runs.
+fn check_variables<'a>(stmt: &'a Stmt, refused: &mut Vec<&'a VarDecl>) -> Result<(), SqlError> {
+    match stmt {
+        Stmt::Declare(variables) => refused.extend(variables.iter()
+            .filter(|v| v.table_type.is_none() && !message::accepts(&v.sql_type))),
+        Stmt::RaisError { args, .. } if !refused.is_empty() => {
+            for (at, arg) in args.iter().enumerate() {
+                if let Expr::Var(name) = arg
+                    && let Some(variable) = refused.iter().find(|v| v.name.same_name(name))
+                {
+                    return Err(refused_substitution(&variable.sql_type, at));
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

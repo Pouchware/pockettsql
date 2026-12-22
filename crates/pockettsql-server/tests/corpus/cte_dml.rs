@@ -357,6 +357,52 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "identity_after_a_trigger_without_an_identity",
+            setup: "CREATE TABLE ItA (id INT IDENTITY(10, 5), q INT); CREATE TABLE ItLog (a INT);
+                    EXEC('CREATE TRIGGER ItTr ON ItA AFTER INSERT AS BEGIN SET NOCOUNT ON; INSERT ItLog SELECT q FROM inserted END');",
+            query: "INSERT ItA VALUES (1); SELECT @@IDENTITY, SCOPE_IDENTITY();
+                    INSERT ItLog VALUES (2); SELECT @@IDENTITY, SCOPE_IDENTITY();
+                    INSERT ItA VALUES (3); MERGE ItLog t USING (SELECT 9 AS a) s ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (a); SELECT @@IDENTITY, SCOPE_IDENTITY();",
+            expected_rows: vec![vec!["10", "10"], vec!["NULL", "NULL"], vec!["NULL", "NULL"]],
+        },
+        Scenario {
+            name: "exec_with_default_arguments",
+            setup: "EXEC('CREATE PROCEDURE ExD @a INT = 1, @b VARCHAR(10) = ''dd'', @o INT = 7 OUTPUT AS BEGIN SELECT @a, @b, @o; SET @o = 9 END');",
+            query: "EXEC ExD DEFAULT, DEFAULT, DEFAULT; EXEC ExD 5, DEFAULT; EXEC ExD @b = DEFAULT, @a = 3;
+                    DECLARE @o INT = 3; EXEC ExD DEFAULT, 'q', @o OUTPUT; SELECT @o;",
+            expected_rows: vec![vec!["1", "dd", "7"], vec!["5", "dd", "7"], vec!["3", "dd", "7"], vec!["1", "q", "3"], vec!["9"]],
+        },
+        Scenario {
+            name: "messages_follow_printf",
+            setup: "",
+            query: "BEGIN TRY RAISERROR('[%5d][%-5d][%05d][%x][%#X][%.2s][%-6s][%*d][%s]', 16, 3, 42, 42, 42, 255, 255, 'abc', 'ab', 4, 7) END TRY BEGIN CATCH SELECT ERROR_MESSAGE(), ERROR_STATE() END CATCH;
+                    BEGIN TRY RAISERROR('%d', 16, 1, 'abc') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY() END CATCH;
+                    BEGIN TRY RAISERROR('100%', 16, 1) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY THROW 50001, '5%% of 100%', 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), LEN(ERROR_MESSAGE()) END CATCH;
+                    SELECT FORMATMESSAGE('%03d|%s|%d', 7, 'x', NULL), LEN(FORMATMESSAGE('%s', REPLICATE('x', 3000)));",
+            expected_rows: vec![
+                vec!["[   42][42   ][00042][ff][0XFF][ab][ab    ][   7][(null)]", "3"],
+                vec!["2786", "16"],
+                vec!["2787", "Invalid format specification: '%'."],
+                vec!["50001", "0"],
+                vec!["007|x|(null)", "2047"],
+            ],
+        },
+        Scenario {
+            name: "constraint_errors_of_a_table_with_a_trigger",
+            setup: "CREATE TABLE TrO (id INT PRIMARY KEY); CREATE TABLE TrK (id INT PRIMARY KEY, c VARCHAR(9) CONSTRAINT TrKu UNIQUE, o INT NULL CONSTRAINT TrKo REFERENCES TrO(id), p INT NULL CONSTRAINT TrKp REFERENCES TrK(id));
+                    INSERT TrO VALUES (1); INSERT TrK VALUES (1, 'a', 1, 1); EXEC('CREATE TRIGGER TrKt ON TrK AFTER INSERT, UPDATE, DELETE AS SET NOCOUNT ON');",
+            query: "BEGIN TRY INSERT TrK VALUES (2, 'A', 1, 1) END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY INSERT TrK VALUES (2, 'b', 1, 99) END TRY BEGIN CATCH SELECT LEFT(ERROR_MESSAGE(), 91) END CATCH;
+                    INSERT TrK VALUES (2, 'b', 1, 1);
+                    BEGIN TRY DELETE TrK WHERE id = 1 END TRY BEGIN CATCH SELECT LEFT(ERROR_MESSAGE(), 89) END CATCH;",
+            expected_rows: vec![
+                vec!["Violation of UNIQUE KEY constraint 'TrKu'. Cannot insert duplicate key in object 'dbo.TrK'. The duplicate key value is (A)."],
+                vec!["The INSERT statement conflicted with the FOREIGN KEY SAME TABLE constraint \"TrKp\". The conf"],
+                vec!["The DELETE statement conflicted with the SAME TABLE REFERENCE constraint \"TrKp\". The conf"],
+            ],
+        },
+        Scenario {
             name: "translate_follows_the_collation",
             setup: "",
             query: "SELECT TRANSLATE('Alpha', 'abc', 'xyz'), TRANSLATE('Alpha', 'aA', '12'), TRANSLATE('ABC' COLLATE Latin1_General_CS_AS, 'abc', 'xyz'), TRANSLATE('[a]', '[]', '()');

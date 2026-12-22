@@ -1,5 +1,8 @@
 use super::string_convert::*;
 use super::*;
+use pockettsql_types::message::{self, Argument};
+
+const FORMAT_FAILURE: &str = "Error: 50000, Severity: -1, State: 1. (Params:). The error is printed in terse mode because there was error during formatting. Tracing, ETW, notifications etc are skipped.\r\n";
 
 pub(super) fn register_system_udfs(
     conn: &Connection,
@@ -332,11 +335,18 @@ pub(super) fn register_system_udfs(
                 return Ok(Value::Null);
             }
             let tmpl = value_ref_to_string(ctx.get_raw(0));
-            let mut arg_vals = Vec::with_capacity(ctx.len().saturating_sub(1));
-            for i in 1..ctx.len() {
-                arg_vals.push(ctx.get_raw(i));
-            }
-            Ok(Value::Text(format_message_template(&tmpl, &arg_vals)))
+            let kinds = ctx.get_raw(1).as_str().unwrap_or_default().to_owned();
+            let arguments: Vec<Argument<'_>> = kinds.chars().zip(2..ctx.len()).map(|(kind, i)| match (kind, ctx.get_raw(i)) {
+                (_, ValueRef::Null) => Argument::Null,
+                ('s', ValueRef::Integer(n)) => Argument::Small(n),
+                ('i', ValueRef::Integer(n)) => Argument::Int(n),
+                ('b', ValueRef::Integer(n)) => Argument::BigInt(n),
+                ('v', ValueRef::Blob(bytes)) => Argument::Binary(bytes.into()),
+                ('v', value) => Argument::Text(value_ref_to_string(value).into()),
+                _ => Argument::Other,
+            }).collect();
+            // A failure does not stop the statement.
+            Ok(Value::Text(message::format(&tmpl, &arguments).unwrap_or_else(|_| FORMAT_FAILURE.into())))
         },
     )?;
     let rt_evdata = Arc::clone(&runtime);

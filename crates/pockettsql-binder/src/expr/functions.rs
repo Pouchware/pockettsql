@@ -816,8 +816,21 @@ fn lower_call_body(
                     arg_sqls[0]
                 ),
             };
-            let mut call_args = Vec::with_capacity(arg_sqls.len());
+            let mut kinds = String::with_capacity(arg_types.len());
+            for (i, (ty, arg)) in arg_types.iter().zip(args).enumerate().skip(1) {
+                let literal = matches!(arg, FunctionArg::Expr(Expr::Float(_) | Expr::Int(_)));
+                kinds.push(match ty {
+                    SqlType::Int => 'i',
+                    SqlType::TinyInt | SqlType::SmallInt => 's',
+                    SqlType::BigInt => 'b',
+                    _ if literal => 'o',
+                    ty if pockettsql_types::message::accepts(ty) => 'v',
+                    ty => return Err(pockettsql_types::message::refused_type(ty.sql_server_name(), i)),
+                });
+            }
+            let mut call_args = Vec::with_capacity(arg_sqls.len() + 1);
             call_args.push(tmpl_expr);
+            call_args.push(format!("'{kinds}'"));
             call_args.extend(arg_sqls.iter().skip(1).cloned());
             BoundExpr {
                 sql: format!("tsql_formatmessage({})", call_args.join(", ")),

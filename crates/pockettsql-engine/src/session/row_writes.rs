@@ -613,7 +613,7 @@ impl Session {
         let args = bound.params.iter().map(sql_value_to_sqlite_param);
         let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
         let (mut keys, mut deleted) = (Vec::new(), Vec::new());
-        while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+        while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err_for_write(e, bound))? {
             keys.push(row.get(0).map_err(|e| self.map_sqlite_err(e))?);
             deleted.push(table.columns.iter().enumerate().map(|(i, c)| {
                 sqlite_value_to_sql_value(row.get_ref(i + 1).map_err(|e| self.map_sqlite_err(e))?, &c.sql_type)

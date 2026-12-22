@@ -529,6 +529,11 @@ fn execute_merge_inner(
     })();
     sess.defer_foreign_keys(false)?;
     applied?;
+    if !tgt_meta.columns.iter().any(|c| c.is_identity)
+        && m.when_clauses.iter().any(|clause| matches!(clause, MergeWhen::NotMatchedByTarget { .. }))
+    {
+        sess.clear_insert_identity();
+    }
     sess.set_rowcount(affected);
     if let Some(out) = output {
         out.finish(sess, outputs)?;

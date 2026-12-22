@@ -70,6 +70,8 @@ pub struct RpcParam {
     pub sql_type: SqlType,
     pub is_output: bool,
     pub is_encrypted: bool,
+    /// The caller asks for the default of the declaration. The value is NULL.
+    pub use_default: bool,
     pub tvp_type: Option<String>,
     pub tvp_cols: Vec<(String, SqlType)>,
     pub tvp_rows: Option<Vec<Vec<SqlValue>>>,
@@ -88,6 +90,7 @@ impl RpcParam {
             sql_type,
             is_output,
             is_encrypted: false,
+            use_default: false,
             tvp_type: None,
             tvp_cols: Vec::new(),
             tvp_rows: None,

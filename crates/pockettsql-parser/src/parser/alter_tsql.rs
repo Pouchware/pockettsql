@@ -1736,10 +1736,19 @@ impl<'a> Parser<'a> {
                         value: ident,
                         is_unicode: false,
                     }
+                } else if self.eat_kw("DEFAULT") {
+                    Expr::Default
                 } else {
                     self.parse_expr()?
                 };
                 let is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+                if is_output && !matches!(value, Expr::Var(_)) {
+                    return Err(SqlError::new(179, 15, 1,
+                        "Cannot use the OUTPUT option when passing a constant to a stored procedure."));
+                }
+                if name.is_none() && args.iter().any(|arg: &ExecArg| arg.name.is_some()) {
+                    return Err(pockettsql_types::message::unnamed_argument(args.len() + 1));
+                }
                 args.push(ExecArg {
                     name,
                     value,

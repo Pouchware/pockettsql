@@ -22,7 +22,7 @@ mod column_properties;
 pub use column_properties::check_column_properties;
 mod constraint_names;
 mod declaration;
-pub use declaration::{check_indexes, check_batch, check_statement};
+pub use declaration::{check_indexes, check_batch, check_statement, refused_substitution};
 mod dependents;
 mod determinism;
 mod foreign_keys;

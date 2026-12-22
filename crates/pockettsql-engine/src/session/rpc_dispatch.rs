@@ -1253,12 +1253,20 @@ impl Session {
                         sql_type: SqlType::NVarChar(None),
                         is_output: false,
                         is_encrypted: false,
+                        use_default: false,
                         tvp_type: Some(tm.table_name.clone()),
                         tvp_cols: cols,
                         tvp_rows: Some(rows),
                     });
                     continue;
                 }
+            }
+            if matches!(arg.value, Expr::Default) {
+                let mut param = RpcParam::simple(
+                    arg.name.clone().map(|n| format!("@{n}")), SqlValue::Null, SqlType::Null, false);
+                param.use_default = true;
+                rpc_params.push(param);
+                continue;
             }
             let text = exec_stmt.dynamic.then(|| unicode_text(&arg.value));
             let value = text.as_ref().unwrap_or(&arg.value);
@@ -1507,7 +1515,7 @@ impl Session {
             for (i, d) in decls.iter().enumerate() {
                 bindings.check_direction(i, arguments, &d.orig_name, d.is_output)?;
                 if let Some(table_type) = self.table_type_name(&d.sql_type)? {
-                    let provided = bindings.position(i).map(|pos| &arguments[pos]);
+                    let provided = bindings.given(i, arguments);
                     if needs_wal_sql {
                         decl_inits.push(self.table_parameter_sql(&d.orig_name, &table_type, provided)?);
                     }
@@ -1516,7 +1524,7 @@ impl Session {
                 }
                 let (target, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
                 let provided = bindings.position(i).map(|pos| &arguments[pos]);
-                let (var_type, val) = match provided {
+                let (var_type, val) = match provided.filter(|p| !p.use_default) {
                     Some(p)
                         if p.is_encrypted
                             || (matches!(&p.value, SqlValue::Binary(_))

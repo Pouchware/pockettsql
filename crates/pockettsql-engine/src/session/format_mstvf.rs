@@ -386,40 +386,6 @@ pub(super) fn first_select_table_name(sel: &SelectStmt) -> &str {
 
 pub(super) use pockettsql_types::xml_escape as xml_escape_attr;
 
-pub(super) fn format_raiserror_message(template: &str, args: &[SqlValue]) -> String {
-    if args.is_empty() {
-        return template.to_string();
-    }
-    let mut out = String::with_capacity(template.len());
-    let chars: Vec<char> = template.chars().collect();
-    let mut i = 0usize;
-    let mut arg_idx = 0usize;
-    while i < chars.len() {
-        if chars[i] == '%' && i + 1 < chars.len() {
-            if chars[i + 1] == '%' {
-                out.push('%');
-                i += 2;
-                continue;
-            }
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], '-' | '+' | '.' | '*' | 'l' | 'I')) {
-                j += 1;
-            }
-            if j < chars.len() && matches!(chars[j], 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 's' | 'S') {
-                if let Some(val) = args.get(arg_idx) {
-                    out.push_str(&val.to_display_string());
-                    arg_idx += 1;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
 pub(super) fn remap_sqlite_numbered_params(
     sql_frag: &str,
     all_params: &[rusqlite::types::Value],

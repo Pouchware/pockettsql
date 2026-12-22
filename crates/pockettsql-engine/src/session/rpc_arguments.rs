@@ -55,6 +55,11 @@ impl Bindings {
         Ok(())
     }
 
+    /// The argument with a value, unlike one that asks for the default.
+    pub(super) fn given<'a>(&self, index: usize, args: &'a [RpcParam]) -> Option<&'a RpcParam> {
+        self.position(index).map(|pos| &args[pos]).filter(|arg| !arg.use_default)
+    }
+
     pub(super) fn position(&self, index: usize) -> Option<usize> {
         let pos = if self.large.is_empty() {
             self.inline[index]
@@ -98,15 +103,7 @@ pub(super) fn bind<'d, 'a, D, A>(
         let name = supplied(arg);
         let target = if name.is_empty() {
             if named {
-                return Err(SqlError::new(
-                    119,
-                    15,
-                    1,
-                    format!(
-                        "Must pass parameter number {} and subsequent parameters as '@name = value'.",
-                        index + 1
-                    ),
-                ));
+                return Err(pockettsql_types::message::unnamed_argument(index + 1));
             }
             index
         } else {

@@ -78,6 +78,7 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcCall, SqlError> {
             };
             let mut rp = RpcParam::simple(name, value, sql_type, is_output);
             rp.is_encrypted = is_encrypted;
+            rp.use_default = (status_flags & 0x02) != 0;
             params.push(rp);
         }
     }
@@ -177,6 +178,7 @@ fn parse_tvp_param(
         sql_type: SqlType::NVarChar(None),
         is_output,
         is_encrypted: false,
+        use_default: false,
         tvp_type: Some(full_type),
         tvp_cols,
         tvp_rows: Some(rows),
@@ -946,8 +948,8 @@ where
 
         let status_flags = payload[pos];
         pos += 1;
-        // OUTPUT or encrypted parameters fall back to general parse_rpc
-        if (status_flags & 0x09) != 0 {
+        // OUTPUT, default or encrypted parameters fall back to general parse_rpc
+        if (status_flags & 0x0B) != 0 {
             return None;
         }
         if payload.get(pos) == Some(&0xF3) {

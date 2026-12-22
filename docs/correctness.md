@@ -4703,6 +4703,22 @@ Known differences:
 - The rows that a cascade of a foreign key changes are not checked.
 - `NOEXPAND` on a view without an index is ignored (8171).
 
+### Message texts, default arguments and @@IDENTITY
+
+Measured on SQL Server 2022.
+
+- `RAISERROR` and `FORMATMESSAGE` format like `printf`: flags, width, precision, `*`, `%x`, `%o`, `%u` and
+  `%I64d`. A value of another type gives 2786, an unknown specification 2787, and a type such as `bit` or
+  `datetime` 2748 before the batch runs. A missing value prints `(null)`. A message has at most 2047
+  characters and then ends with `...`. `THROW` loses its whole text when a `%` escapes nothing.
+- `EXEC p DEFAULT` and a client parameter without a value (`SqlParameter.Value = null`) use the default of
+  the declaration. Earlier versions passed NULL for such a parameter.
+- An `INSERT` into a table without an identity column sets `@@IDENTITY` to NULL, but not inside a trigger.
+
+Known differences: `sp_executesql` accepts `DEFAULT` for its declarations (214), system procedures do not
+count their arguments (8144), `@@ERROR` is 2786 instead of 50000 after a `RAISERROR` with a severity over 10
+that cannot be formatted, and the messages of the server below 50000 have no text.
+
 ### Recursive CTEs, .WRITE and ISNUMERIC
 
 Measured on SQL Server 2022. A recursive CTE stops with error 530 after 100 steps, also in a view, an

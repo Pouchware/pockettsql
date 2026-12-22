@@ -1540,7 +1540,12 @@ impl Session {
         self.run_bound_query(bound)
     }
 
+    /// An INSERT into a table without an identity column forgets the last
+    /// value, but not in a trigger: the caller still reads its own.
     pub(crate) fn clear_insert_identity(&mut self) {
+        if self.trigger_depth > 0 {
+            return;
+        }
         self.scope_identity = None;
         self.last_identity = None;
     }

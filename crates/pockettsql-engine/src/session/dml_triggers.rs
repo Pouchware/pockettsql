@@ -179,9 +179,9 @@ impl Session {
         let mut final_raw_args = Vec::with_capacity(cf.params.len());
         for (i, dp) in cf.params.iter().enumerate() {
             bindings.check_direction(i, params, &dp.name, dp.is_output)?;
-            if let Some(index) = bindings.position(i) {
+            if let Some(param) = bindings.given(i, params) {
                 let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &dp.sql_type)?;
-                let value = coerce_value(params[index].value.clone(), &eff_ty)?;
+                let value = coerce_value(param.value.clone(), &eff_ty)?;
                 final_raw_args.push(sql_value_to_sqlite_param(&value));
             } else if let Some(def_expr) = &dp.default {
                 let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &dp.sql_type)?;
@@ -328,7 +328,7 @@ impl Session {
                 proc_cursor_vars.insert(p.name.name_key(), None);
                 continue;
             }
-            let provided = bindings.position(idx).map(|pos| &params[pos]);
+            let provided = bindings.given(idx, params);
 
             if let Some(tt_obj) = &p.table_type {
                 if let Some(alias_ty) = self.resolve_alias_obj(tt_obj)? {
@@ -857,7 +857,7 @@ impl Session {
                 .query(rusqlite::params_from_iter(sqlite_params.iter()))
                 .map_err(|e| self.map_sqlite_err(e))?;
             let mut rows = Vec::new();
-            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err_for_write(e, &bound))? {
                 rows.push(capture.read(self, &meta, row)?);
             }
             rows

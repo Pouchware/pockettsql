@@ -403,6 +403,52 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "computed_text_compares_by_its_collation",
+            setup: "CREATE TABLE CtT (id INT, v VARCHAR(9), b VARCHAR(9) COLLATE Latin1_General_BIN2); INSERT CtT VALUES (1, 'beta', 'beta'), (2, 'Alfa', 'Alfa'), (3, '_x', '_x'), (4, 'BETA', 'BETA');",
+            query: "SELECT v FROM (VALUES ('b'), ('A'), ('_')) t(v) ORDER BY v; SELECT COUNT(DISTINCT v) FROM (VALUES ('b'), ('B'), ('_')) t(v);
+                    SELECT COUNT(*) FROM (SELECT DISTINCT value FROM STRING_SPLIT('b,B,_', ',')) t;
+                    SELECT COUNT(DISTINCT v + 'x'), COUNT(DISTINCT ISNULL(v, '')), COUNT(DISTINCT b + 'x') FROM CtT;
+                    SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(v, 'x') x FROM CtT) t; SELECT COUNT(*) FROM (SELECT v + 'x' x FROM CtT GROUP BY v + 'x') t;
+                    SELECT id FROM CtT ORDER BY b + '', id;
+                    SELECT COUNT(*) FROM OPENJSON('{\"a\":1,\"A\":2}') WHERE [key] = 'a';",
+            expected_rows: vec![
+                vec!["_"], vec!["A"], vec!["b"], vec!["2"], vec!["2"], vec!["3", "3", "4"], vec!["3"], vec!["3"],
+                vec!["2"], vec!["4"], vec!["3"], vec!["1"], vec!["1"],
+            ],
+        },
+        Scenario {
+            name: "stored_dates_do_not_depend_on_dateformat",
+            setup: "CREATE TABLE SdT (d DATETIME, e DATE, x DATETIME2 NULL, m AS MONTH(d)); INSERT SdT (d, e) VALUES ('20240801', '20240801');",
+            query: "SET DATEFORMAT dmy; SELECT MONTH(d), m, DATENAME(MONTH, d), DATEDIFF(DAY, '20240101', d), CONVERT(CHAR(8), DATEADD(DAY, 1, d), 112), CONVERT(CHAR(8), CAST(d AS DATE), 112) FROM SdT;
+                    UPDATE SdT SET x = d; SELECT CONVERT(CHAR(8), x, 112) FROM SdT;
+                    DECLARE @d DATETIME = '20240801'; SELECT MONTH(@d), DATEPART(DAY, @d);
+                    SELECT CONVERT(CHAR(8), CAST('03/04/2024' AS DATETIME), 112), MONTH('03/04/2024'), CONVERT(CHAR(8), IIF(1 = 0, @d, '03/04/2024'), 112), CONVERT(CHAR(8), TRY_CAST('12/13/2024' AS DATETIME), 112);",
+            expected_rows: vec![
+                vec!["8", "8", "August", "213", "20240802", "20240801"], vec!["20240801"], vec!["8", "1"], vec!["20240403", "4", "20240403", "NULL"],
+            ],
+        },
+        Scenario {
+            name: "week_numbers_follow_datefirst",
+            setup: "",
+            query: "SET DATEFIRST 1; SELECT DATEPART(WEEK, '20240204'), DATEPART(WEEK, '20240205'), DATENAME(WEEK, '20230102'); SET DATEFIRST 3; SELECT DATEPART(WEEK, '20240207'), DATEPART(WEEK, '20230103'); SET DATEFIRST 7; SELECT DATEPART(WEEK, '20240204');",
+            expected_rows: vec![vec!["5", "6", "2"], vec!["7", "1"], vec!["6"]],
+        },
+        Scenario {
+            name: "language_names_months_and_days",
+            setup: "",
+            query: "SET LANGUAGE Turkish; SELECT DATENAME(MONTH, '20240801'), DATENAME(WEEKDAY, '20240801'), CONVERT(NVARCHAR(30), CAST('20240801' AS DATETIME), 106), CONVERT(VARCHAR(30), CAST('20240801' AS DATETIME), 106), CONVERT(CHAR(8), CAST(N'5 Ocak 2024' AS DATE), 112), CONVERT(CHAR(8), TRY_CAST('5 Feb 2024' AS DATE), 112), @@LANGID;
+                    SET LANGUAGE German; SELECT DATENAME(MONTH, '20240301'), CONVERT(CHAR(8), CAST('5 Dez 2024' AS DATE), 112); SET LANGUAGE us_english; SELECT DATENAME(MONTH, '20240301');",
+            expected_rows: vec![
+                vec!["Ağustos", "Perşembe", "01 Ağu 2024", "01 Agu 2024", "20240105", "NULL", "22"], vec!["März", "20241205"], vec!["March"],
+            ],
+        },
+        Scenario {
+            name: "one_letter_changes_case_to_one_letter",
+            setup: "",
+            query: "SELECT UNICODE(LOWER(N'İ')), LEN(LOWER(N'İ')), UPPER(N'ß'), UNICODE(LOWER(N'ẞ')), UPPER(N'ÿ'), UNICODE(UPPER(N'µ')), UNICODE(UPPER(N'ﬁ')), UNICODE(LOWER(N'Ș')), UNICODE(LOWER(N'Ș' COLLATE Latin1_General_100_CI_AS));",
+            expected_rows: vec![vec!["105", "1", "ß", "7838", "Ÿ", "181", "64257", "536", "537"]],
+        },
+        Scenario {
             name: "translate_follows_the_collation",
             setup: "",
             query: "SELECT TRANSLATE('Alpha', 'abc', 'xyz'), TRANSLATE('Alpha', 'aA', '12'), TRANSLATE('ABC' COLLATE Latin1_General_CS_AS, 'abc', 'xyz'), TRANSLATE('[a]', '[]', '()');

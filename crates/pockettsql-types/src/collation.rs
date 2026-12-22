@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use crate::language::Language;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock, RwLock};
@@ -135,24 +136,12 @@ impl Collation {
             || self.info.name.contains("_CP1254_"))
     }
 
-    /// Case conversion preserves spaces and applies even for case-sensitive
-    /// comparisons. Comparison keys and accent folding are separate operations.
-    pub fn map_case(self, text: &str, upper: bool) -> String {
-        if !self.uses_turkish_casing() {
-            return if upper { text.to_uppercase() } else { text.to_lowercase() };
-        }
-        let mut result = String::with_capacity(text.len());
-        for c in text.chars() {
-            match (upper, c) {
-                (true, 'i') => result.push('İ'),
-                (true, 'ı') => result.push('I'),
-                (false, 'I') => result.push('ı'),
-                (false, 'İ') => result.push('i'),
-                (true, _) => result.extend(c.to_uppercase()),
-                (false, _) => result.extend(c.to_lowercase()),
-            }
-        }
-        result
+    /// The rules of UPPER and LOWER as a number that a stored expression can
+    /// keep: 1 for the Turkish i, and twice the generation of the letters.
+    pub fn case_rules(self) -> u8 {
+        // Versions 0 and 1 are 80 and 90, version 2 is 100 and version 3 is 140.
+        let generation = self.info.version.saturating_sub(1).min(2);
+        u8::from(self.uses_turkish_casing()) | generation << 1
     }
 
     /// Fold text without trimming. Pattern matching retains literal spaces.
@@ -197,6 +186,46 @@ impl Collation {
     pub fn name(&self) -> &'static str {
         self.info.name
     }
+}
+
+/// The letters of the server for UPPER or LOWER. One letter always gives one
+/// letter, and older collations know fewer of them. Each line of the file has
+/// the function, the collation version and runs of letters: the first letter,
+/// the count, the step and the distance to the other case.
+fn letter_cases(upper: bool, generation: usize) -> &'static HashMap<char, char> {
+    static TABLES: LazyLock<Vec<HashMap<char, char>>> = LazyLock::new(|| {
+        include_str!("letter_cases.tsv").lines().map(|line| {
+            let runs = line.rsplit('\t').next().unwrap_or_default();
+            runs.split(' ').filter_map(|run| {
+                let mut fields = run.split(',');
+                let first = u32::from_str_radix(fields.next()?, 16).ok()?;
+                let count: u32 = fields.next()?.parse().ok()?;
+                let step: u32 = fields.next()?.parse().ok()?;
+                let distance: i32 = fields.next()?.parse().ok()?;
+                Some((0..count).filter_map(move |i| {
+                    let letter = first + i * step;
+                    Some((char::from_u32(letter)?, char::from_u32(letter.checked_add_signed(distance)?)?))
+                }))
+            }).flatten().collect()
+        }).collect()
+    });
+    &TABLES[if upper { generation } else { 3 + generation }]
+}
+
+/// Convert the letters by the rules of `Collation::case_rules`. This preserves
+/// spaces and applies even for case-sensitive comparisons. Comparison keys and
+/// accent folding are separate operations.
+pub fn map_case(rules: u8, text: &str, upper: bool) -> String {
+    let turkish = rules & 1 == 1;
+    let table = letter_cases(upper, usize::from(rules >> 1).min(2));
+    text.chars().map(|c| match (upper, c) {
+        (true, 'i') if turkish => 'İ',
+        (false, 'I') if turkish => 'ı',
+        (true, 'a'..='z') => c.to_ascii_uppercase(),
+        (false, 'A'..='Z') => c.to_ascii_lowercase(),
+        _ if c.is_ascii() => c,
+        _ => table.get(&c).copied().unwrap_or(c),
+    }).collect()
 }
 
 /// The name of the order of `nvarchar` text in the default collation. Indexes
@@ -314,13 +343,18 @@ pub fn database_page() -> Option<&'static CodePage> {
 /// A request moves between threads and can run requests in other databases.
 /// The guard brings the outer database back.
 #[must_use]
-pub struct DatabaseCollation(Option<&'static CollationInfo>, std::marker::PhantomData<*const ()>);
+pub struct DatabaseCollation {
+    collation: Option<&'static CollationInfo>,
+    language: Option<&'static Language>,
+    thread: std::marker::PhantomData<*const ()>,
+}
 
 impl DatabaseCollation {
+    /// Dates have the names of `us_english` until [`Language::change`].
     pub fn enter(info: &'static CollationInfo) -> Self {
-        let outer = DATABASE.get();
+        let collation = DATABASE.get();
         Self::change(info);
-        Self(outer, std::marker::PhantomData)
+        Self { collation, language: Language::replace(None), thread: std::marker::PhantomData }
     }
 
     /// `USE` changes the database of the request that runs.
@@ -331,7 +365,8 @@ impl DatabaseCollation {
 
 impl Drop for DatabaseCollation {
     fn drop(&mut self) {
-        DATABASE.set(self.0);
+        DATABASE.set(self.collation);
+        Language::replace(self.language);
     }
 }
 

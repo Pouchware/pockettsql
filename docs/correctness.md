@@ -4703,6 +4703,30 @@ Known differences:
 - The rows that a cascade of a foreign key changes are not checked.
 - `NOEXPAND` on a view without an index is ignored (8171).
 
+### Dates, languages and computed text
+
+Compared with SQL Server 2022 CU28.
+
+- A stored date has one text form. Date functions, casts and computed columns read it
+  without the date order of the session. Before this change a session with
+  `SET DATEFORMAT dmy`, or with a language such as `British`, swapped day and month of a
+  `datetime` column in `MONTH`, `DATEADD`, `DATEDIFF`, `DATENAME`, `CAST` and in assignments.
+  Only character values follow the session. In `CASE`, `COALESCE`, `IIF` and `CHOOSE` each
+  character branch is converted on its own.
+- `DATEPART(week)` and `DATENAME(week)` count weeks from the day of `SET DATEFIRST`.
+- `SET LANGUAGE` knows the 34 languages of the server. The language decides the names of months
+  and days in `DATENAME`, in `CONVERT` to text and in text that is read as a date, and it sets
+  `@@LANGID`. `sys.syslanguages` and `sp_helplanguage` have the rows of the server.
+- Text from `VALUES`, `STRING_SPLIT`, `OPENJSON`, `APPLY`, `nodes()`, `+`, `CONCAT`, `ISNULL`,
+  `CASE` and other expressions is sorted, grouped and compared by its collation. It was compared
+  byte by byte. The `key` column of `OPENJSON` has the collation `Latin1_General_BIN2`.
+- `UPPER` and `LOWER` change one letter to one letter with the tables of the server for
+  collations of version 80, 100 and 140.
+
+Known differences: error and information messages stay in English in every language, also 5703.
+Which one of several equal values `DISTINCT`, `GROUP BY`, `MIN` and `MAX` return can differ, the
+server does not define it.
+
 ### Message texts, default arguments and @@IDENTITY
 
 Measured on SQL Server 2022.

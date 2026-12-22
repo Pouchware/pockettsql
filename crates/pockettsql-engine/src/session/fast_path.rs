@@ -1728,7 +1728,7 @@ pub(super) fn builtin_static_sys_var(upper: &str) -> Option<(SqlType, SqlValue)>
     match upper {
         "CONNECTIONS" => Some((SqlType::Int, SqlValue::Int(1))),
         "MAX_CONNECTIONS" => Some((SqlType::Int, SqlValue::Int(32767))),
-        "LANGID" => Some((SqlType::SmallInt, SqlValue::SmallInt(0))),
+        "LANGID" => Some((SqlType::SmallInt, SqlValue::SmallInt(pockettsql_types::language::Language::current().id))),
         "CPU_BUSY" => Some((SqlType::Int, SqlValue::Int(0))),
         "IO_BUSY" => Some((SqlType::Int, SqlValue::Int(0))),
         "IDLE" => Some((SqlType::Int, SqlValue::Int(0))),

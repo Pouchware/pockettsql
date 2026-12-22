@@ -1570,7 +1570,8 @@ impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
         let conversion;
         if via_function {
             // Reuse DML conversion including the session DATEFORMAT and target precision.
-            conversion = format!("tsql_convert('{}', ?, 0, 0)", self.target.serialize_spec());
+            let source = if self.source.is_string() { format!(", '~{}'", self.source.serialize_spec()) } else { String::new() };
+            conversion = format!("tsql_convert('{}', ?, 0, 0{source})", self.target.serialize_spec());
             markers[pos] = &conversion;
         }
         let markers = markers.join(", ");

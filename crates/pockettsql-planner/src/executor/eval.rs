@@ -588,7 +588,8 @@ pub(super) fn eval_scalar_function(
                     converted = sql_as_string(v);
                     &converted
                 };
-                Ok(SqlValue::String(schema.col_collation(e).map_case(text, fn_upper == "UPPER")))
+                let rules = schema.col_collation(e).case_rules();
+                Ok(SqlValue::String(pockettsql_types::collation::map_case(rules, text, fn_upper == "UPPER")))
             }
             _ => Ok(SqlValue::Null),
         },

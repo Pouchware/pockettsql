@@ -995,6 +995,13 @@ pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
     }
 }
 
+/// Whether an expression makes its text. SQLite compares such a value byte
+/// by byte unless the expression names a collation.
+pub(crate) fn computes_text(expr: &Expr) -> bool {
+    matches!(expr, Expr::FunctionCall { .. } | Expr::BinaryOp { .. } | Expr::Case { .. } | Expr::MethodCall { .. })
+        || text_input(expr).is_some()
+}
+
 pub fn text_source(mut expr: &Expr) -> &Expr {
     while let Some(input) = text_input(expr) {
         expr = input;

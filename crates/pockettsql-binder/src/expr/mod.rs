@@ -19,7 +19,7 @@ mod helpers;
 use functions::*;
 pub(crate) use functions::{canonical_datepart, known_int, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
-pub(crate) use helpers::{collation_conflict, unresolved_collation, text_semantics, projected_collation, text_input};
+pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation, text_semantics, projected_collation};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
@@ -181,12 +181,20 @@ fn is_modern_temporal(ty: &SqlType) -> bool {
     ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime)
 }
 
-/// Give the binary branches of a conditional the type of the other branches.
-fn convert_binary_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
+/// Give the binary branches of a conditional the type of the other branches,
+/// and the text branches the type of a date. The session decides how text is
+/// read as a date, but not how a date of another branch is.
+fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
     let ty = types.iter().fold(SqlType::Null, widen_branch_type);
     let mut converted = false;
     if ty == SqlType::Null || is_binary_value(&ty) {
         return Ok(converted);
+    }
+    if ty.is_datetime() {
+        for (sql, source) in sqls.iter_mut().zip(types.iter_mut()).filter(|(_, source)| source.is_string()) {
+            *sql = branch_sql(std::mem::take(sql), source, &ty);
+            *source = ty.clone();
+        }
     }
     for (sql, source) in sqls.iter_mut().zip(types).filter(|(_, source)| is_binary_value(source)) {
         source.validate_assignment_pair(&ty)?;
@@ -606,7 +614,7 @@ fn lower_with_origin(
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
     let mut value = lower_value(expr, ctx, scope, identity)?;
-    if value.sql_type.is_string() && text_input(expr).is_some() {
+    if value.sql_type.is_string() && computes_text(expr) {
         let name = projected_collation(expr, ctx).unwrap_or_else(|| database_collation().name);
         value.sql = format!("({} COLLATE {name})", value.sql);
     }
@@ -1586,7 +1594,7 @@ fn lower_value(
                 branch_types.push(bel.sql_type);
                 branches.push(bel.sql);
             }
-            nullable |= convert_binary_branches(&mut branches, &mut branch_types)?;
+            nullable |= convert_branches(&mut branches, &mut branch_types)?;
             for (when, value) in conditions.iter().zip(&branches) {
                 parts.push(format!("WHEN {when} THEN {value}"));
             }

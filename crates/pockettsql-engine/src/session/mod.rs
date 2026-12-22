@@ -1357,7 +1357,9 @@ impl Session {
     /// The default collation of literals, variables and new columns while
     /// this session runs on the current thread.
     pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
-        pockettsql_types::collation::DatabaseCollation::enter(self.database_collation())
+        let outer = pockettsql_types::collation::DatabaseCollation::enter(self.database_collation());
+        pockettsql_types::language::Language::change(&self.language);
+        outer
     }
 
     pub fn database_collation(&self) -> &'static pockettsql_types::CollationInfo {

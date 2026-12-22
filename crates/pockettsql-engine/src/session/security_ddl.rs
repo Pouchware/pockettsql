@@ -714,6 +714,7 @@ impl Session {
         rt.datefirst = self.datefirst;
         rt.dateformat = self.dateformat.clone();
         rt.language = self.language.clone();
+        pockettsql_types::language::Language::change(&self.language);
         rt.arithabort = self.arithabort;
         rt.arithignore = self.arithignore;
         rt.ansi_warnings = self.ansi_warnings;
@@ -742,7 +743,6 @@ impl Session {
             && self.ansi_null_dflt_on
             && !self.quoted_identifier
             && self.implicit_transactions;
-        rt.language = self.language.clone();
         rt.options_bitmask = self.options_bitmask();
     }
 

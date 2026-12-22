@@ -265,15 +265,12 @@ pub(super) fn register_string_and_convert_udfs(
     }
     for (name, upper) in [("tsql_upper", true), ("tsql_lower", false)] {
         reg_det(conn, name, 2, move |ctx| {
-            use pockettsql_types::Collation;
             let value = ctx.get_raw(0);
             if matches!(value, ValueRef::Null) {
                 return Ok(Value::Null);
             }
-            let collation = match ctx.get_raw(1) {
-                // Keep the persisted integer ABI and avoid per-row name parsing.
-                ValueRef::Integer(0) => Collation::default(),
-                ValueRef::Integer(1) => Collation::turkish(),
+            let rules = match ctx.get_raw(1) {
+                ValueRef::Integer(rules @ 0..=5) => rules as u8,
                 _ => return Err(tsql_udf_err(448, 16, 1, "Invalid case mapping collation.")),
             };
             let converted;
@@ -283,7 +280,7 @@ pub(super) fn register_string_and_convert_udfs(
                 converted = value_ref_to_string(value);
                 &converted
             };
-            Ok(Value::Text(collation.map_case(text, upper)))
+            Ok(Value::Text(pockettsql_types::collation::map_case(rules, text, upper)))
         })?;
     }
     for (name, ignore_blanks) in [("tsql_patindex", false), ("tsql_patindex_ansi", true)] {
@@ -934,10 +931,9 @@ pub(super) fn register_string_and_convert_udfs(
                 }
             })
         };
-        let dateformat = runtime.dateformat.clone();
         drop(runtime);
         let value = plain.and_then(|plain| convert_value_with_style_fmt(
-            spec, ValueRef::Text(plain.as_bytes()), 0, &dateformat, false, "text").ok());
+            spec, ValueRef::Text(plain.as_bytes()), 0, "ymd", false, "text").ok());
         match value {
             Some(value) => Ok(value),
             None if ctx.get::<bool>(2)? => Ok(Value::Null),
@@ -1023,11 +1019,9 @@ pub(super) fn register_string_and_convert_udfs(
         if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
             return Ok(midnight);
         }
-        let (dfmt, num_ra) = {
-            let guard = rt_conv.read();
-            (guard.dateformat.clone(), guard.numeric_roundabort)
-        };
-        match convert_value_with_style_fmt(target, val, style, &dfmt, num_ra, source) {
+        // Without a source type the value has its stored form.
+        let num_ra = rt_conv.read().numeric_roundabort;
+        match convert_value_with_style_fmt(target, val, style, "ymd", num_ra, source) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
             Err(e) if pockettsql_types::SqlError::from_storage_function(&e)
@@ -1384,7 +1378,8 @@ pub(super) fn typed_convert(
     } else {
         SqlError::new(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
     };
-    let (mut style, mut order) = (style, dateformat);
+    // Only text depends on the order of the session.
+    let (mut style, mut order) = (style, if source.is_string() { dateformat } else { "ymd" });
     if source.is_string() && to.is_datetime() && matches!(val, ValueRef::Text(_)) {
         order = date_text_order(&value_ref_to_string(val), legacy, style, dateformat).ok_or_else(unreadable)?;
         style = 0;

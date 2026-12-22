@@ -205,7 +205,14 @@ fn temporal_text(
     let utc = style == 127 && offset.is_some();
     let dt = if utc { dt - chrono::Duration::minutes(i64::from(offset.unwrap_or(0))) } else { dt };
     let date_text = || -> Result<String, SqlError> {
-        if date == "hijri" { hijri(dt.date(), style == 130, unicode) } else { Ok(dt.format(date).to_string()) }
+        if date == "hijri" { return hijri(dt.date(), style == 130, unicode); }
+        if !date.contains("%b") { return Ok(dt.format(date).to_string()); }
+        let month = crate::language::Language::current().short_month(dt.month());
+        let text = dt.format(&date.replace("%b", month)).to_string();
+        Ok(match crate::collation::database_page() {
+            Some(page) if !unicode => page.fit(&text).into_owned(),
+            _ => text,
+        })
     };
     match source {
         SqlType::Date if date.is_empty() => return Err(missing()),

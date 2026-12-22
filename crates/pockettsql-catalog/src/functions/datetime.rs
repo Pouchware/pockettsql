@@ -23,7 +23,6 @@ pub(super) fn register_datetime_udfs(
         let scale: u32 = ctx.get(0)?;
         Ok(pockettsql_types::temporal::format_timestamp(crate::tz::round_dt_to_scale(clock.transaction_time(), scale)))
     })?;
-    let rt_typed = Arc::clone(&runtime);
     // DATEADD keeps the type of its input, which the fourth argument names.
     reg_det(conn, "tsql_dateadd", 4, move |ctx| {
         let value = ctx.get_raw(2);
@@ -35,8 +34,7 @@ pub(super) fn register_datetime_udfs(
         let spec: String = ctx.get(3)?;
         let ty = SqlType::deserialize_spec(&spec)
             .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid DATEADD type.".into()))?;
-        let format = rt_typed.read().dateformat.clone();
-        let (dt, offset, _, _) = parse_datetime_val_fmt(value, &format).ok_or_else(|| {
+        let (dt, offset, _, _) = parse_datetime_val(value).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let state = match ty {
@@ -56,7 +54,6 @@ pub(super) fn register_datetime_udfs(
         let text = typed_date_text(&ty, out, offset).ok_or_else(overflow)?;
         Ok(Value::Text(text))
     })?;
-    let rt_bucket = Arc::clone(&runtime);
     reg_det(conn, "tsql_date_bucket", 5, move |ctx| {
         let (width, value, origin) = (ctx.get_raw(1), ctx.get_raw(2), ctx.get_raw(3));
         if matches!(width, ValueRef::Null) || matches!(value, ValueRef::Null) {
@@ -69,9 +66,8 @@ pub(super) fn register_datetime_udfs(
         }
         let ty = SqlType::deserialize_spec(ctx.get_raw(4).as_str()?)
             .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid DATE_BUCKET type.".into()))?;
-        let format = rt_bucket.read().dateformat.clone();
         // An offset only decides how the result is written.
-        let read = |v| parse_datetime_val_fmt(v, &format)
+        let read = |v| parse_datetime_val(v)
             .map(|(local, offset, ..)| (local - Duration::minutes(offset.into()), offset))
             .ok_or_else(|| tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
         let (instant, offset) = read(value)?;
@@ -92,7 +88,6 @@ pub(super) fn register_datetime_udfs(
         }
         Err::<Value, _>(tsql_udf_err(ctx.get(0)?, 16, ctx.get(1)?, ctx.get::<String>(2)?))
     })?;
-    let rt_dateadd = Arc::clone(&runtime);
     reg_det(conn, "tsql_dateadd", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let n: i64 = ctx.get(1)?;
@@ -100,8 +95,7 @@ pub(super) fn register_datetime_udfs(
         if matches!(dt_val, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dfmt = rt_dateadd.read().dateformat.clone();
-        let (dt, off, has_off, date_only) = parse_datetime_val_fmt(dt_val, &dfmt).ok_or_else(|| {
+        let (dt, off, has_off, date_only) = parse_datetime_val(dt_val).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let p_low = part.trim().to_ascii_lowercase();
@@ -146,7 +140,6 @@ pub(super) fn register_datetime_udfs(
             Ok(Value::Text(out.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
         }
     })?;
-    let rt_datediff = Arc::clone(&runtime);
     reg_det(conn, "tsql_datediff", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let v1 = ctx.get_raw(1);
@@ -154,11 +147,10 @@ pub(super) fn register_datetime_udfs(
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dfmt = rt_datediff.read().dateformat.clone();
-        let (d1, o1, _, _) = parse_datetime_val_fmt(v1, &dfmt).ok_or_else(|| {
+        let (d1, o1, _, _) = parse_datetime_val(v1).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
-        let (d2, o2, _, _) = parse_datetime_val_fmt(v2, &dfmt).ok_or_else(|| {
+        let (d2, o2, _, _) = parse_datetime_val(v2).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
@@ -176,7 +168,6 @@ pub(super) fn register_datetime_udfs(
         }
         Ok(Value::Integer(diff))
     })?;
-    let rt_datediff_big = Arc::clone(&runtime);
     reg_det(conn, "tsql_datediff_big", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let v1 = ctx.get_raw(1);
@@ -184,11 +175,10 @@ pub(super) fn register_datetime_udfs(
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dfmt = rt_datediff_big.read().dateformat.clone();
-        let (d1, o1, _, _) = parse_datetime_val_fmt(v1, &dfmt).ok_or_else(|| {
+        let (d1, o1, _, _) = parse_datetime_val(v1).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
-        let (d2, o2, _, _) = parse_datetime_val_fmt(v2, &dfmt).ok_or_else(|| {
+        let (d2, o2, _, _) = parse_datetime_val(v2).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
@@ -205,11 +195,8 @@ pub(super) fn register_datetime_udfs(
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (datefirst, dfmt) = {
-            let g = rt_dp.read();
-            (g.datefirst, g.dateformat.clone())
-        };
-        let (dt, off, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
+        let datefirst = rt_dp.read().datefirst;
+        let (dt, off, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let part_low = part.trim().to_ascii_lowercase();
@@ -221,7 +208,7 @@ pub(super) fn register_datetime_udfs(
             let df = (datefirst.clamp(1, 7)) as i64;
             return Ok(Value::Integer(((iso - df + 7) % 7) + 1));
         }
-        let val = apply_datepart(&part, dt).ok_or_else(|| {
+        let val = apply_datepart(&part, dt, datefirst).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datepart option."))
         })?;
         Ok(Value::Integer(val))
@@ -250,15 +237,15 @@ pub(super) fn register_datetime_udfs(
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dfmt = rt_dn.read().dateformat.clone();
-        let (dt, offset, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
+        let datefirst = rt_dn.read().datefirst;
+        let (dt, offset, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         if matches!(part.trim().to_ascii_lowercase().as_str(), "tzoffset" | "tz") {
             let sign = if offset < 0 { '-' } else { '+' };
             return Ok(Value::Text(format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60)));
         }
-        let val = apply_datename(&part, dt).ok_or_else(|| {
+        let val = apply_datename(&part, dt, datefirst).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datename option."))
         })?;
         Ok(Value::Text(val))
@@ -550,14 +537,26 @@ pub(super) fn register_datetime_udfs(
             .is_some_and(|dt| dt.year() >= 1753);
         Ok(Value::Integer(i64::from(valid)))
     })?;
-    // Pass on the text that a date function reads, if SQL Server accepts it.
+    // Text that a date function reads, if SQL Server accepts it. The session
+    // decides the order of day and month here, because the date functions
+    // also read stored values, which always have the same form.
     let rt_text = Arc::clone(&runtime);
     reg_det(conn, "tsql_date_text", 2, move |ctx| {
         if let ValueRef::Text(_) = ctx.get_raw(0) {
             let text = value_ref_to_string(ctx.get_raw(0));
             let dateformat = rt_text.read().dateformat.clone();
-            if date_text_order(&text, ctx.get::<bool>(1)?, 0, &dateformat).is_none() {
-                return Err(tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
+            let unreadable = || tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.");
+            let order = date_text_order(&text, ctx.get::<bool>(1)?, 0, &dateformat).ok_or_else(unreadable)?;
+            let date = text.split(':').next().unwrap_or_default();
+            if order != "mdy" && date.contains(['-', '/', '.']) {
+                let (value, offset, zoned, date_only) = parse_datetime_val_fmt(ctx.get_raw(0), order).ok_or_else(unreadable)?;
+                return Ok(Value::Text(if zoned {
+                    crate::tz::format_datetimeoffset(value, offset)
+                } else if date_only {
+                    value.format("%Y-%m-%d").to_string()
+                } else {
+                    datetime2_text(value)
+                }));
             }
         }
         ctx.get::<Value>(0)
@@ -629,9 +628,12 @@ fn is_numeric(text: &str) -> bool {
     plain.parse::<f64>().map_or(true, f64::is_finite)
 }
 
+use pockettsql_types::language::Language;
 pub use pockettsql_types::temporal::{round_sql_datetime, round_smalldatetime};
 
 fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
+    // A session reads only the names of months in its language.
+    let english = Language::current().month(1) == "January";
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S%.f",
@@ -680,6 +682,9 @@ fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
         "%d %b %Y",
         "%d %B %Y",
     ] {
+        if !english && fmt.contains(['b', 'B']) {
+            continue;
+        }
         if let Ok(dt) = NaiveDateTime::parse_from_str(t, fmt) {
             return Some(dt);
         }
@@ -838,27 +843,9 @@ pub(super) fn parse_tsql_time_flex(raw: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_nano_opt(hh, mm, ss, ns)
 }
 
-fn parse_tsql_month_token(tok: &str) -> Option<u32> {
-    match tok.to_ascii_lowercase().as_str() {
-        "jan" | "january" => Some(1),
-        "feb" | "february" => Some(2),
-        "mar" | "march" => Some(3),
-        "apr" | "april" => Some(4),
-        "may" => Some(5),
-        "jun" | "june" => Some(6),
-        "jul" | "july" => Some(7),
-        "aug" | "august" => Some(8),
-        "sep" | "sept" | "september" => Some(9),
-        "oct" | "october" => Some(10),
-        "nov" | "november" => Some(11),
-        "dec" | "december" => Some(12),
-        _ => None,
-    }
-}
-
 fn parse_tsql_monthname_date(raw: &str) -> Option<NaiveDateTime> {
     let s = raw.trim();
-    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if s.is_empty() || !s.chars().any(char::is_alphabetic) {
         return None;
     }
     // Peel optional trailing time substring (must contain `:` and parse via parse_tsql_time_flex).
@@ -881,30 +868,18 @@ fn parse_tsql_monthname_date(raw: &str) -> Option<NaiveDateTime> {
         time_val = tm;
     }
 
-    // Tokenize into ASCII alpha runs and ASCII digit runs (reject unexpected symbols other than whitespace/comma).
+    // Words and numbers can stand together, as in `5Jan2024`.
     let mut tokens: Vec<&str> = Vec::with_capacity(4);
-    let bytes = date_part.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() || b == b',' {
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                i += 1;
+    for part in date_part.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        let mut rest = part;
+        while let Some(first) = rest.chars().next() {
+            let same = |c: char| if first.is_ascii_digit() { c.is_ascii_digit() } else { c.is_alphabetic() };
+            let end = rest.find(|c| !same(c)).unwrap_or(rest.len());
+            if end == 0 {
+                return None;
             }
-            tokens.push(&date_part[start..i]);
-        } else if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            tokens.push(&date_part[start..i]);
-        } else {
-            return None;
+            tokens.push(&rest[..end]);
+            rest = &rest[end..];
         }
     }
     if tokens.len() < 2 || tokens.len() > 3 {
@@ -914,11 +889,11 @@ fn parse_tsql_monthname_date(raw: &str) -> Option<NaiveDateTime> {
     let mut month_opt: Option<u32> = None;
     let mut nums: Vec<(usize, i32)> = Vec::with_capacity(2);
     for tok in &tokens {
-        if tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if tok.starts_with(char::is_alphabetic) {
             if month_opt.is_some() {
                 return None;
             }
-            month_opt = parse_tsql_month_token(tok);
+            month_opt = Language::current().month_of(tok);
             month_opt?;
         } else {
             if tok.len() == 3 || tok.len() > 4 {
@@ -963,7 +938,7 @@ fn parse_tsql_datetime_flex(raw: &str, dateformat: &str) -> Option<NaiveDateTime
         return None;
     }
     let bytes = t.as_bytes();
-    if bytes[0].is_ascii_alphabetic() {
+    if t.starts_with(char::is_alphabetic) {
         return parse_tsql_monthname_date(t);
     }
     let is_sep = |b: u8| b == b'-' || b == b'/' || b == b'.';
@@ -1383,6 +1358,7 @@ pub(super) fn parse_datetime_val_with_style_fmt(
     parse_datetime_val_fmt(v, dateformat)
 }
 
+/// Read a stored value, whose form does not depend on the session.
 pub(super) fn parse_datetime_val(v: ValueRef<'_>) -> Option<(NaiveDateTime, i16, bool, bool)> {
     parse_datetime_val_fmt(v, "mdy")
 }
@@ -1411,11 +1387,9 @@ pub(super) fn parse_datetime_val_fmt(v: ValueRef<'_>, dateformat: &str) -> Optio
                 || st.ends_with('z')
                 || crate::tz::split_trailing_tz_offset(st).is_some();
             let date_only = !st.contains(':');
-            if !has_off && let Some(dt) = parse_datetime_with_dateformat(st, dateformat) {
-                return Some((dt, 0, false, date_only));
-            }
-            let (dt, off) = crate::tz::parse_datetimeoffset_any(st)?;
-            Some((dt, off, has_off, date_only))
+            let offset = crate::tz::split_trailing_tz_offset(st).map_or(0, |(_, offset)| offset);
+            let dt = parse_datetime_with_dateformat(st, dateformat)?;
+            Some((dt, offset, has_off, date_only))
         }
         _ => None,
     }
@@ -1541,7 +1515,7 @@ pub(super) fn apply_datediff(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -
     }
 }
 
-pub(super) fn apply_datepart(part: &str, dt: NaiveDateTime) -> Option<i64> {
+pub(super) fn apply_datepart(part: &str, dt: NaiveDateTime, datefirst: i32) -> Option<i64> {
     match part.trim().to_ascii_lowercase().as_str() {
         "year" | "yy" | "yyyy" => Some(dt.year() as i64),
         "quarter" | "qq" | "q" => Some(((dt.month() - 1) / 3 + 1) as i64),
@@ -1555,7 +1529,8 @@ pub(super) fn apply_datepart(part: &str, dt: NaiveDateTime) -> Option<i64> {
         "nanosecond" | "ns" => Some(dt.nanosecond() as i64),
         "week" | "wk" | "ww" => {
             let jan1 = NaiveDate::from_ymd_opt(dt.year(), 1, 1)?;
-            Some(((dt.ordinal0() + jan1.weekday().num_days_from_sunday()) / 7 + 1) as i64)
+            let skipped = (jan1.weekday().number_from_monday() + 7 - datefirst.clamp(1, 7).unsigned_abs()) % 7;
+            Some(i64::from((dt.ordinal0() + skipped) / 7 + 1))
         }
         "dayofyear" | "dy" | "y" => Some(dt.ordinal() as i64),
         "weekday" | "dw" | "w" | "dow" => Some(dt.weekday().number_from_sunday() as i64),
@@ -1564,38 +1539,11 @@ pub(super) fn apply_datepart(part: &str, dt: NaiveDateTime) -> Option<i64> {
     }
 }
 
-pub(super) fn apply_datename(part: &str, dt: NaiveDateTime) -> Option<String> {
+pub(super) fn apply_datename(part: &str, dt: NaiveDateTime, datefirst: i32) -> Option<String> {
     match part.trim().to_ascii_lowercase().as_str() {
-        "month" | "mm" | "m" => Some(
-            match dt.month() {
-                1 => "January",
-                2 => "February",
-                3 => "March",
-                4 => "April",
-                5 => "May",
-                6 => "June",
-                7 => "July",
-                8 => "August",
-                9 => "September",
-                10 => "October",
-                11 => "November",
-                _ => "December",
-            }
-            .to_string(),
-        ),
-        "weekday" | "dw" | "w" | "dow" => Some(
-            match dt.weekday() {
-                chrono::Weekday::Sun => "Sunday",
-                chrono::Weekday::Mon => "Monday",
-                chrono::Weekday::Tue => "Tuesday",
-                chrono::Weekday::Wed => "Wednesday",
-                chrono::Weekday::Thu => "Thursday",
-                chrono::Weekday::Fri => "Friday",
-                chrono::Weekday::Sat => "Saturday",
-            }
-            .to_string(),
-        ),
-        other => apply_datepart(other, dt).map(|v| v.to_string()),
+        "month" | "mm" | "m" => Some(Language::current().month(dt.month()).to_owned()),
+        "weekday" | "dw" | "w" | "dow" => Some(Language::current().day(dt.weekday().num_days_from_monday()).to_owned()),
+        other => apply_datepart(other, dt, datefirst).map(|v| v.to_string()),
     }
 }
 

@@ -283,10 +283,7 @@ pub(super) fn register_json_format_udfs(
             }
             _ => {}
         }
-        let (datefirst, dfmt) = {
-            let r = rt_dt.read();
-            (r.datefirst, r.dateformat.clone())
-        };
+        let datefirst = rt_dt.read().datefirst;
         let is_time_only = if let ValueRef::Text(b) = v {
             let s = std::str::from_utf8(b).unwrap_or("").trim();
             s.contains(':') && !s.contains('-') && !s.contains('/') && parse_tsql_time_flex(s).is_some()
@@ -305,7 +302,7 @@ pub(super) fn register_json_format_udfs(
             let t = if is_time_only {
                 let s = value_ref_to_string(v);
                 parse_tsql_time_flex(&s).unwrap()
-            } else if let Some((dt, _, _, _)) = parse_datetime_val_fmt(v, &dfmt) {
+            } else if let Some((dt, _, _, _)) = parse_datetime_val(v) {
                 dt.time()
             } else {
                 let s = value_ref_to_string(v);
@@ -349,7 +346,7 @@ pub(super) fn register_json_format_udfs(
             let t = parse_tsql_time_flex(&s).unwrap();
             (NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_time(t), None, false)
         } else {
-            let Some((dt, _, _, date_only)) = parse_datetime_val_fmt(v, &dfmt) else {
+            let Some((dt, _, _, date_only)) = parse_datetime_val(v) else {
                 let s = value_ref_to_string(v);
                 return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
             };

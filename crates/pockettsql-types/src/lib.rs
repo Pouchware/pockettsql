@@ -10,6 +10,7 @@ pub mod culture;
 pub mod decimal;
 pub mod error;
 pub mod guid;
+pub mod language;
 pub mod message;
 pub mod net_format;
 pub mod result;

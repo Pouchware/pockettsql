@@ -405,6 +405,17 @@ struct BoundValues {
     rows: Vec<Vec<String>>,
 }
 
+/// SQLite compares computed text byte by byte unless it names a collation.
+fn collate_computed(scope: &mut [ScopeColumn], ctx: &BindContext<'_>) {
+    for column in scope.iter_mut().filter(|c| c.sql_type.is_string()) {
+        let name = ctx.column_semantics(column.qualifier.as_deref(), &column.display_name).collation
+            .unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
+        if let Some(sql) = &mut column.computed_sql {
+            *sql = format!("({sql} COLLATE {name})");
+        }
+    }
+}
+
 fn bind_values(
     alias: &str,
     rows: &[Vec<Expr>],
@@ -422,14 +433,18 @@ fn bind_values(
         let name = names.get(i).cloned().unwrap_or_else(|| format!("col_{}", i + 1));
         (name, SqlType::Null, false)
     }).collect::<Vec<_>>();
+    let mut texts = vec![ProjectionSemantics::default(); columns.len()];
     let mut bound = Vec::with_capacity(rows.len());
     for row in rows {
         if row.len() != columns.len() {
             return Err(SqlError::new(10709, 16, 1, "The number of columns for each row in a table value constructor must be the same."));
         }
         let mut fields = Vec::with_capacity(row.len());
-        for (expr, (_, ty, nullable)) in row.iter().zip(&mut columns) {
+        for ((expr, (_, ty, nullable)), text) in row.iter().zip(&mut columns).zip(&mut texts) {
             let field = lower_expr(expr, ctx, scope)?;
+            if field.sql_type.is_string() {
+                *text = text.combine(crate::expr::text_semantics(expr, ctx), "UNION ALL")?;
+            }
             *ty = crate::expr::widen_branch_type(ty.clone(), &field.sql_type);
             *nullable |= field.nullable;
             fields.push(field);
@@ -442,10 +457,15 @@ fn bind_values(
         *ty = types.iter().fold(SqlType::Null, crate::expr::widen_branch_type);
     }
     let rows = bound.into_iter().map(|row| {
-        row.into_iter().zip(&columns).map(|(be, (_, ty, _))|
-            crate::expr::branch_sql(be.sql, &be.sql_type, ty)
-        ).collect()
+        row.into_iter().zip(&columns).zip(&texts).map(|((be, (_, ty, _)), text)| {
+            let sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
+            if !ty.is_string() { return sql; }
+            let name = text.collation.unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
+            format!("({sql}) COLLATE {name}")
+        }).collect()
     }).collect();
+    let names: Vec<String> = columns.iter().map(|(name, ..)| name.clone()).collect();
+    ctx.record_projection(alias, &names, &texts);
     Ok(BoundValues { columns, rows })
 }
 
@@ -470,6 +490,7 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &mut BindContext<'_>)
             )),
         });
     }
+    collate_computed(&mut scope, ctx);
     scope
 }
 
@@ -550,6 +571,18 @@ fn lower_mstvf_table_factor(
 }
 
 pub(super) fn lower_table_factor(
+    factor: &TableFactor,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    let (sql, mut scope) = lower_relation(factor, ctx, outer_scope)?;
+    if !matches!(factor, TableFactor::Nested(_)) {
+        collate_computed(&mut scope, ctx);
+    }
+    Ok((sql, scope))
+}
+
+fn lower_relation(
     factor: &TableFactor,
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
@@ -1001,6 +1034,7 @@ fn lower_table_function(
                 _ => None,
             };
             let value_type = if unicode { SqlType::NVarChar(length) } else { SqlType::VarChar(length) };
+            ctx.record_projection(&qual, &["value".into()], &[crate::expr::text_semantics(&args[0], ctx)]);
             let (s_sql, sep_sql) = (text.sql, separator.sql);
             let call_sql = if let Some(ord_arg) = args.get(2) {
                 let ord_sql = lower_expr(ord_arg, ctx, outer_scope)?.sql;
@@ -1793,6 +1827,10 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
     }
     let q_ident = sqlite_ident(qual);
     if with_schema.is_empty() {
+        // The names of JSON properties keep their case.
+        ctx.record_projection(qual, &["key".into()], &[ProjectionSemantics {
+            collation: Some("Latin1_General_BIN2"), ..Default::default()
+        }]);
         let sql = format!(
             "json_each(tsql_openjson_raw({})) AS {q_ident}",
             lowered_args.join(", "),

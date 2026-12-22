@@ -154,7 +154,7 @@ impl Session {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT langid, dateformat, datefirst, name, alias, months, shortmonths, days, lcid
+                "SELECT langid, dateformat, datefirst, upgrade, name, alias, months, shortmonths, days, lcid, msglangid
                  FROM __view_sys_syslanguages
                  WHERE (?1 IS NULL OR name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS OR alias = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)
                  ORDER BY langid",
@@ -169,12 +169,14 @@ impl Session {
                 SqlValue::SmallInt(r.get::<_, i16>(0).unwrap_or(0)),
                 SqlValue::String(r.get::<_, String>(1).unwrap_or_default()),
                 SqlValue::TinyInt(r.get::<_, u8>(2).unwrap_or(7)),
-                SqlValue::String(r.get::<_, String>(3).unwrap_or_default()),
+                SqlValue::Int(r.get(3).unwrap_or(0)),
                 SqlValue::String(r.get::<_, String>(4).unwrap_or_default()),
                 SqlValue::String(r.get::<_, String>(5).unwrap_or_default()),
                 SqlValue::String(r.get::<_, String>(6).unwrap_or_default()),
                 SqlValue::String(r.get::<_, String>(7).unwrap_or_default()),
-                SqlValue::Int(r.get::<_, i32>(8).unwrap_or(1033)),
+                SqlValue::String(r.get::<_, String>(8).unwrap_or_default()),
+                SqlValue::Int(r.get(9).unwrap_or(1033)),
+                SqlValue::SmallInt(r.get(10).unwrap_or(1033)),
             ]);
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {
@@ -182,12 +184,14 @@ impl Session {
                 col("langid", SqlType::SmallInt, false),
                 col("dateformat", SqlType::NVarChar(Some(3)), false),
                 col("datefirst", SqlType::TinyInt, false),
+                col("upgrade", SqlType::Int, true),
                 col("name", SqlType::NVarChar(Some(128)), false),
                 col("alias", SqlType::NVarChar(Some(128)), false),
                 col("months", SqlType::NVarChar(Some(372)), false),
                 col("shortmonths", SqlType::NVarChar(Some(132)), false),
                 col("days", SqlType::NVarChar(Some(217)), false),
                 col("lcid", SqlType::Int, false),
+                col("msglangid", SqlType::SmallInt, false),
             ],
             rows,
         }));

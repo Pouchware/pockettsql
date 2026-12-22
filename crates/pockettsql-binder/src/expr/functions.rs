@@ -981,7 +981,7 @@ fn lower_call_body(
                 return Err(SqlError::new(4127, 16, 1,
                     "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
             }
-            super::convert_binary_branches(&mut arg_sqls, &mut arg_types)?;
+            super::convert_branches(&mut arg_sqls, &mut arg_types)?;
             let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
             let result = conditional_result(
                 ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, fitted || coalesce_nullable.unwrap_or(true),
@@ -996,7 +996,7 @@ fn lower_call_body(
             if args[1..3].iter().all(|a| matches!(a, FunctionArg::Expr(Expr::Null))) {
                 return Err(super::null_case_error());
             }
-            super::convert_binary_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
+            super::convert_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
             let fitted = super::fit_integer_literals(plain_arguments(&args[1..3]), &mut arg_types[1..3]);
             conditional_result(
                 ctx,
@@ -1006,7 +1006,7 @@ fn lower_call_body(
             )
         }
         "CHOOSE" => {
-            super::convert_binary_branches(&mut arg_sqls[1..], &mut arg_types[1..])?;
+            super::convert_branches(&mut arg_sqls[1..], &mut arg_types[1..])?;
             super::fit_integer_literals(plain_arguments(&args[1..]), &mut arg_types[1..]);
             let index = string_position(&arg_sqls[0], &arg_types[0]);
             let branches: String = arg_sqls[1..].iter().enumerate()
@@ -1263,11 +1263,11 @@ fn lower_call_body(
                 Some(FunctionArg::Expr(e)) => projected_collation(e, ctx),
                 _ => None,
             }.and_then(pockettsql_types::Collation::from_name).unwrap_or_else(pockettsql_types::Collation::of_database);
-            let locale = u8::from(collation.uses_turkish_casing());
+            let rules = collation.case_rules();
             let udf = if fn_upper == "UPPER" { "tsql_upper" } else { "tsql_lower" };
             let input = arg_sqls.first().map(String::as_str).unwrap_or("NULL");
             BoundExpr {
-                sql: format!("{udf}({input}, {locale})"),
+                sql: format!("{udf}({input}, {rules})"),
                 sql_type: varying_text(arg_types.first()),
                 nullable: true,
             }

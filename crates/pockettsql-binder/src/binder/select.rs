@@ -560,7 +560,7 @@ fn lower_select(
                 word.as_str()
             } else if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
-            } else if be.sql_type.is_string() && crate::expr::text_input(&o.expr).is_none() && !matches!(o.expr,
+            } else if be.sql_type.is_string() && !crate::expr::computes_text(order_expr) && !matches!(o.expr,
                 Expr::Collate { .. } | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
             ) {
                 // Direct references already carry the source column's collation.

@@ -98,7 +98,8 @@ impl TempCopy {
 impl Session {
     /// In WAL mode a transaction that has read cannot write any more once
     /// another session has committed. The rows that it depends on are locked,
-    /// so it can start again as the writer, with its temporary tables.
+    /// so it can start again as the writer, with its temporary tables and
+    /// savepoints.
     /// Return false when this is not the reason why the statement failed.
     pub(in crate::session) fn restart_as_writer(&mut self) -> Result<bool, SqlError> {
         use rusqlite::TransactionState::{Read, Write};
@@ -116,11 +117,31 @@ impl Session {
             return Ok(false);
         }
         self.take_writer()?;
-        let copy = TempCopy::all(&self.conn).map_err(|e| self.map_sqlite_err(e))?;
-        self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+        // Only temporary tables have changed. Going back through the savepoints
+        // shows what they were like at each of them.
+        let last = TempCopy::all(&self.conn).map_err(|e| self.map_sqlite_err(e))?;
+        let marks = 0..self.transaction.mark_count();
+        let earlier = marks.clone().rev().map(|slot| {
+            self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))?;
+            TempCopy::all(&self.conn)
+        }).collect::<rusqlite::Result<Vec<_>>>();
+        let ended = earlier.and_then(|earlier| self.conn.execute_batch("ROLLBACK").map(|()| earlier));
+        let earlier = match ended {
+            Ok(earlier) => earlier,
+            Err(error) => {
+                self.transaction.doom();
+                return Err(self.map_sqlite_err(error));
+            }
+        };
         let writer = self.begin_storage(true, true);
         let restored = if writer.is_ok() { Ok(()) } else { self.begin_storage(false, false) }
-            .and_then(|()| copy.restore(&self.conn));
+            .and_then(|()| {
+                for (slot, copy) in marks.zip(earlier.into_iter().rev()) {
+                    copy.restore(&self.conn)?;
+                    self.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))?;
+                }
+                last.restore(&self.conn)
+            });
         if let Err(error) = restored {
             self.transaction.doom();
             return Err(self.map_sqlite_err(error));

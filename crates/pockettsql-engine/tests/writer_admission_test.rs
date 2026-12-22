@@ -119,9 +119,8 @@ fn temporary_tables_leave_the_writer_free() {
             session.execute_batch("SET LOCK_TIMEOUT 300; BEGIN TRAN").unwrap();
             session.execute_batch(step).unwrap_or_else(|e| panic!("{kind} {step}: {e}"));
             let blocked = writer.execute_batch("SET LOCK_TIMEOUT 300; UPDATE dbo.b SET v = v + 1 WHERE id = 1").is_err();
-            // A savepoint needs the writer, because the transaction cannot begin again.
-            if blocked != step.contains("SAVE") {
-                wrong.push(format!("{kind} {step}: blocked={blocked}"));
+            if blocked {
+                wrong.push(format!("{kind} {step}: the writer waited"));
             }
             if let Err(error) = session.execute_batch("UPDATE dbo.b SET v = v + 1 WHERE id = 2") {
                 wrong.push(format!("{kind} {step}: the write got {error}"));
@@ -139,6 +138,38 @@ fn temporary_tables_leave_the_writer_free() {
         assert_eq!(values(&mut setup, "SELECT v FROM dbo.b WHERE id = 2"), ["2"]);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transaction that begins again as the writer goes back to its savepoints
+/// as before.
+#[test]
+fn savepoints_survive_a_new_start_as_the_writer() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("savepoints");
+    for engine in [&memory, &disk] {
+        let mut session = engine.open_session("master", "sa").unwrap();
+        let mut writer = engine.open_session("master", "sa").unwrap();
+        for sql in SETUP {
+            session.execute_batch(sql).unwrap();
+        }
+        session.execute_batch(
+            "CREATE TABLE #n(v int); SET LOCK_TIMEOUT 2000; BEGIN TRAN; INSERT #n SELECT v FROM dbo.a WHERE id = 1;
+             SAVE TRAN one; INSERT #n VALUES (20); CREATE TABLE #late(x int); INSERT #late VALUES (5);
+             SAVE TRAN two; DELETE #n; DROP TABLE #late; INSERT #n SELECT v + 100 FROM dbo.a").unwrap();
+        writer.execute_batch("SET LOCK_TIMEOUT 2000; UPDATE dbo.b SET v = 70 WHERE id = 1").unwrap();
+        session.execute_batch("UPDATE dbo.b SET v = v + 1 WHERE id = 2").unwrap();
+        let all = "SELECT v FROM #n ORDER BY v";
+        assert_eq!(values(&mut session, all), ["101", "102"]);
+        assert!(session.execute_batch("SELECT x FROM #late").is_err());
+        session.execute_batch("ROLLBACK TRAN two").unwrap();
+        assert_eq!(values(&mut session, all), ["1", "20"]);
+        assert_eq!(values(&mut session, "SELECT x FROM #late"), ["5"]);
+        assert_eq!(values(&mut session, "SELECT v FROM dbo.b ORDER BY id"), ["70", "2"]);
+        session.execute_batch("UPDATE dbo.b SET v = v + 5 WHERE id = 2; ROLLBACK TRAN one").unwrap();
+        assert_eq!(values(&mut session, all), ["1"]);
+        session.execute_batch("COMMIT").unwrap();
+        assert_eq!(values(&mut session, "SELECT v FROM #n UNION ALL SELECT v FROM dbo.b"), ["1", "70", "2"]);
+    }
 }
 
 /// Writes of an open transaction are in the way of another writer only as

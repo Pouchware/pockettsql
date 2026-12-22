@@ -238,36 +238,14 @@ impl Session {
             return Ok(());
         }
         self.take_writer()?;
-        self.upgrade_storage()
-    }
-
-    /// Make sure that the storage transaction can write later.
-    pub(super) fn start_writing_early(&mut self) -> Result<(), SqlError> {
-        if self.isolation_level == IsolationLevel::Snapshot
-            || matches!(self.conn.transaction_state(Some("main")), Ok(rusqlite::TransactionState::Write))
-        {
-            return Ok(());
-        }
-        self.take_writer()?;
-        match self.probe_writer() {
-            Err(error) if is_busy(&error) && self.restart_as_writer()? => Ok(()),
-            result => result,
-        }
-    }
-
-    fn upgrade_storage(&self) -> Result<(), SqlError> {
         // What the transaction has read can be too old to write. Find out
         // before the statement makes temporary objects: SQLite loads the whole
         // schema again after it has rolled back one of them.
         if matches!(self.conn.transaction_state(Some("main")), Ok(rusqlite::TransactionState::Read)) {
-            self.probe_writer()?;
+            self.conn.prepare_cached("DELETE FROM main.__sys_schemas WHERE 0").and_then(|mut probe| probe.execute([]))
+                .map_err(|e| self.map_sqlite_err(e))?;
         }
         Ok(())
-    }
-
-    fn probe_writer(&self) -> Result<(), SqlError> {
-        self.conn.prepare_cached("DELETE FROM main.__sys_schemas WHERE 0").and_then(|mut probe| probe.execute([]))
-            .map(drop).map_err(|e| self.map_sqlite_err(e))
     }
 
     /// What the hints and the isolation level ask for, or None for a read

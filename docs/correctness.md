@@ -5023,7 +5023,8 @@ the text names a wait for the writer of SQLite.
 - A transaction that had read data could not write after
   another session committed, and got error 1222. It happened after
   `INSERT #t SELECT ...` and with `REPEATABLE READ` and `SERIALIZABLE`. The
-  transaction now begins again as the writer and keeps its temporary tables. The
+  transaction now begins again as the writer and keeps its temporary tables and
+  savepoints. The
   rows that it depends on are locked, so nothing that it read can differ.
 - A write outside a transaction waited up to 30 seconds for another writer,
   whatever `SET LOCK_TIMEOUT` was. The thread that groups commits now gives such a
@@ -5034,10 +5035,8 @@ the text names a wait for the writer of SQLite.
 
 Known differences:
 
-- `SAVE TRANSACTION` takes the writer if the transaction already has temporary tables,
-  because it cannot begin again after that.
-- A transaction with a trigger or an uncommitted schema change cannot begin again
-  either. It gets error 1222 if it read before another session committed.
+- A transaction with a trigger or an uncommitted schema change cannot begin again. It
+  gets error 1222 if it read before another session committed.
 
 ## Sessions that write at the same time
 

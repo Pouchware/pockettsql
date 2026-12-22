@@ -1,3 +1,4 @@
+use pockettsql_types::type_pair;
 use pockettsql_types::collation::Name;
 use pockettsql_parser::{ProcParam, SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
@@ -85,7 +86,7 @@ pub(super) fn lower_table_ref(
                             && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                             && let FunctionKind::InlineTable { query } = &cf.kind
                         {
-                            let subst = inline_arguments(name, &cf.params, args)?;
+                            let subst = inline_arguments(name, &cf.params, args, ctx, &combined_outer)?;
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) =
@@ -429,6 +430,7 @@ fn bind_values(
             if field.sql_type.is_string() {
                 *text = text.combine(crate::expr::text_semantics(expr, ctx), "UNION ALL")?;
             }
+            type_pair::check(type_pair::Operation::Branch, ty, &field.sql_type)?;
             *ty = crate::expr::widen_branch_type(ty.clone(), &field.sql_type);
             *nullable |= field.nullable;
             fields.push(field);
@@ -453,13 +455,18 @@ fn bind_values(
     Ok(BoundValues { columns, rows })
 }
 
+/// A text in the SQL of a column. A query can leave the column out, and a
+/// parameter that no text uses makes SQLite refuse all the values.
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 // Only extend_join_scope may introduce NULLs for an unmatched OUTER APPLY.
-fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &mut BindContext<'_>) -> Vec<ScopeColumn> {
+fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &BindContext<'_>) -> Vec<ScopeColumn> {
     let q_ident = sqlite_ident(alias);
     let mut scope = Vec::with_capacity(col_types.len());
     for (i, (cname, sql_type, nullable)) in col_types.iter().enumerate() {
-        let path_idx = ctx.push_param(SqlValue::String(format!("$.c{i}")));
-        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+        let spec = sql_text(&sql_type.serialize_spec());
         scope.push(ScopeColumn {
             qualifier: Some(alias.to_string()),
             display_name: cname.clone(),
@@ -470,7 +477,7 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &mut BindContext<'_>)
             hidden: false,
             rowguid: false,
             computed_sql: Some(format!(
-                "tsql_convert(?{spec_idx}, tsql_apply_unpack(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
+                "tsql_convert({spec}, tsql_apply_unpack(json_extract({q_ident}.\"value\", '$.c{i}')), 0, 0)"
             )),
         });
     }
@@ -518,8 +525,16 @@ pub fn function_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr]
 }
 
 /// The arguments of an inline function in place of its parameters.
-fn inline_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr]) -> Result<HashMap<String, Expr>, SqlError> {
-    Ok(params.iter().zip(function_arguments(name, params, args, 3)?).map(|(param, arg)| {
+fn inline_arguments(
+    name: &ObjectName, params: &[ProcParam], args: &[Expr], ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<HashMap<String, Expr>, SqlError> {
+    let args = function_arguments(name, params, args, 3)?;
+    let first = ctx.params.len();
+    for (param, arg) in params.iter().zip(&args) {
+        lower_expr(arg, ctx, scope)?.sql_type.validate_assignment_pair(&param.sql_type)?;
+    }
+    ctx.drop_params(first);
+    Ok(params.iter().zip(args).map(|(param, arg)| {
         let value = match arg {
             Expr::Null => arg,
             _ => Expr::Cast { expr: Box::new(arg), sql_type: param.sql_type.clone(), is_try: false },
@@ -1418,9 +1433,8 @@ fn lower_table_function(
             );
             let mut scope = Vec::with_capacity(with_schema.len());
             for col in with_schema {
-                let jpath = format!("$.{}", col.name);
-                let path_idx = ctx.push_param(SqlValue::String(jpath));
-                let spec_idx = ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
+                let path = sql_text(&format!("$.{}", col.name));
+                let spec = sql_text(&col.sql_type.serialize_spec());
                 scope.push(ScopeColumn {
                     qualifier: Some(qual.clone()),
                     display_name: col.name.clone(),
@@ -1431,7 +1445,7 @@ fn lower_table_function(
                     hidden: false,
                     rowguid: false,
                     computed_sql: Some(format!(
-                        "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
+                        "tsql_convert({spec}, json_extract({q_ident}.\"value\", {path}), 0, 0)"
                     )),
                 });
             }
@@ -1555,7 +1569,7 @@ fn lower_table_function(
                 && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                 && let FunctionKind::InlineTable { query } = &cf.kind
             {
-                let subst = inline_arguments(name, &cf.params, args)?;
+                let subst = inline_arguments(name, &cf.params, args, ctx, outer_scope)?;
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
                 let scope = sub
@@ -1859,12 +1873,10 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
                 .path
                 .clone()
                 .unwrap_or_else(|| format!("$.{}", pockettsql_catalog::functions::for_json::quoted(&col.name)));
-            let path_idx = ctx.push_param(SqlValue::String(jpath));
-            let spec_idx =
-                ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
+            let (path, spec) = (sql_text(&jpath), sql_text(&col.sql_type.serialize_spec()));
             let as_json_flag = if col.as_json { 1 } else { 0 };
             let computed_sql = format!(
-                "tsql_openjson_col({q_ident}.\"value\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
+                "tsql_openjson_col({q_ident}.\"value\", {path}, {spec}, {as_json_flag})"
             );
             scope.push(ScopeColumn {
                 qualifier: Some(qual.to_string()),

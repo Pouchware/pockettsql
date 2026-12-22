@@ -3,6 +3,29 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "variance_and_checksum_work_over_a_window",
+            setup: "CREATE TABLE dbo.VarWin (id INT, g INT, a INT, f FLOAT);
+                    INSERT dbo.VarWin VALUES (1, 1, 7, 0.1), (2, 1, 0, 0.2), (3, 2, 9, 0.3), (4, 2, 4, 1000), (5, 2, NULL, 1)",
+            query: "SELECT id, LTRIM(STR(STDEV(a) OVER (), 20, 14)), LTRIM(STR(VAR(a) OVER (PARTITION BY g), 8, 3)),
+                        LTRIM(STR(VAR(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 25, 4)), CHECKSUM_AGG(a) OVER (PARTITION BY g)
+                    FROM dbo.VarWin ORDER BY id;
+                    SELECT CHECKSUM_AGG(a), STDEV(a) FROM dbo.VarWin WHERE id > 9",
+            expected_rows: vec![
+                vec!["1", "3.91578004149024", "24.500", "NULL", "7"],
+                vec!["2", "3.91578004149024", "24.500", "0.0050", "7"],
+                vec!["3", "3.91578004149024", "12.500", "0.0050", "13"],
+                vec!["4", "3.91578004149024", "12.500", "499700.0450", "13"],
+                vec!["5", "3.91578004149024", "12.500", "499000.5000", "13"],
+                vec!["NULL", "NULL"],
+            ],
+        },
+        Scenario {
+            name: "a_module_keeps_the_text_of_a_create",
+            setup: "EXEC('CREATE OR ALTER VIEW dbo.TxtV AS SELECT 1 AS a')",
+            query: "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.TxtV')); EXEC('alter  VIEW dbo.TxtV AS SELECT 2 AS a'); SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.TxtV'))",
+            expected_rows: vec![vec!["CREATE   VIEW dbo.TxtV AS SELECT 1 AS a"], vec!["CREATE  VIEW dbo.TxtV AS SELECT 2 AS a"]],
+        },
+        Scenario {
             name: "pivot_takes_the_whole_join_on_its_left",
             setup: "CREATE TABLE PvA (id INT, n VARCHAR(9)); CREATE TABLE PvS (aid INT, m INT, amt INT, k1 INT, k2 INT); INSERT PvA VALUES (1, 'x'), (2, 'y'); INSERT PvS VALUES (1, 1, 10, 1, 2), (1, 2, 20, 3, NULL), (2, 1, 5, 4, 5), (1, 1, 3, 6, 7);",
             query: "SELECT * FROM PvA a JOIN (SELECT aid, m, amt FROM PvS) s ON s.aid = a.id PIVOT (SUM(s.amt) FOR s.m IN ([1], [2])) p ORDER BY id;

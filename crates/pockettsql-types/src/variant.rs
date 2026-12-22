@@ -70,6 +70,9 @@ pub fn compare(a: &str, b: &str) -> Ordering {
 
 /// Admission depends on the declared source type even for NULL and TRY_CAST.
 pub fn validate_source(ty: &SqlType, explicit: bool) -> Result<(), crate::SqlError> {
+    if !explicit {
+        ty.validate_assignment_pair(&SqlType::SqlVariant)?;
+    }
     let source = match ty {
         SqlType::VarChar(None) => "varchar(max)",
         SqlType::NVarChar(None) => "nvarchar(max)",

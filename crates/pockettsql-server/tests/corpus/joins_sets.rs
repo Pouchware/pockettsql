@@ -3,6 +3,32 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "a_row_source_can_have_columns_that_nothing_reads",
+            setup: "CREATE TABLE dbo.UnA (id INT, name VARCHAR(9)); INSERT dbo.UnA VALUES (1, 'x'), (2, 'y');
+                    CREATE TABLE dbo.UnB (id INT, a INT, d DATE, n NVARCHAR(MAX)); INSERT dbo.UnB VALUES (7, 1, '20240101', N'q');
+                    EXEC('CREATE FUNCTION dbo.UnF(@a INT, @s VARCHAR(9)) RETURNS TABLE AS RETURN SELECT 1 AS a, 2 AS b')",
+            query: "SELECT a.name, x.id FROM dbo.UnA a OUTER APPLY (SELECT TOP 1 * FROM dbo.UnB b WHERE b.a = a.id ORDER BY b.d DESC) x ORDER BY a.id;
+                    SELECT a FROM OPENJSON('[{\"a\":1,\"b\":\"x\",\"c\":2}]') WITH (a INT, b VARCHAR(5), c INT);
+                    SELECT COUNT(*) FROM OPENJSON('[{\"a\":1,\"b\":\"x\"}]') WITH (a INT, b VARCHAR(5));
+                    SELECT f.a FROM (VALUES (1)) t (x) CROSS APPLY dbo.UnF(t.x, 'q') f;
+                    UPDATE a SET id = x.a FROM dbo.UnA a CROSS APPLY (SELECT a.id + 10 AS a, 5 AS b, 'x' AS c) x; SELECT id FROM dbo.UnA ORDER BY id;
+                    DELETE a FROM dbo.UnA a CROSS APPLY (SELECT a.id + 1 AS a, 'x' AS c) x WHERE x.a = 12; SELECT id FROM dbo.UnA",
+            expected_rows: vec![
+                vec!["x", "7"], vec!["y", "NULL"], vec!["1"], vec!["1"], vec!["1"], vec!["11"], vec!["12"], vec!["12"],
+            ],
+        },
+        Scenario {
+            name: "identity_insert_on_needs_the_identity_value",
+            setup: "CREATE TABLE dbo.IdOn (id INT IDENTITY, a INT)",
+            query: "SET IDENTITY_INSERT dbo.IdOn ON;
+                    BEGIN TRY INSERT dbo.IdOn (a) VALUES (1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT dbo.IdOn DEFAULT VALUES END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    INSERT dbo.IdOn (id, a) VALUES (5, 2);
+                    SET IDENTITY_INSERT dbo.IdOn OFF;
+                    INSERT dbo.IdOn (a) VALUES (3); SELECT id, a FROM dbo.IdOn ORDER BY id",
+            expected_rows: vec![vec!["545"], vec!["545"], vec!["5", "2"], vec!["6", "3"]],
+        },
+        Scenario {
             name: "sets_compare_after_coercion",
             setup: "",
             query: "SELECT COUNT(*) FROM (SELECT '01' AS k UNION SELECT 1) u; SELECT COUNT(*) FROM (SELECT 1 AS k INTERSECT SELECT '01') u; SELECT COUNT(*) FROM (SELECT 1 AS k EXCEPT SELECT '01') u; SELECT COUNT(*) FROM (SELECT 1.00 AS v UNION SELECT 1.0) d; SELECT COUNT(*) FROM (SELECT 'a' AS k UNION SELECT 'A') u",

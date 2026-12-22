@@ -15,6 +15,7 @@ pub mod message;
 pub mod net_format;
 pub mod result;
 pub mod text;
+pub mod type_pair;
 pub mod types;
 pub mod util;
 pub mod value;

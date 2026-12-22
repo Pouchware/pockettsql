@@ -1,3 +1,4 @@
+use pockettsql_types::type_pair::{self, Operation};
 use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 
@@ -118,12 +119,6 @@ fn convert_binary_operands(values: &mut [BoundExpr]) -> Result<(), SqlError> {
     let ty = values.iter().map(|v| &v.sql_type).filter(|ty| !is_binary_value(ty)).fold(SqlType::Null, widen_branch_type);
     for value in values.iter_mut().filter(|v| is_binary_value(&v.sql_type)) {
         let source = if value.sql_type == SqlType::RowVersion { SqlType::Binary(8) } else { value.sql_type.clone() };
-        if matches!(ty, SqlType::Float | SqlType::Real) {
-            source.validate_assignment_pair(&ty)?;
-        }
-        if is_modern_temporal(&ty) {
-            return Err(incompatible_types(&ty, &source, "equal to"));
-        }
         if ty.is_string() || pockettsql_types::convert::applies(&source, &ty) {
             value.sql = branch_sql(std::mem::take(&mut value.sql), &source, &ty);
             value.sql_type = ty.clone();
@@ -131,11 +126,6 @@ fn convert_binary_operands(values: &mut [BoundExpr]) -> Result<(), SqlError> {
         }
     }
     Ok(())
-}
-
-fn incompatible_types(l: &SqlType, r: &SqlType, operator: &str) -> SqlError {
-    SqlError::new(402, 16, 1, format!("The data types {} and {} are incompatible in the {operator} operator.",
-        l.sql_server_name(), r.sql_server_name()))
 }
 
 pub(crate) fn check_sortable(ty: &SqlType) -> Result<(), SqlError> {
@@ -151,17 +141,46 @@ fn not_comparable(ty: &SqlType, state: u8) -> SqlError {
 }
 
 /// The large types and xml have no comparison operators.
-fn check_comparable(l: &SqlType, r: &SqlType, operator: &str) -> Result<(), SqlError> {
+/// An error about a comparison names the narrowest type of an integer literal.
+fn compared_type<'a>(expr: &Expr, ty: &'a SqlType) -> std::borrow::Cow<'a, SqlType> {
+    use std::borrow::Cow;
+    let value = match expr {
+        Expr::Int(text) => text.parse::<i64>().ok(),
+        Expr::Unary { op: UnaryOp::Minus, expr } => match expr.as_ref() {
+            Expr::Int(text) => text.parse::<i64>().ok().map(|n| -n),
+            _ => None,
+        },
+        _ => None,
+    };
+    match value.filter(|_| *ty == SqlType::Int) {
+        Some(0..=255) => Cow::Owned(SqlType::TinyInt),
+        Some(-32768..=32767) => Cow::Owned(SqlType::SmallInt),
+        _ => Cow::Borrowed(ty),
+    }
+}
+
+fn check_compared(l: (&Expr, &SqlType), r: (&Expr, &SqlType), operator: &str) -> Result<(), SqlError> {
+    check_comparable(&compared_type(l.0, l.1), &compared_type(r.0, r.1), operator)
+}
+
+/// Check the first operand against each of the others.
+fn check_all_compared<'a>(operands: impl IntoIterator<Item = &'a Expr>, keys: &[BoundExpr]) -> Result<(), SqlError> {
+    let mut operands = operands.into_iter().zip(keys).map(|(expr, key)| (expr, &key.sql_type));
+    let Some(first) = operands.next() else { return Ok(()) };
+    operands.try_for_each(|other| check_compared(first, other, "equal to"))
+}
+
+pub(crate) fn check_comparable(l: &SqlType, r: &SqlType, operator: &str) -> Result<(), SqlError> {
+    if [l, r].into_iter().all(type_pair::knows) && *l != SqlType::Null && *r != SqlType::Null {
+        return type_pair::check(Operation::Compare(operator), l, r);
+    }
     let large = match (l.is_comparable(), r.is_comparable()) {
         (true, true) => return Ok(()),
         (false, _) => l,
         _ => r,
     };
-    if *l == SqlType::Null || *r == SqlType::Null || (*l == SqlType::Xml && l == r) {
+    if *l == SqlType::Null || *r == SqlType::Null {
         return Err(not_comparable(large, 1));
-    }
-    if [l, r].iter().all(|ty| ty.is_string() || !ty.is_comparable() || is_binary_value(ty)) {
-        return Err(incompatible_types(l, r, operator));
     }
     Err(SqlError::new(206, 16, 2, format!("Operand type clash: {} is incompatible with {}", l.sql_server_name(), r.sql_server_name())))
 }
@@ -177,27 +196,26 @@ fn operator_name(op: &BinaryOp) -> &'static str {
     }
 }
 
-fn is_modern_temporal(ty: &SqlType) -> bool {
-    ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime)
-}
-
 /// Give the binary branches of a conditional the type of the other branches,
-/// and the text branches the type of a date. The session decides how text is
+/// and the text and number branches the type of a date. The session decides how text is
 /// read as a date, but not how a date of another branch is.
 fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
-    let ty = types.iter().fold(SqlType::Null, widen_branch_type);
+    let mut ty = SqlType::Null;
+    for branch in types.iter() {
+        type_pair::check(Operation::Branch, &ty, branch)?;
+        ty = widen_branch_type(ty, branch);
+    }
     let mut converted = false;
     if ty == SqlType::Null || is_binary_value(&ty) {
         return Ok(converted);
     }
     if ty.is_datetime() {
-        for (sql, source) in sqls.iter_mut().zip(types.iter_mut()).filter(|(_, source)| source.is_string()) {
+        for (sql, source) in sqls.iter_mut().zip(types.iter_mut()).filter(|(_, ty)| ty.is_string() || ty.is_numeric()) {
             *sql = branch_sql(std::mem::take(sql), source, &ty);
             *source = ty.clone();
         }
     }
     for (sql, source) in sqls.iter_mut().zip(types).filter(|(_, source)| is_binary_value(source)) {
-        source.validate_assignment_pair(&ty)?;
         *sql = branch_sql(std::mem::take(sql), source, &ty);
         *source = ty.clone();
         converted = true;
@@ -302,8 +320,12 @@ pub(crate) fn invalid_variant_argument(position: usize, function: &str) -> SqlEr
 }
 
 pub(crate) fn invalid_argument(ty: &SqlType, position: usize, function: &str) -> SqlError {
-    let name = if *ty == SqlType::Null { "NULL" } else { ty.sql_server_name() };
+    let name = if *ty == SqlType::Null { "NULL" } else { type_pair::shown(ty) };
     SqlError::new(8116, 16, 1, format!("Argument data type {name} is invalid for argument {} of {function} function.", position + 1))
+}
+
+pub(crate) fn invalid_operand(ty: &SqlType, operator: &str) -> SqlError {
+    SqlError::new(8117, 16, 1, format!("Operand data type {} is invalid for {operator} operator.", type_pair::shown(ty)))
 }
 
 fn is_bitwise(ty: &SqlType) -> bool {
@@ -312,31 +334,14 @@ fn is_bitwise(ty: &SqlType) -> bool {
 
 /// Bitwise operators work on integers. One operand may be a string or a
 /// binary value, which takes the integer type of the other.
-fn bitwise_operands(op: BinaryOp, l: &mut BoundExpr, r: &mut BoundExpr) -> Result<(), SqlError> {
-    let symbol = match op {
-        BinaryOp::BitAnd => '&',
-        BinaryOp::BitOr => '|',
-        BinaryOp::BitXor => '^',
-        _ => return Ok(()),
-    };
-    let convertible = |ty: &SqlType| matches!(ty,
-        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
-        | SqlType::Binary(_) | SqlType::VarBinary(_));
+fn bitwise_operands(op: BinaryOp, l: &mut BoundExpr, r: &mut BoundExpr) {
+    if !matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+        return;
+    }
     match (is_bitwise(&l.sql_type), is_bitwise(&r.sql_type)) {
-        (true, true) => Ok(()),
-        (true, false) if convertible(&r.sql_type) => {
-            bitwise_value(r, &l.sql_type);
-            Ok(())
-        }
-        (false, true) if convertible(&l.sql_type) => {
-            bitwise_value(l, &r.sql_type);
-            Ok(())
-        }
-        (false, false) if l.sql_type.is_numeric() => Err(SqlError::new(8117, 16, 1, format!(
-            "Operand data type {} is invalid for '{symbol}' operator.", l.sql_type.sql_server_name()))),
-        _ => Err(SqlError::new(402, 16, 1, format!(
-            "The data types {} and {} are incompatible in the '{symbol}' operator.",
-            l.sql_type.sql_server_name(), r.sql_type.sql_server_name()))),
+        (true, false) => bitwise_value(r, &l.sql_type),
+        (false, true) => bitwise_value(l, &r.sql_type),
+        _ => {}
     }
 }
 
@@ -349,53 +354,18 @@ fn bitwise_value(value: &mut BoundExpr, ty: &SqlType) {
 
 /// Reject operand pairs that have no arithmetic or string meaning.
 fn check_operand_pair(op: BinaryOp, l: &SqlType, r: &SqlType) -> Result<(), SqlError> {
-    let name = match op {
-        BinaryOp::Add => "add",
-        BinaryOp::Sub => "subtract",
-        BinaryOp::Mul => "multiply",
-        BinaryOp::Div => "divide",
-        BinaryOp::Mod => "modulo",
+    let operation = match op {
+        BinaryOp::Add => Operation::Add,
+        BinaryOp::Sub => Operation::Subtract,
+        BinaryOp::Mul => Operation::Multiply,
+        BinaryOp::Div => Operation::Divide,
+        BinaryOp::Mod => Operation::Modulo,
+        BinaryOp::BitAnd => Operation::Bitwise('&'),
+        BinaryOp::BitOr => Operation::Bitwise('|'),
+        BinaryOp::BitXor => Operation::Bitwise('^'),
         _ => return Ok(()),
     };
-    let text = |ty: &SqlType| matches!(ty,
-        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_));
-    let excluded = |ty: &SqlType| matches!(ty,
-        SqlType::Bit | SqlType::Date | SqlType::Time(_) | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)
-        | SqlType::UniqueIdentifier | SqlType::SqlVariant | SqlType::Xml | SqlType::Text | SqlType::NText
-        | SqlType::Image | SqlType::Binary(_) | SqlType::VarBinary(_));
-    let modern = |ty: &SqlType| ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
-    if (modern(l) && r.is_numeric()) || (l.is_numeric() && modern(r)) {
-        let (date, number) = if modern(l) { (l, r) } else { (r, l) };
-        return Err(SqlError::new(206, 16, 2, format!("Operand type clash: {} is incompatible with {}",
-            date.sql_server_name(), number.sql_server_name())));
-    }
-    if op != BinaryOp::Add && is_binary_value(l) && is_binary_value(r) {
-        if op == BinaryOp::Sub && *l != SqlType::RowVersion {
-            return Err(incompatible_types(l, r, name));
-        }
-        return Err(SqlError::new(8117, 16, 1, format!(
-            "Operand data type {} is invalid for {name} operator.", l.sql_server_name())));
-    }
-    if modern(l) && l.sql_server_name() == r.sql_server_name() {
-        return Err(SqlError::new(8117, 16, 1, format!(
-            "Operand data type {} is invalid for {name} operator.", l.sql_server_name())));
-    }
-    if op != BinaryOp::Add && op != BinaryOp::Sub {
-        let legacy = |ty: &SqlType| matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
-        if let Some((date, number)) = [(l, r), (r, l)].into_iter().find(|(d, n)| legacy(d) && n.is_numeric()) {
-            return Err(SqlError::new(257, 16, 3, format!(
-                "Implicit conversion from data type {} to {} is not allowed. Use the CONVERT function to run this query.",
-                date.sql_server_name(), number.sql_server_name())));
-        }
-    }
-    let clash = (l.is_datetime() && r.is_datetime() && (modern(l) || modern(r)))
-        || (text(l) && excluded(r)) || (excluded(l) && text(r)) || (op != BinaryOp::Add && text(l) && text(r));
-    if clash {
-        return Err(SqlError::new(402, 16, 1, format!(
-            "The data types {} and {} are incompatible in the {name} operator.",
-            l.sql_server_name(), r.sql_server_name())));
-    }
-    Ok(())
+    type_pair::check(operation, l, r)
 }
 
 fn legacy_result(l: &SqlType, r: &SqlType) -> SqlType {
@@ -533,7 +503,7 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
         let hint = conversion_source(source, target);
         return format!("tsql_convert('{}', {sql}, 0, 0{hint})", target.serialize_spec());
     }
-    if target.is_datetime() && (source.is_datetime() || source.is_string()) {
+    if target.is_datetime() && (source.is_datetime() || source.is_string() || source.is_numeric()) {
         let hint = conversion_source(source, target);
         return format!("tsql_convert('{}', {sql}, 0, 0{hint})", target.serialize_spec());
     }
@@ -780,15 +750,13 @@ fn lower_value(
             let inner = lower_expr(expr, ctx, scope)?;
             match op {
                 UnaryOp::Plus => Ok(inner),
-                UnaryOp::Minus | UnaryOp::BitNot if is_binary_value(&inner.sql_type)
-                    && !(*op == UnaryOp::Minus && matches!(inner.sql_type, SqlType::VarBinary(_))) =>
-                {
-                    let operator = if *op == UnaryOp::Minus { "minus" } else { "'~'" };
-                    Err(SqlError::new(8117, 16, 1, format!(
-                        "Operand data type {} is invalid for {operator} operator.", inner.sql_type.sql_server_name())))
-                }
-                UnaryOp::Minus if is_binary_value(&inner.sql_type) => Err(SqlError::new(403, 16, 1, format!(
-                    "Invalid operator for data type. Operator equals minus, type equals {}.", inner.sql_type.sql_server_name()))),
+                UnaryOp::Minus if !(inner.sql_type.is_numeric() || inner.sql_type == SqlType::Null) || inner.sql_type == SqlType::Bit =>
+                    Err(match expr.as_ref() {
+                        Expr::String { .. } | Expr::Binary(_) => SqlError::new(403, 16, 1, format!(
+                            "Invalid operator for data type. Operator equals minus, type equals {}.", inner.sql_type.sql_server_name())),
+                        _ => invalid_operand(&inner.sql_type, "minus"),
+                    }),
+                UnaryOp::BitNot if !is_bitwise(&inner.sql_type) => Err(invalid_operand(&inner.sql_type, "'~'")),
                 UnaryOp::Minus => {
                     let nullable = inner.nullable || !matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_) | Expr::Money(_));
                     if inner.sql_type.is_decimal() {
@@ -814,10 +782,6 @@ fn lower_value(
                     sql_type: SqlType::Bit,
                     nullable: inner.nullable,
                 }),
-                UnaryOp::BitNot if inner.sql_type.is_numeric() && !is_bitwise(&inner.sql_type) => {
-                    Err(SqlError::new(8117, 16, 1, format!(
-                        "Operand data type {} is invalid for '~' operator.", inner.sql_type.sql_server_name())))
-                }
                 UnaryOp::BitNot => Ok(BoundExpr {
                     sql: match inner.sql_type {
                         SqlType::TinyInt => format!("((~({})) & 255)", inner.sql),
@@ -832,6 +796,7 @@ fn lower_value(
         Expr::BinaryOp { op, left, right } => {
             let mut l = lower_expr(left, ctx, scope)?;
             let mut r = lower_expr(right, ctx, scope)?;
+            check_operand_pair(*op, &l.sql_type, &r.sql_type)?;
             let numeric = |ty: &SqlType| ty.is_numeric() || matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
             if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
                 | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
@@ -843,7 +808,7 @@ fn lower_value(
             }
             // Numeric operators can produce NULL on arithmetic failure.
             // The metadata is independent of the current ARITHABORT mode.
-            bitwise_operands(*op, &mut l, &mut r)?;
+            bitwise_operands(*op, &mut l, &mut r);
             let nullable = l.nullable || r.nullable ||
                 (l.sql_type.is_string() && r.sql_type.is_numeric()) || (l.sql_type.is_numeric() && r.sql_type.is_string()) ||
                 (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
@@ -877,7 +842,6 @@ fn lower_value(
                 )
             };
 
-            check_operand_pair(*op, &l.sql_type, &r.sql_type)?;
             // Numeric precedence wins over character strings, even for +.
             if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod) {
                 let mut convert = |text: &mut BoundExpr, ty: &SqlType| {
@@ -898,11 +862,6 @@ fn lower_value(
                             BinaryOp::Sub => "-",
                             BinaryOp::Mul => "*",
                             BinaryOp::Div => "/",
-                            BinaryOp::Mod => {
-                                return Err(SqlError::new(402, 16, 1, format!(
-                                    "The data types {} and {} are incompatible in the modulo operator.",
-                                    l.sql_type.sql_server_name(), r.sql_type.sql_server_name())));
-                            }
                             _ => return Err(SqlError::internal("Invalid approximate operation")),
                         };
                         let single = u8::from(ty == SqlType::Real);
@@ -1082,12 +1041,7 @@ fn lower_value(
                     };
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
-                    if (is_binary_value(&l.sql_type) && is_modern_temporal(&r.sql_type))
-                        || (is_modern_temporal(&l.sql_type) && is_binary_value(&r.sql_type))
-                    {
-                        return Err(incompatible_types(&l.sql_type, &r.sql_type, operator_name(op)));
-                    }
-                    check_comparable(&l.sql_type, &r.sql_type, operator_name(op))?;
+                    check_compared((left, &l.sql_type), (right, &r.sql_type), operator_name(op))?;
                     let mut operands = [l, r];
                     compare_ciphertext(ctx, [left.as_ref(), right.as_ref()], &mut operands)?;
                     normalize_typed_operands(ctx, &mut operands)?;
@@ -1199,7 +1153,7 @@ fn lower_value(
                 return Err(SqlError::invalid_syntax("Incorrect syntax near 'DISTINCT'."));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
-            check_comparable(&operands[0].sql_type, &operands[1].sql_type, "equal to")?;
+            check_compared((left, &operands[0].sql_type), (right, &operands[1].sql_type), "equal to")?;
             normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
@@ -1341,6 +1295,7 @@ fn lower_value(
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
+            check_all_compared(operands.clone(), &keys)?;
             compare_ciphertext(ctx, operands.clone(), &mut keys)?;
             comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "equal to", ctx)?), ctx)?;
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
@@ -1390,13 +1345,8 @@ fn lower_value(
             let v = lower_expr(expr, ctx, scope)?;
             let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
-            for (bound, operator) in [(&lo, "greater than or equal to"), (&hi, "less than or equal to")] {
-                if (is_binary_value(&v.sql_type) && is_modern_temporal(&bound.sql_type))
-                    || (is_modern_temporal(&v.sql_type) && is_binary_value(&bound.sql_type))
-                {
-                    return Err(incompatible_types(&v.sql_type, &bound.sql_type, operator));
-                }
-                check_comparable(&v.sql_type, &bound.sql_type, operator)?;
+            for (text, bound, operator) in [(low, &lo, "greater than or equal to"), (high, &hi, "less than or equal to")] {
+                check_compared((expr, &v.sql_type), (text, &bound.sql_type), operator)?;
             }
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
@@ -1573,6 +1523,7 @@ fn lower_value(
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
                 }
                 let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
+                check_all_compared(operands.clone(), &keys)?;
                 comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "equal to", ctx)?), ctx)?;
                 parts.push(keys[0].sql.clone());
             }

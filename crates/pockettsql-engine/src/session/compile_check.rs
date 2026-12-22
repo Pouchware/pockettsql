@@ -150,7 +150,13 @@ impl Session {
                 Stmt::Declare(variables) => {
                     for variable in variables {
                         if let Some(value) = &variable.init {
-                            self.check(stmt, || self.bind_scalar_expression(value).map(drop), errors);
+                            self.check(stmt, || {
+                                let bound = self.bind_scalar_expression(value)?;
+                                match resolve_sql_type_alias(&self.conn, &variable.sql_type) {
+                                    Ok((ty, _)) if variable.table_type.is_none() => bound.columns[0].sql_type.validate_assignment_pair(&ty),
+                                    _ => Ok(()),
+                                }
+                            }, errors);
                         }
                         if variable.table_type.is_none()
                             && let Ok((ty, _)) = resolve_sql_type_alias(&self.conn, &variable.sql_type)
@@ -209,17 +215,30 @@ impl Session {
     }
 
     /// Only the storage engine knows whether a built-in function exists.
-    fn bind_query(&self, select: &SelectStmt) -> Result<(), SqlError> {
+    fn bind_query(&self, select: &SelectStmt) -> Result<pockettsql_binder::BoundQuery, SqlError> {
         let bound = bind_select(select, &self.conn, self)?;
-        self.conn.prepare(&bound.sql).map(drop).map_err(|e| self.map_sqlite_err(e))
+        self.conn.prepare(&bound.sql).map(drop).map_err(|e| self.map_sqlite_err(e))?;
+        Ok(bound)
+    }
+
+    fn check_assignment(&self, name: &str, source: &SqlType) -> Result<(), SqlError> {
+        match self.compiled_variable(&name.trim_start_matches('@').name_key()).flatten() {
+            Some((ty, _)) => source.validate_assignment_pair(&ty),
+            None => Ok(()),
+        }
     }
 
     fn bind_statement(&self, stmt: &Stmt) -> Result<(), SqlError> {
         match stmt {
-            Stmt::Select(select) => self.bind_query(select),
-            Stmt::SelectAssign(assign) => self.bind_query(&assigned_select(assign)),
+            Stmt::Select(select) => self.bind_query(select).map(drop),
+            Stmt::SelectAssign(assign) => {
+                let bound = self.bind_query(&assigned_select(assign))?;
+                assign.assignments.iter().zip(&bound.columns)
+                    .try_for_each(|((name, _), column)| self.check_assignment(name, &column.sql_type))
+            }
             Stmt::DeclareCursor { cursor, .. } => bind_select(&cursor.query, &self.conn, self).map(drop),
-            Stmt::SetVar { value, .. } | Stmt::Return(Some(value)) => self.bind_scalar_expression(value).map(drop),
+            Stmt::SetVar { name, value } => self.check_assignment(name, &self.bind_scalar_expression(value)?.columns[0].sql_type),
+            Stmt::Return(Some(value)) => self.bind_scalar_expression(value).map(drop),
             Stmt::Insert(insert) if !matches!(insert.source, InsertSource::Exec(_)) && self.resolves(&insert.table) => {
                 if self.resolve_instead_of_target(&insert.table, TriggerEvent::Insert)?.is_some() {
                     return Ok(());
@@ -240,11 +259,12 @@ fn parameter_types(parameters: &[ProcParam]) -> impl Iterator<Item = (String, Sq
     parameters.iter().filter(|p| p.table_type.is_none() && !p.is_cursor).map(|p| (p.name.clone(), p.sql_type.clone()))
 }
 
-/// Whether statements can run before one with an error.
+/// Whether statements can run before one with an error, or the statement
+/// itself does not look at every type before it reads rows.
 fn has_several_statements(statements: &StmtList) -> bool {
     match statements.first() {
         _ if statements.len() > 1 => true,
-        Some(Stmt::If { .. } | Stmt::While { .. } | Stmt::BeginEnd(_) | Stmt::TryCatch { .. }) => true,
+        Some(Stmt::SelectAssign(_) | Stmt::Merge(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::BeginEnd(_) | Stmt::TryCatch { .. }) => true,
         _ => false,
     }
 }

@@ -503,11 +503,15 @@ pub(super) fn lower_fulltext_predicate(
     ))
 }
 
-pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<String, Expr>) -> Option<Expr> {
+/// Every value takes the declared type of its variable.
+pub(super) fn extract_scalar_udf_return(
+    stmts: &[Stmt], subst: &mut HashMap<String, Expr>, types: &mut HashMap<String, SqlType>,
+) -> Option<Expr> {
+    let typed = |value: Expr, ty: &SqlType| Expr::Cast { expr: Box::new(value), sql_type: ty.clone(), is_try: false };
     for s in stmts {
         match s {
             Stmt::BeginEnd(inner) => {
-                if let Some(e) = extract_scalar_udf_return(inner, subst) {
+                if let Some(e) = extract_scalar_udf_return(inner, subst, types) {
                     return Some(e);
                 }
             }
@@ -521,14 +525,15 @@ pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<Stri
                         .as_ref()
                         .map(|ie| subst_expr(ie, subst))
                         .unwrap_or(Expr::Null);
-                    subst.insert(d.name.name_key(), e);
+                    types.insert(d.name.name_key(), d.sql_type.clone());
+                    subst.insert(d.name.name_key(), typed(e, &d.sql_type));
                 }
             }
             Stmt::SetVar {
                 name,
                 value,
             } => {
-                let e = subst_expr(value, subst);
+                let e = typed(subst_expr(value, subst), types.get(&name.name_key())?);
                 subst.insert(name.name_key(), e);
             }
             Stmt::Return(Some(e)) => {
@@ -542,6 +547,20 @@ pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<Stri
         }
     }
     None
+}
+
+/// Whether a function body can evaluate the argument more than once.
+pub(super) fn is_repeatable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::Bool(_) | Expr::Binary(_)
+        | Expr::String { .. } | Expr::Var(_) | Expr::Ident(_) | Expr::CompoundIdent(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => is_repeatable(expr),
+        Expr::BinaryOp { left, right, .. } => is_repeatable(left) && is_repeatable(right),
+        Expr::FunctionCall { name, args, over: None, .. } => name.schema_name().is_none()
+            && !["NEWID", "NEWSEQUENTIALID", "RAND", "CRYPT_GEN_RANDOM"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f))
+            && args.iter().all(|arg| matches!(arg, FunctionArg::Expr(e) if is_repeatable(e))),
+        _ => false,
+    }
 }
 
 pub(super) fn expr_contains_procid(expr: &Expr) -> bool {
@@ -685,7 +704,9 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
     if let Some(ty) = cur.common_temporal(next) {
         return ty;
     }
-    if cur.is_string() && next.is_numeric() {
+    if (cur.is_string() || cur.is_numeric()) && matches!(next, SqlType::DateTime | SqlType::SmallDateTime)
+        || cur.is_string() && next.is_numeric()
+    {
         return next.clone();
     }
     if cur.is_string() && next.is_string() {
@@ -899,7 +920,7 @@ pub fn normalize_literal_for_column(
             });
         }
         let be = lower_expr(expr, ctx, scope)?;
-        if be.sql_type.is_string() {
+        if be.sql_type.is_string() && !matches!(be.sql_type, SqlType::Text | SqlType::NText) {
             let spec_idx = ctx.push_param(SqlValue::String(SqlType::UniqueIdentifier.serialize_spec()));
             return Ok(BoundExpr {
                 sql: format!("tsql_convert(?{spec_idx}, {}, 0, 0)", be.sql),

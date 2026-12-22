@@ -526,6 +526,13 @@ impl<'a> BindContext<'a> {
         self.bind_param(BoundParamOrigin::Var(name.name_key()), val)
     }
 
+    /// Take back the parameters since `first`. A slot that no text uses makes
+    /// SQLite refuse the values.
+    pub fn drop_params(&mut self, first: usize) {
+        self.params.truncate(first);
+        self.param_origins.truncate(first);
+    }
+
     fn bind_param(&mut self, origin: BoundParamOrigin, val: SqlValue) -> usize {
         // Repeated branches may reuse an earlier slot only if the origin
         // will still be identical after rebinding a cached plan. A different

@@ -1,3 +1,4 @@
+use pockettsql_types::type_pair;
 use pockettsql_types::collation::Name;
 use super::dml::set_expr_references_name;
 use super::from::lower_table_ref;
@@ -18,6 +19,29 @@ pub struct CopiedIdentity {
     pub increment: i64,
 }
 
+/// The highest parameter in a statement. A column that nothing reads can have
+/// taken a slot after it.
+fn last_slot(sql: &str) -> usize {
+    let mut quote = None;
+    let mut last = 0;
+    let mut bytes = sql.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, b'?') => {
+                let mut slot = 0;
+                while let Some(digit) = bytes.next_if(u8::is_ascii_digit) {
+                    slot = slot * 10 + usize::from(digit - b'0');
+                }
+                last = last.max(slot);
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
 pub fn bind_select_into(
     stmt: &SelectStmt,
     conn: &Connection,
@@ -25,6 +49,7 @@ pub fn bind_select_into(
 ) -> Result<(BoundQuery, Option<CopiedIdentity>), SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     let mut bound = lower_select(stmt, &mut ctx, vars.rowcount_limit())?;
+    ctx.drop_params(last_slot(&bound.sql));
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
@@ -713,6 +738,7 @@ fn normalize_set_operand(
             dst.sql_type == SqlType::Xml
                 || (matches!(dst.sql_type, SqlType::Char(_) | SqlType::NChar(_)) && src.sql_type.is_string())
                 || dst.sql_type.common_temporal(&src.sql_type).is_some()
+                || (dst.sql_type.is_datetime() && src.sql_type.is_numeric())
             || (crate::expr::is_binary_value(&src.sql_type) && !crate::expr::is_binary_value(&dst.sql_type))
             || (dst.sql_type.is_numeric()
                 && (src.sql_type.is_string() || src.sql_type.is_numeric())
@@ -805,12 +831,8 @@ fn lower_set_expr(
             }
             let mut lcols = left_cols.clone();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
+                type_pair::check(type_pair::Operation::Branch, &lc.sql_type, &rc.sql_type)?;
                 let ty = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
-                for source in [&lc.sql_type, &rc.sql_type] {
-                    if crate::expr::is_binary_value(source) && !crate::expr::is_binary_value(&ty) {
-                        source.validate_assignment_pair(&ty)?;
-                    }
-                }
                 lc.sql_type = ty;
                 if *op == SetOp::Union {
                     lc.is_identity = false;
@@ -1626,7 +1648,11 @@ fn lower_group_branch(
                 } else if let Some(column) = pseudocolumn(expr, &expr_scope) {
                     column.display_name.clone()
                 } else {
-                    match expr {
+                    let mut named = expr;
+                    while let Expr::Unary { op: pockettsql_parser::UnaryOp::Plus, expr } = named {
+                        named = expr;
+                    }
+                    match named {
                         Expr::Ident(id) if ["CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "CURRENT_DATE"]
                             .iter().any(|f| id.same_name(f)) => String::new(),
                         Expr::Ident(id) => id.clone(),

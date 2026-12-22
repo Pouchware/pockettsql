@@ -65,6 +65,57 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "types_that_do_not_mix_are_refused",
+            setup: "",
+            query: "BEGIN TRY EXEC('SELECT 1 WHERE CAST(''2024'' AS DATE) = CAST(1 AS INT)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT CAST(''2024'' AS DATE) + 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT CAST(1 AS BIT) + CAST(1 AS BIT)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT COALESCE(CAST(1 AS INT), CAST(''2024'' AS DATE))') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('DECLARE @i INT; SET @i = GETDATE()') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('DECLARE @i INT; SELECT @i = NEWID()') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT -CAST(''5'' AS VARCHAR(5))') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT DATEADD(DAY, ''1'', GETDATE())') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT YEAR(NEWID())') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["206", "Operand type clash: date is incompatible with int"],
+                vec!["206", "Operand type clash: date is incompatible with int"],
+                vec!["402", "The data types bit and bit are incompatible in the add operator."],
+                vec!["206", "Operand type clash: int is incompatible with date"],
+                vec!["257", "Implicit conversion from data type datetime to int is not allowed. Use the CONVERT function to run this query."],
+                vec!["206", "Operand type clash: uniqueidentifier is incompatible with int"],
+                vec!["8117", "Operand data type varchar is invalid for minus operator."],
+                vec!["8116", "Argument data type varchar is invalid for argument 2 of dateadd function."],
+                vec!["206", "Operand type clash: uniqueidentifier is incompatible with datetime"],
+            ],
+        },
+        Scenario {
+            name: "a_number_beside_a_datetime_becomes_a_datetime",
+            setup: "CREATE TABLE dbo.NumDate (a INT, n DECIMAL(9,2), d DATETIME); INSERT dbo.NumDate VALUES (5, 1.5, '20240102')",
+            query: "SELECT CONVERT(VARCHAR(23), COALESCE(a, d), 121), CONVERT(VARCHAR(23), IIF(1 = 1, n, d), 121) FROM dbo.NumDate;
+                    SELECT CONVERT(VARCHAR(23), x, 121) FROM (SELECT a FROM dbo.NumDate UNION ALL SELECT d FROM dbo.NumDate) t (x) ORDER BY x;
+                    SELECT CONVERT(VARCHAR(23), x, 121) FROM (VALUES (1.5), (CAST('20240101' AS DATETIME))) t (x) ORDER BY x;",
+            expected_rows: vec![
+                vec!["1900-01-06 00:00:00.000", "1900-01-02 12:00:00.000"],
+                vec!["1900-01-06 00:00:00.000"], vec!["2024-01-02 00:00:00.000"],
+                vec!["1900-01-02 12:00:00.000"], vec!["2024-01-01 00:00:00.000"],
+            ],
+        },
+        Scenario {
+            name: "a_scalar_function_converts_its_values_to_the_declared_types",
+            setup: "EXEC('CREATE FUNCTION dbo.TfA(@a VARCHAR(3)) RETURNS VARCHAR(10) AS BEGIN RETURN @a END');
+                    EXEC('CREATE FUNCTION dbo.TfB(@a INT, @b INT) RETURNS DECIMAL(9,2) AS BEGIN RETURN @a / @b END');
+                    EXEC('CREATE FUNCTION dbo.TfC(@a INT) RETURNS INT AS BEGIN DECLARE @b TINYINT = @a; SET @b = @b / 2; DECLARE @c VARCHAR(2) = ''xyz''; RETURN @b + LEN(@c) END');
+                    EXEC('CREATE FUNCTION dbo.TfD(@a CHAR(5)) RETURNS VARCHAR(10) AS BEGIN RETURN ''['' + @a + '']'' END');
+                    EXEC('CREATE FUNCTION dbo.TfE(@a UNIQUEIDENTIFIER) RETURNS INT AS BEGIN RETURN CASE WHEN @a = @a THEN 1 ELSE 0 END END')",
+            query: "SELECT dbo.TfA('abcdef'), dbo.TfA(12345), dbo.TfB(7.9, 2), dbo.TfC(9), dbo.TfD('ab'), dbo.TfE(NEWID());
+                    SELECT SUM(dbo.TfC(x)) FROM (VALUES (1.9), (5.9)) t (x);
+                    BEGIN TRY EXEC('SELECT dbo.TfC(CAST(''2024'' AS DATE))') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["abc", "*", "3.00", "6", "[ab   ]", "1"], vec!["6"],
+                vec!["206", "Operand type clash: date is incompatible with int"],
+            ],
+        },
+        Scenario {
             name: "err_parity_divide_by_zero",
             setup: "",
             query: "BEGIN TRY SELECT 1 / 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",

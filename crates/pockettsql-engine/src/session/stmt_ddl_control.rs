@@ -1806,7 +1806,14 @@ impl Session {
         let sel = super::compile_check::assigned_select(sa);
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
-        let bound = bind_select(eff_sel, &self.conn, self);
+        let bound = bind_select(eff_sel, &self.conn, self).and_then(|bound| {
+            for ((name, _), column) in sa.assignments.iter().zip(&bound.columns) {
+                if let Some((ty, _)) = self.vars.get(&name.name_key()) {
+                    column.sql_type.validate_assignment_pair(ty)?;
+                }
+            }
+            Ok(bound)
+        });
         let rs_res = bound.and_then(|b| self.run_bound_query(&b));
         self.drop_mstvf_temps(&mstvf_temps);
         let rs = rs_res?;

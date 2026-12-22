@@ -41,6 +41,8 @@ pub enum SqlType {
     Null,
 }
 
+use crate::type_pair;
+
 impl SqlType {
     /// Preserve the declared exact type when an operation changes its shape.
     pub fn with_decimal_shape(&self, precision: u8, scale: u8) -> Self {
@@ -161,63 +163,20 @@ impl SqlType {
         }
     }
 
-    fn numeric_temporal_clash(&self, target: &Self) -> bool {
-        let modern_temporal = |ty: &Self| matches!(ty,
-            Self::Date | Self::Time(_) | Self::DateTime2(_) | Self::DateTimeOffset(_));
-        (self.is_numeric() && modern_temporal(target))
-            || (modern_temporal(self) && target.is_numeric())
-    }
-
     /// Incompatible declared types fail even when the supplied value is NULL.
     pub fn validate_assignment_pair(&self, target: &Self) -> Result<(), crate::SqlError> {
-        use SqlType::*;
-        if self.numeric_temporal_clash(target)
-            || (self.is_numeric() && *target == UniqueIdentifier)
-            || (*self == UniqueIdentifier && target.is_numeric())
-            || (self.is_numeric() && *target == Xml)
-            || matches!((self, target), (Date, Time(_)) | (Time(_), Date))
-            || (self.is_binary() && matches!(target, Float | Real))
-        {
-            return Err(crate::SqlError::new(206, 16, 2, format!(
-                "Operand type clash: {} is incompatible with {}",
-                self.sql_server_name(), target.sql_server_name())));
-        }
-        let text = matches!(self, Char(_) | VarChar(_) | NChar(_) | NVarChar(_));
-        if (matches!(self, DateTime | SmallDateTime) && target.is_numeric())
-            || ((text || self.is_datetime()) && matches!(target, Binary(_) | VarBinary(_)))
-            || (matches!(self, Binary(_) | VarBinary(_)) && matches!(target, Date | Time(_) | DateTime2(_) | DateTimeOffset(_)))
-        {
-            return Err(crate::SqlError::new(257, 16, 3, format!(
-                "Implicit conversion from data type {} to {} is not allowed. Use the CONVERT function to run this query.",
-                self.sql_server_name(), target.sql_server_name())));
-        }
-        Ok(())
-    }
-
-    /// False for the types without comparison and sorting.
-    pub fn is_comparable(&self) -> bool {
-        !matches!(self, SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml)
+        type_pair::check(type_pair::Operation::Assign, target, self)
     }
 
     /// CAST and CONVERT reject forbidden type pairs before evaluating
     /// the operand, including in TRY variants and for typed nulls.
     pub fn validate_explicit_conversion(&self, target: &Self) -> Result<(), crate::SqlError> {
-        use SqlType::*;
-        if self.numeric_temporal_clash(target)
-            || (self.is_numeric() && matches!(target, UniqueIdentifier | Xml))
-            || (*self == UniqueIdentifier && target.is_numeric())
-            || (*self == Xml && !(*target == Xml || target.is_binary()
-                || matches!(target, Char(_) | VarChar(_) | NChar(_) | NVarChar(_))))
-            || (matches!(self, Text | NText) && !(target.is_string() || *target == Xml))
-            || (*self == Image && !target.is_binary())
-            || (self.is_binary() && matches!(target, Float | Real))
-        {
-            return Err(crate::SqlError::new(529, 16, 1, format!(
-                "Explicit conversion from data type {} to {} is not allowed.",
-                self.sql_server_name(), target.sql_server_name()
-            )));
-        }
-        Ok(())
+        type_pair::check(type_pair::Operation::Cast, target, self)
+    }
+
+    /// False for the types without comparison and sorting.
+    pub fn is_comparable(&self) -> bool {
+        !matches!(self, SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml)
     }
 
     pub fn is_numeric(&self) -> bool {

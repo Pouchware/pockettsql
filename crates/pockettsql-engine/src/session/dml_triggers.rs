@@ -673,9 +673,16 @@ impl Session {
     }
 
     fn validate_identity_in(&self, table: &TableMeta, columns: &[String], alias: Option<&str>) -> Result<(), SqlError> {
-        if let Some(id) = table.columns.iter().find(|c| c.is_identity)
-            && columns.iter().any(|name| name.same_name(&id.name))
-        {
+        let Some(id) = table.columns.iter().find(|c| c.is_identity) else { return Ok(()) };
+        if !columns.iter().any(|name| name.same_name(&id.name)) {
+            if self.identity_insert_table.is_some()
+                && self.identity_insert_table == Some(self.identity_insert_key(table, alias)?)
+            {
+                return Err(SqlError::new(545, 16, 1, format!(
+                    "Explicit value must be specified for identity column in table '{}' either when IDENTITY_INSERT is set to ON or when a replication user is inserting into a NOT FOR REPLICATION identity column.",
+                    table.table_name)));
+            }
+        } else {
             let key = self.identity_insert_key(table, alias)?;
             if self.identity_insert_table.as_deref() != Some(key.as_str()) {
                 return Err(SqlError::new(544, 16, 1, format!(
@@ -706,7 +713,11 @@ impl Session {
                 return Err(SqlError::new(339, 16, 1, "DEFAULT or NULL are not allowed as explicit identity values."));
             }
         }
-        self.validate_identity_in(&target.table, &ins.columns, target.attached_catalog.as_deref())?;
+        // A row with too many values gives its own error.
+        let fits = |rows: &Vec<Vec<Expr>>| rows.iter().all(|row| row.len() < target.table.columns.iter().filter(|c| !c.is_computed && !c.hidden).count());
+        if !ins.columns.is_empty() || !matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if !fits(rows)) {
+            self.validate_identity_in(&target.table, &ins.columns, target.attached_catalog.as_deref())?;
+        }
         let meta_opt = self.has_active_triggers(&ins.table, TriggerEvent::Insert)?;
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {

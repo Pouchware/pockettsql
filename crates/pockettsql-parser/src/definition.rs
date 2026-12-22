@@ -310,6 +310,20 @@ impl Writer {
     }
 }
 
+/// The text that the server keeps for a module: an ALTER becomes a CREATE.
+pub fn created_definition(text: &str) -> String {
+    let Ok(tokens) = tokenize(text) else { return text.to_owned() };
+    let word = |at: usize, word: &str| tokens.get(at)
+        .filter(|t| matches!(&t.kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case(word))).map(|t| &t.span);
+    if let Some(alter) = word(0, "ALTER") {
+        format!("{}CREATE{}", &text[..alter.start], &text[alter.end..])
+    } else if let (Some(or), Some(alter)) = (word(1, "OR"), word(2, "ALTER")) {
+        [&text[..or.start], &text[or.end..alter.start], &text[alter.end..]].concat()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Whether the options of a module name this one.
 pub fn has_option(definition: &str, option: &str) -> bool {
     let Ok(tokens) = tokenize(definition) else { return false };

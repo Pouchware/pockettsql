@@ -1018,10 +1018,10 @@ fn assignment_sql(
     }
     let expr_sql = input.sql;
     let source = &input.sql_type;
+    source.validate_assignment_pair(col_type)?;
     if *source == SqlType::SqlVariant {
         return Err(SqlError::implicit_variant(col_type.sql_server_name()));
     }
-    source.validate_assignment_pair(col_type)?;
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
         || (matches!(col_type, SqlType::UniqueIdentifier | SqlType::Xml) && source != col_type)
         || (col_type.is_string() && source.renders_as_text())

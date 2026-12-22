@@ -607,23 +607,34 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Integer((h as i32) as i64))
     })?;
 
+    /// The number of values and their exclusive OR.
     struct ChecksumAgg;
-    impl rusqlite::functions::Aggregate<Option<i32>, Option<i64>> for ChecksumAgg {
-        fn init(&self, _ctx: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<Option<i32>> {
-            Ok(None)
+    impl rusqlite::functions::Aggregate<(u64, i32), Option<i32>> for ChecksumAgg {
+        fn init(&self, _ctx: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<(u64, i32)> {
+            Ok((0, 0))
         }
-        fn step(&self, ctx: &mut rusqlite::functions::Context<'_>, acc: &mut Option<i32>) -> rusqlite::Result<()> {
-            if let Ok(Some(v)) = ctx.get::<Option<i64>>(0) {
-                let v32 = v as i32;
-                *acc = Some(acc.unwrap_or(0) ^ v32);
+        fn step(&self, ctx: &mut rusqlite::functions::Context<'_>, state: &mut (u64, i32)) -> rusqlite::Result<()> {
+            if let Some(value) = ctx.get::<Option<i32>>(0)? {
+                *state = (state.0 + 1, state.1 ^ value);
             }
             Ok(())
         }
-        fn finalize(&self, _ctx: &mut rusqlite::functions::Context<'_>, acc: Option<Option<i32>>) -> rusqlite::Result<Option<i64>> {
-            Ok(Some(acc.flatten().unwrap_or(0) as i64))
+        fn finalize(&self, _ctx: &mut rusqlite::functions::Context<'_>, state: Option<(u64, i32)>) -> rusqlite::Result<Option<i32>> {
+            Ok(state.filter(|state| state.0 > 0).map(|state| state.1))
         }
     }
-    conn.create_aggregate_function(
+    impl rusqlite::functions::WindowAggregate<(u64, i32), Option<i32>> for ChecksumAgg {
+        fn value(&self, state: Option<&mut (u64, i32)>) -> rusqlite::Result<Option<i32>> {
+            Ok(state.filter(|state| state.0 > 0).map(|state| state.1))
+        }
+        fn inverse(&self, ctx: &mut rusqlite::functions::Context<'_>, state: &mut (u64, i32)) -> rusqlite::Result<()> {
+            if let Some(value) = ctx.get::<Option<i32>>(0)? {
+                *state = (state.0 - 1, state.1 ^ value);
+            }
+            Ok(())
+        }
+    }
+    conn.create_window_function(
         "tsql_checksum_agg",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,

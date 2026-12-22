@@ -1,3 +1,4 @@
+use pockettsql_types::type_pair::{self, Operation};
 use pockettsql_types::collation::Name;
 use crate::binder::Clause;
 use pockettsql_parser::{OrderByExpr, WindowSpec};
@@ -356,25 +357,49 @@ fn lower_call_body(
                 FunctionArg::Star => Expr::Null,
             }).collect();
             let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
-            let mut subst: HashMap<String, Expr> = cf.params.iter().map(|p| p.name.name_key()).zip(values.iter().cloned()).collect();
-            if let Some(ret_e) = extract_scalar_udf_return(body, &mut subst) {
-                let mut be = lower_expr(&ret_e, ctx, scope)?;
-                be.sql_type = return_type.clone();
-                return Ok(be);
+            let first = ctx.params.len();
+            let mut arguments = Vec::with_capacity(values.len());
+            for (param, value) in cf.params.iter().zip(&values) {
+                let bound = lower_expr(value, ctx, scope)?;
+                bound.sql_type.validate_assignment_pair(&param.sql_type)?;
+                arguments.push(bound.sql);
+            }
+            if values.iter().all(helpers::is_repeatable) {
+                let mut types: HashMap<String, SqlType> = cf.params.iter().map(|p| (p.name.name_key(), p.sql_type.clone())).collect();
+                let mut subst = cf.params.iter().zip(&values).map(|(p, value)| (p.name.name_key(), Expr::Cast {
+                    expr: Box::new(value.clone()), sql_type: p.sql_type.clone(), is_try: false,
+                })).collect();
+                if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types) {
+                    ctx.drop_params(first);
+                    let result = Expr::Cast { expr: Box::new(value), sql_type: return_type.clone(), is_try: false };
+                    return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
+                }
             }
             let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
             let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
             let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
             sql_args.push(format!("?{s_idx}"));
             sql_args.push(format!("?{n_idx}"));
-            for value in &values {
-                sql_args.push(lower_expr(value, ctx, scope)?.sql);
-            }
+            sql_args.extend(arguments);
             return Ok(BoundExpr {
                 sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),
                 sql_type: return_type.clone(),
                 nullable: true,
             });
+        }
+    }
+
+    if over.is_some() {
+        if let Some(state) = match fn_upper.as_str() {
+            "STRING_AGG" => Some(4),
+            "APPROX_COUNT_DISTINCT" => Some(5),
+            _ => None,
+        } {
+            return Err(SqlError::new(4113, 15, state, format!(
+                "The function '{fn_upper}' is not a valid windowing function, and cannot be used with the OVER clause.")));
+        }
+        if distinct {
+            return Err(SqlError::new(10759, 15, 1, "Use of DISTINCT is not allowed with the OVER clause."));
         }
     }
 
@@ -529,6 +554,49 @@ fn lower_call_body(
         return lower_percentile_fn(&fn_upper, &arg_sqls, within_group, over, ctx, scope);
     }
 
+    // The other positions that take an integer or a float.
+    let positions: &[(usize, SqlType)] = match fn_upper.as_str() {
+        "REPLICATE" | "LEFT" | "RIGHT" => &[(1, SqlType::Int)],
+        "CHOOSE" => &[(0, SqlType::Int)],
+        "STR" => &[(0, SqlType::Float), (1, SqlType::Int), (2, SqlType::Int)],
+        "ATN2" | "POWER" | "LOG" => &[(1, SqlType::Float)],
+        name if name.ends_with("FROMPARTS") => &const { [
+            (0, SqlType::Int), (1, SqlType::Int), (2, SqlType::Int), (3, SqlType::Int), (4, SqlType::Int),
+            (5, SqlType::Int), (6, SqlType::Int), (7, SqlType::Int), (8, SqlType::Int), (9, SqlType::Int),
+        ] },
+        _ => &[],
+    };
+    for (at, target) in positions {
+        if let Some(ty) = arg_types.get(*at) {
+            ty.validate_assignment_pair(target)?;
+        }
+    }
+    let refused = match fn_upper.as_str() {
+        "ROUND" | "SUBSTRING" => arg_types.get(1).filter(|ty| ty.is_datetime()).map(|ty| (ty, 1)),
+        "EOMONTH" => arg_types.first().filter(|ty| ty.is_numeric() || **ty == SqlType::UniqueIdentifier).map(|ty| (ty, 0)),
+        _ => None,
+    };
+    if let Some((ty, at)) = refused {
+        return Err(super::invalid_argument(ty, at, &fn_upper.to_ascii_lowercase()));
+    }
+    if let Some(ty) = arg_types.first() {
+        let target = match fn_upper.as_str() {
+            "ABS" | "CEILING" | "FLOOR" | "ROUND" | "POWER" | "SIGN" | "SQRT" | "SQUARE" | "EXP" | "LOG" | "LOG10" | "SIN" | "COS"
+            | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATN2" | "DEGREES" | "RADIANS" => Some(SqlType::Float),
+            "CHAR" | "NCHAR" | "SPACE" => Some(SqlType::Int),
+            "YEAR" | "MONTH" | "DAY" => Some(SqlType::DateTime),
+            _ => None,
+        };
+        if let Some(target) = target {
+            ty.validate_assignment_pair(&target)?;
+        }
+        let number = ty.is_numeric() && *ty != SqlType::Bit || *ty == SqlType::Null;
+        if matches!(fn_upper.as_str(), "STDEV" | "STDEVP" | "VAR" | "VARP") && !number
+            || fn_upper == "CHECKSUM_AGG" && !matches!(ty, SqlType::Int | SqlType::Null)
+        {
+            return Err(super::invalid_operand(ty, &fn_upper.to_ascii_lowercase()));
+        }
+    }
     if matches!(fn_upper.as_str(), "YEAR" | "MONTH" | "DAY" | "EOMONTH" | "SWITCHOFFSET" | "TODATETIMEOFFSET")
         && let (Some(sql), Some(ty)) = (arg_sqls.first_mut(), arg_types.first())
     {
@@ -605,6 +673,7 @@ fn lower_call_body(
             let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
                 sql: sql.clone(), sql_type: ty.clone(), nullable: true,
             }).collect::<Vec<_>>();
+            super::check_all_compared(plain_arguments(args), &keys)?;
             comparison_keys(&mut keys, coll, ctx)?;
             // Return the original value, preserving leading zeros and the first type.
             let sql = if keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
@@ -934,6 +1003,7 @@ fn lower_call_body(
             let [first, replacement] = arg_types.as_slice() else {
                 return Err(SqlError::new(174, 15, 1, "The isnull function requires 2 argument(s)."));
             };
+            type_pair::check(Operation::IsNull, first, replacement)?;
             let target = match (first, replacement) {
                 (SqlType::Null, SqlType::Null) => &SqlType::Int,
                 (SqlType::Null, ty) => ty,
@@ -1293,10 +1363,7 @@ fn lower_call_body(
         "SUM" | "AVG" | "MIN" | "MAX" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
             if !input.accepts_aggregate(&fn_upper) {
-                return Err(SqlError::new(8117, 16, 1, format!(
-                    "Operand data type {} is invalid for {} operator.",
-                    input.sql_server_name(), fn_upper.to_ascii_lowercase()
-                )));
+                return Err(super::invalid_operand(&input, &fn_upper.to_ascii_lowercase()));
             }
             let ty = match fn_upper.as_str() {
                 "SUM" | "AVG" => input.sum_or_average_type(fn_upper == "AVG"),
@@ -1405,7 +1472,7 @@ fn lower_call_body(
         "CHECKSUM_AGG" => BoundExpr {
             sql: format!("tsql_checksum_agg({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,
-            nullable: false,
+            nullable: true,
         },
         "JSON_MODIFY" => {
             let sql = if arg_sqls.len() == 3 {
@@ -1640,9 +1707,6 @@ fn lower_call_body(
         },
         "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" | "SIGN" => {
             let mut input = arg_types.first().cloned().unwrap_or(SqlType::Float);
-            if super::is_binary_value(&input) || input.is_datetime() {
-                input.validate_assignment_pair(&SqlType::Float)?;
-            }
             if input.is_string() || input == SqlType::Null {
                 arg_sqls[0] = super::branch_sql(std::mem::take(&mut arg_sqls[0]), &input, &SqlType::Float);
                 input = SqlType::Float;
@@ -2383,6 +2447,7 @@ fn plain_arguments(args: &[FunctionArg]) -> impl Iterator<Item = &Expr> + Clone 
 fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
     let mut ty = SqlType::Null;
     for next in types.iter().filter(|t| **t != SqlType::Null) {
+        type_pair::check(Operation::Branch, &ty, next)?;
         ty = match (&ty, next) {
             (SqlType::Null, _) => next.clone(),
             (a,b) if a == b => a.clone(),
@@ -2399,8 +2464,6 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
                 } else { u16::try_from(size).ok() })
             }
             (a,b) if super::is_binary_value(a) != super::is_binary_value(b) => {
-                let (binary, other) = if super::is_binary_value(a) { (a, b) } else { (b, a) };
-                binary.validate_assignment_pair(other)?;
                 widen_branch_type(ty, next)
             }
             _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
@@ -2639,6 +2702,13 @@ fn lower_datepart_fn(
             FunctionArg::Expr(e) => {
                 let b = lower_expr(e, ctx, scope)?;
                 arg_types.push(b.sql_type.clone());
+                if fn_upper == "DATEADD" && arg_types.len() == 1 {
+                    if !(b.sql_type.is_numeric() || b.sql_type == SqlType::Null) || b.sql_type == SqlType::Bit {
+                        return Err(super::invalid_argument(&b.sql_type, 1, "dateadd"));
+                    }
+                } else {
+                    b.sql_type.validate_assignment_pair(&SqlType::DateTime)?;
+                }
                 // Three digits only print a datetime. Its value is a tick.
                 let exact = b.sql_type == SqlType::DateTime
                     && matches!(fn_upper, "DATEPART" | "DATENAME" | "DATEDIFF" | "DATEDIFF_BIG")

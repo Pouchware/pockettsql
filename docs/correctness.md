@@ -4753,6 +4753,37 @@ A statement with several wrong names reports the first one only.
 `WHEN NOT MATCHED` of `MERGE` sees only the columns of the source, and `BY SOURCE` only those of the
 target. Earlier versions gave 209 for a column name that both have.
 
+### Types that do not mix
+
+Measured on SQL Server 2022 for 34 types on both sides of 19 operations: comparisons, `IN`, `BETWEEN`,
+`NULLIF`, arithmetic, bitwise operators, `CASE`, `COALESCE`, `ISNULL`, `UNION`, `INSERT`, `UPDATE`, variables
+and `CAST`. The result is `crates/pockettsql-types/src/type_pairs.tsv`, and `type_pair::check` is the only place that
+decides. Earlier versions accepted pairs such as `int = date`, `bit + bit` or `int = uniqueidentifier`.
+
+- A number beside a `datetime` or `smalldatetime` in `CASE`, `COALESCE`, `IIF`, `UNION` or `VALUES` becomes a date.
+  Earlier versions kept the number type, which gave a wrong value or 245.
+- A scalar function converts its arguments, its variables and its result to the declared types. Earlier
+  versions skipped this for a function with a single `RETURN`: `dbo.f('abcdef')` with `@a varchar(3)` saw all six
+  letters. An argument such as `NEWID()` or a subquery now runs once.
+- Unary minus and `~`, `DATEADD`, `STDEV`, `VAR`, `CHECKSUM_AGG` and the mathematical functions refuse the types that the server refuses.
+- `CHECKSUM_AGG` without rows gives NULL.
+
+Known differences: 260, which names the table and the column, is 257 here outside `INSERT` and `UPDATE`; an integer literal
+in `column = 1` is called `int` instead of `tinyint` in the message; `MAX` of a `rowversion` is `varbinary`; error 2739 for a
+`text` variable is missing.
+
+### Row sources with columns that nothing reads
+
+Earlier versions gave 50000 ("Wrong number of parameters") for a query on `CROSS APPLY`, `OUTER APPLY` or
+`OPENJSON … WITH` that did not read the last columns of the row source, such as `SELECT COUNT(*)`.
+
+With `IDENTITY_INSERT` on, an `INSERT` or `MERGE` without a value for the identity column gives 545, as on the server.
+
+### Variance over a window and module texts
+
+`STDEV`, `STDEVP`, `VAR`, `VARP` and `CHECKSUM_AGG` accept `OVER`. The variance uses the sums of the values and of their squares,
+which gives the same last digits as the server. `sys.sql_modules` keeps `CREATE` for a module that `ALTER` or `CREATE OR ALTER` wrote.
+
 ### Message texts, default arguments and @@IDENTITY
 
 Measured on SQL Server 2022.

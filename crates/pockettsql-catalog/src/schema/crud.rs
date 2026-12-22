@@ -574,6 +574,7 @@ pub fn upsert_module(
     definition: &str,
     or_alter: bool,
 ) -> Result<i64, SqlError> {
+    let definition = pockettsql_parser::definition::created_definition(definition);
     let schema_id = ensure_schema(conn, schema_name)?;
     let existing: Option<(i64, String)> = conn
         .query_row(

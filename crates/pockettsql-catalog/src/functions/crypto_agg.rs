@@ -391,19 +391,20 @@ pub(super) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     inflate_deflate(data, pos)
 }
 
+/// The server works with the sums of the values and of their squares.
+#[derive(Default)]
 struct VarianceState {
-    count: u64,
-    mean: f64,
-    m2: f64,
+    values: VecDeque<f64>,
+    sum: f64,
+    squares: f64,
+    /// A value left the window. Subtraction would keep its rounding error.
+    stale: bool,
 }
 
-impl Default for VarianceState {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            mean: 0.0,
-            m2: 0.0,
-        }
+impl VarianceState {
+    fn add(&mut self, x: f64) {
+        self.sum += x;
+        self.squares += x * x;
     }
 }
 
@@ -412,48 +413,62 @@ struct VarianceAgg {
     stddev: bool,
 }
 
+impl VarianceAgg {
+    fn input(ctx: &FnContext<'_>) -> Option<f64> {
+        match ctx.get_raw(0) {
+            ValueRef::Integer(i) => Some(i as f64),
+            ValueRef::Real(f) => Some(f),
+            ValueRef::Text(t) => Some(std::str::from_utf8(t).unwrap_or("").trim().parse().unwrap_or(0.0)),
+            _ => None,
+        }
+    }
+
+    fn result(&self, state: &mut VarianceState) -> Option<f64> {
+        let count = state.values.len();
+        if count == 0 || (!self.population && count < 2) {
+            return None;
+        }
+        if std::mem::take(&mut state.stale) {
+            (state.sum, state.squares) = (0.0, 0.0);
+            for at in 0..count {
+                state.add(state.values[at]);
+            }
+        }
+        let divisor = if self.population { count } else { count - 1 };
+        let variance = ((state.squares - state.sum * state.sum / count as f64) / divisor as f64).max(0.0);
+        Some(if self.stddev { variance.sqrt() } else { variance })
+    }
+}
+
 impl Aggregate<VarianceState, Option<f64>> for VarianceAgg {
     fn init(&self, _ctx: &mut FnContext<'_>) -> rusqlite::Result<VarianceState> {
         Ok(VarianceState::default())
     }
 
-    fn step(&self, ctx: &mut FnContext<'_>, acc: &mut VarianceState) -> rusqlite::Result<()> {
-        let raw = ctx.get_raw(0);
-        if matches!(raw, ValueRef::Null) {
-            return Ok(());
+    fn step(&self, ctx: &mut FnContext<'_>, state: &mut VarianceState) -> rusqlite::Result<()> {
+        if let Some(x) = Self::input(ctx) {
+            state.values.push_back(x);
+            state.add(x);
         }
-        let x = match raw {
-            ValueRef::Integer(i) => i as f64,
-            ValueRef::Real(f) => f,
-            ValueRef::Text(t) => std::str::from_utf8(t)
-                .unwrap_or("")
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(0.0),
-            _ => return Ok(()),
-        };
-        acc.count += 1;
-        let delta = x - acc.mean;
-        acc.mean += delta / (acc.count as f64);
-        let delta2 = x - acc.mean;
-        acc.m2 += delta * delta2;
         Ok(())
     }
 
-    fn finalize(&self, _ctx: &mut FnContext<'_>, acc: Option<VarianceState>) -> rusqlite::Result<Option<f64>> {
-        let Some(st) = acc else {
-            return Ok(None);
-        };
-        if st.count == 0 || (!self.population && st.count < 2) {
-            return Ok(None);
+    fn finalize(&self, _ctx: &mut FnContext<'_>, state: Option<VarianceState>) -> rusqlite::Result<Option<f64>> {
+        Ok(state.and_then(|mut state| self.result(&mut state)))
+    }
+}
+
+impl WindowAggregate<VarianceState, Option<f64>> for VarianceAgg {
+    fn value(&self, state: Option<&mut VarianceState>) -> rusqlite::Result<Option<f64>> {
+        Ok(state.and_then(|state| self.result(state)))
+    }
+
+    fn inverse(&self, ctx: &mut FnContext<'_>, state: &mut VarianceState) -> rusqlite::Result<()> {
+        if Self::input(ctx).is_some() {
+            state.values.pop_front();
+            state.stale = true;
         }
-        let denom = if self.population {
-            st.count as f64
-        } else {
-            (st.count - 1) as f64
-        };
-        let var = st.m2 / denom;
-        Ok(Some(if self.stddev { var.sqrt() } else { var }))
+        Ok(())
     }
 }
 
@@ -710,10 +725,10 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         Ok(Value::Blob(out))
     })?;
 
-    conn.create_aggregate_function("tsql_varp", 1, det, VarianceAgg { population: true, stddev: false })?;
-    conn.create_aggregate_function("tsql_var", 1, det, VarianceAgg { population: false, stddev: false })?;
-    conn.create_aggregate_function("tsql_stdevp", 1, det, VarianceAgg { population: true, stddev: true })?;
-    conn.create_aggregate_function("tsql_stdev", 1, det, VarianceAgg { population: false, stddev: true })?;
+    conn.create_window_function("tsql_varp", 1, det, VarianceAgg { population: true, stddev: false })?;
+    conn.create_window_function("tsql_var", 1, det, VarianceAgg { population: false, stddev: false })?;
+    conn.create_window_function("tsql_stdevp", 1, det, VarianceAgg { population: true, stddev: true })?;
+    conn.create_window_function("tsql_stdev", 1, det, VarianceAgg { population: false, stddev: true })?;
 
     use super::exact_agg::ExactAggregate;
     for (name, aggregate) in [

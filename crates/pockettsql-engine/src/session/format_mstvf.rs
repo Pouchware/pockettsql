@@ -299,8 +299,8 @@ impl Session {
                         match st {
                             Stmt::Select(s) => bind_select(s, &self.conn, self).map(|b| b.sql).ok(),
                             Stmt::Insert(i) => bind_insert(i, &self.conn, self).map(|b| b.sql).ok(),
-                            Stmt::Update(u) => bind_update(u, &self.conn, self).map(|b| b.sql).ok(),
-                            Stmt::Delete(d) => bind_delete(d, &self.conn, self).map(|b| b.sql).ok(),
+                            Stmt::Update(u) => self.update_plan_sql(u).ok(),
+                            Stmt::Delete(d) => self.delete_plan_sql(d).ok(),
                             _ => None,
                         }
                     });

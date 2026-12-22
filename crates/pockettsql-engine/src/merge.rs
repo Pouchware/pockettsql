@@ -116,7 +116,7 @@ fn execute_merge_inner(
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
     let direct_output = m.output.as_ref().is_some_and(|o| o.into_table.is_none());
-    let mut transitions: Vec<_> = sess.merge_trigger_events(tgt_meta, action_events(m), direct_output)?
+    let mut transitions: Vec<_> = sess.merge_trigger_events(tgt_meta, action_events(m), direct_output, m.target_alias.as_deref().unwrap_or(&m.target.display()))?
         .into_iter().map(|event| TransitionRows { event, inserted: Vec::new(), deleted: Vec::new() }).collect();
     let key = tgt_meta.storage_rowid()?;
     let mut matched_rowids: HashSet<i64> = HashSet::new();
@@ -127,7 +127,7 @@ fn execute_merge_inner(
     let mut pending = Vec::new();
 
     let mut output = m.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-        sess, out, tgt_meta, Some((src_alias, src_cols, m)), None,
+        sess, out, tgt_meta, Some((src_alias, src_cols, m)), None, None,
     )).transpose()?;
 
     let target_scope: Vec<ScopeColumn> = tgt_meta

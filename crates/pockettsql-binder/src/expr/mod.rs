@@ -653,7 +653,13 @@ fn lower_value(
             } else {
                 None
             };
-            match resolve_scope_col(qual, col_name, scope, ctx) {
+            // The error names every part.
+            let found = resolve_scope_col(qual, col_name, scope, ctx).map_err(|e| match e.number {
+                4104 if parts.len() > 2 => SqlError::new(4104, 16, 1,
+                    format!("The multi-part identifier \"{}\" could not be bound.", parts.join("."))),
+                _ => e,
+            });
+            match found {
                 Ok(col) => {
                     ctx.check_output_column(col.qualifier.as_deref())?;
                     *identity = col.is_identity;

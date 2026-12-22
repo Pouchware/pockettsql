@@ -4277,3 +4277,21 @@ temporary tables and table variables, and for `INSERT ... EXEC` and bulk loads.
 - `STRING_AGG` returns `varchar(8000)`, `nvarchar(4000)` or the `max` type of its input.
   More than 8000 bytes without a `max` input is error 9829.
 - `sp_helpindex` uses the texts and the order of the server. A missing table is 15009.
+
+### Updates and deletes that read more than one relation
+
+Measured on SQL Server 2022. An `UPDATE` or `DELETE` with a `FROM` clause, or
+with a view, a CTE or a derived table as its target, reads its rows by the rules
+of a `SELECT` and then writes the target by row key. Earlier versions treated
+every join in the `FROM` clause as an inner join, rejected `APPLY`, took the last
+matching row instead of the first, and did not run the triggers of a table that
+the statement named by an alias, a view or a CTE.
+
+`OUTPUT` reads the columns of every joined relation. Differences that remain:
+
+- When a target row matches several source rows, the server takes the first row
+  that its plan produces. The order can differ after a `LEFT JOIN` without an
+  index on the source.
+- `OUTPUT inserted.*` through a view with a computed column fails with 404. The
+  server computes the column when it only reads the written row.
+- A view with `UNION ALL` reports 4426, not the partitioning error 4440.

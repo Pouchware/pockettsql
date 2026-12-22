@@ -1,0 +1,557 @@
+//! UPDATE and DELETE. A statement that reads one table is one SQLite write.
+//! Every other statement reads its rows first, by the rules of a SELECT, and
+//! then writes the target by row key. An UPDATE that assigns variables reads
+//! in clustered-key order, so each row sees the values of the previous one.
+use super::helpers::build_target_select;
+use super::*;
+use crate::transition_output::TransitionOutput;
+use pockettsql_binder::binder::{named_target, sole_target, updated_columns, written_table};
+use pockettsql_binder::{BoundWrite, RowPlan, plan_delete, plan_update};
+use pockettsql_catalog::TriggerMeta;
+
+/// The table or view that an UPDATE or DELETE writes.
+pub(super) struct WriteTarget {
+    /// The name of the target in the statement.
+    pub shown: String,
+    /// None is a table of another database.
+    pub table: Option<TableMeta>,
+    /// The target is a view, a CTE or a derived table, or the statement joins.
+    pub planned: bool,
+    instead_of: Option<(TableMeta, Vec<TriggerMeta>)>,
+    /// The caller needs permissions on the table itself.
+    pub checked: bool,
+}
+
+/// The rows of a plan, in a TEMP table.
+struct Evaluated<'p> {
+    plan: &'p RowPlan,
+    capture: String,
+    count: usize,
+}
+
+struct Images {
+    keys: Vec<i64>,
+    inserted: Vec<Vec<SqlValue>>,
+    deleted: Vec<Vec<SqlValue>>,
+}
+
+/// An alias of the only table in the statement needs no FROM clause.
+pub(super) fn sole_update(upd: &UpdateStmt) -> Option<UpdateStmt> {
+    let (name, alias) = sole_target(&upd.target, &upd.from).filter(|(n, _)| !is_cte(n, &upd.ctes))?;
+    Some(UpdateStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..upd.clone() })
+}
+
+pub(super) fn sole_delete(del: &DeleteStmt) -> Option<DeleteStmt> {
+    let (name, alias) = sole_target(&del.target, &del.from).filter(|(n, _)| !is_cte(n, &del.ctes))?;
+    Some(DeleteStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..del.clone() })
+}
+
+fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
+    name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()))
+}
+
+impl Session {
+    pub(super) fn update_target(&self, upd: &UpdateStmt) -> Result<WriteTarget, SqlError> {
+        let columns = updated_columns(upd);
+        let mut target = self.write_target(
+            TriggerEvent::Update, &upd.target, upd.alias.as_deref(), &upd.from, &upd.ctes, Some(&columns))?;
+        target.planned |= !upd.var_assignments.is_empty();
+        Ok(target)
+    }
+
+    pub(super) fn delete_target(&self, del: &DeleteStmt) -> Result<WriteTarget, SqlError> {
+        self.write_target(TriggerEvent::Delete, &del.target, del.alias.as_deref(), &del.from, &del.ctes, None)
+    }
+
+    fn write_target(
+        &self, event: TriggerEvent, target: &ObjectName, alias: Option<&str>, from: &[TableRef],
+        ctes: &[pockettsql_parser::Cte], columns: Option<&[String]>,
+    ) -> Result<WriteTarget, SqlError> {
+        let mut found = WriteTarget {
+            shown: target.display(), table: None, planned: !from.is_empty() && sole_target(target, from).is_none(), instead_of: None, checked: true,
+        };
+        if let Some(name) = named_target(target, from, ctes)? {
+            found.instead_of = self.resolve_instead_of_target(name, event)?;
+            if let Some((table, _)) = &found.instead_of {
+                found.checked = !table.physical_name.is_empty();
+                found.table = found.checked.then(|| table.clone());
+                return Ok(found);
+            }
+            found.table = if is_temp_or_var_obj(name) {
+                self.temp_tables.get(&name.table_name().to_ascii_lowercase()).cloned()
+            } else if self.is_foreign(name) {
+                None
+            } else {
+                match self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())? {
+                    Some(table) => Some(table),
+                    None => self.resolve_user_table(name).ok(),
+                }
+            };
+            if found.table.is_some() || is_temp_or_var_obj(name) || self.is_foreign(name) {
+                return Ok(found);
+            }
+        }
+        let written = written_table(target, alias, from, ctes, columns, &self.conn, self)?;
+        found.planned = true;
+        found.checked = !written.through_view;
+        found.shown = written.written;
+        found.table = (!written.foreign).then_some(written.table);
+        Ok(found)
+    }
+
+    pub(super) fn exec_update_rows(
+        &mut self, upd: &UpdateStmt, target: &WriteTarget, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if !upd.xml_modifies.is_empty() {
+            return self.modify_xml_columns(upd, target, outputs);
+        }
+        if !target.planned || (target.instead_of.is_some() && upd.var_assignments.is_empty()) {
+            return self.write_updated_rows(upd, target, None, outputs);
+        }
+        let plan = plan_update(upd, &self.conn, self)?;
+        let mut assigned = Vec::new();
+        let result = self.with_write_scope(true, outputs, |s, out| {
+            let previous = std::mem::replace(&mut s.runtime.write().running_values, vec![None; plan.slots]);
+            let rows = s.evaluate_rows(&plan);
+            assigned = std::mem::replace(&mut s.runtime.write().running_values, previous);
+            let rows = rows?;
+            if !upd.assignments.is_empty() || upd.output.is_some() {
+                s.write_updated_rows(upd, target, Some(&rows), out)?;
+            } else {
+                s.touch_rows(&rows, out)?;
+            }
+            s.drop_rows(rows)
+        });
+        // OUTPUT reads the values from before the statement. Variables are not
+        // transactional and keep the values of the rows before an error.
+        for ((name, ty), value) in plan.variables.iter().zip(assigned) {
+            if let Some(value) = value {
+                let value = sqlite_value_to_sql_value((&value).into(), ty)?;
+                self.vars.insert(name.clone(), (ty.clone(), value));
+            }
+        }
+        result
+    }
+
+    /// An UPDATE that only assigns variables.
+    fn touch_rows(&mut self, rows: &Evaluated<'_>, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
+        let table = &rows.plan.target;
+        if table.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
+            self.conn.execute(&rows.plan.update(&rows.capture).sql, []).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        self.count_written(rows.count, outputs)?;
+        // Triggers run, but `inserted` and `deleted` have no rows.
+        self.fire_triggers_for_event_with_cols(table, TriggerEvent::Update, &[], &[], &[], outputs)
+    }
+
+    fn count_written(&mut self, count: usize, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
+        self.rowcount = i32::try_from(count).map_err(|_| SqlError::arithmetic_overflow("The row count exceeds INT."))?;
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count: count as u64, is_select: false });
+        }
+        Ok(())
+    }
+
+    /// A trigger reads the row count, but the client gets it after the trigger.
+    pub(super) fn count_after(
+        &mut self, count: usize, outputs: &mut Vec<ExecOutput>,
+        triggers: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let mut counted = Vec::new();
+        self.count_written(count, &mut counted)?;
+        triggers(self, outputs)?;
+        outputs.append(&mut counted);
+        Ok(())
+    }
+
+    fn drop_rows(&self, rows: Evaluated<'_>) -> Result<(), SqlError> {
+        self.conn.execute_batch(&format!("DROP TABLE temp.{}", rows.capture)).map_err(|e| self.map_sqlite_err(e))
+    }
+
+    /// Read every row, and store the new column values by the key of the target.
+    fn evaluate_rows<'p>(&self, plan: &'p RowPlan) -> Result<Evaluated<'p>, SqlError> {
+        let capture = format!("__pql_rows_{}", uuid::Uuid::new_v4().simple());
+        let width = plan.column_count() + plan.source.len();
+        let columns: String = (0..width).map(|i| format!(", c{i}")).collect();
+        self.conn.execute_batch(&format!("CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY{columns})"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let slots = vec!["?"; width + 1].join(", ");
+        // The first row of a target wins.
+        let mut insert = self.conn.prepare(&format!("INSERT OR IGNORE INTO temp.{capture} VALUES({slots})"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut stmt = self.conn.prepare(&self.ordered_rows(plan)?).map_err(|e| self.map_sqlite_err(e))?;
+        let args = plan.params.iter().map(sql_value_to_sqlite_param);
+        let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+        let first = plan.sql_values_start();
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+            self.check_attention()?;
+            let mut values = Vec::with_capacity(width + 1);
+            values.push(row.get::<_, rusqlite::types::Value>(0).map_err(|e| self.map_sqlite_err(e))?);
+            for i in 0..width {
+                values.push(row.get(first + i).map_err(|e| self.map_sqlite_err(e))?);
+            }
+            count += insert.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(Evaluated { plan, capture, count })
+    }
+
+    /// The columns of other relations that OUTPUT reads, by the key of the target.
+    fn source_rows(&self, rows: Option<&Evaluated<'_>>, keys: &[i64]) -> Result<Vec<Vec<SqlValue>>, SqlError> {
+        let Some(Evaluated { plan, capture, .. }) = rows.filter(|r| !r.plan.source.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let first = plan.column_count();
+        let columns = (0..plan.source.len()).map(|i| format!("c{}", first + i)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self.conn.prepare(&format!("SELECT {columns} FROM temp.{capture} WHERE rid=?1"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        keys.iter().map(|key| {
+            let mut found = stmt.query([key]).map_err(|e| self.map_sqlite_err(e))?;
+            let row = found.next().map_err(|e| self.map_sqlite_err(e))?
+                .ok_or_else(|| SqlError::internal("Missing source row."))?;
+            plan.source.iter().enumerate().map(|(i, c)| {
+                sqlite_value_to_sql_value(row.get_ref(i).map_err(|e| self.map_sqlite_err(e))?, &c.sql_type)
+            }).collect()
+        }).collect()
+    }
+
+    fn write_updated_rows(
+        &mut self, upd: &UpdateStmt, target: &WriteTarget, rows: Option<&Evaluated<'_>>, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if let Some((view, triggers)) = &target.instead_of {
+            return self.update_instead_of(upd, view, triggers.clone(), &target.shown, outputs);
+        }
+        let bound = match rows {
+            Some(rows) => rows.plan.update(&rows.capture),
+            None => bind_update(&UpdateStmt { output: None, ..upd.clone() }, &self.conn, self)?,
+        };
+        let owned;
+        let table = match (rows, &target.table) {
+            (Some(rows), _) => Some(&rows.plan.target),
+            (None, Some(table)) => Some(table),
+            (None, None) if upd.output.is_some() => {
+                owned = self.resolve_user_table(&upd.target)?;
+                Some(&owned)
+            }
+            _ => None,
+        };
+        let has_triggers = match &target.table {
+            Some(table) => self.table_has_triggers(table, TriggerEvent::Update)?,
+            None => false,
+        };
+        let Some(table) = table.filter(|_| has_triggers || upd.output.is_some()) else {
+            return self.run_bound_write(&bound, outputs);
+        };
+        let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
+        let images = self.update_images(table, &bound)?;
+        if let Some(out) = output {
+            let source = self.source_rows(rows, &images.keys)?;
+            out.emit(self, &images.inserted, &images.deleted, &source, outputs)?;
+        }
+        let count = images.inserted.len();
+        self.rowcount = count as i32;
+        if has_triggers {
+            let columns: Vec<String> = upd.assignments.iter().map(|(c, _)| c.clone()).collect();
+            self.fire_triggers_for_event_with_cols(
+                table, TriggerEvent::Update, &images.inserted, &images.deleted, &columns, outputs)?;
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count: count as u64, is_select: false });
+        }
+        Ok(())
+    }
+
+    fn write_output(
+        &self, output: Option<&pockettsql_parser::OutputClause>, table: &TableMeta, event: TriggerEvent, has_triggers: bool,
+        shown: &str, rows: Option<&Evaluated<'_>>,
+    ) -> Result<Option<TransitionOutput>, SqlError> {
+        let plan = rows.map(|r| r.plan);
+        if has_triggers {
+            return TransitionOutput::for_trigger(self, output, table, event, shown, plan);
+        }
+        output.map(|out| TransitionOutput::bind(self, out, table, None, Some(event), plan)).transpose()
+    }
+
+    fn update_instead_of(
+        &mut self, upd: &UpdateStmt, view: &TableMeta, triggers: Vec<TriggerMeta>, shown: &str, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
+        for (name, _) in &upd.assignments {
+            view.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| SqlError::invalid_column(name))?.validate_update()?;
+        }
+        let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), view, TriggerEvent::Update, shown, None)?;
+        let select = |assignments: Option<&[(String, Expr)]>| build_target_select(
+            &upd.target, upd.alias.as_deref(), &upd.from, &upd.ctes, &upd.where_clause, upd.top.as_ref(), &view.columns, assignments);
+        let mut images = select(None)?;
+        let changed = select(Some(&upd.assignments))?;
+        let (SetExpr::Query(before), SetExpr::Query(after)) = (&mut images.body, changed.body) else {
+            return Err(SqlError::internal("Missing UPDATE transition projection."));
+        };
+        // Both row images must use the same match, including TOP and volatile filters.
+        before.projection.extend(after.projection);
+        let mut deleted = self.run_bound_query(&bind_select(&images, &self.conn, self)?)?.rows;
+        let inserted: Vec<_> = deleted.iter_mut().map(|row| row.split_off(view.columns.len())).collect();
+        if let Some(out) = projection {
+            out.emit(self, &inserted, &deleted, &[], outputs)?;
+        }
+        self.count_after(inserted.len(), outputs, |s, out| s.run_trigger_list(view, triggers, &inserted, &deleted, true, out))
+    }
+
+    fn modify_xml_columns(
+        &mut self, upd: &UpdateStmt, target: &WriteTarget, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let probe = DeleteStmt {
+            ctes: upd.ctes.clone(), top: upd.top.clone(), target: upd.target.clone(), alias: upd.alias.clone(),
+            output: None, from: upd.from.clone(), where_clause: upd.where_clause.clone(),
+        };
+        let plan = plan_delete(&probe, &self.conn, self)?;
+        let (tm, key) = (&plan.target, plan.key);
+        let rowids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(&format!("SELECT DISTINCT * FROM ({})", plan.sql)).map_err(|e| self.map_sqlite_err(e))?;
+            let args = plan.params.iter().map(sql_value_to_sqlite_param);
+            stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(0))
+                .and_then(Iterator::collect).map_err(|e| self.map_sqlite_err(e))?
+        };
+        let vars_map = self.collect_xml_vars();
+        let mut modified = 0u64;
+        for rid in &rowids {
+            for (col_name, dml) in &upd.xml_modifies {
+                let cmeta = tm
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .ok_or_else(|| SqlError::invalid_column(col_name))?;
+                let cur: Option<String> = self
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM {} WHERE {key} = ?1",
+                            sqlite_ident(&cmeta.name),
+                            sqlite_ident(&tm.physical_name)
+                        ),
+                        params![rid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?
+                    .flatten();
+                if let Some(xml_doc) = cur {
+                    let next_xml =
+                        pockettsql_catalog::xml::xml_modify(&xml_doc, dml, &vars_map)
+                            .map_err(|e| SqlError::internal(format!("XML modify error: {e}")))?;
+                    self.conn
+                        .execute(
+                            &format!(
+                                "UPDATE {} SET {} = ?1 WHERE {key} = ?2",
+                                sqlite_ident(&tm.physical_name),
+                                sqlite_ident(&cmeta.name)
+                            ),
+                            params![next_xml, rid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+            }
+            modified += 1;
+        }
+        if !upd.assignments.is_empty() {
+            let rest = UpdateStmt { xml_modifies: Vec::new(), ..upd.clone() };
+            return self.exec_update_rows(&rest, target, outputs);
+        }
+        self.rowcount = modified as i32;
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count: modified, is_select: false });
+        }
+        Ok(())
+    }
+
+    fn update_images(
+        &self, meta: &TableMeta, bound: &pockettsql_binder::BoundWrite,
+    ) -> Result<Images, SqlError> {
+        let key = meta.storage_rowid()?;
+        let table = sqlite_table_ref(&meta.physical_name);
+        let capture = format!("__pql_old_{}", uuid::Uuid::new_v4().simple());
+        let columns = (0..meta.columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        let before = meta.columns.iter().map(|c| format!("OLD.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+        // Internal writes (notably rowversion maintenance) can touch the same
+        // row again. Retain the first before-image and select only direct keys.
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY, {columns}, old_rid);
+             CREATE TEMP TRIGGER {capture}_tr BEFORE UPDATE ON {table}
+             BEGIN
+                 INSERT INTO {capture} VALUES(NEW.{key}, {before}, OLD.{key}) ON CONFLICT(rid) DO NOTHING;
+             END;"
+        )).map_err(|e| self.map_sqlite_err(e))?;
+        let mut direct = HashSet::new();
+        {
+            let sql = format!("{} RETURNING {key}", bound.sql);
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+            let args = bound.params.iter().map(sql_value_to_sqlite_param);
+            let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err_for_write(e, bound))? {
+                let id: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                if !direct.insert(id) {
+                    return Err(SqlError::internal("Duplicate UPDATE transition key."));
+                }
+            }
+        }
+        let mut keys = Vec::with_capacity(direct.len());
+        let mut inserted = Vec::with_capacity(direct.len());
+        let mut deleted = Vec::with_capacity(direct.len());
+        if !direct.is_empty() {
+            // Read the stored post-image after internal storage triggers,
+            // before SQL Server AFTER triggers. Drive lookups from the delta.
+            let after = meta.columns.iter().map(|c| format!("t.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT d.*, {after} FROM temp.{capture} d CROSS JOIN {table} t WHERE t.{key}=d.rid");
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+            let mut rows = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+                let id: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                if !direct.remove(&id) {
+                    continue;
+                }
+                let image = |start: usize| -> Result<Vec<SqlValue>, SqlError> {
+                    meta.columns.iter().enumerate().map(|(i, c)| {
+                        let raw = row.get_ref(start + i).map_err(|e| self.map_sqlite_err(e))?;
+                        sqlite_value_to_sql_value(raw, &c.sql_type)
+                    }).collect()
+                };
+                deleted.push(image(1)?);
+                inserted.push(image(2 + meta.columns.len())?);
+                // A key column can hold the row key, so an UPDATE can change it.
+                keys.push(row.get(1 + meta.columns.len()).map_err(|e| self.map_sqlite_err(e))?);
+            }
+        }
+        self.conn.execute_batch(&format!("DROP TRIGGER temp.{capture}_tr; DROP TABLE temp.{capture};"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if !direct.is_empty() {
+            return Err(SqlError::internal("Missing UPDATE transition row."));
+        }
+        Ok(Images { keys, inserted, deleted })
+    }
+
+    pub(super) fn exec_delete_rows(
+        &mut self, del: &DeleteStmt, target: &WriteTarget, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if let Some((view, triggers)) = &target.instead_of {
+            let projection = TransitionOutput::for_trigger(
+                self, del.output.as_ref(), view, TriggerEvent::Delete, &target.shown, None)?;
+            let select = build_target_select(
+                &del.target, del.alias.as_deref(), &del.from, &del.ctes, &del.where_clause, del.top.as_ref(), &view.columns, None)?;
+            let deleted = self.run_bound_query(&bind_select(&select, &self.conn, self)?)?.rows;
+            if let Some(out) = projection {
+                out.emit(self, &[], &deleted, &[], outputs)?;
+            }
+            return self.count_after(deleted.len(), outputs, |s, out| {
+                s.run_trigger_list(view, triggers.clone(), &[], &deleted, true, out)
+            });
+        }
+        if !target.planned {
+            return self.write_deleted_rows(del, target, None, outputs);
+        }
+        let plan = plan_delete(del, &self.conn, self)?;
+        self.with_write_scope(true, outputs, |s, out| {
+            let rows = s.evaluate_rows(&plan)?;
+            s.write_deleted_rows(del, target, Some(&rows), out)?;
+            s.drop_rows(rows)
+        })
+    }
+
+    fn write_deleted_rows(
+        &mut self, del: &DeleteStmt, target: &WriteTarget, rows: Option<&Evaluated<'_>>, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let has_triggers = match &target.table {
+            Some(table) => self.table_has_triggers(table, TriggerEvent::Delete)?,
+            None => false,
+        };
+        let table = rows.map(|r| &r.plan.target).or(target.table.as_ref())
+            .filter(|_| has_triggers || (rows.is_some() && del.output.is_some()));
+        let bind = |s: &Self, output| match rows {
+            Some(rows) => Ok(rows.plan.delete(&rows.capture)),
+            None => bind_delete(&DeleteStmt { output, ..del.clone() }, &s.conn, s),
+        };
+        let Some(table) = table else {
+            let bound = bind(self, del.output.clone())?;
+            return self.run_bound_write(&bound, outputs);
+        };
+        let output = self.write_output(del.output.as_ref(), table, TriggerEvent::Delete, has_triggers, &target.shown, rows)?;
+        let bound = bind(self, None)?;
+        let (keys, deleted) = self.deleted_images(table, &bound)?;
+        self.rowcount = deleted.len() as i32;
+        if let Some(out) = output {
+            let source = self.source_rows(rows, &keys)?;
+            out.emit(self, &[], &deleted, &source, outputs)?;
+        }
+        if has_triggers {
+            self.fire_triggers_for_event(table, TriggerEvent::Delete, &[], &deleted, outputs)?;
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count: deleted.len() as u64, is_select: false });
+        }
+        Ok(())
+    }
+
+    fn deleted_images(&self, table: &TableMeta, bound: &BoundWrite) -> Result<(Vec<i64>, Vec<Vec<SqlValue>>), SqlError> {
+        let columns: String = table.columns.iter().map(|c| format!(", {}", sqlite_ident(&c.name))).collect();
+        let mut stmt = self.conn.prepare(&format!("{} RETURNING {}{columns}", bound.sql, table.storage_rowid()?))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let args = bound.params.iter().map(sql_value_to_sqlite_param);
+        let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+        let (mut keys, mut deleted) = (Vec::new(), Vec::new());
+        while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+            keys.push(row.get(0).map_err(|e| self.map_sqlite_err(e))?);
+            deleted.push(table.columns.iter().enumerate().map(|(i, c)| {
+                sqlite_value_to_sql_value(row.get_ref(i + 1).map_err(|e| self.map_sqlite_err(e))?, &c.sql_type)
+            }).collect::<Result<Vec<_>, _>>()?);
+        }
+        Ok((keys, deleted))
+    }
+
+    /// Scan in clustered-key order, unless the filter selects rows by an index.
+    fn ordered_rows(&self, plan: &RowPlan) -> Result<String, SqlError> {
+        if !plan.sql.contains("/*order*/") {
+            return Ok(plan.sql.clone());
+        }
+        let args = plan.params.iter().map(sql_value_to_sqlite_param);
+        let step: String = self.conn.query_row(
+            &format!("EXPLAIN QUERY PLAN {}", plan.sql), rusqlite::params_from_iter(args), |r| r.get(3),
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        if step.starts_with("SEARCH") {
+            return Ok(plan.sql.clone());
+        }
+        let hint = match self.clustered_storage_index(&plan.target)? {
+            Some(index) => format!("INDEXED BY {}", sqlite_ident(&index)),
+            None => "NOT INDEXED".to_owned(),
+        };
+        Ok(plan.sql.replacen("/*order*/", &hint, 1))
+    }
+
+    /// The SQLite index with the columns of the clustered key. None means that
+    /// the row key has the same order, or that the table is a heap.
+    fn clustered_storage_index(&self, table: &TableMeta) -> Result<Option<String>, SqlError> {
+        let key = if table.object_id < 0 {
+            self.temp_clustered_key(table)
+        } else {
+            self.conn.prepare_cached(
+                "SELECT c.name FROM main.__sys_indexes i
+                 JOIN main.__sys_index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id AND k.key_ordinal>0
+                 JOIN main.__sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+                 WHERE i.object_id=?1 AND COALESCE(i.is_clustered,i.is_primary_key)=1 ORDER BY k.key_ordinal",
+            ).and_then(|mut st| st.query_map([table.object_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(|e| self.map_sqlite_err(e))?
+        };
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let (schema, name) = table.physical_name.split_once('.')
+            .unwrap_or((if table.object_id < 0 { "temp" } else { "main" }, &table.physical_name));
+        let found = self.conn.prepare(
+            "SELECT l.name, group_concat(lower(x.name), char(31)) FROM pragma_index_list(?1, ?2) l, pragma_index_xinfo(l.name, ?2) x
+             WHERE x.key=1 AND l.partial=0 GROUP BY l.name",
+        ).and_then(|mut st| st.query_map([name, schema], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let key = key.join("\u{1f}").to_lowercase();
+        Ok(found.into_iter().find(|(_, columns)| columns.as_ref() == Some(&key)).map(|(name, _)| name))
+    }
+}

@@ -25,11 +25,13 @@ mod dml;
 mod from;
 pub use from::is_value_rowset;
 mod group_windows;
+mod row_writes;
+pub use row_writes::{RowPlan, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub(crate) use dml::bind_default_assignment;
-pub use dml::{column_default, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update, RunningUpdate, bind_running_update};
+pub use dml::{column_default, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
     bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };

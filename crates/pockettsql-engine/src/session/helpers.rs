@@ -242,29 +242,18 @@ pub(super) fn compute_waitfor_time_ms(s: &str) -> Result<u64, SqlError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_target_select(
     target: &ObjectName,
     alias: Option<&str>,
     from: &[pockettsql_parser::TableRef],
+    ctes: &[pockettsql_parser::Cte],
     where_clause: &Option<Expr>,
     top: Option<&pockettsql_parser::TopClause>,
     cols: &[ColumnCatalogMeta],
     assignments: Option<&[(String, Expr)]>,
-) -> SelectStmt {
-    let eff_from = if from.is_empty() {
-        vec![pockettsql_parser::TableRef {
-            factor: TableFactor::Table {
-                name: target.clone(),
-                system_time: None,
-                tablesample: None,
-                hints: Vec::new(),
-                alias: alias.map(|s| s.to_string()),
-            },
-            joins: Vec::new(),
-        }]
-    } else {
-        from.to_vec()
-    };
+) -> Result<SelectStmt, SqlError> {
+    let (eff_from, name) = pockettsql_binder::binder::from_with_target(target, alias, from)?;
     let projection: Vec<SelectItem> = cols
         .iter()
         .map(|c| {
@@ -274,15 +263,15 @@ pub(super) fn build_target_select(
                         .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
                         .map(|(_, e)| e.clone())
                 })
-                .unwrap_or_else(|| Expr::Ident(c.name.clone()));
+                .unwrap_or_else(|| Expr::CompoundIdent(vec![name.clone(), c.name.clone()]));
             SelectItem::Expr {
                 expr,
                 alias: Some(c.name.clone()),
             }
         })
         .collect();
-    SelectStmt {
-        ctes: Vec::new(),
+    Ok(SelectStmt {
+        ctes: ctes.to_vec(),
         xml_namespaces: Vec::new(),
         body: SetExpr::Query(QuerySpec {
             distinct: false,
@@ -303,7 +292,7 @@ pub(super) fn build_target_select(
         for_xml: None,
         max_recursion: None,
         query_hints: Default::default(),
-    }
+    })
 }
 
 pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {

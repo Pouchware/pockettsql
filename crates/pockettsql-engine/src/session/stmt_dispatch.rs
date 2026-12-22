@@ -2,6 +2,7 @@ use pockettsql_parser::CreateTriggerStmt;
 use super::dml_triggers::is_fk_drop_error;
 use super::format_mstvf::*;
 use super::helpers::*;
+use super::row_writes::{WriteTarget, sole_delete, sole_update};
 use super::*;
 
 /// Whether the statements that EXEC runs decide on @@ERROR. A system
@@ -634,45 +635,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Update(upd) => self.exec_update_stmt(upd, outputs),
-            Stmt::Delete(del) => {
-                if self.showplan_text || self.showplan_xml || self.showplan_all {
-                    let bound = bind_delete(del, &self.conn, self)?;
-                    return self.emit_showplan(&bound.sql, outputs);
-                }
-                let mut target_oid = None;
-                if !is_temp_or_var_obj(&del.target) {
-                    let s = del.target.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
-                        self.check_table_clustered_index_enabled(tm.object_id, &del.target.display())?;
-                        target_oid = Some(tm.object_id);
-                        let db_now = self.current_db();
-                        if !self.is_current_principal_sysadmin() {
-                            crate::security::check_object_permission_with_chain(
-                                &self.conn,
-                                &db_now,
-                                self.current_user_name(),
-                                tm.object_id,
-                                "DELETE",
-                                self.ownership_chain_schema.as_deref(),
-                            )?;
-                        }
-                    }
-                }
-                let prev_verb = self.current_dml_verb;
-                let prev_oid = self.current_dml_target_oid;
-                self.current_dml_verb = "DELETE";
-                self.current_dml_target_oid = target_oid;
-                let res = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {
-                    session.exec_delete_with_triggers(del, out)
-                });
-                self.current_dml_verb = prev_verb;
-                self.current_dml_target_oid = prev_oid;
-                res?;
-                if self.stats_io {
-                    self.emit_stats_io(del.target.table_name(), self.rowcount.max(0) as u64, outputs);
-                }
-                Ok(FlowSignal::None)
-            }
+            Stmt::Delete(del) => self.exec_delete_stmt(del, outputs),
             Stmt::CreateDatabase { name } => {
                 self.instance.create_database(name)?;
                 let _ = self.instance.sync_connection_db_cache(&self.conn);
@@ -1338,53 +1301,85 @@ impl Session {
 
     fn exec_update_stmt(&mut self, upd: &UpdateStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         if self.showplan_text || self.showplan_xml || self.showplan_all {
-            let bound = bind_update(upd, &self.conn, self)?;
-            return self.emit_showplan(&bound.sql, outputs);
+            let sql = self.update_plan_sql(upd)?;
+            return self.emit_showplan(&sql, outputs);
         }
-        let mut target_oid = None;
-        let mut target_meta_opt = None;
-        if !is_temp_or_var_obj(&upd.target) {
-            let s = upd.target.schema_name().unwrap_or("dbo");
-            if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
-                self.check_table_clustered_index_enabled(tm.object_id, &upd.target.display())?;
-                target_oid = Some(tm.object_id);
-                let db_now = self.current_db();
-                if !self.is_current_principal_sysadmin() {
-                    crate::security::check_object_permission_with_chain(
-                        &self.conn,
-                        &db_now,
-                        self.current_user_name(),
-                        tm.object_id,
-                        "UPDATE",
-                        self.ownership_chain_schema.as_deref(),
-                    )?;
-                }
-                target_meta_opt = Some(tm);
-            }
-        }
-        let prev_verb = self.current_dml_verb;
-        let prev_oid = self.current_dml_target_oid;
-        self.current_dml_verb = "UPDATE";
-        self.current_dml_target_oid = target_oid;
-        let temp_target = if target_meta_opt.is_none() {
-            self.temp_tables.get(&upd.target.table_name().to_ascii_lowercase()).cloned()
-        } else {
-            None
-        };
-        let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
-            if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref().or(temp_target.as_ref()) {
-                session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_rows(upd, o))
+        let target = self.update_target(upd)?;
+        let sole = if target.planned { None } else { sole_update(upd) };
+        let upd = sole.as_ref().unwrap_or(upd);
+        let local = target.table.as_ref().filter(|t| t.object_id > 0);
+        self.check_written_table(local, target.checked, "UPDATE", &upd.target)?;
+        let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
+        let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
+        let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
+            if let Some(meta) = &target.table {
+                session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_rows(upd, &target, o))
             } else {
-                session.exec_update_rows(upd, out)
+                session.exec_update_rows(upd, &target, out)
             }
         });
-        self.current_dml_verb = prev_verb;
-        self.current_dml_target_oid = prev_oid;
-        res?;
-        if self.stats_io {
-            self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
-        }
+        self.current_dml_verb = verb;
+        self.current_dml_target_oid = oid;
+        result?;
+        self.report_written_table(&target, &upd.target, outputs);
         Ok(FlowSignal::None)
+    }
+
+    fn exec_delete_stmt(&mut self, del: &DeleteStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        if self.showplan_text || self.showplan_xml || self.showplan_all {
+            let sql = self.delete_plan_sql(del)?;
+            return self.emit_showplan(&sql, outputs);
+        }
+        let target = self.delete_target(del)?;
+        let sole = if target.planned { None } else { sole_delete(del) };
+        let del = sole.as_ref().unwrap_or(del);
+        let local = target.table.as_ref().filter(|t| t.object_id > 0);
+        self.check_written_table(local, target.checked, "DELETE", &del.target)?;
+        let verb = std::mem::replace(&mut self.current_dml_verb, "DELETE");
+        let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
+        let result = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {
+            session.exec_delete_rows(del, &target, out)
+        });
+        self.current_dml_verb = verb;
+        self.current_dml_target_oid = oid;
+        result?;
+        self.report_written_table(&target, &del.target, outputs);
+        Ok(FlowSignal::None)
+    }
+
+    pub(super) fn update_plan_sql(&self, upd: &UpdateStmt) -> Result<String, SqlError> {
+        if upd.from.is_empty() && upd.var_assignments.is_empty() && let Ok(bound) = bind_update(upd, &self.conn, self) {
+            return Ok(bound.sql);
+        }
+        Ok(pockettsql_binder::plan_update(upd, &self.conn, self)?.sql)
+    }
+
+    pub(super) fn delete_plan_sql(&self, del: &DeleteStmt) -> Result<String, SqlError> {
+        if del.from.is_empty() && let Ok(bound) = bind_delete(del, &self.conn, self) {
+            return Ok(bound.sql);
+        }
+        Ok(pockettsql_binder::plan_delete(del, &self.conn, self)?.sql)
+    }
+
+    fn check_written_table(
+        &self, table: Option<&TableMeta>, permissions: bool, action: &str, name: &ObjectName,
+    ) -> Result<(), SqlError> {
+        let Some(table) = table else { return Ok(()) };
+        self.check_table_clustered_index_enabled(table.object_id, &name.display())?;
+        if !permissions || self.is_current_principal_sysadmin() {
+            return Ok(());
+        }
+        crate::security::check_object_permission_with_chain(
+            &self.conn, &self.current_db(), self.current_user_name(), table.object_id, action,
+            self.ownership_chain_schema.as_deref(),
+        )
+    }
+
+    fn report_written_table(&mut self, target: &WriteTarget, name: &ObjectName, outputs: &mut Vec<ExecOutput>) {
+        if self.stats_io {
+            let table = target.table.as_ref().map_or(name.table_name(), |t| &t.table_name).to_owned();
+            self.emit_stats_io(&table, self.rowcount.max(0) as u64, outputs);
+        }
     }
 
     fn exec_create_trigger_stmt(&mut self, ct: &CreateTriggerStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {

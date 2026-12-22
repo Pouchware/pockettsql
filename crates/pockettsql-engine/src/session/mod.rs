@@ -62,7 +62,7 @@ mod stmt_dispatch;
 mod rename;
 mod table_scope;
 mod temp_alter;
-mod update_rows;
+mod row_writes;
 mod replay;
 mod execution_mode;
 pub mod mars;

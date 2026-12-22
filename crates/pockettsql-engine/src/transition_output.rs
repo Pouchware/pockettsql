@@ -3,7 +3,7 @@
 use crate::Session;
 use pockettsql_binder::binder::{BoundOutputInto, bind_output_into};
 use pockettsql_binder::{
-    BindContext, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
+    BindContext, RowPlan, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::TableMeta;
 use pockettsql_parser::TriggerEvent;
@@ -19,6 +19,11 @@ pub(crate) struct TransitionOutput {
     rows: Vec<Vec<SqlValue>>,
 }
 
+pub(crate) fn output_without_into(target: &str) -> SqlError {
+    SqlError::new(334, 16, 1, format!(
+        "The target table '{target}' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause."))
+}
+
 impl TransitionOutput {
     pub(crate) fn bind(
         session: &Session,
@@ -26,6 +31,7 @@ impl TransitionOutput {
         meta: &TableMeta,
         source: Option<(&str, &[ColumnMeta], &pockettsql_parser::MergeStmt)>,
         event: Option<TriggerEvent>,
+        joined: Option<&RowPlan>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
         let target = &meta.columns;
@@ -54,14 +60,22 @@ impl TransitionOutput {
             ("deleted", TriggerEvent::Insert),
         ] {
             for c in target {
+                // A view, CTE or derived table shows its own names.
+                let name = match joined.and_then(|plan| plan.visible.as_ref()) {
+                    Some(names) => names.iter().find(|(_, base)| base.as_ref() == Some(&c.name)).map(|(name, _)| name),
+                    None => Some(&c.name),
+                };
                 add(
-                    if event == Some(absent) { "" } else { alias },
-                    &c.name,
+                    if event == Some(absent) || name.is_none() { "" } else { alias },
+                    name.unwrap_or(&c.name),
                     &c.sql_type,
                     actions.contains(&absent) || c.nullable,
                     c.is_identity,
                 );
             }
+        }
+        for c in joined.map(|plan| plan.source.as_slice()).unwrap_or_default() {
+            add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false);
         }
         if let Some((alias, cols, merge)) = source {
             let missing = |clause: &pockettsql_parser::MergeWhen|
@@ -146,22 +160,16 @@ impl TransitionOutput {
         output: Option<&OutputClause>,
         meta: &pockettsql_catalog::TableMeta,
         event: TriggerEvent,
+        shown: &str,
+        joined: Option<&RowPlan>,
     ) -> Result<Option<Self>, SqlError> {
         let Some(out) = output else {
             return Ok(None);
         };
         if out.into_table.is_none() {
-            return Err(SqlError::new(
-                334,
-                16,
-                1,
-                format!(
-                    "The target table '{}' cannot have enabled triggers with OUTPUT without INTO.",
-                    meta.table_name
-                ),
-            ));
+            return Err(output_without_into(shown));
         }
-        Self::bind(session, out, meta, None, Some(event)).map(Some)
+        Self::bind(session, out, meta, None, Some(event), joined).map(Some)
     }
 
     pub(crate) fn emit(
@@ -169,6 +177,7 @@ impl TransitionOutput {
         session: &Session,
         inserted: &[Vec<SqlValue>],
         deleted: &[Vec<SqlValue>],
+        source: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<Option<i64>, SqlError> {
         let count = inserted.len().max(deleted.len());
@@ -183,7 +192,7 @@ impl TransitionOutput {
                 &mut stmt,
                 inserted.get(i).map(Vec::as_slice),
                 deleted.get(i).map(Vec::as_slice),
-                None,
+                source.get(i).map(|row| (row.as_slice(), None)),
             )?;
         }
         self.finish(session, outputs)
@@ -200,7 +209,7 @@ impl TransitionOutput {
             .conn()
             .prepare_cached(&self.sql)
             .map_err(|e| session.map_err(e))?;
-        self.push_bound(session, &mut stmt, new, old, source)
+        self.push_bound(session, &mut stmt, new, old, source.map(|(values, action)| (values, Some(action))))
     }
 
     fn push_bound(
@@ -209,7 +218,7 @@ impl TransitionOutput {
         stmt: &mut rusqlite::Statement<'_>,
         new: Option<&[SqlValue]>,
         old: Option<&[SqlValue]>,
-        source: Option<(&[SqlValue], &str)>,
+        source: Option<(&[SqlValue], Option<&str>)>,
     ) -> Result<(), SqlError> {
         let mut slot = 1;
         let mut bind = |value: &SqlValue| -> Result<(), SqlError> {
@@ -239,7 +248,9 @@ impl TransitionOutput {
             for value in values {
                 bind(value)?;
             }
-            bind(&SqlValue::String(action.to_owned()))?;
+            if let Some(action) = action {
+                bind(&SqlValue::String(action.to_owned()))?;
+            }
         }
         for value in &self.constants {
             bind(value)?;

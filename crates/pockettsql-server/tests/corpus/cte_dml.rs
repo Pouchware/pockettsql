@@ -51,5 +51,128 @@ pub fn scenarios() -> Vec<Scenario> {
             query: "MERGE INTO MT AS t USING (VALUES (1, 0), (2, 99), (3, -1), (4, 40)) AS s(Id, V) ON t.Id = s.Id WHEN MATCHED AND s.V = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.V = s.V WHEN NOT MATCHED AND s.V > 0 THEN INSERT (Id, V) VALUES (s.Id, s.V); SELECT Id, V FROM MT ORDER BY Id;",
             expected_rows: vec![vec!["2", "99"], vec!["4", "40"]],
         },
+        Scenario {
+            name: "joined_updates_keep_the_join_rules",
+            setup: "CREATE TABLE JoinT (id INT PRIMARY KEY, a INT, b VARCHAR(9)); INSERT JoinT VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z');
+                    CREATE TABLE JoinS (id INT, c INT, k INT); INSERT JoinS VALUES (1, 10, 1), (2, 20, 1), (2, 21, 2), (9, 90, 9);",
+            query: "UPDATE t SET b = ISNULL(CAST(s.c AS VARCHAR(9)), 'none') FROM JoinT t LEFT JOIN JoinS s ON s.id = t.id AND s.k = 1; SELECT @@ROWCOUNT; SELECT * FROM JoinT ORDER BY id;
+                    UPDATE t SET a = -1 FROM JoinT t LEFT JOIN JoinS s ON s.id = t.id WHERE s.id IS NULL; SELECT @@ROWCOUNT; SELECT * FROM JoinT ORDER BY id;
+                    UPDATE t SET a = t.a + 1 FROM JoinS s RIGHT JOIN JoinT t ON s.id = t.id AND s.k = 1; SELECT @@ROWCOUNT;
+                    UPDATE t SET a = 5 FROM JoinT t FULL JOIN JoinS s ON s.id = t.id AND s.k = 1; SELECT @@ROWCOUNT;
+                    UPDATE t SET a = 100 + ISNULL(k.c, 0) FROM JoinT t OUTER APPLY (SELECT TOP (1) c FROM JoinS s WHERE s.id = t.id ORDER BY s.c DESC) k; SELECT * FROM JoinT ORDER BY id;
+                    UPDATE t SET a = 200 + k.c FROM JoinT t CROSS APPLY (SELECT TOP (1) c FROM JoinS s WHERE s.id = t.id ORDER BY s.c DESC) k; SELECT * FROM JoinT ORDER BY id;
+                    UPDATE d SET a = n * 10 FROM (SELECT id, a, ROW_NUMBER() OVER (ORDER BY id DESC) n FROM JoinT) d; SELECT * FROM JoinT ORDER BY id;
+                    DELETE d FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) n FROM JoinT) d WHERE n = 1; SELECT id FROM JoinT ORDER BY id;
+                    BEGIN TRY EXEC ('UPDATE JoinT SET a = 8 FROM JoinT x JOIN JoinT y ON y.id = x.id') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["3"],
+                vec!["1", "1", "10"],
+                vec!["2", "2", "20"],
+                vec!["3", "3", "none"],
+                vec!["1"],
+                vec!["1", "1", "10"],
+                vec!["2", "2", "20"],
+                vec!["3", "-1", "none"],
+                vec!["3"],
+                vec!["3"],
+                vec!["1", "110", "10"],
+                vec!["2", "121", "20"],
+                vec!["3", "100", "none"],
+                vec!["1", "210", "10"],
+                vec!["2", "221", "20"],
+                vec!["3", "100", "none"],
+                vec!["1", "30", "10"],
+                vec!["2", "20", "20"],
+                vec!["3", "10", "none"],
+                vec!["1"],
+                vec!["2"],
+                vec!["8154", "The table 'JoinT' is ambiguous."],
+            ],
+        },
+        Scenario {
+            name: "output_reads_every_joined_relation",
+            setup: "CREATE TABLE OutT (id INT PRIMARY KEY, a INT); INSERT OutT VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE OutS (id INT, c INT); INSERT OutS VALUES (1, 10), (2, 20);",
+            query: "UPDATE t SET a = 7 OUTPUT inserted.id, deleted.a, inserted.a FROM OutT t WHERE t.a = 1;
+                    UPDATE t SET a = t.a + 1 OUTPUT inserted.id, deleted.a, inserted.a, s.c, s.c + inserted.a AS total FROM OutT t JOIN OutS s ON s.id = t.id;
+                    UPDATE t SET a = 0 OUTPUT inserted.*, s.* FROM OutT t LEFT JOIN OutS s ON s.id = t.id WHERE t.id > 1;
+                    UPDATE t SET id = t.id + 10 OUTPUT deleted.id, inserted.id, s.c FROM OutT t JOIN OutS s ON s.id = t.id;
+                    DECLARE @log TABLE (id INT, c INT); UPDATE OutT SET a = 3 OUTPUT inserted.id, s.c INTO @log FROM OutS s WHERE s.id + 10 = OutT.id; SELECT * FROM @log ORDER BY id;
+                    DELETE t OUTPUT deleted.id, s.c FROM OutT t JOIN OutS s ON s.id + 10 = t.id WHERE s.c = 20;
+                    WITH d AS (SELECT *, ROW_NUMBER() OVER (ORDER BY id) n FROM OutS) DELETE FROM d OUTPUT deleted.id, deleted.c WHERE n > 1;
+                    WITH d (k, v) AS (SELECT id, a FROM OutT) UPDATE d SET v = 50 OUTPUT inserted.k, deleted.v, inserted.v WHERE k = 3;
+                    BEGIN TRY EXEC ('UPDATE t SET a = 1 OUTPUT t.a FROM OutT t') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["1", "1", "7"],
+                vec!["1", "7", "8", "10", "18"],
+                vec!["2", "2", "3", "20", "23"],
+                vec!["2", "0", "2", "20"],
+                vec!["3", "0", "NULL", "NULL"],
+                vec!["1", "11", "10"],
+                vec!["2", "12", "20"],
+                vec!["11", "10"],
+                vec!["12", "20"],
+                vec!["12", "20"],
+                vec!["2", "20"],
+                vec!["3", "0", "50"],
+                vec!["4104", "The multi-part identifier \"t.a\" could not be bound."],
+            ],
+        },
+        Scenario {
+            name: "triggers_run_for_every_kind_of_target",
+            setup: "CREATE TABLE FireT (id INT PRIMARY KEY, a INT); INSERT FireT VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6); CREATE TABLE FireLog (n INT IDENTITY, i INT, d INT);
+                    EXEC ('CREATE VIEW FireV AS SELECT id AS k, a AS aa, a * 2 AS dbl FROM FireT'); EXEC ('CREATE VIEW FireW AS SELECT k, aa FROM FireV');
+                    EXEC ('CREATE TRIGGER FireTr ON FireT AFTER UPDATE, DELETE AS INSERT FireLog SELECT (SELECT COUNT(*) FROM inserted), (SELECT COUNT(*) FROM deleted)');",
+            query: "UPDATE t SET a = 11 FROM FireT t WHERE t.id = 1; UPDATE t SET a = 12 FROM FireT t JOIN FireT u ON u.id = t.id + 1; DELETE t FROM FireT t WHERE t.id = 6;
+                    UPDATE FireV SET aa = 13 WHERE k < 3; UPDATE w SET aa = 14 FROM FireW w WHERE w.k = 1; DELETE FireV WHERE k = 5;
+                    WITH c AS (SELECT * FROM FireT) UPDATE c SET a = 15 WHERE id = 2; WITH c AS (SELECT * FROM FireT) DELETE c WHERE id = 4; DELETE d FROM (SELECT TOP (1) * FROM FireT ORDER BY id DESC) d;
+                    SELECT n, i, d FROM FireLog ORDER BY n; SELECT * FROM FireT ORDER BY id;
+                    BEGIN TRY EXEC ('UPDATE t SET a = 1 OUTPUT inserted.a FROM FireT t') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC ('UPDATE FireV SET dbl = 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    EXEC ('CREATE TRIGGER FireVt ON FireV INSTEAD OF UPDATE AS INSERT FireLog SELECT k, aa FROM inserted'); UPDATE v SET aa = 99 FROM FireV v JOIN FireT t ON t.id = v.k; SELECT i, d FROM FireLog WHERE d = 99 ORDER BY i;",
+            expected_rows: vec![
+                vec!["1", "1", "1"],
+                vec!["2", "5", "5"],
+                vec!["3", "0", "1"],
+                vec!["4", "2", "2"],
+                vec!["5", "1", "1"],
+                vec!["6", "0", "1"],
+                vec!["7", "1", "1"],
+                vec!["8", "0", "1"],
+                vec!["9", "0", "1"],
+                vec!["1", "14"],
+                vec!["2", "15"],
+                vec!["334", "The target table 't' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause."],
+                vec!["4406", "Update or insert of view or function 'FireV' failed because it contains a derived or constant field."],
+                vec!["1", "99"],
+                vec!["2", "99"],
+            ],
+        },
+        Scenario {
+            name: "targets_that_cannot_be_updated",
+            setup: "CREATE TABLE NoUpT (id INT PRIMARY KEY, a INT); CREATE TABLE NoUpS (id INT, c INT); EXEC ('CREATE VIEW NoUpV AS SELECT t.id, t.a, s.c FROM NoUpT t JOIN NoUpS s ON s.id = t.id');
+                    CREATE TABLE NoUpQ (n INT IDENTITY, q VARCHAR(200));
+                    INSERT NoUpQ VALUES ('UPDATE NoUpV SET a = 1, c = 2'), ('DELETE NoUpV'), ('DELETE v FROM NoUpV v'), ('WITH c AS (SELECT id, COUNT(*) n FROM NoUpS GROUP BY id) UPDATE c SET n = 1'),
+                        ('WITH c AS (SELECT id, COUNT(*) n FROM NoUpS GROUP BY id) DELETE c'), ('WITH c AS (SELECT DISTINCT id FROM NoUpS) DELETE c'),
+                        ('UPDATE d SET a = 1 FROM (SELECT DISTINCT id, a FROM NoUpT) d'), ('UPDATE d SET a = 1 FROM (SELECT id, COUNT(*) a FROM NoUpT GROUP BY id) d'),
+                        ('DELETE d FROM (SELECT id FROM NoUpT UNION SELECT id FROM NoUpS) d'), ('UPDATE d SET a = 1, c = 2 FROM (SELECT t.a, s.c FROM NoUpT t JOIN NoUpS s ON s.id = t.id) d'),
+                        ('UPDATE d SET id = 1 FROM (VALUES (1)) d(id)'), ('UPDATE NoUpV SET zz = 1'), ('UPDATE q SET a = 1 FROM NoUpT t');",
+            query: "DECLARE @n INT = 1, @q VARCHAR(200); WHILE @n <= 13 BEGIN SELECT @q = q FROM NoUpQ WHERE n = @n;
+                    BEGIN TRY EXEC (@q); SELECT @n, 'no error' END TRY BEGIN CATCH SELECT @n, CONCAT(ERROR_NUMBER(), ' ', ERROR_MESSAGE()) END CATCH; SET @n += 1; END;",
+            expected_rows: vec![
+                vec!["1", "4405 View or function 'NoUpV' is not updatable because the modification affects multiple base tables."],
+                vec!["2", "4405 View or function 'NoUpV' is not updatable because the modification affects multiple base tables."],
+                vec!["3", "4405 View or function 'v' is not updatable because the modification affects multiple base tables."],
+                vec!["4", "4406 Update or insert of view or function 'c' failed because it contains a derived or constant field."],
+                vec!["5", "4403 Cannot update the view or function 'c' because it contains aggregates, or a DISTINCT or GROUP BY clause, or PIVOT or UNPIVOT operator."],
+                vec!["6", "4403 Cannot update the view or function 'c' because it contains aggregates, or a DISTINCT or GROUP BY clause, or PIVOT or UNPIVOT operator."],
+                vec!["7", "4418 Derived table 'd' is not updatable because it contains aggregates, or a DISTINCT or GROUP BY clause, or PIVOT or UNPIVOT operator."],
+                vec!["8", "4421 Derived table 'd' is not updatable because a column of the derived table is derived or constant."],
+                vec!["9", "4417 Derived table 'd' is not updatable because the definition contains a UNION operator."],
+                vec!["10", "4420 Derived table 'd' is not updatable because the modification affects multiple base tables."],
+                vec!["11", "4421 Derived table 'd' is not updatable because a column of the derived table is derived or constant."],
+                vec!["12", "207 Invalid column name 'zz'."],
+                vec!["13", "208 Invalid object name 'q'."],
+            ],
+        },
     ]
 }

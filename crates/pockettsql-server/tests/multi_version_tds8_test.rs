@@ -45,7 +45,7 @@ fn all_six_sql_server_profiles_and_compat_gates() {
             rs.rows[0][0].to_display_string()
         );
         assert_eq!(rs.rows[0][1].to_display_string(), major);
-        assert_eq!(rs.rows[0][2].as_i64().unwrap(), Some(eng_ed));
+        assert_eq!(rs.rows[0][2].to_display_string(), eng_ed.to_string());
         assert_eq!(rs.rows[0][3].as_i64().unwrap(), Some(compat as i64));
     }
 

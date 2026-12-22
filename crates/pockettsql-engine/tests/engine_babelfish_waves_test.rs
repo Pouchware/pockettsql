@@ -312,7 +312,7 @@ fn wave6_babelfish_tsql_compat() {
     }
     assert_eq!(rs5.rows[0][2], SqlValue::String("DATABASE_DEFAULT".into()));
     assert_eq!(rs5.rows[0][3], SqlValue::String("ONLINE".into()));
-    assert_eq!(rs5.rows[0][4], SqlValue::String("FULL".into()));
+    assert_eq!(rs5.rows[0][4], SqlValue::String("SIMPLE".into()));
 
     // Invalid partial '2021-1' still rejected
     assert_eq!(

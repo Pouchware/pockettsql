@@ -1,0 +1,651 @@
+//! UPDATE and DELETE statements that read more than one plain table: a FROM
+//! clause, or a target that is a view, a CTE or a derived table.
+//!
+//! The FROM clause has the rules of a SELECT. The rows are read first, each
+//! with the key of the target row, and the target is then written by key.
+use super::dml::{SetList, SetTarget, UpdateRows, find_view_def, limit_targets, validate_write_columns};
+use super::from::lower_table_ref;
+use super::group_windows::children;
+use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
+use super::*;
+
+/// The rows of an UPDATE or DELETE. SQL Server evaluates each row in turn:
+/// first the variables in the order of the SET list, then the columns.
+/// A target row that matches several source rows takes the first of them.
+pub struct RowPlan {
+    /// Reads the row key, the new column values and the source columns.
+    /// `/*order*/` marks the place of an index hint when only the target is read.
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub target: TableMeta,
+    pub key: &'static str,
+    pub(super) target_sql: String,
+    pub(super) columns: Vec<String>,
+    pub(super) steps: usize,
+    pub variables: Vec<(String, SqlType)>,
+    /// Variables, followed by the columns that share a value with one.
+    pub slots: usize,
+    /// The columns that OUTPUT can read besides the row of the target.
+    pub source: Vec<ScopeColumn>,
+    /// The columns of a view, CTE or derived table, and their base columns.
+    pub visible: Option<Vec<(String, Option<String>)>>,
+}
+
+impl RowPlan {
+    /// The position of the first column value in a row.
+    pub fn sql_values_start(&self) -> usize {
+        1 + self.steps
+    }
+
+    /// The columns that the target takes from each row.
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Update the target from the values in `temp.<capture>(rid, c0, ...)`.
+    pub fn update(&self, capture: &str) -> BoundWrite {
+        let Self { target_sql, key, .. } = self;
+        // The lock probe takes the text after the first " WHERE ".
+        let mut sets = self.columns.iter().enumerate().map(|(i, column)| {
+            format!("{column} = (SELECT c{i} FROM temp.{capture}\nWHERE rid = {target_sql}.{key})")
+        }).collect::<Vec<_>>().join(", ");
+        if sets.is_empty() {
+            // The server updates each row, although no column changes.
+            sets = format!("{key} = {key}");
+        }
+        BoundWrite {
+            sql: format!("UPDATE {target_sql} SET {sets} WHERE {key} IN (SELECT rid FROM temp.{capture})"),
+            ..Default::default()
+        }
+    }
+
+    pub fn delete(&self, capture: &str) -> BoundWrite {
+        let Self { target_sql, key, .. } = self;
+        BoundWrite {
+            sql: format!("DELETE FROM {target_sql} WHERE {key} IN (SELECT rid FROM temp.{capture})"),
+            ..Default::default()
+        }
+    }
+}
+
+/// The table that a statement writes through its target.
+pub struct WrittenTable {
+    pub table: TableMeta,
+    /// The name of the table in the statement or in the view.
+    pub written: String,
+    /// A view leads to the table, so its permissions do not matter.
+    pub through_view: bool,
+    /// The table belongs to another database.
+    pub foreign: bool,
+}
+
+struct Access {
+    base: WrittenTable,
+    sql: String,
+    /// The column with the key of the base row. None is the table itself.
+    key: Option<String>,
+    columns: Vec<(String, Option<String>)>,
+}
+
+impl Access {
+    fn column(&self, name: &str) -> Option<&ColumnCatalogMeta> {
+        let (_, base) = self.columns.iter().find(|(c, _)| c.eq_ignore_ascii_case(name))?;
+        let base = base.as_ref()?;
+        self.base.table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(base))
+    }
+}
+
+/// An entry of the FROM list, and its first relation or the one of join n.
+type Place = (usize, usize);
+
+fn places(from: &[TableRef]) -> impl Iterator<Item = Place> + '_ {
+    from.iter().enumerate().flat_map(|(i, entry)| (0..=entry.joins.len()).map(move |j| (i, j)))
+}
+
+fn relation(from: &[TableRef], (i, j): Place) -> &TableFactor {
+    if j == 0 { &from[i].factor } else { &from[i].joins[j - 1].right }
+}
+
+fn relation_mut(from: &mut [TableRef], (i, j): Place) -> &mut TableFactor {
+    if j == 0 { &mut from[i].factor } else { &mut from[i].joins[j - 1].right }
+}
+
+fn explicit_alias(factor: &TableFactor) -> Option<&str> {
+    match factor {
+        TableFactor::Table { alias, .. } | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Pivot { alias, .. } | TableFactor::Unpivot { alias, .. } => alias.as_deref(),
+        TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } | TableFactor::XmlNodes { alias, .. } => Some(alias),
+    }
+}
+
+fn exposed_name(factor: &TableFactor) -> &str {
+    explicit_alias(factor).unwrap_or(match factor {
+        TableFactor::Table { name, .. } | TableFactor::TableFunction { name, .. } => name.table_name(),
+        _ => "",
+    })
+}
+
+fn same_object(a: &ObjectName, b: &ObjectName) -> bool {
+    let same = |x: Option<&str>, y: Option<&str>| x.unwrap_or("dbo").eq_ignore_ascii_case(y.unwrap_or("dbo"));
+    a.table_name().eq_ignore_ascii_case(b.table_name())
+        && same(a.schema_name(), b.schema_name())
+        && a.db_name().zip(b.db_name()).is_none_or(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// The relation of the FROM clause that the target names. An alias comes
+/// before a table name, and a table without an alias before one with it.
+fn find_target(target: &ObjectName, from: &[TableRef]) -> Result<Option<Place>, SqlError> {
+    if target.parts.len() == 1
+        && let Some(place) = places(from).find(|p| {
+            explicit_alias(relation(from, *p)).is_some_and(|a| a.eq_ignore_ascii_case(target.table_name()))
+        })
+    {
+        return Ok(Some(place));
+    }
+    let same: Vec<Place> = places(from).filter(|p| {
+        matches!(relation(from, *p), TableFactor::Table { name, .. } if same_object(name, target))
+    }).collect();
+    let plain: Vec<Place> = same.iter().copied().filter(|p| explicit_alias(relation(from, *p)).is_none()).collect();
+    match (plain.as_slice(), same.as_slice()) {
+        ([place], _) | ([], [place]) => Ok(Some(*place)),
+        ([], []) => Ok(None),
+        _ => Err(SqlError::new(8154, 16, 1, format!("The table '{}' is ambiguous.", target.display()))),
+    }
+}
+
+/// The FROM clause with the target in it, and the position of the target.
+fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef]) -> Result<(Vec<TableRef>, Place), SqlError> {
+    let mut from = from.to_vec();
+    if let Some(place) = find_target(target, &from)? {
+        return Ok((from, place));
+    }
+    from.insert(0, TableRef {
+        factor: TableFactor::Table {
+            name: target.clone(), system_time: None, tablesample: None, hints: Vec::new(), alias: alias.map(str::to_owned),
+        },
+        joins: Vec::new(),
+    });
+    Ok((from, (0, 0)))
+}
+
+/// The FROM clause with the target in it, and the name that exposes the target.
+pub fn from_with_target(
+    target: &ObjectName, alias: Option<&str>, from: &[TableRef],
+) -> Result<(Vec<TableRef>, String), SqlError> {
+    let (from, place) = with_target(target, alias, from)?;
+    let name = exposed_name(relation(&from, place)).to_owned();
+    Ok((from, name))
+}
+
+/// The table or view that the target names. None is a CTE or another
+/// relation of the FROM clause.
+pub fn named_target<'a>(
+    target: &'a ObjectName, from: &'a [TableRef], ctes: &[Cte],
+) -> Result<Option<&'a ObjectName>, SqlError> {
+    let name = match find_target(target, from)?.map(|p| relation(from, p)) {
+        Some(TableFactor::Table { name, .. }) => name,
+        Some(_) => return Ok(None),
+        None => target,
+    };
+    let cte = name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()));
+    Ok((!cte).then_some(name))
+}
+
+/// The alias of a target that is the only relation of the statement. Such a
+/// statement needs no FROM clause.
+pub fn sole_target<'a>(target: &ObjectName, from: &'a [TableRef]) -> Option<(&'a ObjectName, Option<&'a String>)> {
+    let [TableRef { factor: TableFactor::Table { name, system_time: None, tablesample: None, alias, .. }, joins }] = from else {
+        return None;
+    };
+    (joins.is_empty() && find_target(target, from).ok()?.is_some()).then_some((name, alias.as_ref()))
+}
+
+/// Find the base table behind a target, and add its row key to every query
+/// between them.
+struct Opener<'c, 'a> {
+    ctx: &'c BindContext<'a>,
+    /// The target as the statement names it.
+    shown: String,
+    derived: bool,
+    /// A view, instead of a CTE or a derived table, leads to the table.
+    through_view: bool,
+    depth: usize,
+}
+
+impl Opener<'_, '_> {
+    fn not_updatable(&self, view: i32, derived: i32, reason: &str) -> SqlError {
+        let shown = &self.shown;
+        if self.derived {
+            SqlError::new(derived, 16, 1, format!("Derived table '{shown}' is not updatable because {reason}."))
+        } else {
+            SqlError::new(view, 16, 1, format!("View or function '{shown}' is not updatable because {reason}."))
+        }
+    }
+
+    fn computed(&self) -> SqlError {
+        if self.derived {
+            return self.not_updatable(4406, 4421, "a column of the derived table is derived or constant");
+        }
+        SqlError::new(4406, 16, 1, format!(
+            "Update or insert of view or function '{}' failed because it contains a derived or constant field.", self.shown))
+    }
+
+    fn grouped(&self) -> SqlError {
+        let reason = "it contains aggregates, or a DISTINCT or GROUP BY clause, or PIVOT or UNPIVOT operator";
+        if self.derived {
+            return self.not_updatable(4403, 4418, reason);
+        }
+        SqlError::new(4403, 16, 1, format!("Cannot update the view or function '{}' because {reason}.", self.shown))
+    }
+
+    /// `wanted` has the columns that an UPDATE sets. None is a DELETE.
+    fn relation(&mut self, factor: &mut TableFactor, ctes: &mut [Cte], wanted: Option<&[String]>) -> Result<Access, SqlError> {
+        let qualifier = exposed_name(factor).to_owned();
+        match factor {
+            TableFactor::Table { name, .. } => {
+                if let Some(at) = cte_position(name, ctes) {
+                    let (before, rest) = ctes.split_at_mut(at);
+                    return self.query(&mut rest[0].query, &mut rest[0].columns, before, wanted);
+                }
+                match self.ctx.resolve_table_or_view(name) {
+                    Ok((sql, _, Some(table))) => Ok(Access {
+                        sql, key: None,
+                        columns: table.columns.iter().map(|c| (c.name.clone(), Some(c.name.clone()))).collect(),
+                        base: WrittenTable {
+                            table, written: name.display(), through_view: self.through_view,
+                            foreign: name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.ctx.vars.current_database())),
+                        },
+                    }),
+                    Ok(_) => Err(SqlError::invalid_object(&name.display())),
+                    Err(missing) => {
+                        let Some(view) = self.view(name)? else { return Err(missing) };
+                        self.through_view = true;
+                        let (mut query, mut columns) = (view.query, view.columns);
+                        let access = self.query(&mut query, &mut columns, &mut [], wanted)?;
+                        *factor = TableFactor::Derived { query, alias: qualifier, columns };
+                        Ok(access)
+                    }
+                }
+            }
+            TableFactor::Derived { query, columns, .. } => self.query(query, columns, ctes, wanted),
+            TableFactor::Values { .. } => Err(self.computed()),
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. } => Err(self.grouped()),
+            _ => Err(SqlError::invalid_object(&self.shown)),
+        }
+    }
+
+    fn query(
+        &mut self, query: &mut SelectStmt, columns: &mut Vec<String>, ctes: &mut [Cte], wanted: Option<&[String]>,
+    ) -> Result<Access, SqlError> {
+        let ctes = if query.ctes.is_empty() { ctes } else { query.ctes.as_mut_slice() };
+        let SetExpr::Query(q) = &mut query.body else {
+            if wanted.is_some() && self.derived {
+                return Err(self.computed());
+            }
+            let reason = "the definition contains a UNION operator";
+            return Err(if self.derived {
+                self.not_updatable(4426, 4417, reason)
+            } else {
+                SqlError::new(4426, 16, 1, format!("View '{}' is not updatable because {reason}.", self.shown))
+            });
+        };
+        let names = self.relations(&q.from, ctes);
+        let outputs = output_columns(q, columns, &names);
+        let grouped = q.distinct || !q.group_by.is_empty() || q.group_by_sets.is_some() || q.having.is_some()
+            || q.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, .. } if has_aggregate(&mut expr.clone())));
+        let several = || self.not_updatable(4405, 4420, "the modification affects multiple base tables");
+        let mut place = None;
+        let mut inner = Vec::new();
+        for name in wanted.unwrap_or_default() {
+            let (_, source) = outputs.iter().find(|(c, _)| c.eq_ignore_ascii_case(name))
+                .ok_or_else(|| SqlError::invalid_column(name))?;
+            let (at, column) = source.as_ref().ok_or_else(|| self.computed())?;
+            if place.is_some_and(|p| p != *at) {
+                return Err(several());
+            }
+            place = Some(*at);
+            inner.push(column.clone());
+        }
+        if grouped {
+            return Err(self.grouped());
+        }
+        if wanted.is_none() && names.len() > 1 {
+            // The server names a derived table like a view here.
+            return Err(SqlError::new(4405, 16, 1, format!(
+                "View or function '{}' is not updatable because the modification affects multiple base tables.", self.shown)));
+        }
+        let Some(place) = place.or_else(|| names.first().map(|(p, ..)| *p)) else { return Err(self.computed()) };
+        let access = self.relation(relation_mut(&mut q.from, place), ctes, wanted.is_some().then_some(&inner))?;
+
+        let qualifier = exposed_name(relation(&q.from, place)).to_owned();
+        if access.key.is_some() {
+            // The key of the inner query must not become a column of this one.
+            q.projection = std::mem::take(&mut q.projection).into_iter().flat_map(|item| expand(item, &names)).collect();
+        }
+        self.depth += 1;
+        let key = format!("__tgt_rowid_{}", self.depth);
+        q.projection.push(SelectItem::Expr {
+            expr: Expr::CompoundIdent(vec![qualifier, access.key.clone().unwrap_or_else(|| "__pockettsql_tgt_rowid".into())]),
+            alias: Some(key.clone()),
+        });
+        if !columns.is_empty() {
+            columns.push(key.clone());
+        }
+        let columns = outputs.into_iter().map(|(name, source)| {
+            let base = source.filter(|(at, _)| *at == place).and_then(|(_, c)| access.column(&c).map(|c| c.name.clone()));
+            (name, base)
+        }).collect();
+        Ok(Access { key: Some(key), columns, ..access })
+    }
+
+    fn view(&self, name: &ObjectName) -> Result<Option<CreateViewStmt>, SqlError> {
+        let name = self.ctx.resolve_synonym_target(name)?.unwrap_or_else(|| name.clone());
+        find_view_def(self.ctx, &name, self.ctx.default_schema)
+    }
+
+    /// Every relation with its name and its columns.
+    fn relations(&self, from: &[TableRef], ctes: &[Cte]) -> Vec<(Place, String, Vec<String>)> {
+        places(from).map(|p| {
+            let factor = relation(from, p);
+            (p, exposed_name(factor).to_owned(), self.columns_of(factor, ctes))
+        }).collect()
+    }
+
+    fn columns_of(&self, factor: &TableFactor, ctes: &[Cte]) -> Vec<String> {
+        match factor {
+            TableFactor::Table { name, .. } => {
+                if let Some(at) = cte_position(name, ctes) {
+                    return self.query_columns(&ctes[at].query, &ctes[at].columns, &ctes[..at]);
+                }
+                if let Ok((_, columns, _)) = self.ctx.resolve_table_or_view(name) {
+                    return columns.into_iter().map(|c| c.name).collect();
+                }
+                self.view(name).ok().flatten().map(|v| self.query_columns(&v.query, &v.columns, &[])).unwrap_or_default()
+            }
+            TableFactor::Derived { query, columns, .. } => self.query_columns(query, columns, ctes),
+            TableFactor::Values { columns, .. } => columns.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn query_columns(&self, query: &SelectStmt, columns: &[String], ctes: &[Cte]) -> Vec<String> {
+        if !columns.is_empty() {
+            return columns.to_vec();
+        }
+        let ctes = if query.ctes.is_empty() { ctes } else { &query.ctes };
+        let mut body = &query.body;
+        loop {
+            body = match body {
+                SetExpr::Query(q) => {
+                    let names = self.relations(&q.from, ctes);
+                    return output_columns(q, &[], &names).into_iter().map(|(name, _)| name).collect();
+                }
+                SetExpr::SetOp { left, .. } => left,
+                SetExpr::Parenthesized(s) => &s.body,
+            };
+        }
+    }
+}
+
+fn cte_position(name: &ObjectName, ctes: &[Cte]) -> Option<usize> {
+    (name.parts.len() == 1).then(|| ctes.iter().position(|c| c.name.eq_ignore_ascii_case(name.table_name())))?
+}
+
+fn has_aggregate(e: &mut Expr) -> bool {
+    if let Expr::FunctionCall { name, over: None, .. } = e
+        && name.parts.len() == 1
+        && matches!(name.table_name().to_ascii_uppercase().as_str(), "COUNT" | "COUNT_BIG" | "SUM" | "AVG" | "MIN" | "MAX"
+            | "STDEV" | "STDEVP" | "VAR" | "VARP" | "STRING_AGG" | "CHECKSUM_AGG" | "GROUPING" | "GROUPING_ID" | "APPROX_COUNT_DISTINCT")
+    {
+        return true;
+    }
+    children(e).into_iter().any(has_aggregate)
+}
+
+type Relations = [(Place, String, Vec<String>)];
+
+/// The columns of a query, and the relation and column behind each of them.
+/// None is a computed column.
+fn output_columns(q: &QuerySpec, names: &[String], relations: &Relations) -> Vec<(String, Option<(Place, String)>)> {
+    let mut out = Vec::new();
+    for item in &q.projection {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                let (qualifier, column) = match expr {
+                    Expr::Ident(name) | Expr::QuotedIdent(name) => (None, Some(name)),
+                    Expr::CompoundIdent(parts) => (parts.len().checked_sub(2).map(|i| &parts[i]), parts.last()),
+                    _ => (None, None),
+                };
+                let source = column.and_then(|column| relations.iter()
+                    .filter(|(_, name, _)| qualifier.is_none_or(|q| q.eq_ignore_ascii_case(name)))
+                    .find_map(|(p, _, columns)| columns.iter().find(|c| c.eq_ignore_ascii_case(column)).map(|c| (*p, c.clone()))));
+                out.push((alias.clone().or_else(|| column.cloned()).unwrap_or_default(), source));
+            }
+            wildcard => out.extend(covered(wildcard, relations)
+                .flat_map(|(p, _, columns)| columns.iter().map(|c| (c.clone(), Some((*p, c.clone())))))),
+        }
+    }
+    for ((name, _), given) in out.iter_mut().zip(names) {
+        name.clone_from(given);
+    }
+    out
+}
+
+fn covered<'r>(item: &'r SelectItem, relations: &'r Relations) -> impl Iterator<Item = &'r (Place, String, Vec<String>)> {
+    relations.iter().filter(move |(_, name, _)| match item {
+        SelectItem::QualifiedWildcard(q) => q.table_name().eq_ignore_ascii_case(name),
+        _ => true,
+    })
+}
+
+fn expand(item: SelectItem, relations: &Relations) -> Vec<SelectItem> {
+    if matches!(item, SelectItem::Expr { .. }) {
+        return vec![item];
+    }
+    covered(&item, relations).flat_map(|(_, name, columns)| columns.iter().map(|c| SelectItem::Expr {
+        expr: Expr::CompoundIdent(vec![name.clone(), c.clone()]), alias: None,
+    })).collect()
+}
+
+/// Find the table that a statement writes, without binding the statement.
+pub fn written_table(
+    target: &ObjectName, alias: Option<&str>, from: &[TableRef], ctes: &[Cte], wanted: Option<&[String]>,
+    conn: &Connection, vars: &dyn SessionVarsView,
+) -> Result<WrittenTable, SqlError> {
+    let ctx = BindContext::new(conn, vars);
+    let (mut from, place) = with_target(target, alias, from)?;
+    Ok(open(target, &mut from, place, &mut ctes.to_vec(), wanted, &ctx)?.base)
+}
+
+fn open(
+    target: &ObjectName, from: &mut [TableRef], place: Place, ctes: &mut [Cte], wanted: Option<&[String]>, ctx: &BindContext<'_>,
+) -> Result<Access, SqlError> {
+    let factor = relation_mut(from, place);
+    let derived = !matches!(factor, TableFactor::Table { .. });
+    Opener { ctx, shown: target.display(), derived, through_view: false, depth: 0 }.relation(factor, ctes, wanted)
+}
+
+/// The rows that a statement reads.
+struct Rows {
+    access: Access,
+    prefix: String,
+    from: String,
+    /// The key of the target in a row.
+    key: String,
+    /// Empty, or starts with WHERE.
+    filter: String,
+    scope: Vec<ScopeColumn>,
+    source: Vec<ScopeColumn>,
+}
+
+struct Statement<'a> {
+    target: &'a ObjectName,
+    alias: Option<&'a str>,
+    from: &'a [TableRef],
+    ctes: &'a [Cte],
+    filter: Option<&'a Expr>,
+    top: Option<&'a TopClause>,
+    output: Option<&'a OutputClause>,
+}
+
+/// An outer join can give a row without a target row.
+fn target_can_be_missing(from: &[TableRef], (i, j): Place) -> bool {
+    from[i].joins.iter().enumerate().any(|(n, join)| match join.join_type {
+        JoinType::Full => true,
+        JoinType::Right => j <= n,
+        JoinType::Left | JoinType::OuterApply => j == n + 1,
+        _ => false,
+    })
+}
+
+impl Statement<'_> {
+    fn read(&self, wanted: Option<&[String]>, ctx: &mut BindContext<'_>) -> Result<Rows, SqlError> {
+        let (mut from, place) = with_target(self.target, self.alias, self.from)?;
+        let mut ctes = self.ctes.to_vec();
+        let access = open(self.target, &mut from, place, &mut ctes, wanted, ctx)?;
+        let qualifier = exposed_name(relation(&from, place)).to_owned();
+        let row = sqlite_ident(&qualifier);
+        let key = match &access.key {
+            Some(column) => format!("{row}.{}", sqlite_ident(column)),
+            None => format!("{row}.{}", access.base.table.storage_rowid()?),
+        };
+        let (prefix, _) = lower_ctes_into_prefix(&ctes, None, ctx)?;
+        let first = ctx.table_aliases.len();
+        let (mut parts, mut scope) = (Vec::new(), Vec::new());
+        for entry in &from {
+            let (sql, columns) = lower_table_ref(entry, ctx, &[])?;
+            parts.push(sql);
+            scope.extend(columns);
+        }
+        let secured: Vec<_> = ctx.table_aliases[first..].iter().map(|(q, m)| (Some(q.clone()), m.clone())).collect();
+        let mut sql = parts.join(", ");
+        let mut conditions = Vec::new();
+        if let Some(filter) = self.filter {
+            conditions.push(format!("({})", lower_in(Clause::Where, filter, ctx, &scope)?.sql));
+        }
+        conditions.extend(collect_rls_predicates(&secured, &scope, ctx)?);
+        if target_can_be_missing(&from, place) {
+            conditions.push(format!("{key} IS NOT NULL"));
+        }
+        if self.top.is_some() || ctx.vars.rowcount_limit() > 0 {
+            let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+            let targets = limit_targets(format!("SELECT DISTINCT {key} FROM {sql}{filter}"), self.top, ctx)?;
+            conditions.push(format!("{key} IN ({targets})"));
+        }
+        if access.key.is_none() && scope.len() == access.columns.len() && from.len() == 1 && from[0].joins.is_empty() {
+            sql.push_str(" /*order*/");
+        }
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let source = self.output.map(|out| source_columns(out, &qualifier, &access, &scope)).unwrap_or_default();
+        Ok(Rows { access, prefix, from: sql, key, filter, scope, source })
+    }
+}
+
+/// The new row has no value for a column that a view, CTE or derived table
+/// computes.
+fn check_new_columns(out: &OutputClause, access: &Access) -> Result<(), SqlError> {
+    fn find<'n>(e: &mut Expr, computed: &[&'n str]) -> Option<&'n str> {
+        if let Expr::CompoundIdent(parts) = e {
+            return match parts.as_slice() {
+                [.., q, name] if q.eq_ignore_ascii_case("inserted") => computed.iter().copied().find(|c| c.eq_ignore_ascii_case(name)),
+                _ => None,
+            };
+        }
+        children(e).into_iter().find_map(|e| find(e, computed))
+    }
+    let computed: Vec<&str> = access.columns.iter().filter(|(_, base)| base.is_none()).map(|(name, _)| name.as_str()).collect();
+    let used = out.items.iter().find_map(|item| match item {
+        SelectItem::Expr { expr, .. } => find(&mut expr.clone(), &computed),
+        SelectItem::QualifiedWildcard(q) if q.table_name().eq_ignore_ascii_case("inserted") => computed.first().copied(),
+        _ => None,
+    });
+    used.map_or(Ok(()), |name| Err(SqlError::new(404, 16, 1, format!(
+        "The column reference \"inserted.{name}\" is not allowed because it refers to a base table that is not being modified in this statement."))))
+}
+
+/// The columns besides the target row that an OUTPUT clause can read.
+fn source_columns(out: &OutputClause, target: &str, access: &Access, scope: &[ScopeColumn]) -> Vec<ScopeColumn> {
+    fn image(q: &str) -> bool {
+        q.eq_ignore_ascii_case("inserted") || q.eq_ignore_ascii_case("deleted")
+    }
+    fn reads(e: &mut Expr) -> bool {
+        match e {
+            Expr::Ident(_) | Expr::QuotedIdent(_) => true,
+            Expr::CompoundIdent(parts) => parts.len() < 2 || !image(&parts[parts.len() - 2]),
+            other => children(other).into_iter().any(reads),
+        }
+    }
+    let of_target = |c: &ScopeColumn| c.qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(target));
+    let mut source: Vec<ScopeColumn> = Vec::new();
+    if out.items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => reads(&mut expr.clone()),
+        SelectItem::QualifiedWildcard(q) => !image(q.table_name()),
+        SelectItem::Wildcard => false,
+    }) {
+        source.extend(scope.iter().filter(|c| !of_target(c) && !c.display_name.starts_with("__tgt_rowid_")).cloned());
+    }
+    // The old value of a column that a view, CTE or derived table computes.
+    source.extend(scope.iter().filter(|c| of_target(c)
+        && access.columns.iter().any(|(name, base)| base.is_none() && name.eq_ignore_ascii_case(&c.display_name)))
+        .map(|c| ScopeColumn { qualifier: Some("deleted".into()), computed_sql: Some(c.sql_ref()), ..c.clone() }));
+    source
+}
+
+fn visible(access: &Access) -> Option<Vec<(String, Option<String>)>> {
+    access.key.is_some().then(|| access.columns.clone())
+}
+
+pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<RowPlan, SqlError> {
+    validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
+    let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
+    let read = Statement {
+        target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
+        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+    };
+    let rows = read.read(Some(&updated_columns(stmt)), &mut ctx)?;
+    if let Some(out) = &stmt.output {
+        check_new_columns(out, &rows.access)?;
+    }
+    let table = &rows.access.base.table;
+    let set_target = SetTarget {
+        meta: table, schema: &table.schema_name, name: &table.table_name,
+        encrypted: ctx.table_crypto_map_cached(0, table.object_id).unwrap_or_default().keys().cloned().collect(),
+    };
+    let sets = SetList::bind(stmt, !stmt.var_assignments.is_empty(), &set_target, &rows.scope, &mut ctx,
+        |name| rows.access.column(name).cloned())?;
+    let mut plan = sets.plan(&UpdateRows {
+        prefix: &rows.prefix, key: &rows.key, from: &rows.from, filter: &rows.filter, source: &rows.source,
+    }, rows.access.sql.clone(), table.clone(), ctx)?;
+    plan.visible = visible(&rows.access);
+    Ok(plan)
+}
+
+/// The columns that an UPDATE changes in its target.
+pub fn updated_columns(stmt: &UpdateStmt) -> Vec<String> {
+    stmt.assignments.iter().map(|(name, _)| name)
+        .chain(stmt.var_assignments.iter().filter_map(|v| v.column.as_ref()))
+        .chain(stmt.xml_modifies.iter().map(|(name, _)| name))
+        .cloned().collect()
+}
+
+pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<RowPlan, SqlError> {
+    let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
+    let read = Statement {
+        target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
+        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+    };
+    let rows = read.read(None, &mut ctx)?;
+    let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
+    Ok(RowPlan {
+        sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        params: ctx.params,
+        key: rows.access.base.table.storage_rowid()?,
+        visible: visible(&rows.access),
+        target: rows.access.base.table,
+        target_sql: rows.access.sql,
+        columns: Vec::new(), steps: 0, variables: Vec::new(), slots: 0,
+        source: rows.source,
+    })
+}

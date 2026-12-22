@@ -6,7 +6,7 @@ pub mod subst;
 
 pub use binder::{
     BindContext, Clause, column_default, lower_in, BoundParamOrigin, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn,
-    SessionVarsView, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_select, bind_update, RunningUpdate, bind_running_update,
+    SessionVarsView, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_select, bind_update, RowPlan, plan_delete, plan_update,
     describe_undeclared_parameters, describe_undeclared_parameters_with_conn,
     infer_param_type_from_expr,
 };

@@ -124,7 +124,7 @@ fn statistics_io_time_showplan_and_query_store_e2e() {
     let msgs: Vec<String> = io_time_out
         .iter()
         .filter_map(|o| match o {
-            ExecOutput::Message(m) => Some(m.clone()),
+            ExecOutput::Message(m) => Some(m.message.clone()),
             _ => None,
         })
         .collect();

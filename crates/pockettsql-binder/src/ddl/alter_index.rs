@@ -347,7 +347,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 let (eff_ty, alias_nullable) =
                     pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
                 if col.identity.is_some() {
-                    return Err(SqlError::syntax("ALTER COLUMN cannot add the IDENTITY property.", 1));
+                    return Err(SqlError::invalid_syntax("ALTER COLUMN cannot add the IDENTITY property."));
                 }
                 let eff_nullable = if existing.is_identity {
                     validate_identity_type(&eff_ty, &col.name, col.nullable, table)?;
@@ -934,7 +934,7 @@ fn create_index_inner(
         let name = match &o.expr {
             Expr::Ident(s) => s.clone(),
             Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),
-            _ => return Err(SqlError::syntax("Invalid index column.", 1)),
+            _ => return Err(SqlError::invalid_syntax("Invalid index column.")),
         };
         let dir = if o.asc { "ASC" } else { "DESC" };
         // Existing databases may predate typed column collations. Index

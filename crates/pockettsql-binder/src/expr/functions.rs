@@ -212,7 +212,7 @@ fn lower_call_body(
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
             FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,
-            FunctionArg::Star => return Err(SqlError::syntax("Invalid ISJSON argument.", 1)),
+            FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid ISJSON argument.")),
         };
         let sql = if args.len() >= 2 {
             match &args[1] {
@@ -224,7 +224,7 @@ fn lower_call_body(
                     let e1 = lower_expr(e, ctx, scope)?;
                     format!("tsql_isjson({}, {})", e0.sql, e1.sql)
                 }
-                FunctionArg::Star => return Err(SqlError::syntax("Invalid ISJSON argument.", 1)),
+                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid ISJSON argument.")),
             }
         } else {
             format!("tsql_isjson({})", e0.sql)
@@ -247,18 +247,18 @@ fn lower_call_body(
             ));
         }
         if args.len() < 3 {
-            return Err(SqlError::syntax("DATE_BUCKET requires at least 3 arguments.", 1));
+            return Err(SqlError::invalid_syntax("DATE_BUCKET requires at least 3 arguments."));
         }
         let part_str = match &args[0] {
             FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
             FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
-            _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
+            _ => return Err(SqlError::invalid_syntax("Invalid datepart argument.")),
         };
         let p_idx = ctx.push_param(SqlValue::String(part_str));
         let b_num = lower_expr(
             match &args[1] {
                 FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::syntax("Invalid DATE_BUCKET argument.", 1)),
+                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
             },
             ctx,
             scope,
@@ -266,7 +266,7 @@ fn lower_call_body(
         let b_date = lower_expr(
             match &args[2] {
                 FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::syntax("Invalid DATE_BUCKET argument.", 1)),
+                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
             },
             ctx,
             scope,
@@ -405,7 +405,7 @@ fn lower_call_body(
     if name.parts.len() == 2 && name.parts[0].eq_ignore_ascii_case("$PARTITION") {
         let val_e = match args.first() {
             Some(FunctionArg::Expr(e)) => lower_expr(e, ctx, scope)?,
-            _ => return Err(SqlError::syntax("$PARTITION requires 1 argument.", 1)),
+            _ => return Err(SqlError::invalid_syntax("$PARTITION requires 1 argument.")),
         };
         let pf_idx = ctx.push_param(SqlValue::String(name.parts[1].clone()));
         return Ok(BoundExpr {
@@ -451,10 +451,7 @@ fn lower_call_body(
             }
             FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
             _ => {
-                return Err(SqlError::syntax(
-                    "UPDATE() expects a column identifier.",
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax("UPDATE() expects a column identifier."));
             }
         };
         let p = ctx.push_param(SqlValue::String(col_name));
@@ -1668,21 +1665,21 @@ fn lower_call_body(
                 ));
             }
             if args.len() < 3 {
-                return Err(SqlError::syntax("DATE_BUCKET requires at least 3 arguments.", 1));
+                return Err(SqlError::invalid_syntax("DATE_BUCKET requires at least 3 arguments."));
             }
             let part_str = match &args[0] {
                 FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
                 FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
-                _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
+                _ => return Err(SqlError::invalid_syntax("Invalid datepart argument.")),
             };
             let p_idx = ctx.push_param(SqlValue::String(part_str));
             let b_num = lower_expr(match &args[1] {
                 FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::syntax("Invalid DATE_BUCKET argument.", 1)),
+                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
             }, ctx, scope)?;
             let b_date = lower_expr(match &args[2] {
                 FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::syntax("Invalid DATE_BUCKET argument.", 1)),
+                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
             }, ctx, scope)?;
             let mut db_args = vec![format!("?{p_idx}"), b_num.sql, b_date.sql];
             let mut ty = b_date.sql_type;
@@ -2381,7 +2378,7 @@ fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
             SqlType::Int,
             ctx.vars
                 .last_catch_error()
-                .map(|e| SqlValue::Int(e.line.max(1)))
+                .map(|e| SqlValue::Int(e.shown_line()))
                 .unwrap_or(SqlValue::Null),
         ),
     };
@@ -2441,7 +2438,7 @@ fn lower_datepart_fn(
     let part_str = match &args[0] {
         FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
         FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
-        _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
+        _ => return Err(SqlError::invalid_syntax("Invalid datepart argument.")),
     };
     let part = canonical_datepart(&part_str);
     let part_idx = ctx.push_param(SqlValue::String(part_str));
@@ -2532,16 +2529,13 @@ fn lower_percentile_fn(
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
     let wg = within_group.ok_or_else(|| {
-        SqlError::syntax(
-            format!("{fn_upper} requires a WITHIN GROUP (ORDER BY ...) clause."),
-            1,
-        )
+        SqlError::invalid_syntax(format!("{fn_upper} requires a WITHIN GROUP (ORDER BY ...) clause."))
     })?;
     let first_ob = wg.first().ok_or_else(|| {
-        SqlError::syntax(format!("{fn_upper} requires ORDER BY expression."), 1)
+        SqlError::invalid_syntax(format!("{fn_upper} requires ORDER BY expression."))
     })?;
     let p_sql = arg_sqls.first().ok_or_else(|| {
-        SqlError::syntax(format!("{fn_upper} requires a percentile argument."), 1)
+        SqlError::invalid_syntax(format!("{fn_upper} requires a percentile argument."))
     })?;
     let val_be = lower_expr(&first_ob.expr, ctx, scope)?;
     let is_desc = i32::from(!first_ob.asc);

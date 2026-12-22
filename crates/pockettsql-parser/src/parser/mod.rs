@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pockettsql_types::{SqlError, SqlType};
 
 use crate::ast::*;
@@ -30,7 +32,7 @@ pub fn parse_batches(input: &str) -> Result<Vec<Batch>, SqlError> {
 pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Batch>, SqlError> {
     let tokens = tokenize_with_options(input, quoted_identifier)?;
     let mut p = Parser::new(input, tokens);
-    p.parse_batches()
+    p.parse_batches().map_err(|error| error.in_module(p.module))
 }
 
 /// The variables up to a syntax error, and whether an undeclared name just
@@ -44,7 +46,7 @@ pub fn variables_before_error(input: &str, quoted_identifier: bool) -> (Variable
         return Default::default();
     }
     let end = p.pos.min(p.tokens.len());
-    let variables = Variables::collect(&p.tokens[..end], p.batch_start, &p.marks);
+    let variables = Variables::collect(&p.tokens[..end], p.batch_start, &p.marks, p.module);
     let hidden = variables.hides_error_at(end);
     (variables, hidden)
 }
@@ -109,8 +111,8 @@ pub fn parse_object_name(input: &str) -> Result<ObjectName, SqlError> {
 pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
     let tokens = tokenize(input)?;
     let mut p = Parser::new(input, tokens);
-    let stmts = p.parse_stmt_list(false)?;
-    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks) })
+    let stmts = p.parse_stmt_list(false).map_err(|error| error.in_module(p.module.clone()))?;
+    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module) })
 }
 
 type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
@@ -122,6 +124,8 @@ struct Parser<'a> {
     pos: usize,
     marks: Marks,
     batch_start: usize,
+    /// The module whose definition is being parsed.
+    module: Option<Arc<str>>,
 }
 
 impl<'a> Parser<'a> {
@@ -132,6 +136,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             marks: Marks::default(),
             batch_start: 0,
+            module: None,
         }
     }
 
@@ -162,6 +167,20 @@ impl<'a> Parser<'a> {
             .map(|t| t.span.line)
             .or_else(|| self.tokens.last().map(|t| t.span.line))
             .unwrap_or(1)
+    }
+
+    /// The definition of a module. The server keeps the text of the batch
+    /// before CREATE and counts the lines of the module from there.
+    fn module_text(&self, start: usize) -> String {
+        if start != self.batch_start {
+            return self.slice_raw(start, self.pos);
+        }
+        let from = start.checked_sub(1).map_or(0, |separator| {
+            let end = self.tokens[separator].span.end;
+            self.input[end..].find('\n').map_or(end, |newline| end + newline + 1)
+        });
+        let from = from.min(self.tokens[start].span.start);
+        self.input.get(from..self.tokens[self.pos - 1].span.end).unwrap_or_default().to_owned()
     }
 
     fn slice_raw(&self, start_idx: usize, end_idx: usize) -> String {
@@ -291,7 +310,7 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected());
             }
             if !stmts.is_empty() {
-                let variables = Variables::collect(&self.tokens[..self.pos], before, &self.marks);
+                let variables = Variables::collect(&self.tokens[..self.pos], before, &self.marks, self.module.take());
                 batches.push(Batch { statements: stmts, variables });
             }
             if self.check_kw("GO") {
@@ -304,8 +323,8 @@ impl<'a> Parser<'a> {
         Ok(batches)
     }
 
-    fn parse_stmt_list(&mut self, stop_on_go: bool) -> Result<Vec<Stmt>, SqlError> {
-        let mut stmts = Vec::new();
+    fn parse_stmt_list(&mut self, stop_on_go: bool) -> Result<StmtList, SqlError> {
+        let mut stmts = StmtList::default();
         loop {
             self.skip_semicolons();
             if self.is_eof() {
@@ -321,12 +340,20 @@ impl<'a> Parser<'a> {
                 break;
             }
             let before = self.pos;
-            stmts.push(self.parse_stmt()?);
+            let line = self.current_line();
+            stmts.push(self.parse_stmt()?, line);
             if self.pos == before {
                 return Err(self.unexpected());
             }
         }
         Ok(stmts)
+    }
+
+    /// The single statement that IF, ELSE or WHILE controls.
+    fn parse_branch(&mut self) -> Result<StmtList, SqlError> {
+        self.skip_semicolons();
+        let line = self.current_line();
+        Ok(StmtList::single(self.parse_stmt()?, line))
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, SqlError> {
@@ -731,9 +758,10 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr()?);
             }
             self.expect_tok(&TokenKind::RParen)?;
+            let mut set_error = false;
             if self.eat_kw("WITH") {
                 loop {
-                    let _opt = self.parse_identifier()?;
+                    set_error |= self.parse_identifier()?.eq_ignore_ascii_case("SETERROR");
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }
@@ -744,6 +772,7 @@ impl<'a> Parser<'a> {
                 severity,
                 state,
                 args,
+                set_error,
             });
         }
         if self.eat_kw("RECONFIGURE") {

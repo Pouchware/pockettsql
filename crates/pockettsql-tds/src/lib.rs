@@ -213,9 +213,9 @@ mod tests {
 
         assert_ends_with_final_done(&[
             ExecOutput::RowCount { count: 1, is_select: false },
-            ExecOutput::Message("Column was created".into()),
+            ExecOutput::message("Column was created"),
         ]);
-        assert_ends_with_final_done(&[ExecOutput::Message("only print".into())]);
+        assert_ends_with_final_done(&[ExecOutput::message("only print")]);
         assert_ends_with_final_done(&[
             ExecOutput::ResultSet(ResultSet {
                 columns: vec![ColumnMeta {
@@ -227,7 +227,7 @@ mod tests {
                 }],
                 rows: vec![vec![SqlValue::Int(1)]],
             }),
-            ExecOutput::Message("after select".into()),
+            ExecOutput::message("after select"),
         ]);
     }
 }

@@ -18,9 +18,9 @@ fn cursor_result(events: Vec<ExecOutput>) -> Result<ResultSet, SqlError> {
 
 fn cursor_int(params: &[RpcParam], name: &str, pos: usize, default: Option<i32>) -> Result<i32, SqlError> {
     let Some(p) = find_param(params, name, pos) else {
-        return default.ok_or_else(|| SqlError::syntax(format!("Missing @{name}."), 1));
+        return default.ok_or_else(|| SqlError::invalid_syntax(format!("Missing @{name}.")));
     };
-    let v = p.value.as_i64()?.ok_or_else(|| SqlError::syntax(format!("NULL @{name}."), 1))?;
+    let v = p.value.as_i64()?.ok_or_else(|| SqlError::invalid_syntax(format!("NULL @{name}.")))?;
     i32::try_from(v).map_err(|_| SqlError::arithmetic_overflow("int"))
 }
 
@@ -39,7 +39,7 @@ impl Session {
         let rowcount_idx = if is_prepexec { 6 } else { 4 };
 
         let stmt_sql = find_param(params, "stmt", stmt_idx)
-            .ok_or_else(|| SqlError::syntax("sp_cursoropen requires @stmt.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_cursoropen requires @stmt."))?
             .value
             .to_display_string();
         let pdef = find_param(params, "params", params_idx)
@@ -141,7 +141,7 @@ impl Session {
         let fetchtype = cursor_int(params,"fetchtype",1,Some(2))?;
         let rownum = i64::from(cursor_int(params,"rownum",2,Some(1))?);
         let nrows = usize::try_from(cursor_int(params,"nrows",3,Some(1))?)
-            .map_err(|_| SqlError::syntax("Negative cursor fetch count.",1))?;
+            .map_err(|_| SqlError::invalid_syntax("Negative cursor fetch count."))?;
 
         let Some(st) = self.api_cursors.get_mut(&cursor_handle) else {
             return Err(SqlError::new(
@@ -244,7 +244,7 @@ impl Session {
             .map(|p| p.value.to_display_string())
             .unwrap_or_default();
         let stmt_sql = find_param(params, "stmt", 2)
-            .ok_or_else(|| SqlError::syntax("sp_cursorprepare requires @stmt.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_cursorprepare requires @stmt."))?
             .value
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
@@ -374,7 +374,7 @@ impl Session {
         let cursor_handle = cursor_int(params, "cursor", 0, None)?;
         let optype = cursor_int(params, "optype", 1, None)?;
         let rownum = usize::try_from(cursor_int(params, "rownum", 2, Some(1))?)
-            .map_err(|_| SqlError::syntax("Invalid cursor row.", 1))?;
+            .map_err(|_| SqlError::invalid_syntax("Invalid cursor row."))?;
         let table_arg = find_param(params, "table", 3)
             .filter(|p| !p.value.is_null())
             .map(|p| p.value.to_display_string());
@@ -413,7 +413,7 @@ impl Session {
                 // Use the same parameterized DML pipeline as a client write. A
                 // projected row alone is not a unique locator for duplicate data.
                 let batch = parse_batch(&st.stmt_sql)?;
-                let [Stmt::Select(select)] = batch.statements.as_slice() else {
+                let [Stmt::Select(select)] = &*batch.statements else {
                     return Err(unsupported());
                 };
                 let SetExpr::Query(q) = &select.body else {
@@ -697,7 +697,7 @@ impl Session {
 
     pub(super) fn run_sp_set_session_context(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let key = find_param(params, "key", 0)
-            .ok_or_else(|| SqlError::syntax("sp_set_session_context requires @key.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_set_session_context requires @key."))?
             .value
             .to_display_string();
         let val = find_param(params, "value", 1)
@@ -714,7 +714,7 @@ impl Session {
 
     pub(super) fn run_sp_getapplock(&self, params: &[RpcParam]) -> Result<i32, SqlError> {
         let resource = find_param(params, "Resource", 0)
-            .ok_or_else(|| SqlError::syntax("sp_getapplock requires @Resource.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_getapplock requires @Resource."))?
             .value
             .to_display_string();
         let lock_mode = find_param(params, "LockMode", 1)
@@ -771,7 +771,7 @@ impl Session {
 
     pub(super) fn run_sp_releaseapplock(&self, params: &[RpcParam]) -> Result<i32, SqlError> {
         let resource = find_param(params, "Resource", 0)
-            .ok_or_else(|| SqlError::syntax("sp_releaseapplock requires @Resource.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_releaseapplock requires @Resource."))?
             .value
             .to_display_string();
         let lock_owner_str = find_param(params, "LockOwner", 1)
@@ -792,7 +792,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tsql = find_param(params, "tsql", 0)
-            .ok_or_else(|| SqlError::syntax("sp_describe_undeclared_parameters requires @tsql.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_describe_undeclared_parameters requires @tsql."))?
             .value
             .to_display_string();
         let params_decl = find_param(params, "params", 1)
@@ -911,7 +911,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tsql = find_param(params, "tsql", 0)
-            .ok_or_else(|| SqlError::syntax("sp_describe_parameter_encryption requires @tsql.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_describe_parameter_encryption requires @tsql."))?
             .value
             .to_display_string();
         let params_decl = find_param(params, "params", 1)
@@ -1139,9 +1139,8 @@ impl Session {
                 else_branch,
                 ..
             } => {
-                self.collect_param_crypto_from_stmt(then_branch, db_id, out);
-                if let Some(el) = else_branch {
-                    self.collect_param_crypto_from_stmt(el, db_id, out);
+                for stmt in then_branch.iter().chain(else_branch.iter().flatten()) {
+                    self.collect_param_crypto_from_stmt(stmt, db_id, out);
                 }
             }
             _ => {}
@@ -1222,7 +1221,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tsql = find_param(params, "tsql", 0)
-            .ok_or_else(|| SqlError::syntax("sp_describe_first_result_set requires @tsql.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_describe_first_result_set requires @tsql."))?
             .value
             .to_display_string();
 
@@ -1429,11 +1428,11 @@ impl Session {
 
     pub(super) fn run_sp_rename(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let obj_raw = find_param(params, "objname", 0)
-            .ok_or_else(|| SqlError::syntax("sp_rename requires @objname.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_rename requires @objname."))?
             .value
             .to_display_string();
         let new_raw = find_param(params, "newname", 1)
-            .ok_or_else(|| SqlError::syntax("sp_rename requires @newname.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_rename requires @newname."))?
             .value
             .to_display_string();
         let obj_type = find_param(params, "objtype", 2)
@@ -1448,7 +1447,7 @@ impl Session {
 
         if obj_type == "COLUMN" {
             if parts.len() < 2 {
-                return Err(SqlError::syntax("sp_rename COLUMN requires table.column.", 1));
+                return Err(SqlError::invalid_syntax("sp_rename COLUMN requires table.column."));
             }
             let (schema, tbl, old_col) = match parts.len() {
                 2 => ("dbo", parts[0], parts[1]),
@@ -1472,7 +1471,7 @@ impl Session {
                 .map_err(|e| self.map_sqlite_err(e))?;
         } else if obj_type == "INDEX" {
             if parts.len() < 2 {
-                return Err(SqlError::syntax("sp_rename INDEX requires table.index.", 1));
+                return Err(SqlError::invalid_syntax("sp_rename INDEX requires table.index."));
             }
             let (schema, tbl, old_idx) = match parts.len() {
                 2 => ("dbo", parts[0], parts[1]),

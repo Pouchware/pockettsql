@@ -219,7 +219,7 @@ impl Instance {
             ));
         }
         if new_name.trim().is_empty() {
-            return Err(SqlError::syntax("Invalid new database name.", 1));
+            return Err(SqlError::invalid_syntax("Invalid new database name."));
         }
         let _restore = self.exclude_restore()?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));

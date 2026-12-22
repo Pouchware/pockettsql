@@ -505,7 +505,7 @@ fn babelfish_builtin_functions_parity() {
     .unwrap();
     assert_eq!(
         caught_scalar(&mut sess, "EXEC dbo.usp_OuterErr;"),
-        SqlValue::String("usp_InnerErr".into())
+        SqlValue::String("dbo.usp_InnerErr".into())
     );
 
     // 30..32. TRIGGER_NESTLEVEL() & TRIGGER_NESTLEVEL(OBJECT_ID(...)) (nested triggers)

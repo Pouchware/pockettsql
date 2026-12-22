@@ -1733,6 +1733,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_view_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
+        self.module = Some(name.table_name().into());
         let columns = if self.eat_tok(&TokenKind::LParen) {
             let cols = self.parse_ident_list()?;
             self.expect_tok(&TokenKind::RParen)?;
@@ -1755,7 +1756,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("CHECK")?;
             self.expect_kw("OPTION")?;
         }
-        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateView(CreateViewStmt {
             name,
             or_alter,
@@ -1828,6 +1829,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_procedure_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
+        self.module = Some(name.table_name().into());
         let has_parens = self.eat_tok(&TokenKind::LParen);
         let mut params = Vec::new();
         if has_parens || matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
@@ -1841,11 +1843,14 @@ impl<'a> Parser<'a> {
         self.skip_module_with_options();
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
-            vec![self.parse_begin()?]
+            {
+                let line = self.current_line();
+                StmtList::single(self.parse_begin()?, line)
+            }
         } else {
             self.parse_stmt_list(true)?
         };
-        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateProcedure(CreateProcedureStmt {
             name,
             or_alter,
@@ -1857,6 +1862,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_function_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
+        self.module = Some(name.table_name().into());
         self.expect_tok(&TokenKind::LParen)?;
         let mut params = Vec::new();
         if !self.check_tok(&TokenKind::RParen) {
@@ -1925,7 +1931,10 @@ impl<'a> Parser<'a> {
             self.skip_module_with_options();
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
-                vec![self.parse_begin()?]
+                {
+                let line = self.current_line();
+                StmtList::single(self.parse_begin()?, line)
+            }
             } else {
                 self.parse_stmt_list(true)?
             };
@@ -1940,13 +1949,16 @@ impl<'a> Parser<'a> {
             self.skip_module_with_options();
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
-                vec![self.parse_begin()?]
+                {
+                let line = self.current_line();
+                StmtList::single(self.parse_begin()?, line)
+            }
             } else {
                 self.parse_stmt_list(true)?
             };
             FunctionKind::Scalar { return_type, body }
         };
-        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateFunction(CreateFunctionStmt {
             name,
             or_alter,
@@ -1969,6 +1981,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_trigger_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
+        self.module = Some(name.table_name().into());
         self.expect_kw("ON")?;
         let scope = self.parse_trigger_scope()?;
         let table = match &scope {
@@ -2041,11 +2054,14 @@ impl<'a> Parser<'a> {
         self.skip_module_with_options();
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
-            vec![self.parse_begin()?]
+            {
+                let line = self.current_line();
+                StmtList::single(self.parse_begin()?, line)
+            }
         } else {
             self.parse_stmt_list(true)?
         };
-        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateTrigger(CreateTriggerStmt {
             name,
             or_alter,

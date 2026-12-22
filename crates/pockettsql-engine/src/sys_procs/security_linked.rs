@@ -7,7 +7,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let cmd1 = s_opt(find_param(params, "command1", 0))
-            .ok_or_else(|| SqlError::syntax("sp_MSforeachtable requires @command1.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_MSforeachtable requires @command1."))?;
         let replace_char = s_opt(find_param(params, "replacechar", 1))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "?".to_string());
@@ -68,7 +68,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let cmd1 = s_opt(find_param(params, "command1", 0))
-            .ok_or_else(|| SqlError::syntax("sp_MSforeachdb requires @command1.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_MSforeachdb requires @command1."))?;
         let replace_char = s_opt(find_param(params, "replacechar", 1))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "?".to_string());
@@ -121,7 +121,7 @@ impl Session {
         params: &[RpcParam],
     ) -> Result<(), SqlError> {
         let login = s_opt(find_param(params, "loginame", 0))
-            .ok_or_else(|| SqlError::syntax("sp_changedbowner requires @loginame.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_changedbowner requires @loginame."))?;
         if !self.is_current_principal_sysadmin() {
             return Err(SqlError::new(
                 15247,
@@ -163,9 +163,9 @@ impl Session {
             ));
         }
         let old_name = s_opt(find_param(params, "dbname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_renamedb requires @dbname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_renamedb requires @dbname."))?;
         let new_name = s_opt(find_param(params, "newname", 1))
-            .ok_or_else(|| SqlError::syntax("sp_renamedb requires @newname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_renamedb requires @newname."))?;
         let cur = self.current_db();
         if cur.eq_ignore_ascii_case(&old_name) {
             let _ = self.execute_batch("USE [master]")?;
@@ -173,7 +173,7 @@ impl Session {
         self.instance.rename_database(&old_name, &new_name)?;
         let _ = self.instance.sync_connection_db_cache(&self.conn);
         self.invalidate_db_schema();
-        outputs.push(ExecOutput::Message(format!(
+        outputs.push(ExecOutput::message(format!(
             "The database name '{new_name}' has been set."
         )));
         Ok(())
@@ -442,11 +442,11 @@ impl Session {
         params: &[RpcParam],
     ) -> Result<(), SqlError> {
         let srv = s_opt(find_param(params, "server", 0))
-            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @server.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_serveroption requires @server."))?;
         let opt = s_opt(find_param(params, "optname", 1))
-            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @optname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_serveroption requires @optname."))?;
         let val_s = s_opt(find_param(params, "optvalue", 2))
-            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @optvalue.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_serveroption requires @optvalue."))?;
         let opt_val = matches!(
             val_s.trim().to_ascii_lowercase().as_str(),
             "true" | "on" | "1" | "yes"
@@ -509,7 +509,7 @@ impl Session {
         params: &[RpcParam],
     ) -> Result<(), SqlError> {
         let srv = s_opt(find_param(params, "rmtsrvname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_droplinkedsrvlogin requires @rmtsrvname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_droplinkedsrvlogin requires @rmtsrvname."))?;
         self.instance.drop_linked_server_login(&srv)?;
         let _ = self.instance.sync_connection_servers_cache(&self.conn);
         Ok(())
@@ -520,7 +520,7 @@ impl Session {
         params: &[RpcParam],
     ) -> Result<(), SqlError> {
         let srv = s_opt(find_param(params, "servername", 0))
-            .ok_or_else(|| SqlError::syntax("sp_testlinkedserver requires @servername.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_testlinkedserver requires @servername."))?;
         let mconn = self.open_master_conn()?;
         let row: Option<(String,)> = mconn
             .query_row(
@@ -571,9 +571,9 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let rolename = s_opt(find_param(params, "rolename", 0))
-            .ok_or_else(|| SqlError::syntax("sp_setapprole requires @rolename.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_setapprole requires @rolename."))?;
         let password = s_opt(find_param(params, "password", 1))
-            .ok_or_else(|| SqlError::syntax("sp_setapprole requires @password.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_setapprole requires @password."))?;
         crate::security::verify_application_role_password(&self.conn, &rolename, &password)?;
 
         let f_create_cookie = find_param(params, "fcreatecookie", 3)

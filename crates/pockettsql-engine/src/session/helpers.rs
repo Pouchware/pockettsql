@@ -57,12 +57,12 @@ pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
             else_branch,
             ..
         } => {
-            validate_function_stmt(then_branch)?;
+            validate_function_body(then_branch)?;
             if let Some(el) = else_branch {
-                validate_function_stmt(el)?;
+                validate_function_body(el)?;
             }
         }
-        Stmt::While { body, .. } => validate_function_stmt(body)?,
+        Stmt::While { body, .. } => validate_function_body(body)?,
         Stmt::BeginEnd(stmts) => validate_function_body(stmts)?,
         Stmt::TryCatch {
             try_body,

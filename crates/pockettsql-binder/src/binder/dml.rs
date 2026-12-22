@@ -427,7 +427,7 @@ fn lower_insert_source(
             Some(inner_sel)
         }
         InsertSource::Exec(_) => {
-            return Err(SqlError::syntax("INSERT EXEC must be executed via session.", 1));
+            return Err(SqlError::invalid_syntax("INSERT EXEC must be executed via session."));
         }
     };
 
@@ -522,10 +522,7 @@ fn inject_tgt_rowid_into_select(
             });
             Ok(cloned)
         }
-        _ => Err(SqlError::syntax(
-            "Target CTE or view is not updatable because its query expression is not a simple SELECT.",
-            1,
-        )),
+        _ => Err(SqlError::invalid_syntax("Target CTE or view is not updatable because its query expression is not a simple SELECT.")),
     }
 }
 
@@ -860,7 +857,7 @@ fn bind_update_rows(
         let _ = lower_ctes_into_prefix(prefix_ctes, None, &mut ctx)?;
         let target_cte = &stmt.ctes[cte_idx];
         let SetExpr::Query(cte_q) = &target_cte.query.body else {
-            return Err(SqlError::syntax("CTE target is not updatable.", 1));
+            return Err(SqlError::invalid_syntax("CTE target is not updatable."));
         };
         let candidates = extract_table_candidates(&cte_q.from, &mut ctx);
         let assigned_names: Vec<String> = stmt.assignments.iter().map(|(c, _)| c.clone()).collect();
@@ -1233,7 +1230,7 @@ pub fn bind_delete(
         let _ = lower_ctes_into_prefix(&stmt.ctes[..cte_idx], None, &mut ctx)?;
         let target_cte = &stmt.ctes[cte_idx];
         let SetExpr::Query(cte_q) = &target_cte.query.body else {
-            return Err(SqlError::syntax("CTE target is not updatable.", 1));
+            return Err(SqlError::invalid_syntax("CTE target is not updatable."));
         };
         let candidates = extract_table_candidates(&cte_q.from, &mut ctx);
         let (base_phys, base_meta, base_qual) = candidates

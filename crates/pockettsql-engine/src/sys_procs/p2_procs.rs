@@ -209,7 +209,7 @@ impl Session {
             if db.eq_ignore_ascii_case(&self.current_db()) {
                 self.runtime.write().compat_level = lvl;
             }
-            outputs.push(ExecOutput::Message(format!(
+            outputs.push(ExecOutput::message(format!(
                 "The current compatibility level is {lvl}."
             )));
         } else {
@@ -217,7 +217,7 @@ impl Session {
                 .instance
                 .get_database_compat_level(&db)
                 .unwrap_or(self.runtime.read().compat_level);
-            outputs.push(ExecOutput::Message(format!(
+            outputs.push(ExecOutput::message(format!(
                 "The current compatibility level is {lvl}."
             )));
         }
@@ -251,7 +251,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let seq_raw = find_param(params, "sequence_name", 0)
             .map(|p| p.value.to_display_string())
-            .ok_or_else(|| SqlError::syntax("sp_sequence_get_range requires @sequence_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_sequence_get_range requires @sequence_name."))?;
         let range_size = find_param(params, "range_size", 1)
             .and_then(|p| p.value.as_i64().ok().flatten())
             .unwrap_or(1);
@@ -327,7 +327,7 @@ impl Session {
     pub(crate) fn run_sp_addlogin(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let login = find_param(params, "loginame", 0)
             .map(|p| p.value.to_display_string())
-            .ok_or_else(|| SqlError::syntax("sp_addlogin requires @loginame.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_addlogin requires @loginame."))?;
         let passwd = find_param(params, "passwd", 1)
             .filter(|p| !p.value.is_null())
             .map(|p| p.value.to_display_string())
@@ -344,7 +344,7 @@ impl Session {
     pub(crate) fn run_sp_droplogin(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let login = find_param(params, "loginame", 0)
             .map(|p| p.value.to_display_string())
-            .ok_or_else(|| SqlError::syntax("sp_droplogin requires @loginame.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_droplogin requires @loginame."))?;
         let sql = format!("DROP LOGIN [{}];", login.replace(']', "]]"));
         let _ = self.execute_batch(&sql)?;
         Ok(())

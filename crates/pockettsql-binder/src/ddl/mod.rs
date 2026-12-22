@@ -594,10 +594,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 .find(|c| c.is_row_start)
                 .map(|c| c.name.clone())
                 .ok_or_else(|| {
-                    SqlError::syntax(
-                        "Temporal table requires PERIOD FOR SYSTEM_TIME or GENERATED ALWAYS AS ROW START/END.",
-                        1,
-                    )
+                    SqlError::invalid_syntax("Temporal table requires PERIOD FOR SYSTEM_TIME or GENERATED ALWAYS AS ROW START/END.")
                 })?;
             let e = stmt
                 .columns
@@ -605,7 +602,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 .find(|c| c.is_row_end)
                 .map(|c| c.name.clone())
                 .ok_or_else(|| {
-                    SqlError::syntax("Temporal table requires GENERATED ALWAYS AS ROW END.", 1)
+                    SqlError::invalid_syntax("Temporal table requires GENERATED ALWAYS AS ROW END.")
                 })?;
             (s, e)
         };

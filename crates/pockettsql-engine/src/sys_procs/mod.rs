@@ -278,7 +278,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_helptext requires @objname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_helptext requires @objname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -510,7 +510,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tbl_raw = s_opt(find_param(params, "table_name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_pkeys requires @table_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_pkeys requires @table_name."))?;
         let owner = s_opt(find_param(params, "table_owner", 1)).unwrap_or_else(|| "dbo".into());
         let db = self.current_db();
 
@@ -816,7 +816,7 @@ impl Session {
         mode: &str,
     ) -> Result<(), SqlError> {
         let name = s_opt(find_param(params, "name", 0))
-            .ok_or_else(|| SqlError::syntax("Extended property requires @name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("Extended property requires @name."))?;
         let mut p_idx = 1usize;
         let val_opt = if mode != "DROP" {
             p_idx = 2;
@@ -865,7 +865,7 @@ impl Session {
                 };
                 (1, "OBJECT_OR_COLUMN", oid, minor)
             }
-            _ => return Err(SqlError::syntax("Invalid extended property target.", 1)),
+            _ => return Err(SqlError::invalid_syntax("Invalid extended property target.")),
         };
 
         let exists: Option<i64> = self
@@ -934,7 +934,7 @@ impl Session {
 
     pub(crate) fn run_sp_refreshview(&self, params: &[RpcParam]) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "viewname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_refreshview requires @viewname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_refreshview requires @viewname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -960,7 +960,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_recompile requires @objname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_recompile requires @objname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -973,7 +973,7 @@ impl Session {
             return Err(SqlError::invalid_object(&obj_raw));
         }
         self.clear_parse_cache();
-        outputs.push(ExecOutput::Message(format!(
+        outputs.push(ExecOutput::message(format!(
             "Object '{obj_raw}' was successfully marked for recompilation."
         )));
         Ok(())
@@ -985,7 +985,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_depends requires @objname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_depends requires @objname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -1178,7 +1178,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tbl_raw = s_opt(find_param(params, "table_name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_statistics requires @table_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_statistics requires @table_name."))?;
         let owner = s_opt(find_param(params, "table_owner", 1)).unwrap_or_else(|| "dbo".into());
         let index_pat = s_opt(find_param(params, "index_name", 3));
         let is_unique_only = s_opt(find_param(params, "is_unique", 4))
@@ -1288,7 +1288,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tbl_raw = s_opt(find_param(params, "table_name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_special_columns requires @table_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_special_columns requires @table_name."))?;
         let owner = s_opt(find_param(params, "table_owner", 1)).unwrap_or_else(|| "dbo".into());
         let mut rows = Vec::new();
         if let Some(tm) = find_table(&self.conn, &owner, &tbl_raw)? {

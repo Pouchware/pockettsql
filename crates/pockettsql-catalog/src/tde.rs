@@ -128,10 +128,7 @@ pub fn create_database_encryption_key(
         "AES_192" => ("AES", 192i32),
         "AES_256" => ("AES", 256i32),
         _ => {
-            return Err(SqlError::syntax(
-                format!("Unsupported TDE encryption algorithm '{algorithm}'."),
-                1,
-            ));
+            return Err(SqlError::invalid_syntax(format!("Unsupported TDE encryption algorithm '{algorithm}'.")));
         }
     };
 
@@ -448,10 +445,7 @@ fn sym_alg_len(alg: &str) -> Result<(&'static str, i32), SqlError> {
         "AES_256" => Ok(("AES_256", 256)),
         "TRIPLE_DES" | "TRIPLE_DES_3KEY" => Ok(("TRIPLE_DES", 192)),
         "DES" => Ok(("DES", 56)),
-        other => Err(SqlError::syntax(
-            format!("Unsupported symmetric key algorithm '{other}'."),
-            1,
-        )),
+        other => Err(SqlError::invalid_syntax(format!("Unsupported symmetric key algorithm '{other}'."))),
     }
 }
 
@@ -638,10 +632,7 @@ pub fn create_asymmetric_key(
         "RSA_1024" => ("R2", 1024i32),
         "RSA_2048" | "RSA_3072" | "RSA_4096" => ("R3", 2048i32),
         _ => {
-            return Err(SqlError::syntax(
-                format!("Unsupported asymmetric key algorithm '{algorithm}'."),
-                1,
-            ));
+            return Err(SqlError::invalid_syntax(format!("Unsupported asymmetric key algorithm '{algorithm}'.")));
         }
     };
     let mut pub_key = [0u8; 32];

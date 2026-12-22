@@ -197,10 +197,7 @@ impl Session {
                     columns.clone()
                 };
                 if idx_cols.is_empty() {
-                    return Err(SqlError::syntax(
-                        "Full-text index requires at least one character column.",
-                        1,
-                    ));
+                    return Err(SqlError::invalid_syntax("Full-text index requires at least one character column."));
                 }
                 let key = tm.storage_rowid()?;
                 let fts_name = format!("__fts_{}", tm.object_id);
@@ -835,9 +832,9 @@ impl Session {
                 else_branch,
             } => {
                 if self.eval_condition(condition)? {
-                    self.exec_stmt(then_branch, outputs)
+                    self.exec_stmt_list(then_branch, outputs)
                 } else if let Some(el) = else_branch {
-                    self.exec_stmt(el, outputs)
+                    self.exec_stmt_list(el, outputs)
                 } else {
                     Ok(FlowSignal::None)
                 }
@@ -849,7 +846,7 @@ impl Session {
                     if iter_count > 1_000_000 {
                         return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
                     }
-                    match self.exec_stmt(body, outputs)? {
+                    match self.exec_stmt_list(body, outputs)? {
                         FlowSignal::None | FlowSignal::Continue => continue,
                         FlowSignal::Break => break,
                         sig @ (FlowSignal::Return(_) | FlowSignal::Goto(_)) => return Ok(sig),
@@ -864,7 +861,6 @@ impl Session {
                 try_body,
                 catch_body,
             } => {
-                self.error_origin_proc = None;
                 self.try_depth += 1;
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
@@ -872,20 +868,14 @@ impl Session {
                     Err(err) if err.is_attention() || matches!(err.origin,
                         ErrorOrigin::ConstraintCreation { local_binding: true, .. }
                         | ErrorOrigin::SchemaProbeTimeout { local_binding: true }) => Err(err),
-                    Ok(sig) => {
-                        self.error_origin_proc = None;
-                        Ok(sig)
-                    }
+                    Ok(sig) => Ok(sig),
                     Err(err) => {
                         // CATCH observes the final diagnostic in a constraint
                         // error chain. Uncaught failures retain the entire chain.
                         let err = err.constraint_summary().unwrap_or(err);
                         self.last_error = err.number;
                         self.apply_caught_failure(&err);
-                        let caught_proc = self
-                            .error_origin_proc
-                            .take()
-                            .or_else(|| self.proc_stack.last().cloned());
+                        let caught_proc = err.procedure.as_deref().map(str::to_owned);
                         let prev = self.last_catch_error.replace(err);
                         let prev_proc = std::mem::replace(&mut self.last_catch_procedure, caught_proc);
                         let res = self.exec_stmt_list(catch_body, outputs);
@@ -953,7 +943,8 @@ impl Session {
             }
             Stmt::Print(expr) => {
                 let val = self.eval_expr_typed(expr, Some(&SqlType::NVarChar(None)))?;
-                outputs.push(ExecOutput::Message(val.to_display_string()));
+                let text = if val.is_null() { String::new() } else { val.to_display_string() };
+                outputs.push(ExecOutput::message(if text.is_empty() { " ".into() } else { text }));
                 Ok(FlowSignal::None)
             }
             Stmt::Throw(args) => {
@@ -1007,6 +998,7 @@ impl Session {
                 severity,
                 state,
                 args,
+                set_error,
             } => {
                 let raw_val = self.eval_expr_typed(message, None)?;
                 let (err_num, is_msg_id, raw_msg) = match &raw_val {
@@ -1047,7 +1039,7 @@ impl Session {
                     .as_i64()?
                     .unwrap_or(16);
                 let sev = if sev_i64 < 0 {
-                    def_sev_opt.unwrap_or(16).clamp(0, 25) as u8
+                    def_sev_opt.unwrap_or(if is_msg_id { 16 } else { 0 }).clamp(0, 25) as u8
                 } else {
                     sev_i64.clamp(0, 25) as u8
                 };
@@ -1063,7 +1055,11 @@ impl Session {
                 if sev >= 11 {
                     Err(SqlError::user_error(err_num, sev, st, msg).with_origin(ErrorOrigin::RaiseError))
                 } else {
-                    outputs.push(ExecOutput::Message(msg));
+                    // The client sees severity 10 as 0.
+                    outputs.push(ExecOutput::info(err_num, if sev == 10 { 0 } else { sev }, st, msg));
+                    if *set_error {
+                        self.last_error = err_num;
+                    }
                     Ok(FlowSignal::None)
                 }
             }
@@ -1775,10 +1771,10 @@ impl Session {
             let n = if let Some(expr) = &opt.value_expr {
                 let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
                 sql_value_as_i64(&v).ok_or_else(|| {
-                    SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
+                    SqlError::invalid_syntax("Incorrect syntax near SET ROWCOUNT.")
                 })?
             } else {
-                opt.value.trim().parse::<i64>().map_err(|_| SqlError::syntax("Invalid SET ROWCOUNT value.", 1))?
+                opt.value.trim().parse::<i64>().map_err(|_| SqlError::invalid_syntax("Invalid SET ROWCOUNT value."))?
             };
             if n < 0 {
                 return Err(SqlError::new(
@@ -1830,7 +1826,7 @@ impl Session {
             }
             self.dateformat = resolved;
         } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
-            let expr = opt.value_expr.as_ref().ok_or_else(|| SqlError::syntax("Missing CONTEXT_INFO value.", 1))?;
+            let expr = opt.value_expr.as_ref().ok_or_else(|| SqlError::invalid_syntax("Missing CONTEXT_INFO value."))?;
             let bound = self.bind_scalar_expression(expr)?;
             let value = self.eval_bound_scalar(&bound, None)?;
             self.context_info = value.into_context_info(&bound.columns[0].sql_type)?;
@@ -1849,7 +1845,7 @@ impl Session {
             self.sync_runtime_set_options();
         } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
             let Some(ref tbl_name) = opt.target_table else {
-                return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
+                return Err(SqlError::invalid_syntax("SET IDENTITY_INSERT requires a table name."));
             };
             let target = pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(tbl_name).map_err(|_| {
                 SqlError::new(
@@ -2008,14 +2004,14 @@ impl Session {
         match stmt {
             Stmt::BackupDatabase { name, disk_path } => {
                 self.instance.backup_database(name, disk_path)?;
-                outputs.push(ExecOutput::Message(format!(
+                outputs.push(ExecOutput::message(format!(
                     "Processed database '{name}' backup to '{disk_path}'."
                 )));
                 Ok(FlowSignal::None)
             }
             Stmt::BackupLog { name, disk_path } => {
                 let entries = self.instance.backup_log(name, disk_path)?;
-                outputs.push(ExecOutput::Message(format!(
+                outputs.push(ExecOutput::message(format!(
                     "BACKUP LOG successfully processed {entries} log record(s) for database '{name}' to '{disk_path}'."
                 )));
                 Ok(FlowSignal::None)
@@ -2036,7 +2032,7 @@ impl Session {
                 if disk_path.is_empty() && *recovery {
                     self.instance.check_restore_ready(&canonical)?;
                     self.instance.finish_restore(&canonical, true)?;
-                    outputs.push(ExecOutput::Message(format!(
+                    outputs.push(ExecOutput::message(format!(
                         "RESTORE DATABASE successfully recovered database '{name}'."
                     )));
                     return Ok(FlowSignal::None);
@@ -2068,7 +2064,7 @@ impl Session {
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }
-                outputs.push(ExecOutput::Message(format!(
+                outputs.push(ExecOutput::message(format!(
                     "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
                 )));
                 Ok(FlowSignal::None)
@@ -2106,7 +2102,7 @@ impl Session {
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }
-                outputs.push(ExecOutput::Message(format!(
+                outputs.push(ExecOutput::message(format!(
                     "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."
                 )));
                 Ok(FlowSignal::None)
@@ -2375,7 +2371,7 @@ impl Session {
                 };
                 let tm = self.resolve_user_table(&resolved_obj)?;
                 if !tm.columns.iter().any(|c| c.is_identity) {
-                    return Err(SqlError::new(7997, 16, 1, "Table does not contain an identity column."));
+                    return Err(SqlError::new(7997, 16, 1, format!("'{}' does not contain an identity column.", tm.table_name)));
                 }
                 let custom = tm.custom_identity().is_some();
                 let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
@@ -2422,7 +2418,7 @@ impl Session {
                         cur_val = m;
                     }
                 }
-                outputs.push(ExecOutput::Message(format!(
+                outputs.push(ExecOutput::message(format!(
                     "Checking identity information: current identity value '{cur_val}'."
                 )));
                 Ok(FlowSignal::None)

@@ -1,6 +1,7 @@
 //! Variables of a batch. The server resolves them in text order before it
 //! runs the first statement, so the errors do not depend on control flow.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use pockettsql_types::SqlError;
 
@@ -51,7 +52,10 @@ struct Use {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Variables(Vec<Use>);
+pub struct Variables {
+    uses: Vec<Use>,
+    module: Option<Arc<str>>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -69,7 +73,7 @@ fn table_error(name: &str, severity: u8, state: u8, line: i32) -> SqlError {
 }
 
 impl Variables {
-    pub(crate) fn collect(tokens: &[Token], first: usize, marks: &Marks) -> Self {
+    pub(crate) fn collect(tokens: &[Token], first: usize, marks: &Marks, module: Option<Arc<str>>) -> Self {
         let mut uses = Vec::new();
         let (mut statement, mut segment) = (first, first);
         let mut targets = marks.targets.range(first + 1..).peekable();
@@ -99,19 +103,19 @@ impl Variables {
             }
         }
         resolve(&mut uses, tokens.len());
-        Self(uses)
+        Self { uses, module }
     }
 
     /// Whether the server also reports a syntax error at `end`. After an
     /// unresolved name it first has to accept more than three tokens.
     pub(crate) fn hides_error_at(&self, end: usize) -> bool {
-        self.0.last().is_some_and(|last| end <= last.position + 4)
+        self.uses.last().is_some_and(|last| end <= last.position + 4)
     }
 
     /// The compile errors of the batch as one chain. `parameters` are
     /// declared outside the text.
     pub fn check<'a>(&self, parameters: impl IntoIterator<Item = &'a str>) -> Result<(), SqlError> {
-        if self.0.is_empty() {
+        if self.uses.is_empty() {
             return Ok(());
         }
         let mut declared: HashMap<String, Kind> = parameters.into_iter()
@@ -119,7 +123,7 @@ impl Variables {
         let mut errors: Vec<SqlError> = Vec::new();
         let mut mismatch = None;
         let mut failed_segment = None;
-        for statement in self.0.chunk_by(|a, b| a.statement == b.statement) {
+        for statement in self.uses.chunk_by(|a, b| a.statement == b.statement) {
             let before = errors.len();
             let mut pending: Vec<(String, Kind)> = Vec::new();
             let mut opened = before;
@@ -184,7 +188,7 @@ impl Variables {
         chain.into_iter().take(count).rev().reduce(|next, mut error| {
             error.trailing_info = Some(Box::new(next));
             error
-        }).map_or(Ok(()), Err)
+        }).map_or(Ok(()), |error| Err(error.in_module(self.module.clone())))
     }
 }
 

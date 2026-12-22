@@ -63,9 +63,20 @@ pub enum ExecOutput {
     /// Successful completion without an affected-row count (e.g. DDL).
     Done,
     RowCount { count: u64, is_select: bool },
-    Message(String),
+    /// Text for the client that is no error, such as PRINT.
+    Message(Box<SqlError>),
     EnvDbChange { old_db: String, new_db: String },
     ScalarReturn { sql_type: SqlType, value: SqlValue },
     ReturnValue { name: String, sql_type: SqlType, value: SqlValue },
     Error(SqlError),
+}
+
+impl ExecOutput {
+    pub fn message(text: impl Into<String>) -> Self {
+        Self::info(0, 0, 1, text)
+    }
+
+    pub fn info(number: i32, severity: u8, state: u8, text: impl Into<String>) -> Self {
+        Self::Message(Box::new(SqlError::new(number, severity, state, text)))
+    }
 }

@@ -2022,7 +2022,7 @@ fn wave20_babelfish_100_compat() {
     let out_re = sess
         .execute_batch("RAISERROR('hello nowait', 10, 1) WITH NOWAIT, LOG;")
         .unwrap();
-    assert!(out_re.iter().any(|o| matches!(o, ExecOutput::Message(m) if m.contains("hello nowait"))));
+    assert!(out_re.iter().any(|o| matches!(o, ExecOutput::Message(m) if m.message.contains("hello nowait"))));
 
     // 3. ScalarUdfVm @@VERSION & @@SERVERNAME
     sess.execute_batch(

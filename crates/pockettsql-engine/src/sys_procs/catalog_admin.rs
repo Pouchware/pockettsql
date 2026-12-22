@@ -464,7 +464,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_helpindex requires @objname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_helpindex requires @objname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, tname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -548,7 +548,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::syntax("sp_helpconstraint requires @objname.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_helpconstraint requires @objname."))?;
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, tname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -822,7 +822,7 @@ impl Session {
         _outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let name = s_opt(find_param(params, "name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_refreshsqlmodule requires @name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_refreshsqlmodule requires @name."))?;
         let clean = name.replace(['[', ']'], "");
         let (schema_opt, mname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -997,7 +997,7 @@ impl Session {
                 ));
             }
             self.instance.set_configuration(cname, cval as i32)?;
-            outputs.push(ExecOutput::Message(format!(
+            outputs.push(ExecOutput::message(format!(
                 "Configuration option '{cname}' changed from 0 to {cval}. Run the RECONFIGURE statement to install."
             )));
             return Ok(());
@@ -1045,11 +1045,11 @@ impl Session {
         _outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tname_raw = s_opt(find_param(params, "TableNamePattern", 0))
-            .ok_or_else(|| SqlError::syntax("sp_tableoption requires @TableNamePattern.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_tableoption requires @TableNamePattern."))?;
         let _opt_name = s_opt(find_param(params, "OptionName", 1))
-            .ok_or_else(|| SqlError::syntax("sp_tableoption requires @OptionName.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_tableoption requires @OptionName."))?;
         let _opt_val = s_opt(find_param(params, "OptionValue", 2))
-            .ok_or_else(|| SqlError::syntax("sp_tableoption requires @OptionValue.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_tableoption requires @OptionValue."))?;
         let clean = tname_raw.replace(['[', ']'], "");
         let (schema_opt, tname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
@@ -1088,11 +1088,11 @@ impl Session {
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for r in rows {
             let (sch, tbl) = r.map_err(|e| SqlError::internal(e.to_string()))?;
-            outputs.push(ExecOutput::Message(format!(
+            outputs.push(ExecOutput::message(format!(
                 "Updating [{sch}].[{tbl}]\n    Statistics for table '[{sch}].[{tbl}]' have been updated."
             )));
         }
-        outputs.push(ExecOutput::Message(
+        outputs.push(ExecOutput::message(
             "Statistics for all tables have been updated.".to_string(),
         ));
         Ok(())
@@ -1168,7 +1168,7 @@ impl Session {
                 }
             }
         }
-        outputs.push(ExecOutput::Message(format!(
+        outputs.push(ExecOutput::message(format!(
             "Number of statistics created: {created}."
         )));
         Ok(())

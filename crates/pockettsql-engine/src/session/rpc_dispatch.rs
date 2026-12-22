@@ -9,8 +9,8 @@ pub(super) fn reserve_handle(next: &mut i32) -> Result<i32, SqlError> {
 }
 
 fn prepared_handle(params: &[RpcParam]) -> Result<i32, SqlError> {
-    let value = params.first().ok_or_else(|| SqlError::syntax("Missing prepared handle.", 1))?;
-    let raw = value.value.as_i64()?.ok_or_else(|| SqlError::syntax("NULL prepared handle.", 1))?;
+    let value = params.first().ok_or_else(|| SqlError::invalid_syntax("Missing prepared handle."))?;
+    let raw = value.value.as_i64()?.ok_or_else(|| SqlError::invalid_syntax("NULL prepared handle."))?;
     i32::try_from(raw).map_err(|_| SqlError::arithmetic_overflow("int"))
 }
 
@@ -93,7 +93,11 @@ impl Session {
         let res = if self.cancel_flag.load(Ordering::Acquire) {
             Err(SqlError::cancelled())
         } else {
-            let result = self.execute_rpc_into(call, &mut outputs);
+            let called: Arc<str> = call.proc_name.as_str().into();
+            let result = self.execute_rpc_into(call, &mut outputs).map_err(|mut error| {
+                error.locate(0, Some(&called));
+                error
+            });
             self.finish_rpc_transaction(result, &outputs)
         };
         self.finish_attention();
@@ -286,11 +290,11 @@ impl Session {
                 }
                 "SP_ADDTYPE" | "DBO.SP_ADDTYPE" | "SYS.SP_ADDTYPE" => {
                     let tname_raw = find_param(&call.params, "typename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @typename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addtype requires @typename."))?
                         .value
                         .to_display_string();
                     let phystype = find_param(&call.params, "phystype", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @phystype.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addtype requires @phystype."))?
                         .value
                         .to_display_string();
                     let nulltype = find_param(&call.params, "nulltype", 2)
@@ -301,7 +305,7 @@ impl Session {
                     let parsed = parse_batch(&format!("DECLARE @_x {phystype};"))?;
                     let base_ty = match parsed.statements.first() {
                         Some(Stmt::Declare(decls)) => decls[0].sql_type.clone(),
-                        _ => return Err(SqlError::syntax(format!("Invalid @phystype '{phystype}'."), 1)),
+                        _ => return Err(SqlError::invalid_syntax(format!("Invalid @phystype '{phystype}'."))),
                     };
                     let (sc, tn) = split_two_part_name(&tname_raw);
                     create_alias_type(&self.conn, sc.unwrap_or("dbo"), tn, &base_ty, nullable)?;
@@ -309,7 +313,7 @@ impl Session {
                 }
                 "SP_DROPTYPE" | "DBO.SP_DROPTYPE" | "SYS.SP_DROPTYPE" => {
                     let tname_raw = find_param(&call.params, "typename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_droptype requires @typename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_droptype requires @typename."))?
                         .value
                         .to_display_string();
                     let (sc, tn) = split_two_part_name(&tname_raw);
@@ -332,11 +336,11 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let role = find_param(&call.params, "rolename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addrolemember requires @rolename."))?
                         .value
                         .to_display_string();
                     let member = find_param(&call.params, "membername", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @membername.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addrolemember requires @membername."))?
                         .value
                         .to_display_string();
                     crate::security::exec_alter_role(&self.conn, &role, true, &member)?;
@@ -348,11 +352,11 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let role = find_param(&call.params, "rolename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_droprolemember requires @rolename."))?
                         .value
                         .to_display_string();
                     let member = find_param(&call.params, "membername", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @membername.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_droprolemember requires @membername."))?
                         .value
                         .to_display_string();
                     crate::security::exec_alter_role(&self.conn, &role, false, &member)?;
@@ -367,11 +371,11 @@ impl Session {
                         ));
                     }
                     let member = find_param(&call.params, "loginame", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @loginame.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addsrvrolemember requires @loginame."))?
                         .value
                         .to_display_string();
                     let role = find_param(&call.params, "rolename", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addsrvrolemember requires @rolename."))?
                         .value
                         .to_display_string();
                     self.instance.alter_server_role_member(&role, true, &member)?;
@@ -387,11 +391,11 @@ impl Session {
                         ));
                     }
                     let member = find_param(&call.params, "loginame", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @loginame.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_dropsrvrolemember requires @loginame."))?
                         .value
                         .to_display_string();
                     let role = find_param(&call.params, "rolename", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_dropsrvrolemember requires @rolename."))?
                         .value
                         .to_display_string();
                     self.instance.alter_server_role_member(&role, false, &member)?;
@@ -479,7 +483,7 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let login = find_param(&call.params, "loginame", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_adduser requires @loginame.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_adduser requires @loginame."))?
                         .value
                         .to_display_string();
                     let name_in_db = find_param(&call.params, "name_in_db", 1)
@@ -501,7 +505,7 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let uname = find_param(&call.params, "name_in_db", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_dropuser requires @name_in_db.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_dropuser requires @name_in_db."))?
                         .value
                         .to_display_string();
                     crate::security::exec_drop_user(&self.conn, &uname, false)?;
@@ -513,7 +517,7 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let role = find_param(&call.params, "rolename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addrole requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addrole requires @rolename."))?
                         .value
                         .to_display_string();
                     crate::security::exec_create_role(&self.conn, &role)?;
@@ -525,7 +529,7 @@ impl Session {
                         self.is_current_principal_sysadmin(),
                     )?;
                     let role = find_param(&call.params, "rolename", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_droprole requires @rolename.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_droprole requires @rolename."))?
                         .value
                         .to_display_string();
                     crate::security::exec_drop_role(&self.conn, &role, false)?;
@@ -540,11 +544,11 @@ impl Session {
                         ));
                     }
                     let login = find_param(&call.params, "loginame", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @loginame.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_defaultdb requires @loginame."))?
                         .value
                         .to_display_string();
                     let db = find_param(&call.params, "defdb", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @defdb.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_defaultdb requires @defdb."))?
                         .value
                         .to_display_string();
                     self.instance.set_login_default_db(&login, &db)?;
@@ -554,7 +558,7 @@ impl Session {
                         .filter(|p| !p.value.is_null())
                         .map(|p| p.value.to_display_string());
                     let new_pw = find_param(&call.params, "new", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_password requires @new.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_password requires @new."))?
                         .value
                         .to_display_string();
                     let target = find_param(&call.params, "loginame", 2)
@@ -590,13 +594,13 @@ impl Session {
                     }
                     let msgnum = find_param(&call.params, "msgnum", 0)
                         .and_then(|p| p.value.as_i64().ok().flatten())
-                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgnum.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addmessage requires @msgnum."))?
                         as i32;
                     let severity = find_param(&call.params, "severity", 1)
                         .and_then(|p| p.value.as_i64().ok().flatten())
                         .unwrap_or(16) as i32;
                     let msgtext = find_param(&call.params, "msgtext", 2)
-                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgtext.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addmessage requires @msgtext."))?
                         .value
                         .to_display_string();
                     let with_log = find_param(&call.params, "with_log", 4)
@@ -623,7 +627,7 @@ impl Session {
                     }
                     let msgnum = find_param(&call.params, "msgnum", 0)
                         .and_then(|p| p.value.as_i64().ok().flatten())
-                        .ok_or_else(|| SqlError::syntax("sp_dropmessage requires @msgnum.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_dropmessage requires @msgnum."))?
                         as i32;
                     self.instance.drop_custom_message(msgnum)?;
                 }
@@ -655,7 +659,7 @@ impl Session {
                 | "DBO.SP_ADDLINKEDSERVER"
                 | "SYS.SP_ADDLINKEDSERVER" => {
                     let srv = find_param(&call.params, "server", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addlinkedserver requires @server.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addlinkedserver requires @server."))?
                         .value
                         .to_display_string();
                     let product = find_param(&call.params, "srvproduct", 1)
@@ -688,7 +692,7 @@ impl Session {
                 | "DBO.SP_ADDLINKEDSRVLOGIN"
                 | "SYS.SP_ADDLINKEDSRVLOGIN" => {
                     let srv = find_param(&call.params, "rmtsrvname", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_addlinkedsrvlogin requires @rmtsrvname.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_addlinkedsrvlogin requires @rmtsrvname."))?
                         .value
                         .to_display_string();
                     let rmt_user = find_param(&call.params, "rmtuser", 3).and_then(|p| {
@@ -714,7 +718,7 @@ impl Session {
                 }
                 "SP_DROPSERVER" | "DBO.SP_DROPSERVER" | "SYS.SP_DROPSERVER" => {
                     let srv = find_param(&call.params, "server", 0)
-                        .ok_or_else(|| SqlError::syntax("sp_dropserver requires @server.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_dropserver requires @server."))?
                         .value
                         .to_display_string();
                     self.instance.drop_linked_server(&srv)?;
@@ -776,7 +780,7 @@ impl Session {
                         .map(|p| p.value.to_display_string())
                         .unwrap_or_else(|| "dbo".into());
                     let table = find_param(&call.params, "source_name", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_cdc_enable_table requires @source_name.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_cdc_enable_table requires @source_name."))?
                         .value
                         .to_display_string();
                     let role = find_param(&call.params, "role_name", 2)
@@ -817,7 +821,7 @@ impl Session {
                         .map(|p| p.value.to_display_string())
                         .unwrap_or_else(|| "dbo".into());
                     let table = find_param(&call.params, "source_name", 1)
-                        .ok_or_else(|| SqlError::syntax("sp_cdc_disable_table requires @source_name.", 1))?
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_cdc_disable_table requires @source_name."))?
                         .value
                         .to_display_string();
                     let ci = find_param(&call.params, "capture_instance", 2)
@@ -1009,7 +1013,12 @@ impl Session {
                                 self.ownership_chain_schema.as_deref(),
                             )?;
                         }
-                        self.run_user_procedure(&m.definition, &call.params, m.object_id, &mut outputs)?;
+                        self.run_user_procedure(&m.definition, &call.params, m.object_id, &call.proc_name, &mut outputs)
+                            .map_err(|mut error| {
+                                // What fails before the body belongs to line 0.
+                                error.locate(0, Some(&call.proc_name.as_str().into()));
+                                error
+                            })?;
                     } else if let Some(fn_mod) = self
                         .find_module_cached(schema, proc_name, Some("FN"))?
                         .or_else(|| {
@@ -1296,11 +1305,11 @@ impl Session {
         }
         // A failed status/functional return conversion leaves the caller's
         // value unchanged. Never store the source in a differently typed slot.
-        let assign_return = |session: &mut Self| -> Result<(), SqlError> {
+        let assign_return = |session: &mut Self, status: Option<SqlValue>| -> Result<(), SqlError> {
             if let Some(rv) = &exec_stmt.return_var {
                 let (ty, current) = session.vars.get_mut(&rv.to_ascii_lowercase())
                     .ok_or_else(|| SqlError::undeclared_variable(rv))?;
-                match coerce_value(return_val.unwrap_or(SqlValue::Int(0)), ty) {
+                match coerce_value(status.or(return_val).unwrap_or(SqlValue::Int(0)), ty) {
                     Ok(value) => *current = value,
                     Err(err) if matches!(err.number, 220 | 244 | 245 | 248 | 8114 | 8115) => {}
                     Err(err) => return Err(err),
@@ -1309,20 +1318,22 @@ impl Session {
             Ok(())
         };
         if let Err(e) = rpc_res {
+            outputs.extend(rpc_outputs);
             if e.number == 266 {
-                outputs.extend(rpc_outputs);
-                assign_return(self)?;
+                assign_return(self, None)?;
+            } else if self.ends_scope_only(&e) {
+                // The status of a scope that ended early is the error.
+                assign_return(self, Some(SqlValue::Int(e.number)))?;
             }
             return Err(e);
         }
 
-        let mut rpc_outputs = finalize_outputs_or_error(rpc_outputs)?;
         if let Some(rs_spec) = &exec_stmt.result_sets {
             self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)?;
         }
         outputs.extend(rpc_outputs);
 
-        assign_return(self)?;
+        assign_return(self, None)?;
         Ok(())
     }
 
@@ -1332,7 +1343,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let Some(stmt_param) = params.first() else {
-            return Err(SqlError::syntax("sp_executesql requires @statement.", 1));
+            return Err(SqlError::invalid_syntax("sp_executesql requires @statement."));
         };
         let stmt_sql = stmt_param.value.to_display_string();
 
@@ -1470,6 +1481,7 @@ impl Session {
         } else { replay_sql };
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let caller = self.module_name.take();
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
         let entry_trancount = self.transaction.depth();
@@ -1489,6 +1501,7 @@ impl Session {
         self.ownership_chain_schema = saved_chain;
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
+        self.module_name = caller;
 
         let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed) && sources.is_none();
         if let Err(err) = last_res {
@@ -1533,7 +1546,7 @@ impl Session {
             .unwrap_or_default();
         let stmt_sql = params
             .get(2)
-            .ok_or_else(|| SqlError::syntax("sp_prepare requires @stmt.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_prepare requires @stmt."))?
             .value
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
@@ -1592,7 +1605,7 @@ impl Session {
             .unwrap_or_default();
         let stmt_sql = params
             .get(2)
-            .ok_or_else(|| SqlError::syntax("sp_prepexec requires @stmt.", 1))?
+            .ok_or_else(|| SqlError::invalid_syntax("sp_prepexec requires @stmt."))?
             .value
             .to_display_string();
         let handle = reserve_handle(&mut self.next_prep_handle)?;

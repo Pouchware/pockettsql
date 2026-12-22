@@ -785,7 +785,7 @@ impl Session {
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             return jid.ok_or_else(|| SqlError::invalid_object(&name));
         }
-        Err(SqlError::syntax("Job procedure requires @job_name or @job_id.", 1))
+        Err(SqlError::invalid_syntax("Job procedure requires @job_name or @job_id."))
     }
 
     pub(crate) fn run_sp_add_job(
@@ -795,7 +795,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let msdb = self.open_msdb()?;
         let job_name = s_opt(find_param(params, "job_name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_add_job requires @job_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_add_job requires @job_name."))?;
         let enabled = find_param(params, "enabled", 1)
             .and_then(|p| p.value.as_i64().ok().flatten())
             .unwrap_or(1);
@@ -850,7 +850,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let msdb = self.open_msdb()?;
         let name = s_opt(find_param(params, "schedule_name", 0))
-            .ok_or_else(|| SqlError::syntax("sp_add_schedule requires @schedule_name.", 1))?;
+            .ok_or_else(|| SqlError::invalid_syntax("sp_add_schedule requires @schedule_name."))?;
         let enabled = find_param(params, "enabled", 1)
             .and_then(|p| p.value.as_i64().ok().flatten())
             .unwrap_or(1);
@@ -891,7 +891,7 @@ impl Session {
             )
             .map_err(|_| SqlError::invalid_object(&sname))?
         } else {
-            return Err(SqlError::syntax("sp_attach_schedule requires @schedule_id or @schedule_name.", 1));
+            return Err(SqlError::invalid_syntax("sp_attach_schedule requires @schedule_id or @schedule_name."));
         };
         msdb.execute(
             "INSERT OR IGNORE INTO dbo__sysjobschedules (schedule_id, job_id) VALUES (?1, ?2)",
@@ -912,7 +912,7 @@ impl Session {
         let msdb = self.open_msdb()?;
         let job_id = Self::resolve_msdb_job_id(&msdb, params)?;
         run_msdb_job_by_id(&self.instance, &msdb, self.session_id + 10000, &job_id)?;
-        outputs.push(ExecOutput::Message("Job started successfully.".into()));
+        outputs.push(ExecOutput::message("Job started successfully."));
         Ok(())
     }
 

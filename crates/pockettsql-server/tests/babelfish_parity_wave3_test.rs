@@ -29,7 +29,7 @@ fn all_msgs(outputs: Vec<ExecOutput>) -> Vec<String> {
     outputs
         .into_iter()
         .filter_map(|o| match o {
-            ExecOutput::Message(m) => Some(m),
+            ExecOutput::Message(m) => Some(m.message),
             _ => None,
         })
         .collect()

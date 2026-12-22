@@ -830,10 +830,9 @@ pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
             else_branch,
             ..
         } => {
-            stmt_contains_write(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_contains_write)
+            then_branch.iter().chain(else_branch.iter().flatten()).any(stmt_contains_write)
         }
-        Stmt::While { body, .. } => stmt_contains_write(body),
+        Stmt::While { body, .. } => body.iter().any(stmt_contains_write),
         Stmt::BeginEnd(list) => list.iter().any(stmt_contains_write),
         Stmt::TryCatch {
             try_body,

@@ -884,7 +884,7 @@ impl<'a> Parser<'a> {
             if !decls.is_empty() {
                 stmts.push(Stmt::Declare(decls));
             }
-            Ok(Stmt::BeginEnd(stmts))
+            Ok(Stmt::BeginEnd(stmts.into()))
         }
     }
 
@@ -1331,10 +1331,10 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_if(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("IF")?;
         let condition = self.parse_expr()?;
-        let then_branch = Box::new(self.parse_stmt()?);
+        let then_branch = self.parse_branch()?;
         self.skip_semicolons();
         let else_branch = if self.eat_kw("ELSE") {
-            Some(Box::new(self.parse_stmt()?))
+            Some(self.parse_branch()?)
         } else {
             None
         };
@@ -1348,7 +1348,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_while(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("WHILE")?;
         let condition = self.parse_expr()?;
-        let body = Box::new(self.parse_stmt()?);
+        let body = self.parse_branch()?;
         Ok(Stmt::While { condition, body })
     }
 

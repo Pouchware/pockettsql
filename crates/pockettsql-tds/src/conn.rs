@@ -1761,7 +1761,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 sw.flush_full_packets().await?;
             }
             ExecOutput::Message(msg) => {
-                encode_info(sw.buffer_mut(), 0, 1, 0, msg);
+                crate::tokens::encode_message(sw.buffer_mut(), msg);
                 last_done_was_final = false;
                 sw.flush_full_packets().await?;
             }
@@ -1770,7 +1770,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 encode_info(
                     sw.buffer_mut(),
                     5701,
-                    2,
+                    1,
                     0,
                     &format!("Changed database context to '{new_db}'."),
                 );
@@ -2018,7 +2018,7 @@ fn encode_traced(
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
             }
             ExecOutput::Message(msg) => {
-                encode_info(buf, 0, 1, 0, msg);
+                crate::tokens::encode_message(buf, msg);
                 last_done_was_final = false;
             }
             ExecOutput::EnvDbChange { old_db, new_db } => {
@@ -2026,7 +2026,7 @@ fn encode_traced(
                 encode_info(
                     buf,
                     5701,
-                    2,
+                    1,
                     0,
                     &format!("Changed database context to '{new_db}'."),
                 );

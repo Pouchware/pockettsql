@@ -4,6 +4,13 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+/// Whether the statements that EXEC runs decide on @@ERROR. A system
+/// procedure without statements of its own succeeds as one statement.
+fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
+    let name = call.proc_name.table_name().to_ascii_lowercase();
+    name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
+}
+
 impl Session {
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
     /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
@@ -35,13 +42,13 @@ impl Session {
                     else_branch,
                     ..
                 } => {
-                    self.hoist_declares(std::slice::from_ref(then_branch.as_ref()));
+                    self.hoist_declares(then_branch);
                     if let Some(eb) = else_branch {
-                        self.hoist_declares(std::slice::from_ref(eb.as_ref()));
+                        self.hoist_declares(eb);
                     }
                 }
                 Stmt::While { body, .. } => {
-                    self.hoist_declares(std::slice::from_ref(body.as_ref()));
+                    self.hoist_declares(body);
                 }
                 Stmt::TryCatch {
                     try_body,
@@ -57,7 +64,7 @@ impl Session {
 
     pub(super) fn exec_stmt_list(
         &mut self,
-        stmts: &[Stmt],
+        stmts: &pockettsql_parser::StmtList,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         self.exec_stmt_list_tracked(stmts, outputs, &mut 0, None)
@@ -78,9 +85,30 @@ impl Session {
         }
     }
 
+    /// The innermost statement that fails gives the error its line.
+    fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>) {
+        let module = |name: &ObjectName| Some(Arc::from(name.table_name()));
+        match stmt {
+            // Binding the arguments happens before the first line.
+            Stmt::Exec(call) if error.origin == pockettsql_types::error::ErrorOrigin::ParameterBinding =>
+                error.locate(0, Some(&call.proc_name.display().into())),
+            _ => {
+                let Some(line) = line else { return };
+                let created = match stmt {
+                    Stmt::CreateProcedure(stmt) => module(&stmt.name),
+                    Stmt::CreateFunction(stmt) => module(&stmt.name),
+                    Stmt::CreateTrigger(stmt) => module(&stmt.name),
+                    Stmt::CreateView(stmt) => module(&stmt.name),
+                    _ => None,
+                };
+                error.locate(line, created.as_ref().or(self.module_name.as_ref()));
+            }
+        }
+    }
+
     pub(super) fn exec_stmt_list_tracked(
         &mut self,
-        stmts: &[Stmt],
+        stmts: &pockettsql_parser::StmtList,
         outputs: &mut Vec<ExecOutput>,
         progress: &mut usize,
         sources: Option<&[String]>,
@@ -94,6 +122,7 @@ impl Session {
                 inputs.restore(self);
             }
             let cur_stmt = &stmts[pc];
+            let first_output = outputs.len();
             let outcome = if let Some(parts) = sources
                 && crate::engine::stmt_contains_write(cur_stmt)
             {
@@ -115,18 +144,28 @@ impl Session {
             } else {
                 self.exec_stmt(cur_stmt, outputs)
             };
+            for output in outputs.iter_mut().skip(first_output) {
+                match output {
+                    ExecOutput::Error(error) => self.locate_error(error, cur_stmt, stmts.line(pc)),
+                    ExecOutput::Message(message) => self.locate_error(message, cur_stmt, stmts.line(pc)),
+                    _ => {}
+                }
+            }
             let sig = match outcome {
                 Ok(s) => s,
-                Err(e) => {
+                Err(mut e) => {
+                    self.locate_error(&mut e, cur_stmt, stmts.line(pc));
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
                         cur_stmt,
                         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                     );
-                    let failure = self.statement_failure(&e, is_dml);
+                    let failure = self.statement_failure(&e, is_dml).in_trigger(self.trigger_depth > 0, &e);
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
-                    if self.may_continue_after(failure) {
+                    if self.may_continue_after(failure)
+                        || (matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e))
+                    {
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
                         continue;
@@ -146,7 +185,9 @@ impl Session {
                     | Stmt::While { .. }
                     | Stmt::BeginEnd(_)
                     | Stmt::TryCatch { .. }
-            ) {
+                    | Stmt::Return(_)
+                    | Stmt::RaisError { set_error: true, .. }
+            ) && !matches!(cur_stmt, Stmt::Exec(call) if runs_statements(call)) {
                 self.last_error = 0;
             }
             match sig {

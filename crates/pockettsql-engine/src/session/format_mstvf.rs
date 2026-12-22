@@ -198,7 +198,7 @@ impl Session {
 
     pub(super) fn emit_stats_io(&self, table: &str, rows: u64, outputs: &mut Vec<ExecOutput>) {
         let logical_reads = (rows.max(1)).div_ceil(8);
-        outputs.push(ExecOutput::Message(format!(
+        outputs.push(ExecOutput::message(format!(
             "Table '{table}'. Scan count 1, logical reads {logical_reads}, physical reads 0, page server reads 0, read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0."
         )));
     }
@@ -1275,19 +1275,13 @@ impl Session {
                         | Some(Expr::QuotedIdent(s))
                         | Some(Expr::String { value: s, .. }) => s.clone(),
                         _ => {
-                            return Err(SqlError::syntax(
-                                "OPENQUERY requires a linked server name as first argument.",
-                                1,
-                            ));
+                            return Err(SqlError::invalid_syntax("OPENQUERY requires a linked server name as first argument."));
                         }
                     };
                     let remote_sql = match args.get(1) {
                         Some(q_expr) => self.eval_expr_typed(q_expr, None)?.to_display_string(),
                         None => {
-                            return Err(SqlError::syntax(
-                                "OPENQUERY requires a query string as second argument.",
-                                1,
-                            ));
+                            return Err(SqlError::invalid_syntax("OPENQUERY requires a query string as second argument."));
                         }
                     };
                     let cfg = self.instance.get_linked_server(&server)?.ok_or_else(|| {
@@ -1358,10 +1352,7 @@ impl Session {
                 }
                 if name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("OPENROWSET") {
                     if args.len() < 2 {
-                        return Err(SqlError::syntax(
-                            "OPENROWSET(BULK) requires file path and SINGLE_CLOB/SINGLE_NCLOB/SINGLE_BLOB.",
-                            1,
-                        ));
+                        return Err(SqlError::invalid_syntax("OPENROWSET(BULK) requires file path and SINGLE_CLOB/SINGLE_NCLOB/SINGLE_BLOB."));
                     }
                     let raw_path = self.eval_expr_typed(&args[0], None)?.to_display_string();
                     let mode = self
@@ -1390,10 +1381,7 @@ impl Session {
                             (SqlType::NVarChar(None), SqlValue::String(s))
                         }
                         other => {
-                            return Err(SqlError::syntax(
-                                format!("Unsupported OPENROWSET(BULK) option '{other}'."),
-                                1,
-                            ));
+                            return Err(SqlError::invalid_syntax(format!("Unsupported OPENROWSET(BULK) option '{other}'.")));
                         }
                     };
                     let cdef = ColumnDef {

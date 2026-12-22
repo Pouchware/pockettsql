@@ -696,7 +696,7 @@ fn lower_set_expr(
                 (SetOp::Union, false) => "UNION",
                 (SetOp::Intersect, false) => "INTERSECT",
                 (SetOp::Except, false) => "EXCEPT",
-                (_, true) => return Err(SqlError::syntax("Incorrect syntax near 'ALL'.", 1)),
+                (_, true) => return Err(SqlError::invalid_syntax("Incorrect syntax near 'ALL'.")),
             };
             let mut used = vec![false; lscope.columns.len()];
             let mut name_counts: HashMap<String, usize> = HashMap::new();
@@ -1295,10 +1295,7 @@ fn lower_group_branch(
         match item {
             SelectItem::Wildcard => {
                 if scope.is_empty() {
-                    return Err(SqlError::syntax(
-                        "Must specify table to select from.",
-                        1,
-                    ));
+                    return Err(SqlError::invalid_syntax("Must specify table to select from."));
                 }
                 for col in &scope {
                     let ref_sql = apply_ddm_if_needed(

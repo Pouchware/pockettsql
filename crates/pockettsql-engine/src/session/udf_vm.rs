@@ -535,13 +535,13 @@ impl ScalarUdfVm<'_> {
                     else_branch,
                     ..
                 } => {
-                    self.hoist_declares(std::slice::from_ref(then_branch.as_ref()));
+                    self.hoist_declares(then_branch);
                     if let Some(eb) = else_branch {
-                        self.hoist_declares(std::slice::from_ref(eb.as_ref()));
+                        self.hoist_declares(eb);
                     }
                 }
                 Stmt::While { body, .. } => {
-                    self.hoist_declares(std::slice::from_ref(body.as_ref()));
+                    self.hoist_declares(body);
                 }
                 Stmt::TryCatch {
                     try_body,
@@ -904,9 +904,9 @@ impl ScalarUdfVm<'_> {
                 else_branch,
             } => {
                 if self.eval_condition(condition)? {
-                    self.exec_stmt(then_branch)
+                    self.exec_stmt_list(then_branch)
                 } else if let Some(el) = else_branch {
-                    self.exec_stmt(el)
+                    self.exec_stmt_list(el)
                 } else {
                     Ok(FlowSignal::None)
                 }
@@ -918,7 +918,7 @@ impl ScalarUdfVm<'_> {
                     if iter_count > 1_000_000 {
                         return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
                     }
-                    match self.exec_stmt(body)? {
+                    match self.exec_stmt_list(body)? {
                         FlowSignal::None | FlowSignal::Continue => continue,
                         FlowSignal::Break => break,
                         sig @ (FlowSignal::Return(_) | FlowSignal::Goto(_)) => return Ok(sig),

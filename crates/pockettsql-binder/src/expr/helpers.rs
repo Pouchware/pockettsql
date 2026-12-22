@@ -332,7 +332,7 @@ pub(super) fn lower_method_call(
             sql_type: SqlType::HierarchyId,
             nullable: true,
         }),
-        _ => Err(SqlError::syntax(format!("Unknown method '.{method}'."), 1)),
+        _ => Err(SqlError::invalid_syntax(format!("Unknown method '.{method}'."))),
     }
 }
 
@@ -401,10 +401,7 @@ pub(super) fn lower_static_method_call(
             sql_type: SqlType::Geography,
             nullable: false,
         }),
-        _ => Err(SqlError::syntax(
-            format!("Unsupported static method '{type_name}::{method}'."),
-            1,
-        )),
+        _ => Err(SqlError::invalid_syntax(format!("Unsupported static method '{type_name}::{method}'."))),
     }
 }
 
@@ -415,14 +412,11 @@ pub(super) fn lower_fulltext_predicate(
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
     if args.len() < 2 {
-        return Err(SqlError::syntax(
-            format!("{fn_upper} requires (column_or_star, search_condition)."),
-            1,
-        ));
+        return Err(SqlError::invalid_syntax(format!("{fn_upper} requires (column_or_star, search_condition).")));
     }
     let search_be = match &args[1] {
         FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,
-        _ => return Err(SqlError::syntax("Invalid search condition.", 1)),
+        _ => return Err(SqlError::invalid_syntax("Invalid search condition.")),
     };
 
     // Determine qualifier and column filter

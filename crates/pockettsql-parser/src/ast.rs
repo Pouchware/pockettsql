@@ -1,8 +1,61 @@
 use pockettsql_types::SqlType;
 
+/// Statements in text order with the line on which each one starts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StmtList {
+    stmts: Vec<Stmt>,
+    lines: Vec<i32>,
+}
+
+impl StmtList {
+    pub(crate) fn push(&mut self, stmt: Stmt, line: i32) {
+        self.stmts.push(stmt);
+        self.lines.push(line);
+    }
+
+    pub(crate) fn single(stmt: Stmt, line: i32) -> Self {
+        Self { stmts: vec![stmt], lines: vec![line] }
+    }
+
+    /// The line of a statement. A list that the parser made up from one
+    /// statement has none, so the line of that statement applies.
+    pub fn line(&self, index: usize) -> Option<i32> {
+        self.lines.get(index).copied()
+    }
+}
+
+impl std::ops::Deref for StmtList {
+    type Target = [Stmt];
+
+    fn deref(&self) -> &[Stmt] {
+        &self.stmts
+    }
+}
+
+impl From<Vec<Stmt>> for StmtList {
+    fn from(stmts: Vec<Stmt>) -> Self {
+        Self { stmts, lines: Vec::new() }
+    }
+}
+
+impl FromIterator<Stmt> for StmtList {
+    fn from_iter<T: IntoIterator<Item = Stmt>>(stmts: T) -> Self {
+        Vec::from_iter(stmts).into()
+    }
+}
+
+impl<'a> IntoIterator for &'a StmtList {
+    type Item = &'a Stmt;
+    type IntoIter = std::slice::Iter<'a, Stmt>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.stmts.iter()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
-    pub statements: Vec<Stmt>,
+    pub statements: StmtList,
     pub variables: crate::Variables,
 }
 
@@ -525,19 +578,19 @@ pub enum Stmt {
     SetOption(SetOptionStmt),
     If {
         condition: Expr,
-        then_branch: Box<Stmt>,
-        else_branch: Option<Box<Stmt>>,
+        then_branch: StmtList,
+        else_branch: Option<StmtList>,
     },
     While {
         condition: Expr,
-        body: Box<Stmt>,
+        body: StmtList,
     },
     Break,
     Continue,
-    BeginEnd(Vec<Stmt>),
+    BeginEnd(StmtList),
     TryCatch {
-        try_body: Vec<Stmt>,
-        catch_body: Vec<Stmt>,
+        try_body: StmtList,
+        catch_body: StmtList,
     },
     BeginTran {
         name: Option<TransactionName>,
@@ -560,6 +613,8 @@ pub enum Stmt {
         severity: Expr,
         state: Expr,
         args: Vec<Expr>,
+        /// WITH SETERROR: @@ERROR changes at any severity.
+        set_error: bool,
     },
     UpdateStatistics {
         target: ObjectName,
@@ -790,7 +845,7 @@ pub struct CreateProcedureStmt {
     pub name: ObjectName,
     pub or_alter: bool,
     pub params: Vec<ProcParam>,
-    pub body: Vec<Stmt>,
+    pub body: StmtList,
     pub raw_sql: String,
 }
 
@@ -827,7 +882,7 @@ pub struct CreateFunctionStmt {
 pub enum FunctionKind {
     Scalar {
         return_type: SqlType,
-        body: Vec<Stmt>,
+        body: StmtList,
     },
     InlineTable {
         query: Box<SelectStmt>,
@@ -836,7 +891,7 @@ pub enum FunctionKind {
         return_var: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
-        body: Vec<Stmt>,
+        body: StmtList,
     },
 }
 
@@ -863,7 +918,7 @@ pub struct CreateTriggerStmt {
     pub events: Vec<TriggerEvent>,
     pub ddl_events: Vec<String>,
     pub is_instead_of: bool,
-    pub body: Vec<Stmt>,
+    pub body: StmtList,
     pub raw_sql: String,
 }
 

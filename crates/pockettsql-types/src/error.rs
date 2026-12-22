@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Transaction effects depend on the statement that raised a diagnostic,
@@ -30,11 +31,50 @@ pub struct SqlError {
     pub state: u8,
     pub severity: u8,
     pub message: String,
+    /// `UNLOCATED` until the statement that failed is known.
     pub line: i32,
+    /// The procedure or trigger that reports the error.
+    pub procedure: Option<Arc<str>>,
+    /// A trigger failed: its caller cannot continue and loses the transaction.
+    pub aborts_batch: bool,
     pub trailing_info: Option<Box<SqlError>>,
 }
 
 impl SqlError {
+    const UNLOCATED: i32 = -1;
+
+    /// Give an error without a line, and those it carries, a place.
+    pub fn locate(&mut self, line: i32, procedure: Option<&Arc<str>>) {
+        let mut next = Some(self);
+        while let Some(error) = next {
+            if error.line == Self::UNLOCATED {
+                error.line = line;
+                error.procedure = procedure.cloned();
+            }
+            next = error.trailing_info.as_deref_mut();
+        }
+    }
+
+    /// Name the module of an error that already has a line.
+    pub fn in_module(mut self, module: Option<Arc<str>>) -> Self {
+        let mut next = Some(&mut self);
+        while let Some(error) = next {
+            error.procedure = module.clone();
+            next = error.trailing_info.as_deref_mut();
+        }
+        self
+    }
+
+    /// The line to show. A failure outside a statement belongs to the first.
+    pub fn shown_line(&self) -> i32 {
+        if self.line == Self::UNLOCATED { 1 } else { self.line }
+    }
+
+    /// A syntax error that only the binder or the engine can see.
+    pub fn invalid_syntax(message: impl Into<String>) -> Self {
+        Self::new(102, 15, 1, message)
+    }
+
     pub fn constraint_creation(number: i32, state: u8, message: impl Into<String>) -> Self {
         Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
             summary_state: u8::from(matches!(number, 1505 | 2714)),
@@ -56,6 +96,7 @@ impl SqlError {
         let ErrorOrigin::ConstraintCreation { summary_state, .. } = self.origin else { return None };
         let mut summary = Self::new(1750, 16, summary_state, "Could not create constraint or index. See previous errors.");
         summary.line = self.line;
+        summary.procedure = self.procedure.clone();
         Some(summary)
     }
 
@@ -92,7 +133,9 @@ impl SqlError {
             state,
             severity,
             message: message.into(),
-            line: 1,
+            line: Self::UNLOCATED,
+            procedure: None,
+            aborts_batch: false,
             trailing_info: None,
         }
     }

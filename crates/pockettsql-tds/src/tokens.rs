@@ -220,6 +220,10 @@ pub fn encode_fedauthinfo(buf: &mut Vec<u8>, spn: &str, sts_url: &str) {
 }
 
 pub fn encode_info(buf: &mut Vec<u8>, number: i32, state: u8, class: u8, msg: &str) {
+    encode_info_at(buf, number, state, class, msg, 1, "");
+}
+
+fn encode_info_at(buf: &mut Vec<u8>, number: i32, state: u8, class: u8, msg: &str, line: i32, procedure: &str) {
     buf.push(0xAB);
     let len_pos = buf.len();
     buf.extend_from_slice(&0_u16.to_le_bytes());
@@ -229,11 +233,16 @@ pub fn encode_info(buf: &mut Vec<u8>, number: i32, state: u8, class: u8, msg: &s
     buf.push(class);
     write_us_varchar(buf, msg);
     write_b_varchar(buf, "pockettsql");
-    write_b_varchar(buf, "");
-    buf.extend_from_slice(&1_i32.to_le_bytes());
+    write_b_varchar(buf, procedure);
+    buf.extend_from_slice(&line.to_le_bytes());
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
+}
+
+pub(crate) fn encode_message(buf: &mut Vec<u8>, info: &SqlError) {
+    encode_info_at(buf, info.number, info.state, info.severity, &info.message,
+        info.shown_line(), info.procedure.as_deref().unwrap_or_default());
 }
 
 pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
@@ -246,8 +255,8 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     buf.push(err.severity);
     write_us_varchar(buf, &err.message);
     write_b_varchar(buf, "pockettsql");
-    write_b_varchar(buf, "");
-    buf.extend_from_slice(&err.line.to_le_bytes());
+    write_b_varchar(buf, err.procedure.as_deref().unwrap_or_default());
+    buf.extend_from_slice(&err.shown_line().to_le_bytes());
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
@@ -255,14 +264,15 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
         if info.severity > 10 {
             encode_error(buf, info);
         } else {
-            encode_info(buf, info.number, info.state, info.severity, &info.message);
+            encode_message(buf, info);
         }
     }
     encode_termination_info(buf, err);
     if let Some(summary) = err.constraint_summary() {
         encode_error(buf, &summary);
         if err.number == 1505 {
-            encode_info(buf, 3621, 0, 0, "The statement has been terminated.");
+            encode_info_at(buf, 3621, 0, 0, "The statement has been terminated.",
+            err.shown_line(), err.procedure.as_deref().unwrap_or_default());
         }
     }
 }
@@ -276,7 +286,8 @@ pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
         || (matches!(err.origin, ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite)
             && matches!(err.number, 220 | 232 | 244 | 248 | 515 | 547 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152))
     {
-        encode_info(buf, 3621, 0, 0, "The statement has been terminated.");
+        encode_info_at(buf, 3621, 0, 0, "The statement has been terminated.",
+            err.shown_line(), err.procedure.as_deref().unwrap_or_default());
     }
 }
 

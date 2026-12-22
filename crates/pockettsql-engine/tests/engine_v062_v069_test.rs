@@ -35,7 +35,7 @@ fn v062_babelfish_builtin_functions() {
         .unwrap(),
     );
     assert_eq!(rs_ep.rows[0][0], SqlValue::Null);
-    assert_eq!(rs_ep.rows[0][1], SqlValue::String("usp_FailInnerV062".into()));
+    assert_eq!(rs_ep.rows[0][1], SqlValue::String("dbo.usp_FailInnerV062".into()));
 
     // 2. IDENT_SEED / IDENT_INCR & TRIGGER_NESTLEVEL
     sess.execute_batch(

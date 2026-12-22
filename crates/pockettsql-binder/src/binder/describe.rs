@@ -247,9 +247,13 @@ fn collect_vars_in_stmt(
             else_branch,
         } => {
             collect_vars_in_expr(condition, &[], conn, declared, out);
-            collect_vars_in_stmt(then_branch, conn, declared, out);
+            for s in then_branch {
+                collect_vars_in_stmt(s, conn, declared, out);
+            }
             if let Some(el) = else_branch {
-                collect_vars_in_stmt(el, conn, declared, out);
+                for s in el {
+                    collect_vars_in_stmt(s, conn, declared, out);
+                }
             }
         }
         Stmt::BeginEnd(stmts) => {

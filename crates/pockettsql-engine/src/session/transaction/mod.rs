@@ -211,7 +211,7 @@ impl Session {
         self.parseonly = false;
         self.context_info = None;
         self.proc_stack.clear();
-        self.error_origin_proc = None;
+        self.module_name = None;
         self.last_catch_procedure = None;
         self.active_trigger_stack.clear();
         self.ownership_chain_schema = None;
@@ -1450,7 +1450,7 @@ impl Session {
             })
         {
             let elapsed_ms = elapsed_us / 1000;
-            outputs.push(ExecOutput::Message(format!(
+            outputs.push(ExecOutput::message(format!(
                 "SQL Server Execution Times:\n   CPU time = {elapsed_ms} ms,  elapsed time = {elapsed_ms} ms."
             )));
         }
@@ -2088,8 +2088,11 @@ impl Session {
                     self.transaction.mark_write();
                     self.commit_tx()
                 });
-            if result.is_err() {
-                outputs.truncate(start);
+            if let Err(error) = &result {
+                // The client already has what the trigger sent.
+                if error.origin == pockettsql_types::error::ErrorOrigin::StorageLock {
+                    outputs.truncate(start);
+                }
                 if self.transaction.depth() > 0 {
                     self.rollback_tx(None)?;
                 }
@@ -2106,10 +2109,10 @@ impl Session {
             execute(session, outputs)?;
             session.check_attention()
         });
-        if result.is_err() {
-            outputs.truncate(start);
-        } else {
-            self.transaction.mark_write();
+        match &result {
+            Err(error) if !has_triggers || error.origin == pockettsql_types::error::ErrorOrigin::StorageLock => outputs.truncate(start),
+            Err(_) => {}
+            Ok(()) => self.transaction.mark_write(),
         }
         result
     }

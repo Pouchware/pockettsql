@@ -682,10 +682,7 @@ fn evaluate_merge_insert(
     };
 
     if target_cols.len() != values.len() {
-        return Err(SqlError::syntax(
-            "MERGE INSERT column count does not match VALUES count.",
-            1,
-        ));
+        return Err(SqlError::invalid_syntax("MERGE INSERT column count does not match VALUES count."));
     }
 
     let (src_cte, params, scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);

@@ -847,7 +847,7 @@ fn lower_value(
                 }
                 BinaryOp::Concat => {
                     if ctx.vars.compat_level() < 170 {
-                        return Err(SqlError::syntax("Incorrect syntax near '||'.", 1));
+                        return Err(SqlError::invalid_syntax("Incorrect syntax near '||'."));
                     }
                     Ok(BoundExpr {
                         sql: format!(
@@ -1085,7 +1085,7 @@ fn lower_value(
             negated,
         } => {
             if ctx.vars.compat_level() < 160 {
-                return Err(SqlError::syntax("Incorrect syntax near 'DISTINCT'.", 1));
+                return Err(SqlError::invalid_syntax("Incorrect syntax near 'DISTINCT'."));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
             normalize_typed_operands(ctx, &mut operands)?;

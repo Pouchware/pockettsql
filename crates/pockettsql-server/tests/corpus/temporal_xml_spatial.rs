@@ -55,6 +55,46 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
         },
         Scenario {
+            name: "errors_name_the_line_and_procedure_as_called",
+            setup: "",
+            query: "EXEC('CREATE PROCEDURE dbo.loc_p @a INT AS
+SELECT 7;
+SELECT 1 / @a;');
+                    BEGIN TRY EXEC dbo.loc_p 0 END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ERROR_PROCEDURE() END CATCH;
+                    BEGIN TRY EXEC loc_p END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ERROR_PROCEDURE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('
+SELECT 1 WHERE 1 = 1 / 0') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ISNULL(ERROR_PROCEDURE(), '-') END CATCH;
+                    DROP PROCEDURE dbo.loc_p;",
+            expected_rows: vec![vec!["7"], vec!["8134", "3", "dbo.loc_p"],
+                vec!["201", "0", "loc_p", "Procedure or function 'loc_p' expects parameter '@a', which was not supplied."],
+                vec!["8134", "2", "-"]],
+        },
+        Scenario {
+            name: "a_failing_trigger_undoes_its_statement",
+            setup: "",
+            query: "CREATE TABLE dbo.trg_t (a INT);
+                    EXEC('CREATE TRIGGER dbo.trg_r ON dbo.trg_t AFTER INSERT AS
+IF EXISTS (SELECT 1 FROM inserted WHERE a = 1) DECLARE @x INT = 1 / 0
+IF EXISTS (SELECT 1 FROM inserted WHERE a = 2) ROLLBACK
+IF EXISTS (SELECT 1 FROM inserted WHERE a = 2) INSERT dbo.trg_t VALUES (20)');
+                    BEGIN TRY INSERT dbo.trg_t VALUES (1) END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ERROR_PROCEDURE(), @@TRANCOUNT END CATCH;
+                    BEGIN TRY INSERT dbo.trg_t VALUES (2) END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), @@TRANCOUNT END CATCH;
+                    BEGIN TRAN;
+                    BEGIN TRY INSERT dbo.trg_t VALUES (1) END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH;
+                    ROLLBACK;
+                    INSERT dbo.trg_t VALUES (3);
+                    SELECT a FROM dbo.trg_t ORDER BY a;
+                    DROP TABLE dbo.trg_t;",
+            expected_rows: vec![vec!["8134", "2", "trg_r", "0"], vec!["3609", "0"], vec!["8134", "-1"],
+                vec!["3"], vec!["20"]],
+        },
+        Scenario {
             name: "undeclared_variables_fail_the_whole_batch",
             setup: "",
             query: "CREATE TABLE #log (i INT);

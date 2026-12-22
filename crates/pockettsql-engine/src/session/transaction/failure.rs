@@ -15,12 +15,32 @@ pub(in crate::session) struct StatementFailure {
     disposition: Disposition,
     doom_if_caught: bool,
     report_statement_end: bool,
+    inside_trigger: bool,
 }
 
 impl StatementFailure {
+    /// A trigger reports the end of each statement, not only of DML, and
+    /// also when XACT_ABORT ends the batch.
+    pub(in crate::session) fn in_trigger(mut self, inside: bool, error: &SqlError) -> Self {
+        self.inside_trigger = inside;
+        self.report_statement_end |= inside && !error.aborts_batch
+            && is_statement_terminating_error(error.number, true)
+            && !matches!(error.number, 241 | 245 | 8114 | 8169);
+        self
+    }
+
     pub(in crate::session) fn diagnostic(self, error: SqlError) -> SqlError {
         if self.report_statement_end && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::StorageLock) {
             error.with_origin(ErrorOrigin::Dml)
+        } else if self.inside_trigger && self.report_statement_end
+            && error.origin == ErrorOrigin::Projection && error.trailing_info.is_none()
+        {
+            let mut end = SqlError::new(3621, 0, 0, "The statement has been terminated.");
+            end.line = error.line;
+            end.procedure = error.procedure.clone();
+            let mut error = error;
+            error.trailing_info = Some(Box::new(end));
+            error
         } else {
             error
         }
@@ -41,7 +61,7 @@ impl Policy {
         let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
-        let abort = conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
+        let abort = error.aborts_batch || conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
             || (self.xact_abort && !ignore_xact_abort_error(error));
         let disposition = if abort || is_batch_txn_aborting_error(error.number, is_dml) {
             Disposition::Rollback
@@ -58,6 +78,7 @@ impl Policy {
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
             doom_if_caught: abort || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
             report_statement_end: is_dml && disposition != Disposition::Rollback,
+            inside_trigger: false,
         }
     }
 
@@ -91,6 +112,15 @@ impl Session {
         if self.statement_failure(error, error.origin == ErrorOrigin::Dml).doom_if_caught {
             self.transaction.doom();
         }
+    }
+
+    /// Whether the error ends only the procedure or the dynamic batch in
+    /// which it occurs, so that the caller continues.
+    pub(in crate::session) fn ends_scope_only(&self, error: &SqlError) -> bool {
+        let ends_batch = matches!(error.number, 0 | 1088 | 2760 | 4701 | 50000..);
+        self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
+            && matches!(error.origin, ErrorOrigin::Engine) && !ends_batch && !self.xact_abort
+            && (error.number == 2714 || self.statement_failure(error, false).disposition == Disposition::EndBatch)
     }
 
     pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
@@ -127,8 +157,8 @@ fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
         num,
         155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
             | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
-            | 3701 | 3902 | 3903 | 3914 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
-            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 16915 | 16950
+            | 2812 | 3701 | 3902 | 3903 | 3914 | 6106 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
+            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 15151 | 16905 | 16915 | 16950
     )
 }
 

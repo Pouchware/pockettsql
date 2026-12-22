@@ -398,7 +398,9 @@ pub struct Session {
     parseonly: bool,
     context_info: Option<Vec<u8>>,
     proc_stack: Vec<String>,
-    error_origin_proc: Option<String>,
+    /// The running procedure as the caller wrote it, or the trigger. A
+    /// dynamic batch has none.
+    module_name: Option<Arc<str>>,
     last_catch_procedure: Option<String>,
     active_trigger_stack: Vec<(i64, bool)>,
     ownership_chain_schema: Option<String>,
@@ -934,7 +936,7 @@ impl Session {
             parseonly: false,
             context_info: None,
             proc_stack: Vec::new(),
-            error_origin_proc: None,
+            module_name: None,
             last_catch_procedure: None,
             active_trigger_stack: Vec::new(),
             ownership_chain_schema: None,

@@ -4059,5 +4059,27 @@ binary constant; the nullable flag of COALESCE and GREATEST with a binary argume
   resolves the target of SET after the value, but the target of UPDATE before it.
 - An unknown name with `@@` is a local variable.
 
-Known differences: the text after a syntax error is not checked; errors of a module
-do not carry its name; `sql:variable()` with an unknown name reports no error 9501.
+Known differences: the text after a syntax error is not checked; `sql:variable()` with an unknown name reports no error 9501.
+
+## Place and scope of errors
+
+- Every error and message had line 1 and no procedure name. Each statement list
+  now carries the line of each statement, and the innermost list that sees a
+  failure sets the line and the name. The name is the text of the call for a
+  procedure, the name without schema for a trigger, and empty for dynamic SQL.
+- Errors that occur while a call binds its arguments have line 0.
+- A module keeps the text of its batch before CREATE, because the server counts
+  lines from there and returns that text from `OBJECT_DEFINITION`.
+- The results that a procedure sent before an error were lost. They now stay.
+- A compile error in a procedure or in dynamic SQL ends only that scope. The
+  caller continues, and `@@ERROR` and the return status are the error number.
+  XACT_ABORT ON, conversion errors, THROW, 1088, 2760 and 4701 end the batch.
+- A trigger starts with XACT_ABORT ON. An error in it left the row in the table
+  and the caller continued. It now ends the batch and rolls back. After ROLLBACK
+  in a trigger the rows in `inserted` stay readable and the batch ends with 3609;
+  an error that the trigger caught ends it with 3616.
+- ROLLBACK recreated table variables in the user's database, not in temporary
+  storage, because SQLite stores their definition without TEMP.
+
+Known differences: 207 has the line of the statement, not of the column; message
+8153 (NULL eliminated by an aggregate) is not sent; a failed statement in TRY sends no DONE.

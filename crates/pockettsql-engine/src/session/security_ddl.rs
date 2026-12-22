@@ -767,7 +767,8 @@ impl Session {
     pub(super) fn snapshot_table_vars(&self) -> Vec<TableVarSnapshot> {
         let mut out = Vec::new();
         for (k, meta) in &self.temp_tables {
-            if !k.starts_with('@') {
+            // A trigger can still read its rows after it rolls back.
+            if !k.starts_with('@') && k != "inserted" && k != "deleted" {
                 continue;
             }
             let phys = &meta.physical_name;
@@ -813,6 +814,9 @@ impl Session {
             let _ = self
                 .conn
                 .execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_ident(&phys)));
+            // SQLite stores the text without TEMP. Running it as it is would
+            // leave the table in the user's database.
+            let ddl = ddl.replacen("CREATE TABLE", "CREATE TEMP TABLE", 1);
             if self.conn.execute_batch(&ddl).is_err() {
                 continue;
             }
@@ -1638,4 +1642,24 @@ pub(super) fn build_eventdata_xml(
         xml_escape_text(object_type),
         xml_escape_text(tsql_cmd),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn rolled_back_table_variables_stay_out_of_the_database() {
+    let engine = crate::Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let tables = |session: &Session| session.conn.query_row(
+        "SELECT COUNT(*) FROM main.sqlite_master", [], |row| row.get::<_, i64>(0)).unwrap();
+    session.execute_batch("CREATE TABLE dbo.kept(a int)").unwrap();
+    let before = tables(&session);
+    let outputs = session.execute_batch(
+        "DECLARE @t TABLE(a int PRIMARY KEY, b int UNIQUE); BEGIN TRAN; INSERT dbo.kept VALUES(1); \
+         INSERT @t VALUES(1,2); ROLLBACK; INSERT @t VALUES(3,4); SELECT COUNT(*) FROM @t").unwrap();
+    let rows = outputs.iter().find_map(|output| match output {
+        ExecOutput::ResultSet(set) => Some(set.rows.clone()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(rows[0][0].as_i64().unwrap(), Some(2));
+    assert_eq!(tables(&session), before);
 }

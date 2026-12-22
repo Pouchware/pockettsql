@@ -262,6 +262,7 @@ impl Session {
         definition: &str,
         params: &[RpcParam],
         proc_object_id: i64,
+        called: &str,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         if self.nestlevel >= 32 {
@@ -282,13 +283,13 @@ impl Session {
             return Err(SqlError::internal("Corrupt stored procedure definition in __sys_modules."));
         };
 
-        let procedure = cp.name.display();
+        let procedure = cp.name.table_name();
         let missing = |name: &str| SqlError::new(
             201, 16, 4, format!("Procedure or function '{procedure}' expects parameter '@{}', which was not supplied.",
                 name.trim_start_matches('@')),
         );
         let bindings = super::rpc_arguments::bind(
-            &procedure, &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+            procedure, &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
             |p| (p.default.is_none() && !p.is_cursor && p.table_type.is_none()).then(|| missing(&p.name)),
         )?;
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
@@ -408,6 +409,7 @@ impl Session {
             self.rowcount_limit,
             self.textsize,
         );
+        let caller = self.module_name.replace(called.into());
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
         (
             self.nocount,
@@ -432,9 +434,7 @@ impl Session {
         ) = saved_set;
         self.sync_runtime_set_options();
         self.ownership_chain_schema = prev_chain;
-        if exec_res.is_err() && self.error_origin_proc.is_none() {
-            self.error_origin_proc = self.proc_stack.last().cloned();
-        }
+        self.module_name = caller;
         self.proc_id_stack.pop();
         self.runtime.write().proc_id = *self.proc_id_stack.last().unwrap_or(&0);
         self.proc_stack.pop();
@@ -748,7 +748,11 @@ impl Session {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let tmeta = target.table;
             let mut proc_outputs = Vec::new();
-            self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
+            let result = self.run_exec_stmt(exec_stmt, &mut proc_outputs);
+            // The caller sees the messages before the row count.
+            outputs.extend(proc_outputs.iter()
+                .filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))).cloned());
+            result?;
             let mut batches = Vec::new();
             let mut total = 0usize;
             for output in proc_outputs {
@@ -1379,6 +1383,9 @@ impl Session {
         self.nestlevel += 1;
 
         let entry_count = self.rowcount;
+        let caller_abort = self.xact_abort;
+        let in_transaction = self.transaction.depth() > 0;
+        let was_doomed = self.transaction.doomed();
         let mut trig_res = Ok(());
         for t in matching {
             if self
@@ -1407,7 +1414,13 @@ impl Session {
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
                 self.hoist_declares(&ct.body);
-                match self.exec_stmt_list(&ct.body, outputs) {
+                let caller = self.module_name.replace(t.name.as_str().into());
+                // A trigger starts with XACT_ABORT ON whatever its caller set.
+                self.xact_abort = true;
+                let result = self.exec_stmt_list(&ct.body, outputs);
+                self.xact_abort = caller_abort;
+                self.module_name = caller;
+                match result {
                     Ok(FlowSignal::Goto(label)) => {
                         trig_res = Err(SqlError::new(
                             133,
@@ -1419,15 +1432,27 @@ impl Session {
                         ));
                     }
                     Ok(_) => {}
-                    Err(e) => {
+                    Err(mut e) => {
+                        e.aborts_batch = true;
                         trig_res = Err(e);
+                    }
+                }
+                if trig_res.is_ok() && in_transaction {
+                    let ended = if self.transaction.depth() == 0 {
+                        Some((3609, "The transaction ended in the trigger. The batch has been aborted."))
+                    } else if self.transaction.doomed() && !was_doomed {
+                        Some((3616, "An error was raised during trigger execution. The batch has been aborted and the user transaction, if any, has been rolled back."))
+                    } else {
+                        None
+                    };
+                    if let Some((number, message)) = ended {
+                        let mut error = SqlError::new(number, 16, 1, message);
+                        error.aborts_batch = true;
+                        trig_res = Err(error);
                     }
                 }
             } else {
                 trig_res = Err(parsed.err().unwrap_or_else(|| SqlError::internal("Invalid stored trigger definition.")));
-            }
-            if trig_res.is_err() && self.error_origin_proc.is_none() {
-                self.error_origin_proc = self.proc_stack.last().cloned();
             }
             self.proc_id_stack.pop();
             self.proc_stack.pop();
@@ -1468,8 +1493,8 @@ impl Session {
                 self.local_write_l1.clear();
                 self.local_parse_cache.borrow_mut().1.clear();
                 if !*no_infomsgs {
-                    outputs.push(ExecOutput::Message(
-                        "DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into(),
+                    outputs.push(ExecOutput::info(
+                        2528, 0, 1, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.",
                     ));
                 }
                 Ok(())
@@ -1478,8 +1503,8 @@ impl Session {
                 self.fast_stmts.clear();
                 self.conn.flush_prepared_statement_cache();
                 if !*no_infomsgs {
-                    outputs.push(ExecOutput::Message(
-                        "DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into(),
+                    outputs.push(ExecOutput::info(
+                        2528, 0, 1, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.",
                     ));
                 }
                 Ok(())
@@ -1704,12 +1729,12 @@ impl Session {
                     }));
                 } else if !*no_infomsgs {
                     if self.transaction.depth() > 0 {
-                        outputs.push(ExecOutput::Message(format!(
+                        outputs.push(ExecOutput::message(format!(
                             "Transaction information for database '{db}'.\nOldest active transaction:\n    SPID (server process ID): {}",
                             self.session_id
                         )));
                     } else {
-                        outputs.push(ExecOutput::Message(format!(
+                        outputs.push(ExecOutput::message(format!(
                             "No active open transactions for database '{db}'."
                         )));
                     }

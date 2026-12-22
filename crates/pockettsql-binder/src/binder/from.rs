@@ -441,7 +441,7 @@ fn bind_values(
     scope: &[ScopeColumn],
 ) -> Result<BoundValues, SqlError> {
     let Some(first) = rows.first() else {
-        return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
+        return Err(SqlError::invalid_syntax("VALUES clause cannot be empty."));
     };
     if !names.is_empty() {
         validate_relation_names(alias, names, first.len())?;
@@ -1028,10 +1028,7 @@ fn lower_table_function(
         "OPENJSON" => lower_openjson_tvf(args, with_schema, &qual, ctx, outer_scope),
         "STRING_SPLIT" => {
             if args.len() < 2 {
-                return Err(SqlError::syntax(
-                    "STRING_SPLIT requires string and separator arguments.",
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax("STRING_SPLIT requires string and separator arguments."));
             }
             if args.len() >= 3 && ctx.vars.compat_level() < 160 {
                 return Err(SqlError::new(
@@ -1092,10 +1089,7 @@ fn lower_table_function(
                 return Err(SqlError::invalid_object("REGEXP_MATCHES"));
             }
             if args.len() < 2 {
-                return Err(SqlError::syntax(
-                    "REGEXP_MATCHES requires string and pattern arguments.",
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax("REGEXP_MATCHES requires string and pattern arguments."));
             }
             let mut l_args = Vec::with_capacity(args.len());
             for a in args {
@@ -1160,10 +1154,7 @@ fn lower_table_function(
                 return Err(SqlError::invalid_object("REGEXP_SPLIT_TO_TABLE"));
             }
             if args.len() < 2 {
-                return Err(SqlError::syntax(
-                    "REGEXP_SPLIT_TO_TABLE requires string and pattern arguments.",
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax("REGEXP_SPLIT_TO_TABLE requires string and pattern arguments."));
             }
             let mut l_args = Vec::with_capacity(args.len());
             for a in args {
@@ -1272,15 +1263,12 @@ fn lower_table_function(
         }
         "CONTAINSTABLE" | "FREETEXTTABLE" => {
             if args.len() < 3 {
-                return Err(SqlError::syntax(
-                    format!("{fn_upper} requires (table, column, search_condition)."),
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax(format!("{fn_upper} requires (table, column, search_condition).")));
             }
             let tbl_obj = match &args[0] {
                 Expr::Ident(s) => ObjectName::single(s.clone()),
                 Expr::CompoundIdent(parts) => ObjectName { parts: parts.clone() },
-                _ => return Err(SqlError::syntax("First argument to fulltext table must be table name.", 1)),
+                _ => return Err(SqlError::invalid_syntax("First argument to fulltext table must be table name.")),
             };
             let (_, _, meta_opt) = ctx.resolve_table_or_view(&tbl_obj)?;
             let meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&tbl_obj.display()))?;
@@ -1362,7 +1350,7 @@ fn lower_table_function(
         }
         "OPENXML" => {
             if args.len() < 2 {
-                return Err(SqlError::syntax("OPENXML requires (@idoc, rowpattern [, flags]).", 1));
+                return Err(SqlError::invalid_syntax("OPENXML requires (@idoc, rowpattern [, flags])."));
             }
             let handle_i32 = match &args[0] {
                 Expr::Var(v) => ctx
@@ -1425,10 +1413,7 @@ fn lower_table_function(
         "CHANGETABLE" => lower_changetable_tvf(args, &qual, ctx, outer_scope),
         s if s.starts_with("FN_CDC_GET_ALL_CHANGES_") => {
             if args.len() < 3 {
-                return Err(SqlError::syntax(
-                    format!("{} requires (from_lsn, to_lsn, row_filter_option).", name.display()),
-                    1,
-                ));
+                return Err(SqlError::invalid_syntax(format!("{} requires (from_lsn, to_lsn, row_filter_option).", name.display())));
             }
             let ci = &name.table_name()["FN_CDC_GET_ALL_CHANGES_".len()..];
             let (ct_phys, _) = pockettsql_catalog::lookup_cdc_capture_instance(ctx.conn, ci)?
@@ -1778,7 +1763,7 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
         return Err(SqlError::invalid_object("OPENJSON"));
     }
     if args.is_empty() {
-        return Err(SqlError::syntax("OPENJSON requires at least 1 argument.", 1));
+        return Err(SqlError::invalid_syntax("OPENJSON requires at least 1 argument."));
     }
     let mut lowered_args = Vec::with_capacity(args.len());
     for a in args {
@@ -1849,11 +1834,11 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
 
 fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, outer_scope: &[ScopeColumn]) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     if args.len() < 2 {
-        return Err(SqlError::syntax("CHANGETABLE requires (CHANGES table, sync_version).", 1));
+        return Err(SqlError::invalid_syntax("CHANGETABLE requires (CHANGES table, sync_version)."));
     }
     let tbl_display = match &args[0] {
         Expr::String { value, .. } => value.clone(),
-        _ => return Err(SqlError::syntax("Invalid CHANGETABLE table argument.", 1)),
+        _ => return Err(SqlError::invalid_syntax("Invalid CHANGETABLE table argument.")),
     };
     let (sch, tbl_name) = match tbl_display.rsplit_once('.') {
         Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),

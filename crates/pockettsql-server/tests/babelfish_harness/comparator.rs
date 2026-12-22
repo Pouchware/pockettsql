@@ -119,6 +119,7 @@ pub fn exec_outputs_to_outcomes(
                     | ExecOutput::EnvDbChange { .. }
                     | ExecOutput::ScalarReturn { .. }
                     | ExecOutput::Done
+                    | ExecOutput::Uncounted
                     | ExecOutput::ReturnValue { .. } => {}
                 }
             }

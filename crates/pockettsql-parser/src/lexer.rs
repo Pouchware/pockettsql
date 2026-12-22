@@ -65,6 +65,8 @@ pub enum TokenKind {
     Tilde,
     Colon,
     ColonColon,
+    LBrace,
+    RBrace,
 }
 
 #[derive(Logos, Debug, PartialEq)]
@@ -108,7 +110,7 @@ enum RawToken {
     Hex,
 
     #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]*)?")]
-    #[regex(r"[0-9]+\.[eE][+-]?[0-9]*")]
+    #[regex(r"[0-9]+\.([eE][+-]?[0-9]*)?")]
     #[regex(r"[0-9]+[eE][+-]?[0-9]*")]
     #[regex(r"\.[0-9]+([eE][+-]?[0-9]*)?")]
     Float,
@@ -119,6 +121,10 @@ enum RawToken {
     #[regex(r"[\p{L}_][\p{L}0-9_$#]*")]
     Ident,
 
+    #[token("{")]
+    LBrace,
+    #[token("}")]
+    RBrace,
     #[token("::")]
     ColonColon,
     #[token(":")]
@@ -335,6 +341,8 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                 }
                 RawToken::Int => TokenKind::IntLit(slice.to_string()),
                 RawToken::Ident => TokenKind::Ident(slice.to_string()),
+                RawToken::LBrace => TokenKind::LBrace,
+                RawToken::RBrace => TokenKind::RBrace,
                 RawToken::ColonColon => TokenKind::ColonColon,
                 RawToken::Colon => TokenKind::Colon,
                 RawToken::NeqAngle | RawToken::NeqBang => TokenKind::Neq,

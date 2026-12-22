@@ -50,10 +50,10 @@ pub(super) fn register_scalar_udf_hook(
     let table_clock = Arc::clone(&clock);
     let rt_scalar = Arc::clone(&runtime);
     let pc_scalar = parse_cache.clone();
-    let _ = conn.create_scalar_function(
+    let _ = pockettsql_catalog::functions::reg_volatile(
+        conn,
         "tsql_eval_scalar_udf",
         -1,
-        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
         move |ctx| {
             if ctx.len() < 2 {
                 return Err(rusqlite::Error::UserFunctionError(

@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod definition;
 pub mod lexer;
 pub mod parser;
 mod relations;

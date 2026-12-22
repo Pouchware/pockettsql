@@ -2019,6 +2019,9 @@ impl Session {
                         )
                         .map_err(|e| self.map_sqlite_err(e))?;
                 } else if let Some(mm) = find_module(&self.conn, src_schema, obj_name, None)? {
+                    if self.definition_calling(src_schema, obj_name)?.is_some() {
+                        return Err(SqlError::new(15348, 16, 1, "Cannot transfer a schemabound object."));
+                    }
                     if !src_schema.eq_ignore_ascii_case(target_schema)
                         && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
                     {

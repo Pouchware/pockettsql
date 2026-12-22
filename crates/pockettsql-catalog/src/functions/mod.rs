@@ -488,6 +488,63 @@ where
     )
 }
 
+const GENERATED: &str = "generated_";
+
+/// SQLite accepts only deterministic functions in generated columns. The twin
+/// of a volatile function is marked as such: SQLite evaluates it once for each
+/// statement, unless its arguments read a column.
+pub fn reg_volatile<F, T>(conn: &Connection, name: &str, n_arg: i32, f: F) -> rusqlite::Result<()>
+where
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + Sync + 'static,
+    T: rusqlite::types::ToSql,
+{
+    let f = Arc::new(f);
+    let twin = Arc::clone(&f);
+    conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, move |ctx| f(ctx))?;
+    conn.create_scalar_function(
+        format!("{GENERATED}{name}").as_str(),
+        if n_arg == 0 { -1 } else { n_arg },
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| twin(ctx),
+    )
+}
+
+/// Replace volatile functions by their twins in the expression of a generated
+/// column. `row_column` makes NEWID differ between rows.
+pub fn generated_expression(conn: &Connection, sql: &str, row_column: Option<&str>) -> rusqlite::Result<String> {
+    if !sql.contains("tsql_") {
+        return Ok(sql.to_owned());
+    }
+    let twins = conn.prepare("SELECT DISTINCT name FROM pragma_function_list WHERE name LIKE 'generated\\_tsql\\_%' ESCAPE '\\'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        let len = if c == '\'' || c == '"' {
+            // A doubled quote reads as two adjacent strings.
+            rest[1..].find(c).map_or(rest.len(), |end| end + 2)
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len())
+        } else {
+            c.len_utf8()
+        };
+        let (token, tail) = rest.split_at(len);
+        rest = tail;
+        if token.starts_with("tsql_") && twins.contains(&format!("{GENERATED}{token}")) {
+            out.push_str(GENERATED);
+            out.push_str(token);
+            if token == "tsql_newid" && let (Some(column), Some(tail)) = (row_column, rest.strip_prefix("()")) {
+                out.push_str(&format!("({})", pockettsql_types::sqlite_ident(column)));
+                rest = tail;
+            }
+        } else {
+            out.push_str(token);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn reg_fn<F, T>(
     conn: &Connection,
     name: &str,
@@ -495,8 +552,8 @@ pub(super) fn reg_fn<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + Sync + 'static,
     T: rusqlite::types::ToSql,
 {
-    conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, f)
+    reg_volatile(conn, name, n_arg, f)
 }

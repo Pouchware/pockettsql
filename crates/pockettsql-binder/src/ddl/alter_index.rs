@@ -147,7 +147,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
         match action {
             AlterTableAction::AddColumn(col) => {
                 let mut col = col.clone();
-                check_computed(table, std::slice::from_ref(&col), &[])?;
+                check_computed(conn, table, std::slice::from_ref(&col), &[])?;
                 let mut generator = constraint_names::Generator::new(conn, meta.schema_id, &meta.table_name, meta.object_id);
                 generator.column(&mut col)?;
                 generator.record(meta.object_id)?;
@@ -774,7 +774,7 @@ fn execute_add_constraint(
             } else {
                 check_column_id
             };
-            record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"))?;
+            record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"), definition::definition(expr).as_deref())?;
             if with_check {
                 validate_table_constraints_in_conn(conn, database, meta, Some(&ck_name), false)?;
             } else {
@@ -982,6 +982,8 @@ fn create_index_inner(
         col_names.push(name);
     }
 
+    let used = col_names.iter().chain(&stmt.included_columns).map(String::as_str);
+    determinism::check_indexed(conn, meta, &stmt.name, used)?;
     for key in &stmt.included_columns {
         if !meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
             return Err(SqlError::invalid_column(key));
@@ -1039,7 +1041,7 @@ fn create_index_inner(
         return Ok(());
     }
     conn.execute(
-        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json, is_clustered) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7, ?2=1)",
+        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json, is_clustered, tsql_filter) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7, ?2=1, ?8)",
         params![
             meta.object_id,
             next_idx,
@@ -1048,6 +1050,7 @@ fn create_index_inner(
             has_filter,
             filter_def,
             col_names.join(","),
+            stmt.where_clause.as_ref().and_then(definition::filter_definition),
         ],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1119,6 +1122,7 @@ pub fn execute_create_statistics(
     if dup > 0 {
         return Err(SqlError::object_already_exists(name));
     }
+    determinism::check_indexed(conn, &meta, name, columns.iter().map(String::as_str))?;
 
     let filter_def = if let Some(w) = where_clause {
         let col_scope = DdlScope::catalog(&meta);

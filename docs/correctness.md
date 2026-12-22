@@ -4175,8 +4175,40 @@ An expression that only starts with a parenthesis, such as `AS (a + 1) * 2`, gav
 error 102. Computed columns now accept PRIMARY KEY and UNIQUE, and with PERSISTED
 also NOT NULL, CHECK and REFERENCES, in the column, in the table and in ALTER
 TABLE ADD. CHECK constraints of a table can read them. Errors 1711, 1764 and 8183
-reject the other combinations. Known difference: `sys.computed_columns` shows the
-expression as it was written, not in the normalized form of the server.
+reject the other combinations.
+
+A computed column can call GETDATE, NEWID, SUSER_SNAME and other volatile
+functions. SQLite only accepts deterministic functions there, so each volatile
+function has a second registration with the prefix `generated_`. Persisting such
+a column gives 4936 and indexing it 2729. An index on a float column that is not
+persisted gives 2799. A user function without SCHEMABINDING counts as
+non-deterministic. Known differences: a conversion between text and datetime does
+not count as non-deterministic, `COLUMNPROPERTY(..., 'IsDeterministic')` is NULL,
+a column with its table name (`t.a`) and OBJECT_NAME are not accepted, and
+CRYPT_GEN_RANDOM gives one value for all rows of a statement.
+
+### Stored definitions
+
+`definition` in `sys.computed_columns`, `sys.check_constraints` and
+`sys.default_constraints`, and `filter_definition` in `sys.indexes`, have the
+normalized text of the server, for example `([a]=(2) OR [a]=(1))` for
+`a IN (1, 2)`. Earlier versions showed the SQLite expression for checks and
+filters. Databases from those versions keep the old text until the constraint or
+index is created again. A function that a definition calls cannot be dropped,
+altered, renamed or moved (3729, 15336, 15348). Known differences: a type without
+a length shows the default length, `sysname` shows as `nvarchar(128)`, and PARSE
+shows as CONVERT.
+
+### Operators and literals
+
+The bitwise operators `&`, `|` and `^` have the precedence of `+` and `-` and
+group from the left. Earlier versions bound `&` tighter than `^` and `|`, and all
+three looser than `+`, so `1|2&4` gave 1 instead of 0. A unary minus covers a
+whole product: `-a * b` is `-(a * b)`. A default accepts arithmetic without
+parentheses (`DEFAULT 1 + 2`). A number can end with its point (`1.`). The ODBC
+escapes `{d}`, `{t}`, `{ts}`, `{guid}` and `{fn}` are accepted. Known difference:
+`{fn CONVERT(x, SQL_VARCHAR)}` gives error 102, and an impossible date in an
+escape gives 242 instead of 241.
 
 ### Indexes in a table declaration
 

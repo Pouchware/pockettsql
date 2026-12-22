@@ -170,7 +170,11 @@ impl Session {
             self.require_schema(name)?;
         }
         match self.object_kind(name)? {
-            Some(found) if found == kind => Ok(()),
+            Some(found) if found == kind => match self.function_user(kind, name)? {
+                Some(user) => Err(SqlError::new(3729, 16, 3, format!(
+                    "Cannot ALTER '{}' because it is being referenced by object '{user}'.", name.display()))),
+                None => Ok(()),
+            },
             Some(_) => Err(SqlError::new(2010, 16, 1, format!(
                 "Cannot perform alter on '{}' because it is an incompatible object type.", name.display()))),
             None if write == ModuleWrite::Alter => {
@@ -182,13 +186,41 @@ impl Session {
         }
     }
 
+    /// The table or constraint whose definition calls the function.
+    fn function_user(&self, kind: Kind, name: &ObjectName) -> Result<Option<String>, SqlError> {
+        if kind != Kind::Function {
+            return Ok(None);
+        }
+        self.definition_calling(name.schema_name().unwrap_or("dbo"), name.table_name())
+    }
+
+    pub(super) fn definition_calling(&self, schema: &str, function: &str) -> Result<Option<String>, SqlError> {
+        let mut statement = self.conn.prepare(
+            "SELECT t.name, c.computed_definition FROM __sys_columns c JOIN __sys_tables t ON t.object_id=c.object_id
+                 WHERE instr(c.computed_definition, '.')
+             UNION ALL SELECT name, tsql_definition FROM __sys_check_constraints WHERE instr(tsql_definition, '.')
+             UNION ALL SELECT default_constraint_name, default_definition FROM __sys_columns
+                 WHERE default_constraint_name IS NOT NULL AND instr(default_definition, '.')")
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let definitions = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>).map_err(|e| self.map_sqlite_err(e))?;
+        Ok(definitions.into_iter().find(|(_, definition)| {
+            pockettsql_parser::definition::called_functions(definition).iter()
+                .any(|(s, f)| s.eq_ignore_ascii_case(schema) && f.eq_ignore_ascii_case(function))
+        }).map(|(user, _)| user))
+    }
+
     pub(super) fn check_drop(&self, name: &ObjectName, kind: Kind, if_exists: bool) -> Result<(), SqlError> {
         if name.table_name().starts_with('#') {
             return Ok(());
         }
         let shown = name.display();
         match self.object_kind(name)? {
-            Some(found) if found == kind => Ok(()),
+            Some(found) if found == kind => match self.function_user(kind, name)? {
+                Some(user) => Err(SqlError::new(3729, 16, 1, format!(
+                    "Cannot DROP FUNCTION '{shown}' because it is being referenced by object '{user}'."))),
+                None => Ok(()),
+            },
             Some(found) => {
                 let (wanted, found) = (kind.word(), found.word());
                 Err(SqlError::new(3705, 16, 1, format!(

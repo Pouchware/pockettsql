@@ -412,5 +412,62 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["8183"],
             ],
         },
+        Scenario {
+            name: "bitwise_operators_bind_like_addition",
+            setup: "CREATE TABLE BitOrder (a INT, b AS a | 1 & 6, CHECK (a | 1 & 6 >= 0)); INSERT BitOrder (a) VALUES (1), (6), (9);",
+            query: "SELECT 1|2&4, 1^3&2, 1|2^3, 4|1+1, 5&6|1, 2*3&5, -7*2&3;
+                    SELECT a, b, a^a&3 FROM BitOrder WHERE a|2&3 > 2 ORDER BY a;
+                    SELECT 1.+2, 1.*3, .5, 10./4, {d '2020-01-02'}, {ts '2020-01-02 03:04:05'}, {fn UCASE('a')};",
+            expected_rows: vec![
+                vec!["0", "2", "0", "6", "5", "4", "2"],
+                vec!["1", "0", "0"],
+                vec!["9", "0", "0"],
+                vec!["3", "3", "0.5", "2.500000", "2020-01-02 00:00:00", "2020-01-02 03:04:05", "A"],
+            ],
+        },
+        Scenario {
+            name: "stored_definitions_are_normalized",
+            setup: "CREATE FUNCTION dbo.DefTen (@a INT) RETURNS INT AS BEGIN RETURN @a * 10 END;
+                    GO
+                    CREATE TABLE DefText (a INT DEFAULT 1 + 2 * 3 NOT NULL, b INT DEFAULT -1, c VARCHAR(20) DEFAULT 'it''s' + 'x', d DATETIME DEFAULT CURRENT_TIMESTAMP,
+                      e AS (a + 1) * 2 - b, f AS CASE WHEN a > 1 AND b IN (1, 2) THEN -a ELSE a * 1e2 END, g AS YEAR(d), h AS IIF(a = 1, 'x', N'y'),
+                      i AS CAST(a AS VARCHAR(10)) + c, j AS dbo.DefTen(a), k AS DATEDIFF(dd, d, GETDATE()), l AS NEWID(),
+                      CONSTRAINT dt1 CHECK (a IN (1, 2, 7) OR b BETWEEN 1 AND 5 + 1), CONSTRAINT dt2 CHECK (NOT (c LIKE 'z%' AND a + 1 = 3) AND (a > 0 OR b > 0)));
+                    CREATE INDEX dt_ix ON DefText (a) WHERE a > 1 AND c IS NOT NULL AND b IN (1, -1);",
+            query: "SELECT name, definition FROM sys.computed_columns WHERE object_id = OBJECT_ID('DefText') ORDER BY column_id;
+                    SELECT definition FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('DefText') ORDER BY parent_column_id;
+                    SELECT definition FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID('DefText') ORDER BY name;
+                    SELECT filter_definition FROM sys.indexes WHERE name = 'dt_ix';
+                    INSERT DefText (d) VALUES (GETDATE()), (GETDATE());
+                    SELECT a, b, c, e, j, k FROM DefText; SELECT COUNT(DISTINCT l) FROM DefText;
+                    BEGIN TRY EXEC ('CREATE INDEX dt_k ON DefText (k)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('ALTER TABLE DefText ADD m AS GETDATE() PERSISTED') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('DROP FUNCTION dbo.DefTen') END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC ('ALTER FUNCTION dbo.DefTen (@a INT) RETURNS INT AS BEGIN RETURN @a END') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["e", "(([a]+(1))*(2)-[b])"],
+                vec!["f", "(case when [a]>(1) AND ([b]=(2) OR [b]=(1)) then  -[a] else [a]*(1.0000000000000000e+002) end)"],
+                vec!["g", "(datepart(year,[d]))"],
+                vec!["h", "(case when [a]=(1) then 'x' else N'y' end)"],
+                vec!["i", "(CONVERT([varchar](10),[a])+[c])"],
+                vec!["j", "([dbo].[DefTen]([a]))"],
+                vec!["k", "(datediff(day,[d],getdate()))"],
+                vec!["l", "(newid())"],
+                vec!["((1)+(2)*(3))"],
+                vec!["((-1))"],
+                vec!["('it''s'+'x')"],
+                vec!["(getdate())"],
+                vec!["([a]=(7) OR [a]=(2) OR [a]=(1) OR [b]>=(1) AND [b]<=((5)+(1)))"],
+                vec!["(NOT ([c] like 'z%' AND ([a]+(1))=(3)) AND ([a]>(0) OR [b]>(0)))"],
+                vec!["([a]>(1) AND [c] IS NOT NULL AND [b] IN ((1), (-1)))"],
+                vec!["7", "-1", "it'sx", "17", "70", "0"],
+                vec!["7", "-1", "it'sx", "17", "70", "0"],
+                vec!["2"],
+                vec!["2729"],
+                vec!["4936"],
+                vec!["Cannot DROP FUNCTION 'dbo.DefTen' because it is being referenced by object 'DefText'."],
+                vec!["3729"],
+            ],
+        },
     ]
 }

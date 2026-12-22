@@ -872,10 +872,11 @@ pub fn record_check_constraint(
     parent_column_id: i32,
     name: &str,
     definition: &str,
+    tsql: Option<&str>,
 ) -> Result<(), SqlError> {
     conn.execute(
-        "INSERT INTO __sys_check_constraints (parent_object_id, parent_column_id, name, definition) VALUES (?1, ?2, ?3, ?4)",
-        params![parent_object_id, parent_column_id, name, definition],
+        "INSERT INTO __sys_check_constraints (parent_object_id, parent_column_id, name, definition, tsql_definition) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![parent_object_id, parent_column_id, name, definition, tsql],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(())

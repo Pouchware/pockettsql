@@ -288,7 +288,7 @@ SELECT object_id, name, index_id,
        1 AS allow_row_locks,
        1 AS allow_page_locks,
        has_filter,
-       filter_definition,
+       COALESCE(tsql_filter, filter_definition) AS filter_definition,
        0 AS auto_created
 FROM __sys_indexes
 UNION ALL
@@ -303,7 +303,7 @@ DROP VIEW IF EXISTS __view_sys_stats;
 CREATE VIEW __view_sys_stats AS
 SELECT object_id, name, index_id AS stats_id,
        0 AS auto_created, 0 AS user_created, 0 AS no_recompute,
-       has_filter, filter_definition,
+       has_filter, COALESCE(tsql_filter, filter_definition) AS filter_definition,
        0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
        0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
 FROM __sys_indexes
@@ -932,7 +932,7 @@ SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
     s.name AS CONSTRAINT_SCHEMA,
     cc.name AS CONSTRAINT_NAME,
-    cc.definition AS CHECK_CLAUSE
+    COALESCE(cc.tsql_definition, cc.definition) AS CHECK_CLAUSE
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id;
@@ -1065,7 +1065,7 @@ SELECT
     0 AS is_not_for_replication,
     cc.is_not_trusted AS is_not_trusted,
     cc.parent_column_id AS parent_column_id,
-    cc.definition AS definition,
+    COALESCE(cc.tsql_definition, cc.definition) AS definition,
     1 AS uses_database_collation,
     EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=cc.name AND g.parent_object_id=cc.parent_object_id) AS is_system_named
 FROM __sys_check_constraints cc

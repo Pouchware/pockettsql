@@ -601,7 +601,7 @@ impl Session {
         }
         // Check constraints
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT name, definition, is_disabled FROM __sys_check_constraints WHERE parent_object_id = ?1",
+            "SELECT name, COALESCE(tsql_definition, definition), is_disabled FROM __sys_check_constraints WHERE parent_object_id = ?1",
         ) && let Ok(mut ck_rows) = stmt.query(params![tm.object_id])
         {
             while let Ok(Some(r)) = ck_rows.next() {

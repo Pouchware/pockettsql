@@ -80,7 +80,7 @@ impl SqlError {
     pub fn constraint_creation(number: i32, state: u8, message: impl Into<String>) -> Self {
         Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
             summary_state: u8::from(matches!(number, 1505 | 1753 | 1757 | 1761 | 1762 | 1763 | 1767 | 1768 | 1770 | 1773 | 1774
-                | 1776 | 1778 | 1785 | 1902 | 1944 | 2714)),
+                | 1776 | 1778 | 1785 | 1902 | 1944 | 2714 | 2729)),
             local_binding: number != 2714,
         })
     }

@@ -168,10 +168,11 @@ impl<'a> Parser<'a> {
             TokenKind::Le | TokenKind::BangGt => Some((BinaryOp::Le, 30, 31)),
             TokenKind::Gt => Some((BinaryOp::Gt, 30, 31)),
             TokenKind::Ge | TokenKind::BangLt => Some((BinaryOp::Ge, 30, 31)),
-            TokenKind::Pipe => Some((BinaryOp::BitOr, 40, 41)),
+            // T-SQL gives bitwise operators the precedence of + and -.
+            TokenKind::Pipe => Some((BinaryOp::BitOr, 50, 51)),
             TokenKind::PipePipe => Some((BinaryOp::Concat, 50, 51)),
-            TokenKind::Caret => Some((BinaryOp::BitXor, 42, 43)),
-            TokenKind::Amp => Some((BinaryOp::BitAnd, 44, 45)),
+            TokenKind::Caret => Some((BinaryOp::BitXor, 50, 51)),
+            TokenKind::Amp => Some((BinaryOp::BitAnd, 50, 51)),
             TokenKind::Plus => Some((BinaryOp::Add, 50, 51)),
             TokenKind::Minus => Some((BinaryOp::Sub, 50, 51)),
             TokenKind::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -191,7 +192,8 @@ impl<'a> Parser<'a> {
         if self.eat_tok(&TokenKind::Minus) {
             return Ok(Expr::Unary {
                 op: UnaryOp::Minus,
-                expr: Box::new(self.parse_expr_bp(70)?),
+                // -a * b is -(a * b).
+                expr: Box::new(self.parse_expr_bp(60)?),
             });
         }
         if self.eat_tok(&TokenKind::Tilde) {
@@ -295,6 +297,74 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// ODBC escapes: `{d '…'}`, `{t '…'}`, `{ts '…'}`, `{guid '…'}` and `{fn …}`.
+    fn parse_odbc_escape(&mut self) -> Result<Expr, SqlError> {
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: ObjectName { parts: vec![name.into()] },
+            distinct: false,
+            args: args.into_iter().map(FunctionArg::Expr).collect(),
+            within_group: None,
+            over: None,
+            ignore_nulls: false,
+        };
+        let convert = |sql_type, expr, style: i32| Expr::Convert {
+            sql_type, expr: Box::new(expr), style: Some(Box::new(Expr::Int(style.to_string()))), is_try: false,
+        };
+        let today = || convert(SqlType::VarChar(Some(10)), call("GETDATE", Vec::new()), 23);
+        if self.eat_kw("FN") {
+            let Expr::FunctionCall { mut name, distinct, mut args, within_group, over, ignore_nulls } = self.parse_primary_atom()? else {
+                return Err(self.unexpected());
+            };
+            let native = match name.table_name().to_ascii_uppercase().as_str() {
+                "NOW" => "GETDATE",
+                "UCASE" => "UPPER",
+                "LCASE" => "LOWER",
+                "LENGTH" => "LEN",
+                "IFNULL" => "ISNULL",
+                "CURDATE" | "CURRENT_DATE" => return Ok(today()),
+                "CURTIME" | "CURRENT_TIME" => return Ok(convert(SqlType::VarChar(Some(8)), call("GETDATE", Vec::new()), 108)),
+                "MOD" if args.len() == 2 => {
+                    let (Some(FunctionArg::Expr(right)), Some(FunctionArg::Expr(left))) = (args.pop(), args.pop()) else {
+                        return Err(self.unexpected());
+                    };
+                    return Ok(Expr::BinaryOp { op: BinaryOp::Mod, left: Box::new(left), right: Box::new(right) });
+                }
+                part @ ("DAYOFWEEK" | "DAYOFYEAR" | "DAYOFMONTH" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER" | "WEEK") => {
+                    let part = match part { "DAYOFWEEK" => "weekday", "DAYOFMONTH" => "day", other => other };
+                    args.insert(0, FunctionArg::Expr(Expr::Ident(part.to_ascii_lowercase())));
+                    "DATEPART"
+                }
+                _ => "",
+            };
+            if !native.is_empty() {
+                name = ObjectName { parts: vec![native.into()] };
+            }
+            return Ok(Expr::FunctionCall { name, distinct, args, within_group, over, ignore_nulls });
+        }
+        let kind = self.parse_identifier()?.to_ascii_lowercase();
+        let Some(Token { kind: TokenKind::StringLit { value, .. }, .. }) = self.peek().cloned() else {
+            return Err(self.unexpected());
+        };
+        self.advance();
+        let text = Expr::String { value, is_unicode: false };
+        let (sql_type, expr) = match kind.as_str() {
+            "d" | "ts" => (SqlType::DateTime, text),
+            "t" => {
+                let space = Expr::String { value: " ".into(), is_unicode: false };
+                let join = |left, right| Expr::BinaryOp { op: BinaryOp::Add, left: Box::new(left), right: Box::new(right) };
+                (SqlType::DateTime, join(join(today(), space), text))
+            }
+            "guid" => (SqlType::UniqueIdentifier, text),
+            _ => return Err(SqlError::new(155, 15, 1, format!(
+                "'{kind}' is not a recognized ODBC date/time extension option."))),
+        };
+        if sql_type == SqlType::DateTime {
+            // The escape has the ODBC canonical format, whatever DATEFORMAT is.
+            return Ok(convert(sql_type, expr, 121));
+        }
+        Ok(Expr::Cast { expr: Box::new(expr), sql_type, is_try: false })
+    }
+
     pub(super) fn parse_primary_atom(&mut self) -> Result<Expr, SqlError> {
         if self.eat_kw("NULL") {
             return Ok(Expr::Null);
@@ -304,6 +374,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("FALSE") {
             return Ok(Expr::Bool(false));
+        }
+        if self.eat_tok(&TokenKind::LBrace) {
+            let value = self.parse_odbc_escape()?;
+            self.expect_tok(&TokenKind::RBrace)?;
+            return Ok(value);
         }
         if self.eat_kw("EXISTS") {
             self.expect_tok(&TokenKind::LParen)?;

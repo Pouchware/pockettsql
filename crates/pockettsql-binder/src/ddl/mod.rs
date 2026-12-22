@@ -3,7 +3,7 @@ use pockettsql_catalog::{
     ColumnCatalogMeta, TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
     record_check_constraint, set_temporal_enabled, upsert_temporal_meta,
 };
-use pockettsql_parser::{
+use pockettsql_parser::{definition,
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
     ObjectName, ReferentialAction, TableConstraint,
 };
@@ -20,6 +20,7 @@ mod constraint_names;
 mod declaration;
 pub use declaration::{check_indexes, check_batch, check_statement};
 mod dependents;
+mod determinism;
 mod foreign_keys;
 mod keys;
 pub use keys::key_size_limit;
@@ -569,7 +570,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         if let Some(ck) = &col.check_expr {
             let ck_sql = lower_ddl_expr(ck, conn, &constraint_scope)?;
             let ck_name = constraint_name(&col.check_constraint_name)?;
-            record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
+            record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"), definition::definition(ck).as_deref())?;
         }
     }
     for constraint in &stmt.constraints {
@@ -578,7 +579,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             let ck_name = constraint_name(name)?;
             let used = constraint_names::single_column(expr, conn, &constraint_scope, stmt.columns.iter().map(|c| c.name.as_str()))?;
             let column = used.and_then(|name| stmt.columns.iter().position(|c| c.name == name)).map_or(0, |i| i as i32 + 1);
-            record_check_constraint(conn, object_id, column, &ck_name, &format!("({ck_sql})"))?;
+            record_check_constraint(conn, object_id, column, &ck_name, &format!("({ck_sql})"), definition::definition(expr).as_deref())?;
         }
     }
 
@@ -785,7 +786,7 @@ pub fn build_temp_table_ddl(
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(&ObjectName::single(table), columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
-    check_computed(table, columns, constraints)?;
+    check_computed(conn, table, columns, constraints)?;
     let scope = DdlScope::definitions(columns);
     let constraint_scope = DdlScope::complete(columns, conn, &scope)?;
     let mut parts = Vec::with_capacity(columns.len() + 1);
@@ -890,7 +891,7 @@ fn is_computed(columns: &[ColumnDef], name: &str) -> bool {
 }
 
 /// The constraints that a computed column accepts depend on PERSISTED.
-fn check_computed(table: &str, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Result<(), SqlError> {
+fn check_computed(conn: &Connection, table: &str, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Result<(), SqlError> {
     let indexed = |name: &str| declaration::inline_indexes(constraints)
         .any(|i| i.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)));
     for column in columns.iter().filter(|c| c.computed_expr.is_some()) {
@@ -902,6 +903,7 @@ fn check_computed(table: &str, columns: &[ColumnDef], constraints: &[TableConstr
                 "Only UNIQUE or PRIMARY KEY constraints can be created on computed columns, while CHECK, FOREIGN KEY, and NOT NULL constraints require that computed columns be persisted."));
         }
     }
+    determinism::check_declared(conn, table, columns, constraints)?;
     for constraint in constraints {
         if let TableConstraint::ForeignKey { columns: names, .. } = constraint
             && let Some(name) = names.iter().find(|name| columns.iter()
@@ -937,7 +939,7 @@ fn name_constraints<'a>(
     for column in &mut stmt.columns {
         generator.column(column)?;
     }
-    check_computed(stmt.name.table_name(), &stmt.columns, &stmt.constraints)?;
+    check_computed(conn, stmt.name.table_name(), &stmt.columns, &stmt.constraints)?;
     let scope = DdlScope::complete(&stmt.columns, conn, &DdlScope::definitions(&stmt.columns))?;
     for column in &stmt.columns {
         constraint_names::check_own_column(column, stmt.name.table_name(), conn, &scope,
@@ -1056,6 +1058,9 @@ fn build_column_sql_with_scope_named(
         let mut ctx = table_scope.context(conn);
         let be = lower_expr(comp_expr, &mut ctx, &table_scope.columns)?;
         let expr_sql = inline_ddl_params(&be.sql, &ctx.params);
+        let row_column = table_scope.columns.first().map(|c| c.physical_name.as_str());
+        let expr_sql = pockettsql_catalog::functions::generated_expression(conn, &expr_sql, row_column)
+            .map_err(|e| SqlError::internal(e.to_string()))?;
         let collation = be.sql_type.is_string().then(|| {
             crate::expr::projected_collation(comp_expr, &ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS")
         });

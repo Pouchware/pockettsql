@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS __sys_indexes (
     is_unique_constraint INTEGER NOT NULL DEFAULT 0,
     has_filter INTEGER NOT NULL DEFAULT 0,
     filter_definition TEXT NULL,
+    tsql_filter TEXT NULL,
     is_disabled INTEGER NOT NULL DEFAULT 0,
     columns_json TEXT NOT NULL,
     PRIMARY KEY (object_id, index_id)
@@ -260,6 +261,7 @@ CREATE TABLE IF NOT EXISTS __sys_check_constraints (
     parent_column_id INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
     definition TEXT NOT NULL,
+    tsql_definition TEXT NULL,
     is_disabled INTEGER NOT NULL DEFAULT 0,
     is_not_trusted INTEGER NOT NULL DEFAULT 0
 );

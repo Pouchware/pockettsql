@@ -615,8 +615,8 @@ fn computed_definitions_survive_reopen_without_becoming_defaults() {
         let values = rows(&mut s, "SELECT definition,CAST(is_persisted AS INT)
             FROM sys.computed_columns WHERE object_id=OBJECT_ID(N'dbo.Formulas') ORDER BY column_id");
         assert_eq!(values, vec![
-            vec![SqlValue::String("REPLACE(k,N'a',N'x')".into()), SqlValue::Int(1)],
-            vec![SqlValue::String("(CHARINDEX(N'a',k))".into()), SqlValue::Int(0)],
+            vec![SqlValue::String("(replace([k],N'a',N'x'))".into()), SqlValue::Int(1)],
+            vec![SqlValue::String("(charindex(N'a',[k]))".into()), SqlValue::Int(0)],
         ]);
     }
     std::fs::remove_dir_all(dir).unwrap();

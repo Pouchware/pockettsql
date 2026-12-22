@@ -587,7 +587,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             .unwrap_or(0x9E37_79B9_7F4A_7C15),
     ));
     let rand_state_fn = std::sync::Arc::clone(&rand_state);
-    conn.create_scalar_function("tsql_rand", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_rand", -1, move |ctx| {
         let mut s = if !ctx.is_empty() {
             match ctx.get_raw(0) {
                 ValueRef::Null => return Ok(Value::Null),

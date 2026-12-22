@@ -90,9 +90,15 @@ impl Session {
         let bound = match &target {
             Target::Column(meta, column) => self.schema_bound(meta, Some(column))?,
             Target::Table(meta) => self.schema_bound(meta, None)?,
+            Target::Row { catalog: "__sys_modules", id, .. } => {
+                let (schema, name): (String, String) = self.conn.query_row(
+                    "SELECT s.name, m.name FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id=m.schema_id WHERE m.object_id=?1",
+                    [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| self.map_sqlite_err(e))?;
+                self.definition_calling(&schema, &name)?.is_some()
+            }
             _ => false,
         };
-        let line = if matches!(target, Target::Table(_)) { Line(632, 794) } else { DEPENDENCY };
+        let line = if matches!(target, Target::Table(_) | Target::Row { .. }) { Line(632, 794) } else { DEPENDENCY };
         if bound || matches!(column_use, Some(ColumnUse::Expression)) {
             return Err(error(15336, 16, 1, line, format!(
                 "Object '{written}' cannot be renamed because the object participates in enforced dependencies.")));

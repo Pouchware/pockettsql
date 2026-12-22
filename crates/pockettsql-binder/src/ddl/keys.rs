@@ -146,6 +146,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
     check_key_columns(&meta.table_name, key.columns, key.primary, |name| {
         meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| (c.sql_type.clone(), c.nullable))
     })?;
+    determinism::check_indexed(conn, meta, &key.name, key.columns.iter().map(String::as_str)).map_err(as_constraint)?;
     let clustered = match key.clustered {
         Some(clustered) => clustered,
         // A primary key takes the clustered index if the table has none.

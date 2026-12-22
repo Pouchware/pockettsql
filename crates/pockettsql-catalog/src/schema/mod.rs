@@ -154,6 +154,7 @@ pub struct ColumnCatalogMeta {
     /// The end of the SYSTEM_TIME period that the column holds.
     pub period: Option<PeriodEnd>,
     pub hidden: bool,
+    pub rowguid: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

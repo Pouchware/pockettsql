@@ -1189,6 +1189,10 @@ impl<'a> Parser<'a> {
                     col.is_row_end = true;
                 }
                 col.is_hidden = self.eat_kw("HIDDEN");
+            } else if self.eat_kw("ROWGUIDCOL") {
+                col.is_rowguid = true;
+            } else if self.eat_kw("SPARSE") {
+                col.is_sparse = true;
             } else if self.eat_kw("INDEX") {
                 let index = self.parse_inline_index(Some(&col.name))?;
                 self.column_indexes.push(index);

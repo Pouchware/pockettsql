@@ -659,6 +659,7 @@ impl Session {
                             nullable: c.nullable,
                             is_identity: c.is_identity,
                             hidden: c.hidden,
+                            rowguid: false,
                             computed_sql: None,
                         })
                         .collect();

@@ -527,6 +527,7 @@ pub(super) fn register_json_format_udfs(
         ctx.get::<Value>(0)
     })?;
 
+    // Computed columns of older databases still name these two.
     reg_det(conn, "tsql_checksum", -1, |ctx| {
         let mut h: u32 = 2_166_136_261;
         for i in 0..ctx.len() {

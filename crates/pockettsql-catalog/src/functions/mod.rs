@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub use clock::{ClockScope, SessionClock};
 
 
+mod checksum;
 mod crypto_agg;
 mod clock;
 pub(crate) mod sequences;
@@ -249,6 +250,7 @@ pub fn register_sqlite_extensions(
     datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
     string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;
     system::register_system_udfs(conn, Arc::clone(&runtime))?;
+    checksum::register(conn)?;
     json_vector::register_json_format_udfs(conn, Arc::clone(&runtime))?;
     json_vector::register_sql2025_udfs(conn, Arc::clone(&runtime))?;
 

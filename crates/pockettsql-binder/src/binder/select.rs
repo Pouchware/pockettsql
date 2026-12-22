@@ -163,6 +163,7 @@ pub(super) fn lower_ctes_into_prefix(
                         nullable: true,
                         is_identity: c.is_identity,
                         hidden: c.hidden,
+                        rowguid: false,
                         computed_sql: None,
                     }
                 })
@@ -181,6 +182,7 @@ pub(super) fn lower_ctes_into_prefix(
                     nullable: false,
                     is_identity: false,
                     hidden: false,
+                    rowguid: false,
                     computed_sql: None,
                 });
                 ctx.ctes.insert(cte.name.name_key(), cols_with_depth);
@@ -231,6 +233,7 @@ pub(super) fn lower_ctes_into_prefix(
                         nullable: c.nullable,
                         is_identity: c.is_identity,
                         hidden: c.hidden,
+                        rowguid: false,
                         computed_sql: None,
                     }
                 })
@@ -721,6 +724,7 @@ fn lower_set_expr(
                     nullable: c.nullable,
                     is_identity: c.is_identity,
                     hidden: c.hidden,
+                    rowguid: false,
                     computed_sql: None,
                 })
                 .collect();
@@ -839,6 +843,7 @@ fn lower_set_expr(
                         nullable: c.nullable,
                         is_identity: c.is_identity,
                         hidden: c.hidden,
+                        rowguid: false,
                         computed_sql,
                     }
                 })
@@ -992,6 +997,7 @@ fn lower_query_spec(
                             nullable: c.nullable,
                             is_identity: c.is_identity,
                             hidden: c.hidden,
+                            rowguid: false,
                             computed_sql: None,
                         }
                     })
@@ -1048,6 +1054,7 @@ fn lower_query_spec(
                 nullable: hidden.nullable,
                 is_identity: false,
                 hidden: false,
+                rowguid: false,
                 computed_sql: None,
             });
         }
@@ -1544,7 +1551,7 @@ fn lower_group_branch(
                     _ => None,
                 };
                 let source = named.and_then(|(qualifier, name)| scope.iter().find(|c| {
-                    c.display_name.same_name(name)
+                    c.answers_to(name)
                         && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q)))
                 })).map_or(0, source_of);
                 projected.push(ProjectionSemantics { raw_json: is_raw, source, ..info });
@@ -1567,6 +1574,8 @@ fn lower_group_branch(
                 };
                 let col_name = if let Some(a) = alias {
                     a.clone()
+                } else if let Some(column) = pseudocolumn(expr, &expr_scope) {
+                    column.display_name.clone()
                 } else {
                     match expr {
                         Expr::Ident(id) if ["CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "CURRENT_DATE"]
@@ -1713,6 +1722,7 @@ fn lower_group_branch(
                 nullable: col.nullable,
                 is_identity: col.is_identity,
                 hidden: col.hidden,
+                rowguid: false,
                 computed_sql: None,
             });
         }

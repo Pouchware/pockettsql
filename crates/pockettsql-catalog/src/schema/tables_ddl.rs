@@ -42,6 +42,8 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_indexes ADD COLUMN tsql_filter TEXT NULL",
         "ALTER TABLE __sys_indexes ADD COLUMN ignore_dup_key INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_parameters ADD COLUMN is_readonly INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE __sys_columns ADD COLUMN is_rowguidcol INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE __sys_columns ADD COLUMN is_sparse INTEGER NOT NULL DEFAULT 0",
     ];
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);

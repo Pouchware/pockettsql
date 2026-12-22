@@ -4647,3 +4647,19 @@ Known differences:
 - East Asian collations sort ideographs like Latin1. Characters outside the plane come last.
 - `Hungarian_Technical` differs for some accents.
 - Names of objects follow case and the Turkish letters only.
+
+### Row GUID and sparse columns, checksums
+
+Measured on SQL Server 2022. `ROWGUIDCOL` and `SPARSE` are properties of a column in `CREATE TABLE`,
+`ALTER TABLE` and `sys.columns`. A sparse column is stored like any other. `$IDENTITY`, `IDENTITYCOL`,
+`$ROWGUID` and `ROWGUIDCOL` read the column of a table. `CHECKSUM` and `BINARY_CHECKSUM` have the values
+of the server.
+
+Known differences:
+
+- `$ROWGUID` does not see through a view, a CTE or a derived table. `$IDENTITY` also works on a derived
+  table, where the server gives error 207. `INSERT` and `SET` do not take these names (102).
+- `[$IDENTITY]` in brackets also means the identity column.
+- `COLUMN_SET` and `FILESTREAM` are not supported (102). `sys.columns` has no rows for table types.
+- `CHECKSUM` of `nvarchar`, `decimal`, `sql_variant` and of `varchar` in another collation than
+  `SQL_Latin1_General_CP1_CI_AS` has another value than the server. Equal values have equal sums.

@@ -507,6 +507,7 @@ impl Session {
         let named = (!matches!(initial, InitialRows::Generated))
             .then(|| TempDefinition::named(name, i64::from(-next), columns, constraints));
         pockettsql_binder::ddl::check_indexes(&ObjectName::single(name), columns, constraints)?;
+        pockettsql_binder::ddl::check_column_properties(name, columns)?;
         let (columns, constraints) = named.as_ref()
             .map_or((columns, constraints), |d| (d.columns.as_slice(), d.constraints.as_slice()));
         let (ddl, types) = build_temp_table_ddl(name, &phys, columns, constraints, &self.conn)?;
@@ -562,6 +563,7 @@ impl Session {
                         _ => None,
                     },
                     hidden: col.is_hidden,
+                    rowguid: col.is_rowguid,
                 }
             })
             .collect();

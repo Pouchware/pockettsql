@@ -18,6 +18,8 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 
 mod alter_index;
+mod column_properties;
+pub use column_properties::check_column_properties;
 mod constraint_names;
 mod declaration;
 pub use declaration::{check_indexes, check_batch, check_statement};
@@ -197,6 +199,7 @@ fn create_table_inner(
     }
 
     declaration::check_table(stmt)?;
+    check_column_properties(table_name, &stmt.columns)?;
     validate_rowversion_count(stmt.name.table_name(), stmt.columns.iter().map(|col| (col.name.as_str(), &col.sql_type)))?;
 
     let schema_id = ensure_schema(conn, schema_name)?;
@@ -419,8 +422,8 @@ fn create_table_inner(
                 precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                 is_primary_key, is_computed, default_expr, collation_name, masking_function,
                 encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
-                generated_always_type, is_hidden
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                generated_always_type, is_hidden, is_rowguidcol, is_sparse
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
             "#,
             params![
                 object_id,
@@ -449,6 +452,8 @@ fn create_table_inner(
                 col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
                 system_versioning::declared_end(col).map_or(0, |end| end as i64),
                 col.is_hidden,
+                col.is_rowguid,
+                col.is_sparse,
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1114,6 +1119,7 @@ impl DdlScope {
             nullable,
             is_identity,
             hidden: false,
+            rowguid: false,
             computed_sql: None,
         });
         if let Some(collation) = ddl_collation(ty, label) {

@@ -696,6 +696,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
             nullable: c.nullable,
             is_identity: c.is_identity,
             hidden: c.hidden,
+            rowguid: c.rowguid,
             computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
         })
         .collect();
@@ -802,6 +803,7 @@ pub fn bind_delete(
             nullable: c.nullable,
             is_identity: c.is_identity,
             hidden: c.hidden,
+            rowguid: c.rowguid,
             computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
         })
         .collect();
@@ -908,6 +910,7 @@ fn lower_output_clause(
                 nullable: c.nullable,
                 is_identity: c.is_identity,
                 hidden: c.hidden,
+                rowguid: c.rowguid,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }
@@ -920,6 +923,7 @@ fn lower_output_clause(
                 nullable: c.nullable,
                 is_identity: c.is_identity,
                 hidden: c.hidden,
+                rowguid: c.rowguid,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }
@@ -936,6 +940,7 @@ fn lower_output_clause(
                 nullable: c.nullable,
                 is_identity: c.is_identity,
                 hidden: c.hidden,
+                rowguid: c.rowguid,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }

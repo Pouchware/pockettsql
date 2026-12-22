@@ -1224,7 +1224,7 @@ pub(super) fn register_string_and_convert_udfs(
 
 /// Character conversion of a value whose T-SQL type is `spec`.
 /// Read a storage value by its declared type.
-fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Result<pockettsql_types::SqlValue, pockettsql_types::SqlError> {
+pub(super) fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Result<pockettsql_types::SqlValue, pockettsql_types::SqlError> {
     use pockettsql_types::{SqlError, SqlValue};
     let invalid = || pockettsql_types::SqlError::internal(format!("Invalid {spec} storage value."));
     Ok(match (source, val) {

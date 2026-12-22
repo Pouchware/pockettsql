@@ -196,6 +196,7 @@ impl<'a> Target<'a> {
                 nullable: c.nullable,
                 is_identity: c.is_identity,
                 hidden: false,
+                rowguid: false,
                 computed_sql: computed.filter(|_| !one_row)
                     .and_then(|i| self.capture.as_ref().map(|capture| format!("{capture}.c{i}"))),
             }
@@ -607,6 +608,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         nullable: c.nullable,
         is_identity: c.is_identity,
         hidden: c.hidden,
+        rowguid: false,
         computed_sql: Some(format!("{SOURCE_ROW}.s{i}")),
     }).collect();
     Ok(Source { columns, rows: result.rows })

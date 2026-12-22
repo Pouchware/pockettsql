@@ -175,6 +175,7 @@ pub struct ScopeColumn {
     pub is_identity: bool,
     /// A star leaves out this column.
     pub hidden: bool,
+    pub rowguid: bool,
     pub computed_sql: Option<String>,
 }
 
@@ -188,7 +189,7 @@ pub(crate) fn named_columns<'a>(expr: &'a Expr, scope: &'a [ScopeColumn]) -> imp
         },
         _ => None,
     };
-    scope.iter().filter(move |c| named.is_some_and(|(qualifier, name)| c.display_name.same_name(name)
+    scope.iter().filter(move |c| named.is_some_and(|(qualifier, name)| c.answers_to(name)
         && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.same_name(q)))))
 }
 
@@ -197,7 +198,27 @@ pub fn names_identity(expr: &Expr, scope: &[ScopeColumn]) -> bool {
     named_columns(expr, scope).any(|c| c.is_identity)
 }
 
+/// The column that `$IDENTITY` or `$ROWGUID` reads.
+pub fn pseudocolumn<'a>(expr: &Expr, scope: &'a [ScopeColumn]) -> Option<&'a ScopeColumn> {
+    let name = match expr {
+        Expr::Ident(name) => name,
+        Expr::CompoundIdent(parts) => parts.last()?,
+        _ => return None,
+    };
+    scope.iter().find(|c| c.is_pseudocolumn(name))
+}
+
 impl ScopeColumn {
+    /// Whether `$IDENTITY` or `$ROWGUID` means this column.
+    pub(crate) fn is_pseudocolumn(&self, name: &str) -> bool {
+        let any = |names: [&str; 2]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+        self.is_identity && any(["$IDENTITY", "IDENTITYCOL"]) || self.rowguid && any(["$ROWGUID", "ROWGUIDCOL"])
+    }
+
+    pub(crate) fn answers_to(&self, name: &str) -> bool {
+        self.display_name.same_name(name) || self.is_pseudocolumn(name)
+    }
+
     pub fn sql_ref(&self) -> String {
         if let Some(expr) = &self.computed_sql {
             return expr.clone();

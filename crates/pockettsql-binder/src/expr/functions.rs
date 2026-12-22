@@ -1371,6 +1371,30 @@ fn lower_call_body(
             sql_type: SqlType::Int,
             nullable: true,
         },
+        "CHECKSUM" | "BINARY_CHECKSUM" => {
+            let binary = fn_upper == "BINARY_CHECKSUM";
+            let star = args.iter().any(|a| matches!(a, FunctionArg::Star));
+            let mut sql = format!("tsql_typed_checksum({}", i32::from(binary));
+            for (i, (value, ty)) in arg_sqls.iter().zip(&arg_types).enumerate() {
+                let expr = args.get(i).filter(|_| !star).and_then(|a| match a {
+                    FunctionArg::Expr(e) => Some(e),
+                    FunctionArg::Star => None,
+                });
+                if matches!(expr, Some(Expr::Null)) {
+                    if binary {
+                        continue;
+                    }
+                    let mut error = super::invalid_argument(&SqlType::Null, i, "checksum");
+                    error.state = 4;
+                    return Err(error);
+                }
+                let collation = expr.filter(|_| ty.is_string()).and_then(|e| helpers::text_semantics(e, ctx).collation)
+                    .unwrap_or(pockettsql_types::Collation::of_database().name());
+                sql.push_str(&format!(", '{}', '{collation}', ({value})", ty.serialize_spec()));
+            }
+            sql.push(')');
+            BoundExpr { sql, sql_type: SqlType::Int, nullable: true }
+        }
         "CHECKSUM_AGG" => BoundExpr {
             sql: format!("tsql_checksum_agg({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,
@@ -1586,7 +1610,7 @@ fn lower_call_body(
         },
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
-                "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __sys_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __sys_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0], arg_sqls[1], arg_sqls[2]
             ),
             sql_type: SqlType::Int,
@@ -2412,8 +2436,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("NCHAR", 0, false, "tsql_nchar", SqlType::NChar(1), true),
         ("CHANGE_TRACKING_CURRENT_VERSION", 0, true, "(SELECT CASE WHEN enabled = 1 THEN current_version ELSE NULL END FROM __sys_ct_state WHERE id = 1)", SqlType::BigInt, true),
         ("FN_CDC_GET_MAX_LSN", 0, true, "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))", SqlType::Binary(10), false),
-        ("CHECKSUM", 0, false, "tsql_checksum", SqlType::Int, false),
-        ("BINARY_CHECKSUM", 0, false, "tsql_binary_checksum", SqlType::Int, false),
         ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("SQRT", 0, false, "tsql_sqrt", SqlType::Float, true),

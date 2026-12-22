@@ -1277,6 +1277,7 @@ impl Session {
                         is_row_start: false,
                         is_row_end: false,
                         is_hidden: false,
+                        is_rowguid: false, is_sparse: false,
                         masking_function: None,
                         encrypted_with: None,
                     })
@@ -1360,6 +1361,7 @@ impl Session {
                             is_row_start: false,
                             is_row_end: false,
                             is_hidden: false,
+                            is_rowguid: false, is_sparse: false,
                             masking_function: None,
                             encrypted_with: None,
                         })
@@ -1442,6 +1444,7 @@ impl Session {
                         is_row_start: false,
                         is_row_end: false,
                         is_hidden: false,
+                        is_rowguid: false, is_sparse: false,
                         masking_function: None,
                         encrypted_with: None,
                     };

@@ -1242,6 +1242,13 @@ impl<'a> Parser<'a> {
         if self.check_kw("IDENTITYCOL") || self.check_kw("ROWGUIDCOL") {
             return self.parse_identifier();
         }
+        if let Some(Token { kind: TokenKind::DollarIdent(name), .. }) = self.peek()
+            && is_pseudocolumn(name)
+        {
+            let name = name.clone();
+            self.pos += 1;
+            return Ok(name);
+        }
         self.parse_new_name()
     }
 
@@ -1591,6 +1598,11 @@ fn is_stmt_start_kw(s: &str) -> bool {
             | "DEALLOCATE"
             | "FETCH"
     )
+}
+
+/// Names that stand for a column with a property, or for a column of a graph table.
+fn is_pseudocolumn(name: &str) -> bool {
+    ["$IDENTITY", "$ROWGUID", "$NODE_ID", "$EDGE_ID", "$FROM_ID", "$TO_ID"].iter().any(|p| name.eq_ignore_ascii_case(p))
 }
 
 fn is_reserved_expr_kw(s: &str) -> bool {

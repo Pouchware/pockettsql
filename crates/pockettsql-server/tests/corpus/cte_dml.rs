@@ -130,6 +130,55 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "a_cursor_on_a_deleted_row_writes_nothing",
+            setup: "CREATE TABLE CurErr (id INT PRIMARY KEY); INSERT CurErr VALUES (1);",
+            query: "DECLARE @i INT; DECLARE c CURSOR LOCAL FOR SELECT id FROM CurErr; OPEN c; FETCH NEXT FROM c INTO @i; DELETE CurErr; BEGIN TRY UPDATE CurErr SET id = 1 WHERE CURRENT OF c; END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_SEVERITY() AS s, ERROR_STATE() AS st, ERROR_MESSAGE() AS m; END CATCH",
+            expected_rows: vec![
+                vec!["16947", "16", "1", "No rows were updated or deleted."],
+            ],
+        },
+        Scenario {
+            name: "rowguid_and_identity_pseudocolumns",
+            setup: "CREATE TABLE Guids (id INT IDENTITY(5,1), g UNIQUEIDENTIFIER ROWGUIDCOL NOT NULL CONSTRAINT DF_Guids DEFAULT '00000000-0000-0000-0000-000000000007', v INT); INSERT Guids (v) VALUES (3), (4);",
+            query: "SELECT $IDENTITY, $ROWGUID, v FROM Guids ORDER BY $IDENTITY; SELECT x.IDENTITYCOL, x.ROWGUIDCOL FROM Guids x WHERE x.$IDENTITY = 6; SELECT COUNT(*) AS c, $ROWGUID FROM Guids GROUP BY $ROWGUID; UPDATE Guids SET v += 1 OUTPUT inserted.$IDENTITY, deleted.$ROWGUID WHERE $IDENTITY = 5; SELECT name, is_rowguidcol FROM sys.columns WHERE object_id = OBJECT_ID('Guids') ORDER BY column_id; SELECT COLUMNPROPERTY(OBJECT_ID('Guids'), 'g', 'IsRowGuidCol') AS a, OBJECTPROPERTY(OBJECT_ID('Guids'), 'TableHasRowGuidCol') AS b; ALTER TABLE Guids ALTER COLUMN g DROP ROWGUIDCOL; SELECT OBJECTPROPERTY(OBJECT_ID('Guids'), 'TableHasRowGuidCol') AS b;",
+            expected_rows: vec![
+                vec!["5", "00000000-0000-0000-0000-000000000007", "3"],
+                vec!["6", "00000000-0000-0000-0000-000000000007", "4"],
+                vec!["6", "00000000-0000-0000-0000-000000000007"],
+                vec!["2", "00000000-0000-0000-0000-000000000007"],
+                vec!["5", "00000000-0000-0000-0000-000000000007"],
+                vec!["id", "0"],
+                vec!["g", "1"],
+                vec!["v", "0"],
+                vec!["1", "1"],
+                vec!["0"],
+            ],
+        },
+        Scenario {
+            name: "sparse_columns_keep_their_property",
+            setup: "CREATE TABLE SparseCols (id INT NOT NULL, a INT SPARSE NULL, b VARCHAR(9) SPARSE, c INT); ALTER TABLE SparseCols ALTER COLUMN c ADD SPARSE; ALTER TABLE SparseCols ALTER COLUMN a DROP SPARSE; INSERT SparseCols VALUES (1, NULL, 'x', 4);",
+            query: "SELECT * FROM SparseCols; SELECT name, is_sparse FROM sys.columns WHERE object_id = OBJECT_ID('SparseCols') ORDER BY column_id;",
+            expected_rows: vec![
+                vec!["1", "NULL", "x", "4"],
+                vec!["id", "0"],
+                vec!["a", "0"],
+                vec!["b", "1"],
+                vec!["c", "1"],
+            ],
+        },
+        Scenario {
+            name: "checksums_have_the_values_of_the_server",
+            setup: "",
+            query: "SELECT CHECKSUM('abc') AS a, CHECKSUM('ABC ') AS b, BINARY_CHECKSUM('abc') AS c, CHECKSUM(1, 2) AS d, CHECKSUM(CAST(5000000000 AS BIGINT)) AS e, CHECKSUM(1, 'ab', CAST(NULL AS INT)) AS f, BINARY_CHECKSUM(N'Hello World') AS g; SELECT CHECKSUM(CHAR(223)) AS a, CHECKSUM(CHAR(233)) AS b, CHECKSUM(0x0102) AS c, CHECKSUM(CAST('01020304-0506-0708-090a-0b0c0d0e0f10' AS UNIQUEIDENTIFIER)) AS d, CHECKSUM(CAST(1.5 AS FLOAT), CAST(1.5 AS MONEY)) AS e; SELECT CHECKSUM(CAST('2024-01-02' AS DATE)) AS a, CHECKSUM(CAST('2024-01-02 03:04:05' AS DATETIME)) AS b, CHECKSUM(CAST('2024-01-02 03:04:05 +02:00' AS DATETIMEOFFSET)) AS c, CHECKSUM(CAST('03:04:05' AS TIME)) AS d; SELECT CHECKSUM(*) AS a, BINARY_CHECKSUM(*) AS b FROM (VALUES (1, 'a'), (2, 'b')) v(x, y);",
+            expected_rows: vec![
+                vec!["34400", "34400", "26435", "18", "705032705", "2147448847", "-1387148642"],
+                vec!["7072", "914", "18", "-643974297", "-8373605"],
+                vec!["45291", "3293111", "-204685213", "-1219149671"],
+                vec!["158", "113"],
+                vec!["175", "66"],
+            ],
+        },
+        Scenario {
             name: "text_functions_do_not_keep_a_fixed_length",
             setup: "CREATE TABLE FixedText (a CHAR(5), b NCHAR(5)); INSERT FixedText VALUES ('ab', N'cd');",
             query: "SELECT RTRIM(a) AS a, LTRIM(b) AS b, UPPER(a) AS c, REVERSE(a) AS d, REVERSE(b) AS e, TRIM(b) AS f, COALESCE(b, 'q') AS g INTO LooseText FROM FixedText;

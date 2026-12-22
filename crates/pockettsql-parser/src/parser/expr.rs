@@ -613,11 +613,11 @@ impl<'a> Parser<'a> {
                         over: None,
                         ignore_nulls: false,
                     })
+                } else if is_pseudocolumn(&d) {
+                    self.advance();
+                    Ok(Expr::Ident(d))
                 } else {
-                    Err(SqlError::syntax(
-                        format!("Unsupported special identifier '{d}'."),
-                        span.line,
-                    ))
+                    Err(SqlError::new(126, 15, 2, format!("Invalid pseudocolumn \"{d}\".")).with_line(span.line))
                 }
             }
             Some(Token {

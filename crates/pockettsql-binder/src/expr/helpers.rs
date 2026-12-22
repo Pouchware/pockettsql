@@ -593,7 +593,7 @@ pub(super) fn resolve_scope_col(
     let widths = std::iter::once(scope.len() - inherited)
         .chain(ctx.outer_widths.iter().rev().copied())
         .chain(std::iter::once(usize::MAX));
-    let accepts = |c: &ScopeColumn| c.display_name.same_name(name)
+    let accepts = |c: &ScopeColumn| c.is_pseudocolumn(name) || c.display_name.same_name(name)
         && pockettsql_types::collation::database_accepts(&c.display_name, name);
     for (depth, width) in widths.enumerate() {
         let resolved = |c: &ScopeColumn| {
@@ -1126,6 +1126,7 @@ pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetyp
             WHEN 'ISTRIGGER' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'TR') THEN 1 ELSE 0 END \
             WHEN 'TABLEHASPRIMARYKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e}) AND i.is_primary_key = 1) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASIDENTITY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_columns c WHERE c.object_id = ({id_e}) AND c.is_identity = 1) THEN 1 ELSE 0 END \
+            WHEN 'TABLEHASROWGUIDCOL' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_columns c WHERE c.object_id = ({id_e}) AND c.is_rowguidcol = 1) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASFOREIGNKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_fks f WHERE f.parent_object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASINDEX' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'TABLETEMPORALTYPE' THEN (SELECT t.temporal_type FROM __view_sys_tables t WHERE t.object_id = ({id_e})) \

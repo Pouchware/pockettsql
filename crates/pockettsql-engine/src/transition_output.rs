@@ -41,7 +41,7 @@ impl TransitionOutput {
         ctx.output_object = Some(meta.object_id);
         let mut scope = Vec::new();
         let mut add =
-            |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity, hidden| {
+            |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity, hidden, rowguid| {
                 let slot = ctx.push_param(SqlValue::Null);
                 // Keep slot offsets stable for the absent image without exposing it to name resolution.
                 if qualifier.is_empty() {
@@ -55,6 +55,7 @@ impl TransitionOutput {
                     nullable,
                     is_identity,
                     hidden,
+                    rowguid,
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
@@ -76,11 +77,12 @@ impl TransitionOutput {
                     actions.contains(&absent) || c.nullable,
                     c.is_identity,
                     c.hidden,
+                    c.rowguid,
                 );
             }
         }
         for c in joined.map(|plan| plan.source.as_slice()).unwrap_or_default() {
-            add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false, c.hidden);
+            add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false, c.hidden, c.rowguid);
         }
         if let Some((cols, merge)) = source {
             let missing = |clause: &pockettsql_parser::MergeWhen|
@@ -89,7 +91,7 @@ impl TransitionOutput {
             let absent = merge.when_clauses.iter().all(missing);
             for c in cols {
                 let qualifier = if absent { "" } else { c.qualifier.as_deref().unwrap_or_default() };
-                add(qualifier, &c.display_name, &c.sql_type, nullable || c.nullable, c.is_identity, c.hidden);
+                add(qualifier, &c.display_name, &c.sql_type, nullable || c.nullable, c.is_identity, c.hidden, c.rowguid);
             }
             ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
         }
@@ -103,7 +105,8 @@ impl TransitionOutput {
             match item {
                 SelectItem::Expr { expr, alias } => {
                     let bound = lower_expr(expr, &mut ctx, &scope)?;
-                    let name = alias.clone().unwrap_or_else(|| match expr {
+                    let column = pockettsql_binder::binder::pseudocolumn(expr, &scope).map(|c| c.display_name.clone());
+                    let name = alias.clone().or(column).unwrap_or_else(|| match expr {
                         Expr::CompoundIdent(parts) => parts.last().cloned().unwrap_or_default(),
                         Expr::Ident(name) => name.clone(),
                         Expr::DollarAction => "$action".into(),

@@ -272,7 +272,7 @@ impl Block<'_> {
     fn unbound_alias(&self, e: &mut Expr, outputs: &[(&str, Expr)]) -> Option<String> {
         if let Expr::Ident(name) = e {
             return (outputs.iter().any(|(output, _)| output.same_name(name))
-                && !self.scope.iter().any(|c| c.display_name.same_name(name))).then(|| name.clone());
+                && !self.scope.iter().any(|c| c.answers_to(name))).then(|| name.clone());
         }
         parts(e).into_iter().find_map(|part| self.unbound_alias(part, outputs))
     }
@@ -289,7 +289,7 @@ impl Block<'_> {
     /// ambiguous one and an outer reference are left to the binder.
     fn local(&self, names: &[&str]) -> Option<usize> {
         let (column, rest) = names.split_last()?;
-        let mut found = self.scope.iter().enumerate().filter(|(_, c)| c.display_name.same_name(column)
+        let mut found = self.scope.iter().enumerate().filter(|(_, c)| c.answers_to(column)
             && rest.last().is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.same_name(q))));
         let (at, _) = found.next()?;
         (found.next().is_none()).then_some(at)

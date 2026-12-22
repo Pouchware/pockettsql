@@ -914,7 +914,7 @@ pub(super) fn compare_binary(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 
 /// The bytes that SQL Server stores for text: 1 is UTF-16, and another number
 /// is a code page. Zero, in expressions of earlier versions, is UTF-8.
-fn text_bytes(text: String, form: u16) -> Vec<u8> {
+pub(super) fn text_bytes(text: String, form: u16) -> Vec<u8> {
     if form == 1 {
         return text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     }

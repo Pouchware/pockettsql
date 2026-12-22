@@ -171,6 +171,12 @@ pub(crate) fn exec_drop_role(
             format!("Cannot drop the role '{name}', because it does not exist or you do not have permission."),
         ));
     };
+    let has_members: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_role_members WHERE role_principal_id = ?1)", params![pid], |r| r.get(0))
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    if has_members {
+        return Err(SqlError::new(15144, 16, 1, "The role has members. It must be empty before it can be dropped."));
+    }
     conn.execute(
         "DELETE FROM __sys_role_members WHERE role_principal_id = ?1 OR member_principal_id = ?1",
         params![pid],

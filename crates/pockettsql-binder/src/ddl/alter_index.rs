@@ -198,6 +198,10 @@ fn alter_table_inner(
                 if col.is_primary_key && col.nullable.is_none() && col.computed_expr.is_none() {
                     physical.nullable = Some(false);
                 }
+                super::check_column_properties(table, std::slice::from_ref(col))?;
+                if col.is_rowguid && meta.columns.iter().any(|c| c.rowguid) {
+                    return Err(super::column_properties::repeated_rowguid(16));
+                }
                 let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
                     &physical,
                     col.is_primary_key && col.computed_expr.is_some(),
@@ -265,8 +269,8 @@ fn alter_table_inner(
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
                         encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
-                        is_hidden
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23, ?24)
+                        is_hidden, is_rowguidcol, is_sparse
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23, ?24, ?25, ?26)
                     "#,
                     params![
                         meta.object_id,
@@ -293,6 +297,8 @@ fn alter_table_inner(
                         col.default_metadata.as_ref().map(|m| &m.definition),
                         col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
                         col.is_hidden,
+                        col.is_rowguid,
+                        col.is_sparse,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -395,6 +401,7 @@ fn alter_table_inner(
                 else {
                     return Err(missing_column("ALTER", &col.name, table));
                 };
+                set_column_flag(conn, &meta, existing, "is_sparse", col.is_sparse)?;
                 if existing.is_computed {
                     return Err(SqlError::new(4928, 16, 1, format!(
                         "Cannot alter column '{}' because it is 'COMPUTED'.", existing.name)));
@@ -658,6 +665,28 @@ fn alter_table_inner(
                     .ok_or_else(|| missing_column("ALTER", column, table))?;
                 system_versioning::set_hidden(conn, &meta, col, *hidden)?;
             }
+            AlterTableAction::SetColumnRowGuid { column, on } => {
+                let col = meta.columns.iter().find(|c| c.name.same_name(column))
+                    .ok_or_else(|| missing_column("ALTER", column, table))?;
+                if *on && meta.columns.iter().any(|c| c.rowguid) {
+                    return Err(SqlError::new(4925, 16, 0, format!(
+                        "ALTER TABLE ALTER COLUMN ADD ROWGUIDCOL failed because a column already exists in table '{table}' with ROWGUIDCOL property."))
+                        .followed_by(SqlError::new(1750, 16, 0, "Could not create constraint or index. See previous errors.")));
+                }
+                if *on && col.sql_type != SqlType::UniqueIdentifier {
+                    return Err(super::column_properties::rowguid_type());
+                }
+                set_column_flag(conn, &meta, col, "is_rowguidcol", *on)?;
+                meta = reload(conn, stmt)?;
+            }
+            AlterTableAction::SetColumnSparse { column, on } => {
+                let col = meta.columns.iter().find(|c| c.name.same_name(column))
+                    .ok_or_else(|| missing_column("ALTER", column, table))?;
+                if *on && (!col.nullable || col.rowguid || !super::column_properties::takes_sparse(&col.sql_type)) {
+                    return Err(super::column_properties::invalid_sparse(&col.name, table));
+                }
+                set_column_flag(conn, &meta, col, "is_sparse", *on)?;
+            }
             AlterTableAction::AlterColumnMask {
                 column,
                 masking_function,
@@ -722,6 +751,12 @@ fn reload(conn: &Connection, stmt: &AlterTableStmt) -> Result<TableMeta, SqlErro
 fn has_rows(conn: &Connection, meta: &TableMeta) -> Result<bool, SqlError> {
     conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {})", sqlite_table_ref(&meta.physical_name)), [], |r| r.get(0))
         .map_err(storage_error)
+}
+
+fn set_column_flag(conn: &Connection, meta: &TableMeta, column: &ColumnCatalogMeta, flag: &str, on: bool) -> Result<(), SqlError> {
+    conn.execute(&format!("UPDATE __sys_columns SET {flag}=?3 WHERE object_id=?1 AND column_id=?2"),
+        params![meta.object_id, column.column_id, on]).map_err(storage_error)?;
+    Ok(())
 }
 
 fn missing_column(action: &str, column: &str, table: &str) -> SqlError {

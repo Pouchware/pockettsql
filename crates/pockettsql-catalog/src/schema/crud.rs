@@ -453,7 +453,7 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
             SELECT column_id, name, type_spec, is_nullable, is_identity,
                    identity_seed, identity_increment, is_primary_key,
                    is_computed, default_expr, collation_name, masking_function,
-                   generated_always_type, is_hidden
+                   generated_always_type, is_hidden, is_rowguidcol
             FROM main.__sys_columns
             WHERE object_id = ?1
             ORDER BY column_id ASC
@@ -487,6 +487,7 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
                     _ => None,
                 },
                 hidden: r.get(13)?,
+                rowguid: r.get(14)?,
             })
         })
         .map_err(|e| SqlError::internal(e.to_string()))?;

@@ -43,6 +43,7 @@ fn view(
             masking_function: None,
             period: None,
             hidden: false,
+            rowguid: false,
         })
         .collect();
     (physical, metas)

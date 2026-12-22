@@ -580,6 +580,12 @@ impl<'a> Parser<'a> {
             if (hidden || self.check_kw("DROP")) && self.check_kw_at(1, "HIDDEN") {
                 self.pos += 2;
                 actions.push(AlterTableAction::SetColumnHidden { column: col_name, hidden });
+            } else if (hidden || self.check_kw("DROP")) && self.check_kw_at(1, "ROWGUIDCOL") {
+                self.pos += 2;
+                actions.push(AlterTableAction::SetColumnRowGuid { column: col_name, on: hidden });
+            } else if (hidden || self.check_kw("DROP")) && self.check_kw_at(1, "SPARSE") {
+                self.pos += 2;
+                actions.push(AlterTableAction::SetColumnSparse { column: col_name, on: hidden });
             } else if self.eat_kw("ADD") && self.eat_kw("MASKED") {
                 self.expect_kw("WITH")?;
                 self.expect_tok(&TokenKind::LParen)?;
@@ -604,6 +610,7 @@ impl<'a> Parser<'a> {
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);
                 }
+                col.is_sparse = self.eat_kw("SPARSE");
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
                     col.nullable = Some(false);

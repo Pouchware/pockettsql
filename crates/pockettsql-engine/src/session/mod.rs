@@ -331,6 +331,8 @@ pub struct Session {
     compiled: RefCell<Option<compile_check::Compiled>>,
     known_texts: RefCell<compile_check::KnownTexts>,
     trigger_depth: u8,
+    /// Savepoints of statements that have not ended.
+    open_boundaries: u32,
     /// The table functions whose bodies run now.
     function_depth: u32,
     nestlevel: i32,
@@ -438,8 +440,6 @@ pub struct Session {
     /// making pooled-connection `TDS_STATUS_RESETCONNECTION` O(1) with zero locks/allocs.
     reset_clean: bool,
 }
-
-pub(super) type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
 
 #[derive(Debug, Clone)]
 pub(super) struct StagedWrite {
@@ -887,6 +887,7 @@ impl Session {
             compiled: RefCell::new(None),
             known_texts: RefCell::default(),
             trigger_depth: 0,
+            open_boundaries: 0,
             function_depth: 0,
             nestlevel: 0,
             active_instead_of: Vec::new(),

@@ -819,82 +819,17 @@ impl Session {
         mask
     }
 
-    pub(super) fn snapshot_table_vars(&self) -> Vec<TableVarSnapshot> {
-        let mut out = Vec::new();
-        for (k, meta) in &self.temp_tables {
+    pub(super) fn snapshot_table_vars(&self) -> Result<super::transaction::temp_copy::TempCopy, SqlError> {
+        let kept = self.temp_tables.iter().filter_map(|(key, meta)| {
             // After ROLLBACK a trigger finds these empty, but they exist.
-            let transition = k == "inserted" || k == "deleted";
-            if !k.starts_with('@') && !transition {
-                continue;
-            }
-            let phys = &meta.physical_name;
-            let Ok(ddl) = self.conn.query_row(
-                "SELECT sql FROM sqlite_temp_master WHERE type='table' AND name = ?1",
-                rusqlite::params![phys],
-                |r| r.get::<_, String>(0),
-            ) else {
-                continue;
-            };
-            let mut idx_ddls = Vec::new();
-            if let Ok(mut istmt) = self.conn.prepare(
-                "SELECT sql FROM sqlite_temp_master WHERE type='index' AND tbl_name = ?1 AND sql IS NOT NULL",
-            ) && let Ok(mut irows) = istmt.query(rusqlite::params![phys])
-            {
-                while let Ok(Some(r)) = irows.next() {
-                    if let Ok(s) = r.get::<_, String>(0) {
-                        idx_ddls.push(s);
-                    }
-                }
-            }
-            let mut saved_rows = Vec::new();
-            let sel_sql = format!("SELECT * FROM {}", sqlite_ident(phys));
-            if !transition && let Ok(mut qstmt) = self.conn.prepare(&sel_sql) {
-                let ncols = qstmt.column_count();
-                if let Ok(mut qrows) = qstmt.query([]) {
-                    while let Ok(Some(r)) = qrows.next() {
-                        let mut vals = Vec::with_capacity(ncols);
-                        for i in 0..ncols {
-                            vals.push(r.get::<_, rusqlite::types::Value>(i).unwrap_or(rusqlite::types::Value::Null));
-                        }
-                        saved_rows.push(vals);
-                    }
-                }
-            }
-            out.push((phys.clone(), ddl, idx_ddls, saved_rows));
-        }
-        out
+            let transition = key == "inserted" || key == "deleted";
+            (key.starts_with('@') || transition).then(|| (meta.physical_name.clone(), !transition))
+        });
+        super::transaction::temp_copy::TempCopy::of(&self.conn, kept).map_err(|e| self.map_sqlite_err(e))
     }
 
-    pub(super) fn restore_table_vars(&self, snap: Vec<TableVarSnapshot>) {
-        for (phys, ddl, idx_ddls, rows) in snap {
-            let _ = self
-                .conn
-                .execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_ident(&phys)));
-            // SQLite stores the text without TEMP. Running it as it is would
-            // leave the table in the user's database.
-            let ddl = ddl.replacen("CREATE TABLE", "CREATE TEMP TABLE", 1);
-            if self.conn.execute_batch(&ddl).is_err() {
-                continue;
-            }
-            for idx_sql in idx_ddls {
-                let _ = self.conn.execute_batch(&idx_sql);
-            }
-            if let Some(first) = rows.first()
-                && !first.is_empty()
-            {
-                let placeholders: Vec<String> = (1..=first.len()).map(|i| format!("?{i}")).collect();
-                let ins_sql = format!(
-                    "INSERT INTO {} VALUES ({})",
-                    sqlite_ident(&phys),
-                    placeholders.join(", ")
-                );
-                if let Ok(mut stmt) = self.conn.prepare(&ins_sql) {
-                    for row in rows {
-                        let _ = stmt.execute(rusqlite::params_from_iter(row.iter()));
-                    }
-                }
-            }
-        }
+    pub(super) fn restore_table_vars(&self, copy: super::transaction::temp_copy::TempCopy) -> Result<(), SqlError> {
+        copy.restore(&self.conn).map_err(|e| self.map_sqlite_err(e))
     }
 
     /// SQLite restores temporary storage on ROLLBACK TO as well as ROLLBACK.

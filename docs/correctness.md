@@ -5011,3 +5011,32 @@ Known differences:
   function are ignored. A table of another database takes no locks.
 - A query that needs a row of an outer query locks every row if it has a locking
   hint, and does not wait otherwise.
+
+## First writes of a transaction
+
+The first writes of a transaction can stay in memory until something needs them.
+Until then other sessions can write. Measured on SQL Server 2022, except where
+the text names a wait for the writer of SQLite.
+
+- `DECLARE @v int = (SELECT ...)`, and `SET @v = dbo.f()` with a function that
+  reads a table, returned the values from before an earlier `UPDATE` of the same
+  transaction. Expressions that read a table now see all writes before them.
+- `EXEC`, dynamic SQL, a cursor or a write to a table variable in a transaction
+  took the only writer of the file, also if nothing was written. Every other
+  writer had to wait for the commit. Now only a write to a table takes it.
+- With `--data-dir`, a transaction that had read data could not write after
+  another session committed, and got error 1222. It happened after
+  `INSERT #t SELECT ...` and with `REPEATABLE READ` and `SERIALIZABLE`. The
+  transaction now begins again as the writer and keeps its temporary tables. The
+  rows that it depends on are locked, so nothing that it read can differ.
+- A write outside a transaction waited up to 30 seconds for another writer,
+  whatever `SET LOCK_TIMEOUT` was. The thread that groups commits now gives such a
+  write back to its session, which waits with its own limit.
+- A table variable with a computed column lost its rows on `ROLLBACK`.
+
+Known differences:
+
+- `CREATE TABLE #t` and `SELECT ... INTO #t` inside a transaction still take the
+  writer.
+- A transaction with a savepoint, a trigger or an uncommitted schema change cannot
+  begin again. It gets error 1222 if it read before another session committed.

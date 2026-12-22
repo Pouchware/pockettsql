@@ -874,33 +874,36 @@ pub async fn handle_connection_with_limits(
                                 continue;
                             }
                             Ok(Some(pending @ pockettsql_engine::CompiledDmlOutcome::Pending { .. })) => {
-                                read_buf.advance(pkt_len);
                                 if is_io_shard {
                                     session.detach_shard_conn_if_clean();
                                 }
-                                match session.complete_compiled_dml(pending).await {
-                                    Ok((row_count, cur_cmd)) => {
-                                        let (st, cnt) = if session.is_nocount() {
-                                            (0x0000, 0)
-                                        } else {
-                                            (0x0010, row_count)
-                                        };
-                                        encode_done(&mut resp_buf, 0xFD, st, cur_cmd, cnt);
+                                let done = session.complete_compiled_dml(pending).await.transpose();
+                                if let Some(done) = done {
+                                    read_buf.advance(pkt_len);
+                                    match done {
+                                        Ok((row_count, cur_cmd)) => {
+                                            let (st, cnt) = if session.is_nocount() {
+                                                (0x0000, 0)
+                                            } else {
+                                                (0x0010, row_count)
+                                            };
+                                            encode_done(&mut resp_buf, 0xFD, st, cur_cmd, cnt);
+                                        }
+                                        Err(err) => {
+                                            encode_error(&mut resp_buf, &err);
+                                            encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+                                        }
                                     }
-                                    Err(err) => {
-                                        encode_error(&mut resp_buf, &err);
-                                        encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
-                                    }
+                                    write_tabular_fast(
+                                        &mut stream,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                    continue;
                                 }
-                                write_tabular_fast(
-                                    &mut stream,
-                                    spid,
-                                    max_packet_size,
-                                    &resp_buf,
-                                    &mut pkt_scratch,
-                                )
-                                .await?;
-                                continue;
                             }
                             Ok(None) => {}
                             Err(err) => {
@@ -1007,37 +1010,40 @@ pub async fn handle_connection_with_limits(
                                     continue;
                                 }
                                 Ok(Some(pending @ pockettsql_engine::CompiledDmlOutcome::Pending { .. })) => {
-                                    read_buf.advance(pkt_len);
                                     if is_io_shard {
                                         session.detach_shard_conn_if_clean();
                                     }
-                                    match session.complete_compiled_dml(pending).await {
-                                        Ok((row_count, cur_cmd)) => {
-                                            if !session.is_nocount() {
-                                                encode_done(
-                                                    &mut resp_buf,
-                                                    0xFF,
-                                                    0x0011,
-                                                    cur_cmd,
-                                                    row_count,
-                                                );
+                                    let done = session.complete_compiled_dml(pending).await.transpose();
+                                    if let Some(done) = done {
+                                        read_buf.advance(pkt_len);
+                                        match done {
+                                            Ok((row_count, cur_cmd)) => {
+                                                if !session.is_nocount() {
+                                                    encode_done(
+                                                        &mut resp_buf,
+                                                        0xFF,
+                                                        0x0011,
+                                                        cur_cmd,
+                                                        row_count,
+                                                    );
+                                                }
+                                                encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
                                             }
-                                            encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                                            Err(err) => {
+                                                encode_error(&mut resp_buf, &err);
+                                                encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
+                                            }
                                         }
-                                        Err(err) => {
-                                            encode_error(&mut resp_buf, &err);
-                                            encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
-                                        }
+                                        write_tabular_fast(
+                                            &mut stream,
+                                            spid,
+                                            max_packet_size,
+                                            &resp_buf,
+                                            &mut pkt_scratch,
+                                        )
+                                        .await?;
+                                        continue;
                                     }
-                                    write_tabular_fast(
-                                        &mut stream,
-                                        spid,
-                                        max_packet_size,
-                                        &resp_buf,
-                                        &mut pkt_scratch,
-                                    )
-                                    .await?;
-                                    continue;
                                 }
                                 Ok(None) => {}
                                 Err(err) => {

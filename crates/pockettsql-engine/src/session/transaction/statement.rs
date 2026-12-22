@@ -1,5 +1,6 @@
 //! Decide implicit scope and storage requirements before dispatch.
 use super::*;
+use crate::session::stmt_dispatch::runs_statements;
 
 fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
     match stmt {
@@ -49,12 +50,22 @@ impl Session {
                 _ => None,
             };
             if target.is_some_and(|name| name.parts.len() == 1
-                && name.table_name().starts_with('#') && !name.table_name().starts_with("##")) {
+                && name.table_name().starts_with(['#', '@']) && !name.table_name().starts_with("##")) {
                 self.materialize_storage(false)?;
             }
         }
+        self.store_writes_for(stmt)?;
+        let reads = match stmt {
+            // The statements of a procedure decide for themselves.
+            Stmt::Exec(call) => runs_statements(call),
+            // A cursor does not see writes that storage does not have yet.
+            Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(_) | Stmt::SetCursorVar { .. } | Stmt::OpenCursor { .. }
+            | Stmt::FetchCursor { .. } | Stmt::CloseCursor { .. } | Stmt::DeallocateCursor { .. } => !self.has_staged_ops(),
+            _ => false,
+        };
         if self.transaction.depth() > 0
             && !self.transaction.storage_active()
+            && !reads
             && !matches!(
                 stmt,
                 Stmt::Select(_)
@@ -95,6 +106,15 @@ impl Session {
 }
 
 impl Session {
+    /// Storage gets the first writes of a transaction only when something
+    /// needs them. An expression that reads a table does.
+    pub(in crate::session) fn store_writes_for(&mut self, stmt: &Stmt) -> Result<(), SqlError> {
+        if self.has_staged_ops() && table_access::expressions_read(stmt) {
+            self.materialize_tx_to_sqlite()?;
+        }
+        Ok(())
+    }
+
     /// SQLite resolves duplicate savepoint names from the inside out. Each
     /// nested operation releases only its own mark. A failed RELEASE (e.g.
     /// deferred FK violation) still needs the same cleanup as a failed body.
@@ -112,7 +132,10 @@ impl Session {
         } else {
             self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
         }
-        let result = execute(self).and_then(|()| {
+        self.open_boundaries += 1;
+        let result = execute(self);
+        self.open_boundaries -= 1;
+        let result = result.and_then(|()| {
             self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" })
                 .map_err(|e| self.map_sqlite_err(e))
         });

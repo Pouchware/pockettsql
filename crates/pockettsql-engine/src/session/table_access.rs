@@ -6,6 +6,21 @@ use pockettsql_parser::*;
 #[derive(Default)]
 pub(super) struct Access<'a> {
     ctes: Vec<&'a str>,
+    /// A user function can read a table.
+    functions: bool,
+}
+
+/// Whether the expressions of a statement can read a table. For a compound
+/// statement this is only its condition.
+pub(super) fn expressions_read(stmt: &Stmt) -> bool {
+    let mut access = Access { functions: true, ..Access::default() };
+    match stmt {
+        Stmt::SelectAssign(select) => access.assignment(select),
+        Stmt::SetVar { value, .. } | Stmt::Print(value) | Stmt::Return(Some(value)) => access.expr(value),
+        Stmt::If { condition, .. } | Stmt::While { condition, .. } => access.expr(condition),
+        Stmt::Declare(vars) => vars.iter().any(|v| access.optional(v.init.as_ref())),
+        _ => false,
+    }
 }
 
 impl<'a> Access<'a> {
@@ -205,12 +220,13 @@ impl<'a> Access<'a> {
                     .any(|arg| matches!(arg, FunctionArg::Expr(e) if self.expr(e)))
             }
             FunctionCall {
+                name,
                 args,
                 within_group,
                 over,
                 ..
             } => {
-                args.iter()
+                (self.functions && name.parts.len() > 1) || args.iter()
                     .any(|a| matches!(a, FunctionArg::Expr(e) if self.expr(e)))
                     || within_group.as_ref().is_some_and(|order| self.order(order))
                     || over.as_ref().is_some_and(|w| self.window(w))

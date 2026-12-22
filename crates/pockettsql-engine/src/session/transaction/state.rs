@@ -241,6 +241,12 @@ impl State {
 }
 
 impl State {
+    /// Whether the storage transaction can end and begin again without its
+    /// changes. The caller knows that these are only in temporary tables.
+    pub(super) fn can_repeat_storage(&self) -> bool {
+        self.storage && self.xact_state() == 1 && !self.ddl && self.marks.is_empty()
+    }
+
     pub(super) fn can_restart_storage(&self) -> bool {
         self.storage && self.xact_state() == 1 && !self.writes && !self.ddl && self.marks.is_empty()
     }

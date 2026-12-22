@@ -955,6 +955,7 @@ impl Session {
                 loop {
                     self.check_attention()?;
                     self.lock_reads(&stmt.read_queries())?;
+                    self.store_writes_for(stmt)?;
                     let holds = self.eval_condition(condition)?;
                     self.rowcount = 0;
                     if !holds {
@@ -1556,6 +1557,7 @@ impl Session {
                 self.db_write_epoch.fetch_add(1, Ordering::Release);
                 Ok((affected, (bound.track_identity && affected > 0).then_some(lid)))
             }
+            Ok(Err(busy)) if super::fast_path::is_storage_lock(&busy) => return None,
             Ok(Err(sqlite_err)) => Err(self.map_sqlite_err_for_write(sqlite_err, bound)),
             Err(sql_err) => Err(sql_err),
         })

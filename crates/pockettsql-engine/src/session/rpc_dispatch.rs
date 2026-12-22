@@ -1045,6 +1045,9 @@ impl Session {
                                 self.ownership_chain_schema.as_deref(),
                             )?;
                         }
+                        if self.has_staged_ops() {
+                            self.materialize_tx_to_sqlite()?;
+                        }
                         self.exec_scalar_udf_as_proc(
                             &fn_mod.definition,
                             fn_mod.object_id,

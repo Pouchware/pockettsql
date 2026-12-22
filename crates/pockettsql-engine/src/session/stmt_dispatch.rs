@@ -11,9 +11,21 @@ use pockettsql_binder::binder::updated_columns;
 
 /// Whether the statements that EXEC runs decide on @@ERROR. A system
 /// procedure without statements of its own succeeds as one statement.
-fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
+pub(super) fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
     let name = call.proc_name.table_name().name_key();
     name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
+}
+
+/// Nested statements wait on their own. Repeating a compound statement or a
+/// procedure would run its completed statements twice. Database operations
+/// span several files and retry their catalog steps.
+fn repeatable(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::SetVar { .. }
+            | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+            | Stmt::TruncateTable { .. })
+        || (stmt_is_ddl_like(stmt)
+            && !matches!(stmt, Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. }
+                | Stmt::AlterDatabase { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. }))
 }
 
 /// The command that the management views show, or `None` for a statement
@@ -306,6 +318,10 @@ impl Session {
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
         match self.exec_stmt_once(stmt, outputs) {
             Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => {
+                if repeatable(stmt) && self.restart_as_writer()? {
+                    outputs.truncate(start);
+                    return self.exec_stmt_once(stmt, outputs);
+                }
                 self.wait_for_storage(stmt, outputs, start)
             }
             result => result,
@@ -337,18 +353,9 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
         start: usize,
     ) -> Result<FlowSignal, SqlError> {
-        // Nested statements wait on their own. Repeating a compound statement
-        // or a procedure would run its completed statements twice. Database
-        // operations span several files and retry their catalog steps.
-        let repeatable = matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::SetVar { .. }
-                | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
-                | Stmt::TruncateTable { .. })
-            || (stmt_is_ddl_like(stmt)
-                && !matches!(stmt, Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. }
-                    | Stmt::AlterDatabase { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. }));
         let deadline = std::time::Instant::now() + StorageWait::left();
         let mut delay = std::time::Duration::from_millis(1);
-        while repeatable
+        while repeatable(stmt)
             && !self.transaction.doomed()
             // A WAL snapshot older than another commit can never be upgraded.
             && !(self.transaction.storage_active() && self.instance.is_directory_mode())

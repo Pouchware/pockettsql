@@ -2,7 +2,7 @@ use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_binder::lower::storage_text;
 
-fn is_storage_lock(error: &rusqlite::Error) -> bool {
+pub(super) fn is_storage_lock(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy)
@@ -1236,10 +1236,11 @@ impl Session {
     }
 
     /// Await a queued write before recovering diagnostics from its actual bindings.
+    /// `None` when another session writes: only the general path can wait.
     pub async fn complete_compiled_dml(
         &mut self,
         outcome: CompiledDmlOutcome,
-    ) -> Result<(u64, u16), SqlError> {
+    ) -> Result<Option<(u64, u16)>, SqlError> {
         let result = self.finish_compiled_dml(outcome).await;
         match &result {
             Err(error) => self.record_statement_error(error),
@@ -1251,9 +1252,9 @@ impl Session {
     async fn finish_compiled_dml(
         &mut self,
         outcome: CompiledDmlOutcome,
-    ) -> Result<(u64, u16), SqlError> {
+    ) -> Result<Option<(u64, u16)>, SqlError> {
         let (mut op, single_input, cur_cmd, identity_table, qs_entry, started) = match outcome {
-            CompiledDmlOutcome::Done { row_count, cur_cmd } => return Ok((row_count, cur_cmd)),
+            CompiledDmlOutcome::Done { row_count, cur_cmd } => return Ok(Some((row_count, cur_cmd))),
             CompiledDmlOutcome::Pending { op, single_input, cur_cmd, identity_table, qs_entry, started } =>
                 (op, single_input, cur_cmd, identity_table, qs_entry, started),
         };
@@ -1292,13 +1293,16 @@ impl Session {
                 } else {
                     self.pending_fast_queries += 1;
                 }
-                Ok((affected as u64, cur_cmd))
+                Ok(Some((affected as u64, cur_cmd)))
             }
             Ok(Err(sqlite_err)) => {
                 // I/O shards release their SQLite connection while awaiting
                 // group commit. Diagnostics can require the catalog again.
                 self.attach_shard_conn()?;
                 self.release_read_snapshot();
+                if is_storage_lock(&sqlite_err) {
+                    return Ok(None);
+                }
                 let params = op.take_failed_params();
                 let row = single_input.as_deref().zip(params.as_ref().map(|p| p.as_slice()));
                 let verb = std::mem::replace(&mut self.current_dml_verb, dml_verb(cur_cmd));

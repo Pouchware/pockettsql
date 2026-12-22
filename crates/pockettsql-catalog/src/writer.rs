@@ -498,8 +498,10 @@ fn open_writer_conn(
     // under sustained 1M-row random UPDATEs, a synchronous 1000-page autocheckpoint stalls
     // the writer for ~80-95ms every 1000 dirty pages. Background non-blocking PASSIVE
     // checkpoints in the server keep WAL bounded without blocking group-commit batches.
+    // This thread serves every session, and does not know the lock timeout or
+    // the cancellation of one. A session that finds the file busy waits itself.
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;{mmap_pragma}",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 50;{mmap_pragma}",
         sc.cache_size_kb
     );
     conn.execute_batch(&pragmas)?;

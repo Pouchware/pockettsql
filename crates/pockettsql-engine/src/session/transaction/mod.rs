@@ -5,6 +5,7 @@ pub mod events;
 mod publication;
 mod state;
 mod statement;
+pub(super) mod temp_copy;
 pub(super) mod snapshot;
 pub(super) mod failure;
 pub(super) use state::State;
@@ -1133,13 +1134,13 @@ impl Session {
                     "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));
             }
             if self.transaction.storage_active() {
-                let tv_snap = self.snapshot_table_vars();
+                let tv_snap = self.snapshot_table_vars()?;
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
                 self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.transaction.rolled_back_to(slot);
-                self.restore_table_vars(tv_snap);
-                let restored = self.purge_retired_temp_storage()
+                let restored = self.restore_table_vars(tv_snap)
+                    .and_then(|()| self.purge_retired_temp_storage())
                     .and_then(|()| self.reconcile_temp_tables())
                     .and_then(|()| self.retain_allocation_counters(counters, None))
                     .and_then(|()| self.retain_bulk_trust_loss());
@@ -1159,6 +1160,7 @@ impl Session {
         }
         let mut retained = Ok(());
         if self.transaction.storage_active() {
+            // Nothing may keep the transaction from rolling back.
             let tv_snap = self.snapshot_table_vars();
             retained = if self.conn.is_autocommit() {
                 // The pager already rolled back. Do not replay counters from
@@ -1175,7 +1177,8 @@ impl Session {
             }
             self.transaction.storage_ended();
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
-            self.restore_table_vars(tv_snap);
+            let kept = tv_snap.and_then(|copy| self.restore_table_vars(copy)).or_else(|e| if e.is_attention() { Ok(()) } else { Err(e) });
+            retained = retained.and(kept);
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }

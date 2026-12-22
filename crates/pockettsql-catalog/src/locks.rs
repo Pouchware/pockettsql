@@ -675,6 +675,7 @@ impl LockManager {
             lock.blocker = waiter.blockers.iter().copied().min()?;
             let holds = |key: &LockKey| state.holders.get(key).and_then(|bucket| bucket.get(&lock.blocker));
             lock.blocker_mode = holds(&waiter.key)
+                .or_else(|| holds(&LockKey::every_row(&waiter.key.db, waiter.key.table_oid)))
                 .or_else(|| holds(&LockKey::table(&waiter.key.db, waiter.key.table_oid)))
                 .map_or("X", |mode| mode.name());
             Some(lock)

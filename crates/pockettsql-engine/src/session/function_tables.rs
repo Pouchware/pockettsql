@@ -441,7 +441,7 @@ impl ScalarUdfVm<'_> {
     }
 
     /// Fill the computed columns, then apply NOT NULL and CHECK.
-    fn complete(&self, table: &FunctionTable, verb: &str, rows: &mut Vec<Vec<SqlValue>>) -> Result<(), SqlError> {
+    fn complete(&self, table: &FunctionTable, verb: &str, rows: &mut [Vec<SqlValue>]) -> Result<(), SqlError> {
         let computed: Vec<(usize, &Expr)> = table.columns.iter().enumerate()
             .filter_map(|(i, c)| c.computed_expr.as_ref().map(|e| (i, e))).collect();
         if !computed.is_empty() && !rows.is_empty() {

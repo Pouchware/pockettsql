@@ -1288,10 +1288,13 @@ impl ScalarUdfVm<'_> {
     }
 }
 
+/// The columns and constraints of a declared table.
+type TableShape = (Vec<ColumnDef>, Vec<TableConstraint>);
+
 pub(super) fn resolve_table_type_cols(
     conn: &Connection,
     tt_obj: &ObjectName,
-) -> Result<Option<(Vec<ColumnDef>, Vec<TableConstraint>)>, SqlError> {
+) -> Result<Option<TableShape>, SqlError> {
     let schema = tt_obj.schema_name().unwrap_or("dbo");
     let tbl = tt_obj.table_name();
     let Some((_, json_str)) = find_table_type(conn, schema, tbl)?.or_else(|| {

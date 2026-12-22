@@ -779,6 +779,8 @@ impl Session {
 
     pub(super) fn can_retry_as_writer(&self) -> bool {
         self.transaction.can_restart_storage()
+            // The statement still needs its savepoint.
+            && self.open_boundaries == 0
             && !self.has_staged_ops()
             && self.isolation_level == IsolationLevel::ReadCommitted
     }

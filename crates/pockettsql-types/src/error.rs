@@ -328,7 +328,8 @@ impl SqlError {
         let message = message.into();
         // Catalog, binder and engine code all report SQLite failures as text.
         // Classify contention here so no layer leaks it as an internal error.
-        if ["database is locked", "database table is locked", "database schema is locked"]
+        // Without a file, the rollback of a session also stops the reads of others.
+        if ["database is locked", "database table is locked", "database schema is locked", "abort due to ROLLBACK"]
             .iter()
             .any(|text| message.contains(text))
         {

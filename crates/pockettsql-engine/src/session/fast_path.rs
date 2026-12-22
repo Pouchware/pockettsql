@@ -2,11 +2,13 @@ use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_binder::lower::storage_text;
 
+/// Whether another session was in the way. The rollback of one stops the reads
+/// of all others that share its memory.
 pub(super) fn is_storage_lock(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy)
-    )
+    ) || error.sqlite_error().is_some_and(|e| e.extended_code.get() == rusqlite::ffi::SQLITE_ABORT_ROLLBACK)
 }
 
 impl Session {

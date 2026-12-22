@@ -5057,7 +5057,7 @@ wrong. Now the load ends in a similar time with 0 or 1 victims.
 - A transaction that has not written yet lets the others go first and waits
   again. A statement outside of a transaction runs again. The client sees no error.
 - When other sessions hold locks, a transaction that is going to write first waits
-  for its turn. After 250 ms without progress of the others it goes on.
+  for its turn. After a second without progress of the others it goes on.
 - `REPEATABLE READ` and `SERIALIZABLE` lock rows and no longer open a storage
   transaction, except to read a view.
 
@@ -5065,5 +5065,12 @@ Known differences:
 
 - Two transactions that have both locked rows can still deadlock where SQL Server
   only waits, because one of them needs the writer. One gets error 1205.
-- A transaction that writes while an independent one stays open can take 250 ms
-  longer.
+- A transaction that writes while an independent one stays open can take a
+  second longer.
+
+Tests that share one database and roll back at the end were measured as well: 12
+connections, 144 tests with Dapper, cascades, a trigger, a procedure, `MERGE`,
+temporary tables and `TransactionScope`. All of them pass in both storage modes and
+the database keeps its rows. SQL Server 2022 chose 23 deadlock victims in each of two
+runs. A test that holds its transaction open makes the other writers wait, so with
+200 ms in each test the run took 26 to 27 seconds, and 18 seconds on SQL Server.

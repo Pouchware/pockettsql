@@ -254,3 +254,48 @@ fn parallel_transfers_keep_the_balance() {
         assert_eq!(rows(&setup.execute_batch("SELECT SUM(bal) FROM dbo.acc UNION ALL SELECT COUNT(*) FROM dbo.acc WHERE bal < 0").unwrap()), ["600", "0"]);
     }
 }
+
+/// Tests that share one database and roll back what they did. A rollback in
+/// memory stops the reads of others, and a failed statement keeps its
+/// savepoint while its transaction becomes the writer.
+#[test]
+fn parallel_rollbacks_do_not_disturb_other_sessions() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("rollbacks");
+    for engine in [&memory, &disk] {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        setup.execute_batch(
+            "CREATE TABLE dbo.u(id int IDENTITY PRIMARY KEY, email varchar(40) NOT NULL UNIQUE);
+             CREATE TABLE dbo.p(id int IDENTITY PRIMARY KEY, uid int NOT NULL REFERENCES dbo.u(id) ON DELETE CASCADE, score int NOT NULL CHECK (score >= 0));
+             INSERT dbo.u(email) SELECT CONCAT('u', value) FROM GENERATE_SERIES(1, 50);
+             INSERT dbo.p(uid, score) SELECT value % 50 + 1, value FROM GENERATE_SERIES(1, 500)").unwrap();
+        std::thread::scope(|scope| for worker in 0..8_usize {
+            scope.spawn(move || {
+                let mut session = engine.open_session("master", "sa").unwrap();
+                for turn in 0..12 {
+                    let user = (worker * 12 + turn) % 50 + 1;
+                    session.execute_batch("BEGIN TRAN").unwrap();
+                    match (worker + turn) % 3 {
+                        0 => for (sql, number) in [
+                            ("INSERT dbo.u(email) VALUES ('u1')", 2627),
+                            ("INSERT dbo.p(uid, score) VALUES (99999, 1)", 547),
+                            ("UPDATE dbo.p SET score = -1 WHERE id = 5", 547),
+                        ] {
+                            assert_eq!(session.execute_batch(sql).unwrap_err().number, number, "{sql}");
+                        },
+                        1 => {
+                            session.execute_batch(&format!("DELETE dbo.u WHERE id = {user}")).unwrap();
+                            assert_eq!(rows(&session.execute_batch(&format!("SELECT COUNT(*) FROM dbo.p WHERE uid = {user}")).unwrap()), ["0"]);
+                        }
+                        _ => {
+                            let sql = "SELECT COUNT(*) FROM dbo.u u JOIN dbo.p p ON p.uid = u.id WHERE u.id <= 50";
+                            assert_eq!(rows(&session.execute_batch(sql).unwrap()), ["500"]);
+                        }
+                    }
+                    session.execute_batch("ROLLBACK").unwrap();
+                }
+            });
+        });
+        assert_eq!(rows(&setup.execute_batch("SELECT COUNT(*) FROM dbo.u UNION ALL SELECT SUM(score) FROM dbo.p").unwrap()), ["50", "125250"]);
+    }
+}

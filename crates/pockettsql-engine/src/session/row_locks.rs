@@ -15,7 +15,7 @@ use super::*;
 
 const ROW_KEY: &str = "__pockettsql_tgt_rowid";
 /// How long a transaction waits for a writer that does not end.
-const QUEUE_MS: i64 = 250;
+const QUEUE_MS: i64 = 1000;
 /// SQL Server locks the table instead of more rows than this.
 const ESCALATION: usize = 5000;
 

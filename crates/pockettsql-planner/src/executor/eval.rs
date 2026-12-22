@@ -90,6 +90,16 @@ pub fn eval_predicate(
     }
 }
 
+/// `expr_is_supported` admits only operands that have a declared type here.
+fn is_unicode_operand(expr: &Expr, schema: &RowSchema, vars: &dyn SessionVarsView) -> bool {
+    let unicode = |ty: &SqlType| matches!(ty, SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NText | SqlType::Xml);
+    match expr {
+        Expr::String { is_unicode, .. } => *is_unicode,
+        Expr::Var(name) => vars.get_var(name).is_some_and(|(ty, _)| unicode(&ty)),
+        _ => schema.resolve_slot(expr).is_some_and(|slot| unicode(&schema.cols[slot].sql_type)),
+    }
+}
+
 pub fn eval_expr(
     expr: &Expr,
     row: &[SqlValue],
@@ -312,7 +322,8 @@ pub fn eval_expr(
             let s_val = sql_as_string(&v);
             let p_val = sql_as_string(&p);
             let collation = schema.comparison_collation(expr, pattern);
-            let matched = pockettsql_types::util::like_collated(&s_val, &p_val, esc, collation);
+            let matched = pockettsql_types::util::like_collated(&s_val, &p_val, esc, collation,
+                !is_unicode_operand(expr, schema, vars) && !is_unicode_operand(pattern, schema, vars));
             Ok(SqlValue::Bit(if *negated { !matched } else { matched }))
         }
         Expr::Case {

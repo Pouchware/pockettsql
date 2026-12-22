@@ -150,6 +150,10 @@ fn convert_binary_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result
     Ok(converted)
 }
 
+pub(crate) fn is_unicode(ty: &SqlType) -> bool {
+    matches!(ty, SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NText | SqlType::Xml)
+}
+
 pub(crate) fn is_binary_value(ty: &SqlType) -> bool {
     matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion)
 }
@@ -1335,7 +1339,8 @@ fn lower_value(
             } else {
                 "NULL".into()
             };
-            let call = format!("tsql_like_collated({}, {}, {esc_sql}, '{collation}')", lhs.sql, pat.sql);
+            let function = if is_unicode(&lhs.sql_type) || is_unicode(&pat.sql_type) { "tsql_like_collated" } else { "tsql_like_ansi" };
+            let call = format!("{function}({}, {}, {esc_sql}, '{collation}')", lhs.sql, pat.sql);
             Ok(BoundExpr {
                 sql: format!("({call} = {eq_val})"),
                 sql_type: SqlType::Bit,

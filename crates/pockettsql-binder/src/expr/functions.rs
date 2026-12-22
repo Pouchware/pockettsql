@@ -585,6 +585,18 @@ fn lower_call_body(
                 nullable: true,
             }
         }
+        "PATINDEX" => {
+            if arg_sqls.len() != 2 {
+                return Err(SqlError::new(174, 15, 1, "The patindex function requires 2 argument(s)."));
+            }
+            let unicode = arg_types.iter().any(super::is_unicode);
+            let function = if unicode { "tsql_patindex" } else { "tsql_patindex_ansi" };
+            BoundExpr {
+                sql: format!("{function}({}, {})", arg_sqls[0], arg_sqls[1]),
+                sql_type: arg_types[1].length_result(),
+                nullable: true,
+            }
+        }
         "NULLIF" if arg_sqls.len() == 2 => {
             let coll = args.iter().find_map(|a| match a {
                 FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
@@ -2293,7 +2305,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
-        ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
         ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
         ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(4)), true),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),

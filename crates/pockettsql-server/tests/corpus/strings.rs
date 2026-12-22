@@ -62,5 +62,23 @@ pub fn scenarios() -> Vec<Scenario> {
             query: "SELECT COUNT(*) FROM (SELECT T FROM TagsCi GROUP BY T) g; SELECT COUNT(*) FROM TagsCi WHERE T LIKE N'%10!%%' ESCAPE N'!'; SELECT COUNT(*) FROM TagsCi WHERE T LIKE N'[a-c][0-9][^z]';",
             expected_rows: vec![vec!["3"], vec!["1"], vec!["1"]],
         },
+        Scenario {
+            name: "strings_like_trailing_blanks",
+            setup: "CREATE TABLE LikeBlank (a CHAR(3), b NCHAR(3), c VARCHAR(5) CHECK (c LIKE '[A-Z]'), d NVARCHAR(5));
+                    INSERT LikeBlank VALUES ('U', N'U', 'U ', N'U ');",
+            query: "SELECT COUNT(*) FROM LikeBlank WHERE a LIKE 'U'; SELECT COUNT(*) FROM LikeBlank WHERE a NOT LIKE 'U';
+                    SELECT COUNT(*) FROM LikeBlank WHERE a LIKE N'U'; SELECT COUNT(*) FROM LikeBlank WHERE b LIKE 'U';
+                    SELECT COUNT(*) FROM LikeBlank WHERE c LIKE 'U'; SELECT COUNT(*) FROM LikeBlank WHERE d LIKE N'U';
+                    SELECT COUNT(*) FROM LikeBlank WHERE a LIKE '__'; SELECT COUNT(*) FROM LikeBlank WHERE a LIKE '____';
+                    SELECT COUNT(*) FROM LikeBlank WHERE c LIKE 'U   '; SELECT COUNT(*) FROM LikeBlank WHERE a LIKE '%U';
+                    SELECT PATINDEX('U', a), PATINDEX('%U', a), PATINDEX(N'U', b), PATINDEX('%U', c), PATINDEX('% ', a), PATINDEX('', ' ') FROM LikeBlank;
+                    SELECT PATINDEX('%[^ ]', 'ab  '), PATINDEX('a_', 'ab  '), PATINDEX('%a', N'ba ');
+                    SELECT COUNT(*) FROM LikeBlank x JOIN LikeBlank y ON x.a = y.a JOIN LikeBlank z ON z.c = y.c
+                      WHERE x.a LIKE 'U' AND y.c LIKE 'U' AND x.d NOT LIKE N'U' AND z.b NOT LIKE N'U';",
+            expected_rows: vec![
+                vec!["1"], vec!["0"], vec!["0"], vec!["0"], vec!["1"], vec!["0"], vec!["1"], vec!["0"], vec!["0"], vec!["1"],
+                vec!["1", "1", "0", "1", "2", "1"], vec!["2", "1", "0"], vec!["1"],
+            ],
+        },
     ]
 }

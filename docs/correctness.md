@@ -4193,3 +4193,10 @@ created still lacks them: drop it and create it again. Known difference:
 A comparison or IN list with an encrypted column compares the ciphertext that
 the client sends. The binary conversions of 22 December 2026 had changed it to
 text, so `WHERE ssn = @ssn` found no row.
+
+## LIKE and trailing blanks
+
+`LIKE` and `PATINDEX` ignore the blanks at the end of the value when neither side
+is Unicode, so `'U  ' LIKE 'U'` is true for a CHAR(3) column. Earlier versions
+returned no row. Blanks of the pattern and of Unicode values stay significant.
+A CHECK constraint that an earlier version stored keeps its old comparison.

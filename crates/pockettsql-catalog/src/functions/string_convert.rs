@@ -228,27 +228,30 @@ pub(super) fn register_string_and_convert_udfs(
         };
         Ok(Value::Integer(if tsql_like_matches(&s, &pat, esc, false) { 1 } else { 0 }))
     })?;
-    reg_det(conn, "tsql_like_collated", 4, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let pat = value_ref_to_string(ctx.get_raw(1));
-        let esc = if matches!(ctx.get_raw(2), ValueRef::Null) {
-            None
-        } else {
-            value_ref_to_string(ctx.get_raw(2)).chars().next()
-        };
-        use pockettsql_types::Collation;
-        let collation = match ctx.get_raw(3) {
-            // Previously persisted expressions used a case-sensitive flag.
-            ValueRef::Integer(0) => Collation::default(),
-            ValueRef::Integer(1) => Collation::Latin1GeneralBin2,
-            value => value.as_str().ok().and_then(Collation::from_name)
-                .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid collation for LIKE."))?,
-        };
-        Ok(Value::Integer(i64::from(pockettsql_types::util::like_collated(&s, &pat, esc, collation))))
-    })?;
+    // Stored expressions of older versions use the first name for all types.
+    for (name, ignore_blanks) in [("tsql_like_collated", false), ("tsql_like_ansi", true)] {
+        reg_det(conn, name, 4, move |ctx| {
+            if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let s = value_ref_to_string(ctx.get_raw(0));
+            let pat = value_ref_to_string(ctx.get_raw(1));
+            let esc = if matches!(ctx.get_raw(2), ValueRef::Null) {
+                None
+            } else {
+                value_ref_to_string(ctx.get_raw(2)).chars().next()
+            };
+            use pockettsql_types::Collation;
+            let collation = match ctx.get_raw(3) {
+                // Previously persisted expressions used a case-sensitive flag.
+                ValueRef::Integer(0) => Collation::default(),
+                ValueRef::Integer(1) => Collation::Latin1GeneralBin2,
+                value => value.as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid collation for LIKE."))?,
+            };
+            Ok(Value::Integer(i64::from(pockettsql_types::util::like_collated(&s, &pat, esc, collation, ignore_blanks))))
+        })?;
+    }
     for (name, upper) in [("tsql_upper", true), ("tsql_lower", false)] {
         reg_det(conn, name, 2, move |ctx| {
             use pockettsql_types::Collation;
@@ -272,14 +275,16 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Text(collation.map_case(text, upper)))
         })?;
     }
-    reg_det(conn, "tsql_patindex", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let pat = value_ref_to_string(ctx.get_raw(0));
-        let s = value_ref_to_string(ctx.get_raw(1));
-        Ok(Value::Integer(tsql_patindex_pos(&pat, &s)))
-    })?;
+    for (name, ignore_blanks) in [("tsql_patindex", false), ("tsql_patindex_ansi", true)] {
+        reg_det(conn, name, 2, move |ctx| {
+            if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let pat = value_ref_to_string(ctx.get_raw(0));
+            let s = value_ref_to_string(ctx.get_raw(1));
+            Ok(Value::Integer(tsql_patindex_pos(&pat, &s, ignore_blanks)))
+        })?;
+    }
     // Keep the original three-argument entry point for stored expressions.
     for (name, arity) in [("tsql_replace_ci", 3), ("tsql_replace_collated", 5)] {
         reg_det(conn, name, arity, |ctx| {

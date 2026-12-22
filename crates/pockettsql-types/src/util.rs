@@ -174,8 +174,10 @@ fn compile_tsql_pattern(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
     out
 }
 
-fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collation) -> bool {
+/// Without Unicode operands the blanks after the match are not significant.
+fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collation, ignore_blanks: bool) -> bool {
     let m = pat.len();
+    let blanks = if ignore_blanks { text.iter().rev().take_while(|c| **c == ' ').count() } else { 0 };
     let mut dp = vec![false; m + 1];
     dp[0] = true;
     for j in 0..m {
@@ -184,7 +186,10 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collati
         }
     }
     let mut next = vec![false; m + 1];
-    for &tc in text {
+    for (position, &tc) in text.iter().enumerate() {
+        if dp[m] && position + blanks >= text.len() {
+            return true;
+        }
         let tl = collation.pattern_char(tc);
         next.fill(false);
         for j in 0..m {
@@ -221,17 +226,19 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collati
 /// Full T-SQL `LIKE` matcher supporting `%`, `_`, `[a-z]`, `[^x]`, optional `ESCAPE`, and CI/CS.
 pub fn tsql_like_matches(text: &str, pat: &str, escape: Option<char>, cs: bool) -> bool {
     let collation = if cs { crate::Collation::Latin1GeneralBin2 } else { crate::Collation::default() };
-    like_collated(text, pat, escape, collation)
+    like_collated(text, pat, escape, collation, false)
 }
 
-pub fn like_collated(text: &str, pat: &str, escape: Option<char>, collation: crate::Collation) -> bool {
+pub fn like_collated(
+    text: &str, pat: &str, escape: Option<char>, collation: crate::Collation, ignore_blanks: bool,
+) -> bool {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, escape);
-    match_like_tokens(&t, &tokens, collation)
+    match_like_tokens(&t, &tokens, collation, ignore_blanks)
 }
 
 /// Full T-SQL `PATINDEX(pattern, text)` returning 1-based start position or 0 if not found.
-pub fn tsql_patindex_pos(pat: &str, text: &str) -> i64 {
+pub fn tsql_patindex_pos(pat: &str, text: &str, ignore_blanks: bool) -> i64 {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, None);
     let mut end_start = tokens.len();
@@ -245,15 +252,19 @@ pub fn tsql_patindex_pos(pat: &str, text: &str) -> i64 {
         return i64::from(!t.is_empty());
     }
     let core = &tokens[core_start..end_start];
+    // An empty pattern matches a value of blanks, but not an empty value.
+    if core.is_empty() && ignore_blanks && !t.is_empty() && t.iter().all(|c| *c == ' ') {
+        return 1;
+    }
     let max_start = if has_lead_pct { t.len() } else { 0 };
     for start in 0..=max_start {
         if !has_trail_pct {
-            if match_like_tokens(&t[start..], core, crate::Collation::default()) {
+            if match_like_tokens(&t[start..], core, crate::Collation::default(), ignore_blanks) {
                 return (start + 1) as i64;
             }
         } else {
             for end in start..=t.len() {
-                if match_like_tokens(&t[start..end], core, crate::Collation::default()) {
+                if match_like_tokens(&t[start..end], core, crate::Collation::default(), false) {
                     return (start + 1) as i64;
                 }
             }

@@ -34,7 +34,11 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             escape,
             ..
         } => {
-            expr_is_supported(expr)
+            // Trailing blanks depend on the declared type of each operand.
+            let typed = |e: &Expr| matches!(e, Expr::Ident(_) | Expr::CompoundIdent(_) | Expr::QuotedIdent(_)
+                | Expr::String { .. } | Expr::Var(_));
+            typed(expr) && typed(pattern)
+                && expr_is_supported(expr)
                 && expr_is_supported(pattern)
                 && escape.as_deref().is_none_or(expr_is_supported)
         }

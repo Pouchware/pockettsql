@@ -168,6 +168,26 @@ fn legacy_storage_migration_is_atomic_and_never_guesses_missing_mappings() {
 }
 
 #[test]
+fn a_snapshot_carries_the_collation_of_its_database() {
+    let source = Engine::new(Instance::in_memory().unwrap());
+    let mut session = source.open_session("master", "sa").unwrap();
+    session.execute_batch("CREATE DATABASE Tr COLLATE Turkish_CI_AS; CREATE DATABASE Plain").unwrap();
+    drop(session);
+    let images = source.instance().export_user_db_snapshots().unwrap();
+    let dir = std::env::temp_dir().join(format!("pql-collation-{}", std::process::id()));
+    let target = Instance::open_dir(&dir).unwrap();
+    // An existing database takes the collation of the new image.
+    target.create_database("Tr").unwrap();
+    target.restore_user_db_snapshots(&images).unwrap();
+    let known = |instance: &Instance| ["Tr", "Plain"].map(|name| instance.database_collation(name).unwrap().name);
+    let expected = ["Turkish_CI_AS", "SQL_Latin1_General_CP1_CI_AS"];
+    assert_eq!(known(&target), expected);
+    drop(target);
+    assert_eq!(known(&Instance::open_dir(&dir).unwrap()), expected);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn replication_publishes_all_databases_together() {
     let source = Engine::new(Instance::in_memory().unwrap());
     create(&source, "First", 11);

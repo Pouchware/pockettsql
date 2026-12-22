@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 pub(super) fn is_known_type_method(up: &str) -> bool {
@@ -438,7 +439,7 @@ pub(super) fn lower_fulltext_predicate(
     let matched_alias = if let Some(q) = &qual_opt {
         ctx.table_aliases
             .iter()
-            .find(|(a, _)| a.eq_ignore_ascii_case(q))
+            .find(|(a, _)| a.same_name(q))
             .cloned()
     } else if let Some(Expr::Ident(col)) = match &args[0] {
         FunctionArg::Expr(e) => Some(e),
@@ -446,7 +447,7 @@ pub(super) fn lower_fulltext_predicate(
     } {
         ctx.table_aliases
             .iter()
-            .find(|(_, m)| m.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)))
+            .find(|(_, m)| m.columns.iter().any(|c| c.name.same_name(col)))
             .cloned()
             .or_else(|| ctx.table_aliases.first().cloned())
     } else {
@@ -520,7 +521,7 @@ pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<Stri
                         .as_ref()
                         .map(|ie| subst_expr(ie, subst))
                         .unwrap_or(Expr::Null);
-                    subst.insert(d.name.to_ascii_lowercase(), e);
+                    subst.insert(d.name.name_key(), e);
                 }
             }
             Stmt::SetVar {
@@ -528,7 +529,7 @@ pub(super) fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<Stri
                 value,
             } => {
                 let e = subst_expr(value, subst);
-                subst.insert(name.to_ascii_lowercase(), e);
+                subst.insert(name.name_key(), e);
             }
             Stmt::Return(Some(e)) => {
                 let s = subst_expr(e, subst);
@@ -592,6 +593,8 @@ pub(super) fn resolve_scope_col(
     let widths = std::iter::once(scope.len() - inherited)
         .chain(ctx.outer_widths.iter().rev().copied())
         .chain(std::iter::once(usize::MAX));
+    let accepts = |c: &ScopeColumn| c.display_name.same_name(name)
+        && pockettsql_types::collation::database_accepts(&c.display_name, name);
     for (depth, width) in widths.enumerate() {
         let resolved = |c: &ScopeColumn| {
             if ctx.outer_widths.len().checked_sub(depth).is_some_and(|level| ctx.limit_levels.contains(&level)) {
@@ -612,9 +615,9 @@ pub(super) fn resolve_scope_col(
         if let Some(q) = qual {
             let mut found = false;
             for c in level {
-                if c.qualifier.as_deref().is_some_and(|cq| cq.eq_ignore_ascii_case(q)) {
+                if c.qualifier.as_deref().is_some_and(|cq| cq.same_name(q)) {
                     found = true;
-                    if c.display_name.eq_ignore_ascii_case(name) {
+                    if accepts(c) {
                         return resolved(c);
                     }
                 }
@@ -623,10 +626,10 @@ pub(super) fn resolve_scope_col(
                 return Err(SqlError::invalid_column(name));
             }
         } else {
-            let mut matches = level.iter().filter(|c| c.display_name.eq_ignore_ascii_case(name));
+            let mut matches = level.iter().filter(|c| accepts(c));
             if let Some(first) = matches.next() {
                 let q = first.qualifier.as_deref().unwrap_or("");
-                if matches.any(|c| !c.qualifier.as_deref().unwrap_or("").eq_ignore_ascii_case(q)) {
+                if matches.any(|c| !c.qualifier.as_deref().unwrap_or("").same_name(q)) {
                     return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
                 }
                 return resolved(first);
@@ -964,7 +967,7 @@ pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
             && ["LEFT", "RIGHT", "SUBSTRING", "STUFF", "LTRIM", "RTRIM", "REVERSE",
                 "UPPER", "LOWER", "REPLACE", "REPLICATE", "TRIM", "TRANSLATE", "NULLIF", "MIN", "MAX",
                 "STRING_AGG", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE"].iter()
-                .any(|f| name.table_name().eq_ignore_ascii_case(f))
+                .any(|f| name.table_name().same_name(f))
             && let Some(FunctionArg::Expr(first)) = args.first() => Some(first),
         _ => None,
     }
@@ -1018,13 +1021,13 @@ fn preferred_semantics<'a>(
 pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binder::ProjectionSemantics {
     match text_source(expr) {
         Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
-            && ["CONCAT", "CONCAT_WS", "COALESCE", "ISNULL", "GREATEST", "LEAST"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
+            && ["CONCAT", "CONCAT_WS", "COALESCE", "ISNULL", "GREATEST", "LEAST"].iter().any(|f| name.table_name().same_name(f)) => {
             preferred_semantics(args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), _ => None,
             }), ctx)
         }
         Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
-            && ["IIF", "CHOOSE"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
+            && ["IIF", "CHOOSE"].iter().any(|f| name.table_name().same_name(f)) => {
             preferred_semantics(args.iter().skip(1).filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), _ => None,
             }), ctx)
@@ -1047,7 +1050,7 @@ pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binde
 
 /// The code page of the text of an expression.
 pub(crate) fn code_page(expr: &Expr, ctx: &BindContext<'_>) -> u16 {
-    projected_collation(expr, ctx).and_then(pockettsql_types::CollationInfo::find).map_or(1252, |info| info.code_page)
+    projected_collation(expr, ctx).and_then(pockettsql_types::CollationInfo::find).unwrap_or_else(database_collation).code_page
 }
 
 pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
@@ -1093,7 +1096,7 @@ pub(super) fn comparison_collation<'a>(
             return Ok(name.to_owned());
         }
     }
-    Ok("SQL_Latin1_General_CP1_CI_AS".into())
+    Ok(database_collation().name.into())
 }
 
 pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetype: bool) -> String {

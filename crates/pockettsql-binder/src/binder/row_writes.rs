@@ -3,6 +3,7 @@
 //!
 //! The FROM clause has the rules of a SELECT. The rows are read first, each
 //! with the key of the target row, and the target is then written by key.
+use pockettsql_types::collation::Name;
 use super::dml::{SetList, SetTarget, UpdateRows, find_view_def, limit_targets, validate_write_columns};
 use super::from::lower_table_ref;
 use super::group_windows::children;
@@ -101,9 +102,9 @@ struct Access {
 
 impl Access {
     fn column(&self, name: &str) -> Option<&ColumnCatalogMeta> {
-        let (_, base) = self.columns.iter().find(|(c, _)| c.eq_ignore_ascii_case(name))?;
+        let (_, base) = self.columns.iter().find(|(c, _)| c.same_name(name))?;
         let base = base.as_ref()?;
-        self.base.table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(base))
+        self.base.table.columns.iter().find(|c| c.name.same_name(base))
     }
 }
 
@@ -150,10 +151,10 @@ fn exposed_name(factor: &TableFactor) -> &str {
 }
 
 fn same_object(a: &ObjectName, b: &ObjectName) -> bool {
-    let same = |x: Option<&str>, y: Option<&str>| x.unwrap_or("dbo").eq_ignore_ascii_case(y.unwrap_or("dbo"));
-    a.table_name().eq_ignore_ascii_case(b.table_name())
+    let same = |x: Option<&str>, y: Option<&str>| x.unwrap_or("dbo").same_name(y.unwrap_or("dbo"));
+    a.table_name().same_name(b.table_name())
         && same(a.schema_name(), b.schema_name())
-        && a.db_name().zip(b.db_name()).is_none_or(|(x, y)| x.eq_ignore_ascii_case(y))
+        && a.db_name().zip(b.db_name()).is_none_or(|(x, y)| x.same_name(y))
 }
 
 /// The relation of the FROM clause that the target names. An alias comes
@@ -161,7 +162,7 @@ fn same_object(a: &ObjectName, b: &ObjectName) -> bool {
 fn find_target(target: &ObjectName, from: &[TableRef]) -> Result<Option<Place>, SqlError> {
     if target.parts.len() == 1
         && let Some(place) = places(from).find(|p| {
-            explicit_alias(relation(from, *p)).is_some_and(|a| a.eq_ignore_ascii_case(target.table_name()))
+            explicit_alias(relation(from, *p)).is_some_and(|a| a.same_name(target.table_name()))
         })
     {
         return Ok(Some(place));
@@ -211,7 +212,7 @@ pub fn named_target<'a>(
         Some(_) => return Ok(None),
         None => target,
     };
-    let cte = name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()));
+    let cte = name.parts.len() == 1 && ctes.iter().any(|c| c.name.same_name(name.table_name()));
     Ok((!cte).then_some(name))
 }
 
@@ -290,7 +291,7 @@ impl Opener<'_, '_> {
                             table, name: name.clone(), written: name.display(), through_view: self.through_view,
                             views: std::mem::take(&mut self.views),
                             checks: Vec::new(),
-                            foreign: name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.ctx.vars.current_database())),
+                            foreign: name.db_name().is_some_and(|db| !db.same_name(&self.ctx.vars.current_database())),
                         },
                     }),
                     Ok(_) => Err(SqlError::new(259, 16, 1, "Ad hoc updates to system catalogs are not allowed.")),
@@ -338,7 +339,7 @@ impl Opener<'_, '_> {
         let mut place = None;
         let mut inner = Vec::new();
         for name in wanted.unwrap_or_default() {
-            let (_, source) = outputs.iter().find(|(c, _)| c.eq_ignore_ascii_case(name))
+            let (_, source) = outputs.iter().find(|(c, _)| c.same_name(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?;
             let (at, column) = source.as_ref().ok_or_else(|| self.computed())?;
             if place.is_some_and(|p| p != *at) {
@@ -429,7 +430,7 @@ impl Opener<'_, '_> {
 }
 
 fn cte_position(name: &ObjectName, ctes: &[Cte]) -> Option<usize> {
-    (name.parts.len() == 1).then(|| ctes.iter().position(|c| c.name.eq_ignore_ascii_case(name.table_name())))?
+    (name.parts.len() == 1).then(|| ctes.iter().position(|c| c.name.same_name(name.table_name())))?
 }
 
 fn has_aggregate(e: &mut Expr) -> bool {
@@ -458,8 +459,8 @@ fn output_columns(q: &QuerySpec, names: &[String], relations: &Relations) -> Vec
                     _ => (None, None),
                 };
                 let source = column.and_then(|column| relations.iter()
-                    .filter(|(_, name, _)| qualifier.is_none_or(|q| q.eq_ignore_ascii_case(name)))
-                    .find_map(|(p, _, columns)| columns.iter().find(|c| c.eq_ignore_ascii_case(column)).map(|c| (*p, c.clone()))));
+                    .filter(|(_, name, _)| qualifier.is_none_or(|q| q.same_name(name)))
+                    .find_map(|(p, _, columns)| columns.iter().find(|c| c.same_name(column)).map(|c| (*p, c.clone()))));
                 out.push((alias.clone().or_else(|| column.cloned()).unwrap_or_default(), source));
             }
             wildcard => out.extend(covered(wildcard, relations)
@@ -474,7 +475,7 @@ fn output_columns(q: &QuerySpec, names: &[String], relations: &Relations) -> Vec
 
 fn covered<'r>(item: &'r SelectItem, relations: &'r Relations) -> impl Iterator<Item = &'r (Place, String, Vec<String>)> {
     relations.iter().filter(move |(_, name, _)| match item {
-        SelectItem::QualifiedWildcard(q) => q.table_name().eq_ignore_ascii_case(name),
+        SelectItem::QualifiedWildcard(q) => q.table_name().same_name(name),
         _ => true,
     })
 }
@@ -698,7 +699,7 @@ fn check_new_columns(out: &OutputClause, access: &Access) -> Result<(), SqlError
     fn find<'n>(e: &mut Expr, computed: &[&'n str]) -> Option<&'n str> {
         if let Expr::CompoundIdent(parts) = e {
             return match parts.as_slice() {
-                [.., q, name] if q.eq_ignore_ascii_case("inserted") => computed.iter().copied().find(|c| c.eq_ignore_ascii_case(name)),
+                [.., q, name] if q.eq_ignore_ascii_case("inserted") => computed.iter().copied().find(|c| c.same_name(name)),
                 _ => None,
             };
         }
@@ -726,7 +727,7 @@ fn source_columns(out: &OutputClause, target: &str, access: &Access, scope: &[Sc
             other => children(other).into_iter().any(reads),
         }
     }
-    let of_target = |c: &ScopeColumn| c.qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(target));
+    let of_target = |c: &ScopeColumn| c.qualifier.as_deref().is_some_and(|q| q.same_name(target));
     let mut source: Vec<ScopeColumn> = Vec::new();
     if out.items.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => reads(&mut expr.clone()),
@@ -737,7 +738,7 @@ fn source_columns(out: &OutputClause, target: &str, access: &Access, scope: &[Sc
     }
     // The old value of a column that a view, CTE or derived table computes.
     source.extend(scope.iter().filter(|c| of_target(c)
-        && access.columns.iter().any(|(name, base)| base.is_none() && name.eq_ignore_ascii_case(&c.display_name)))
+        && access.columns.iter().any(|(name, base)| base.is_none() && name.same_name(&c.display_name)))
         .map(|c| ScopeColumn { qualifier: Some("deleted".into()), computed_sql: Some(c.sql_ref()), ..c.clone() }));
     source
 }
@@ -822,7 +823,7 @@ pub fn plan_merge(
     let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, output: None };
     let rows = read.read((!written.is_empty()).then_some(written), &mut ctx)?;
     let columns: Vec<_> = rows.access.columns.iter().filter_map(|(name, base)| {
-        let column = rows.scope.iter().find(|c| c.display_name.eq_ignore_ascii_case(name))?;
+        let column = rows.scope.iter().find(|c| c.display_name.same_name(name))?;
         Some((column.clone(), base.clone()))
     }).collect();
     let list: Vec<String> = std::iter::once(rows.key)

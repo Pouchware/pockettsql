@@ -1,5 +1,6 @@
 //! An archive decision shares the physical commit. An error publishing an
 //! already committed change is surfaced only after locks and votes finish.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::{WalArchiver, replication::Publication};
 
@@ -57,7 +58,7 @@ impl Session {
             None => commit(),
             Some(Record::Failed(error)) => Err(error),
             Some(Record::Prepared { archive, db, sql }) => {
-                if !db.eq_ignore_ascii_case(&self.current_db()) {
+                if !db.same_name(&self.current_db()) {
                     return Err(SqlError::internal(
                         "Cannot archive a transaction across databases.",
                     ));

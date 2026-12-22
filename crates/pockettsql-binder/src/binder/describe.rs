@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 pub fn describe_undeclared_parameters(sql_text: &str) -> Result<Vec<(String, SqlType)>, SqlError> {
@@ -28,7 +29,7 @@ fn describe_undeclared_parameters_impl(
         for st in &pbatch.statements {
             if let pockettsql_parser::Stmt::Declare(decls) = st {
                 for d in decls {
-                    declared.push(d.name.to_ascii_lowercase());
+                    declared.push(d.name.name_key());
                 }
             }
         }
@@ -37,7 +38,7 @@ fn describe_undeclared_parameters_impl(
     for stmt in &batch.statements {
         if let pockettsql_parser::Stmt::Declare(decls) = stmt {
             for d in decls {
-                declared.push(d.name.to_ascii_lowercase());
+                declared.push(d.name.name_key());
             }
         }
         collect_vars_in_stmt(stmt, conn, &declared, &mut found);
@@ -82,7 +83,7 @@ fn find_col_type_in_desc_scope(expr: &Expr, scope: &[(Option<String>, Vec<Column
         Expr::Ident(c) | Expr::QuotedIdent(c) => scope
             .iter()
             .flat_map(|(_, cols)| cols.iter())
-            .find(|col| col.name.eq_ignore_ascii_case(c))
+            .find(|col| col.name.same_name(c))
             .map(|col| col.sql_type.clone()),
         Expr::CompoundIdent(parts) if !parts.is_empty() => {
             let cname = parts.last()?.as_str();
@@ -96,10 +97,10 @@ fn find_col_type_in_desc_scope(expr: &Expr, scope: &[(Option<String>, Vec<Column
                 .filter(|(q, _)| {
                     qual.is_none()
                         || q.as_deref()
-                            .is_some_and(|sq| sq.eq_ignore_ascii_case(qual.unwrap()))
+                            .is_some_and(|sq| sq.same_name(qual.unwrap()))
                 })
                 .flat_map(|(_, cols)| cols.iter())
-                .find(|col| col.name.eq_ignore_ascii_case(cname))
+                .find(|col| col.name.same_name(cname))
                 .map(|col| col.sql_type.clone())
         }
         _ => None,
@@ -120,13 +121,13 @@ fn record_desc_var(
     declared: &[String],
     out: &mut Vec<(String, SqlType)>,
 ) {
-    let lower = v.to_ascii_lowercase();
+    let lower = v.name_key();
     if declared.contains(&lower) {
         return;
     }
     if let Some((_, existing)) = out
         .iter_mut()
-        .find(|(n, _)| n.trim_start_matches('@').eq_ignore_ascii_case(v))
+        .find(|(n, _)| n.trim_start_matches('@').same_name(v))
     {
         if matches!(existing, SqlType::NVarChar(Some(4000)))
             && let Some(concrete) = inferred
@@ -157,7 +158,7 @@ fn collect_vars_in_stmt(
                     .iter()
                     .map(|cn| {
                         cols.iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(cn))
+                            .find(|c| c.name.same_name(cn))
                             .map(|c| c.sql_type.clone())
                             .unwrap_or(SqlType::NVarChar(Some(4000)))
                     })
@@ -206,7 +207,7 @@ fn collect_vars_in_stmt(
             }
             for (col_name, e) in &u.assignments {
                 if let Some(v) = unwrap_var_name(e)
-                    && let Some(ty) = tcols.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)).map(|c| &c.sql_type)
+                    && let Some(ty) = tcols.iter().find(|c| c.name.same_name(col_name)).map(|c| &c.sql_type)
                 {
                     record_desc_var(v, Some(ty), declared, out);
                 } else {

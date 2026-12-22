@@ -1,5 +1,6 @@
 //! Evaluate OUTPUT over materialized transition rows using the ordinary
 //! expression binder. Row images are parameters, never reads of the live table.
+use pockettsql_types::collation::Name;
 use crate::Session;
 use pockettsql_binder::binder::{BoundOutputInto, bind_output_into, names_identity};
 use pockettsql_binder::{
@@ -123,7 +124,7 @@ impl TransitionOutput {
                     for c in scope.iter().filter(|c| !c.hidden && {
                         c.qualifier
                             .as_deref()
-                            .is_some_and(|q| q.eq_ignore_ascii_case(alias))
+                            .is_some_and(|q| q.same_name(alias))
                     }) {
                         projections.push(c.sql_ref());
                         columns.push(ColumnMeta::new(

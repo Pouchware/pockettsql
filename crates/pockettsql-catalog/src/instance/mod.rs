@@ -8,7 +8,7 @@ use std::time::Duration;
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::Utc;
-use pockettsql_types::{ColumnCryptoMeta, ResultSet, SqlError, SqlServerVersion};
+use pockettsql_types::{CollationInfo, ColumnCryptoMeta, ResultSet, SqlError, SqlServerVersion};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use subtle::ConstantTimeEq;
@@ -23,7 +23,8 @@ use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{
     ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, ensure_schema,
-    initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache,
+    DatabaseRow, initialize_db_catalog, initialize_msdb_agent_tables, store_database_collation,
+    stored_database_collation, sync_databases_cache,
     sync_linked_logins_cache, sync_server_principals_cache, sync_servers_cache,
 };
 use crate::writer::WriteCoordinator;
@@ -891,7 +892,8 @@ impl Instance {
                     database_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
                     create_date TEXT NOT NULL,
-                    compatibility_level INTEGER NOT NULL DEFAULT 160
+                    compatibility_level INTEGER NOT NULL DEFAULT 160,
+                    collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'
                 );
                 CREATE TABLE IF NOT EXISTS __master_logins (
                     name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
@@ -945,6 +947,10 @@ impl Instance {
 
         let _ = master.execute(
             "ALTER TABLE __master_databases ADD COLUMN compatibility_level INTEGER NOT NULL DEFAULT 160",
+            [],
+        );
+        let _ = master.execute(
+            "ALTER TABLE __master_databases ADD COLUMN collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'",
             [],
         );
         let _ = master.execute(
@@ -1171,12 +1177,12 @@ impl Instance {
         Ok(conn)
     }
 
-    fn list_databases_from(&self, master: &Connection) -> Result<Vec<(i64, String, String, i32)>, SqlError> {
+    fn list_databases_from(&self, master: &Connection) -> Result<Vec<DatabaseRow>, SqlError> {
         let mut stmt = master
-            .prepare("SELECT database_id, name, create_date, compatibility_level FROM __master_databases ORDER BY database_id ASC")
+            .prepare("SELECT database_id, name, create_date, compatibility_level, collation_name FROM __master_databases ORDER BY database_id ASC")
             .map_err(crate::schema::storage_error)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(crate::schema::storage_error)?;
         let mut out = Vec::new();
         for row in rows {
@@ -1185,7 +1191,7 @@ impl Instance {
         Ok(out)
     }
 
-    pub fn list_databases(&self) -> Result<Vec<(i64, String, String, i32)>, SqlError> {
+    pub fn list_databases(&self) -> Result<Vec<DatabaseRow>, SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
         crate::schema::retry_locked(|| self.list_databases_from(&master))
@@ -1195,8 +1201,8 @@ impl Instance {
         let dbs = self.list_databases()?;
         Ok(dbs
             .into_iter()
-            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, n, _, _)| n))
+            .find(|(_, n, ..)| n.eq_ignore_ascii_case(name))
+            .map(|(_, n, ..)| n))
     }
 
 

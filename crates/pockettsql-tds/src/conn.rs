@@ -27,13 +27,12 @@ use crate::rpc::{RpcFastScratch, parse_rpc, try_parse_sp_executesql_or_execute_f
 use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, write_smp_frame};
 use crate::tls::TdsStream;
 use crate::tokens::{
-    encode_colmetadata_ext, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
+    encode_colmetadata_ext, encode_database_collation, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
     encode_fast_column_with_max_body, encode_featureextack_with, encode_fedauthinfo, encode_info,
     encode_loginack_with_version, encode_return_status, encode_return_value_with_max_body,
     encode_row_with_max_body,
 };
 
-const DEFAULT_COLLATION_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TlsPolicy {
@@ -167,6 +166,7 @@ where
     let (ih, cancel_flag) = sess.interrupt_handle();
     let mut handle = tokio::task::spawn_blocking(move || {
         let mut s = sess;
+        let _collation = s.enter_database_collation();
         let out = work(&mut s);
         (s, out)
     });
@@ -600,7 +600,7 @@ pub async fn handle_connection_with_limits(
                 let actual_db = s.current_db();
                 let sess_spid = s.session_id as u16;
                 encode_envchange_str(&mut login_resp, 1, &actual_db, "master");
-                encode_envchange_bytes(&mut login_resp, 7, &DEFAULT_COLLATION_BYTES, &[]);
+                encode_database_collation(&mut login_resp, s.database_collation(), None);
                 encode_envchange_str(&mut login_resp, 2, "us_english", "");
                 encode_envchange_str(&mut login_resp, 4, &max_packet_size.to_string(), "4096");
                 encode_info(
@@ -1732,7 +1732,11 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
                     let start = sw.buffer_mut().len();
-                    if let Err(err) = encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body) {
+                    let result = {
+                        let _collation = tx.enter_collation();
+                        encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body)
+                    };
+                    if let Err(err) = result {
                         sw.buffer_mut().truncate(start);
                         encode_error(sw.buffer_mut(), &err);
                         encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
@@ -1770,8 +1774,11 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 last_done_was_final = false;
                 sw.flush_full_packets().await?;
             }
-            ExecOutput::EnvDbChange { old_db, new_db } => {
+            ExecOutput::EnvDbChange { old_db, new_db, collations } => {
                 encode_envchange_str(sw.buffer_mut(), 1, new_db, old_db);
+                if let Some((old, new)) = collations {
+                    encode_database_collation(sw.buffer_mut(), new, Some(old));
+                }
                 encode_info(
                     sw.buffer_mut(),
                     5701,
@@ -1801,7 +1808,11 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
     let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
         let start = sw.buffer_mut().len();
-        if let Err(err) = encode_routine_returns(sw.buffer_mut(), outputs, max_body) {
+        let result = {
+            let _collation = tx.enter_collation();
+            encode_routine_returns(sw.buffer_mut(), outputs, max_body)
+        };
+        if let Err(err) = result {
             sw.buffer_mut().truncate(start);
             encode_error(sw.buffer_mut(), &err);
             encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
@@ -1824,10 +1835,14 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 fn reset_for_request(session: &mut Session, status: u8, buf: &mut Vec<u8>) -> Result<(), SqlError> {
+    let old = session.database_collation();
     let change = session.reset_connection(status & 0x10 != 0)?;
     encode_envchange_bytes(buf, 18, &[], &[]);
     if let Some((old_db, new_db)) = change {
         encode_envchange_str(buf, 1, &new_db, &old_db);
+        if session.database_collation() != old {
+            encode_database_collation(buf, session.database_collation(), Some(old));
+        }
     }
     Ok(())
 }
@@ -1999,7 +2014,11 @@ fn encode_traced(
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
                     let start = buf.len();
-                    if let Err(err) = encode_row_with_max_body(buf, &rs.columns, row, max_body) {
+                    let result = {
+                        let _collation = tx.enter_collation();
+                        encode_row_with_max_body(buf, &rs.columns, row, max_body)
+                    };
+                    if let Err(err) = result {
                         buf.truncate(start);
                         encode_error(buf, &err);
                         encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
@@ -2026,8 +2045,11 @@ fn encode_traced(
                 crate::tokens::encode_message(buf, msg);
                 last_done_was_final = false;
             }
-            ExecOutput::EnvDbChange { old_db, new_db } => {
+            ExecOutput::EnvDbChange { old_db, new_db, collations } => {
                 encode_envchange_str(buf, 1, new_db, old_db);
+                if let Some((old, new)) = collations {
+                    encode_database_collation(buf, new, Some(old));
+                }
                 encode_info(
                     buf,
                     5701,
@@ -2055,7 +2077,11 @@ fn encode_traced(
     let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
         let start = buf.len();
-        if let Err(err) = encode_routine_returns(buf, outputs, max_body) {
+        let result = {
+            let _collation = tx.enter_collation();
+            encode_routine_returns(buf, outputs, max_body)
+        };
+        if let Err(err) = result {
             buf.truncate(start);
             encode_error(buf, &err);
             encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);

@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use pockettsql_parser::CreateTriggerStmt;
 use super::dml_triggers::is_fk_drop_error;
 use super::format_mstvf::*;
@@ -8,7 +9,7 @@ use super::*;
 /// Whether the statements that EXEC runs decide on @@ERROR. A system
 /// procedure without statements of its own succeeds as one statement.
 fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
-    let name = call.proc_name.table_name().to_ascii_lowercase();
+    let name = call.proc_name.table_name().name_key();
     name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
 }
 
@@ -24,7 +25,7 @@ impl Session {
                         if let Some(tt_obj) = &d.table_type {
                             if let Some(base_ty) = resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten() {
                                 self.vars
-                                    .entry(d.name.to_ascii_lowercase())
+                                    .entry(d.name.name_key())
                                     .or_insert_with(|| (base_ty, SqlValue::Null));
                             }
                         } else {
@@ -32,7 +33,7 @@ impl Session {
                                 .map(|(t, _)| t)
                                 .unwrap_or_else(|_| d.sql_type.clone());
                             self.vars
-                                .entry(d.name.to_ascii_lowercase())
+                                .entry(d.name.name_key())
                                 .or_insert_with(|| (base_ty, SqlValue::Null));
                         }
                     }
@@ -204,7 +205,7 @@ impl Session {
                 FlowSignal::Goto(target) => {
                     if let Some(pos) = stmts
                         .iter()
-                        .position(|st| matches!(st, Stmt::Label(l) if l.eq_ignore_ascii_case(&target)))
+                        .position(|st| matches!(st, Stmt::Label(l) if l.same_name(&target)))
                     {
                         pc = pos + 1;
                     } else {
@@ -478,10 +479,10 @@ impl Session {
     /// USE and MARS environment restoration share the same physical switch.
     /// A session owns its TEMP schema across changes of the main database.
     pub(super) fn switch_database(&mut self, name: &str) -> Result<(), SqlError> {
-        if name.eq_ignore_ascii_case(&self.current_db_cached) {
+        if name.same_name(&self.current_db_cached) {
             return Ok(());
         }
-        if self.transaction.depth() > 0 || self.transaction.storage_active() {
+        if self.transaction.depth() > 0 || self.transaction.storage_active() || !self.conn.is_autocommit() {
             return Err(SqlError::new(50000, 16, 1,
                 "Switching databases inside a transaction is not supported by PocketTSQL."));
         }
@@ -490,7 +491,10 @@ impl Session {
         }
         self.release_read_snapshot();
         let pin = self.instance.pin_database(name)?;
-        let previous = self.runtime.read().compat_level;
+        let (previous, collation) = {
+            let rt = self.runtime.read();
+            (rt.compat_level, rt.collation)
+        };
         let opened = (|| {
             let (canonical, mut conn) = self.instance.open_database_connection(name, Arc::clone(&self.runtime))?;
             if !self.temp_tables.is_empty() {
@@ -508,6 +512,7 @@ impl Session {
             let mut rt = self.runtime.write();
             rt.db_name.clone_from(&self.current_db_cached);
             rt.compat_level = previous;
+            rt.collation = collation;
         })?;
         self.fast_stmts.clear();
         self.conn.replace(conn);
@@ -520,6 +525,7 @@ impl Session {
             let mut rt = self.runtime.write();
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
+            pockettsql_types::collation::DatabaseCollation::change(rt.collation);
         }
         self.refresh_db_schema_handle(&canonical);
         Ok(())
@@ -613,7 +619,7 @@ impl Session {
                 let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some())
                     || ins.table.db_name().is_some()
                     || ins.table.table_name().starts_with("##")
-                    || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
+                    || self.temp_tables.get(&ins.table.table_name().name_key())
                         .is_some_and(|t| t.custom_identity().is_some());
                 let res = self.skipping_duplicates(outputs, |s, out| {
                     match &through {
@@ -663,13 +669,18 @@ impl Session {
             }
             Stmt::Update(upd) => self.exec_update_stmt(upd, outputs),
             Stmt::Delete(del) => self.exec_delete_stmt(del, outputs),
-            Stmt::CreateDatabase { name } => {
-                self.instance.create_database(name)?;
+            Stmt::CreateDatabase { name, collation } => {
+                let collation = collation.as_deref().map(known_collation).transpose()?
+                    .unwrap_or_else(pockettsql_types::CollationInfo::server);
+                self.instance.create_database_with(name, collation.name)?;
                 let _ = self.instance.sync_connection_db_cache(&self.conn);
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropDatabase { name, if_exists } => {
+                // An earlier three-part name keeps the file open in this session.
+                self.release_read_snapshot();
+                self.detach_databases()?;
                 self.instance.drop_database(name, *if_exists)?;
                 let _ = self.instance.sync_connection_db_cache(&self.conn);
                 outputs.push(ExecOutput::Done);
@@ -700,8 +711,8 @@ impl Session {
                     .list_databases()
                     .unwrap_or_default()
                     .into_iter()
-                    .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&db_now))
-                    .map(|(id, _, _, _)| id)
+                    .find(|(_, n, ..)| n.same_name(&db_now))
+                    .map(|(id, ..)| id)
                     .unwrap_or(1);
                 let master_conn = if db_now.eq_ignore_ascii_case("master") {
                     None
@@ -780,12 +791,16 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::UseDatabase { name } => {
-                let old_db = self.current_db();
+                let (old_db, old) = (self.current_db(), self.database_collation());
                 self.switch_database(name)?;
-                outputs.push(ExecOutput::EnvDbChange {
-                    old_db,
-                    new_db: self.current_db(),
-                });
+                let new = self.database_collation();
+                if !self.quiet_database_change {
+                    outputs.push(ExecOutput::EnvDbChange {
+                        old_db,
+                        new_db: self.current_db(),
+                        collations: (old != new).then_some((old, new)),
+                    });
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::CreateSchema { name, elements } => {
@@ -844,6 +859,7 @@ impl Session {
                 let mut local = None;
                 if ct.name.parts.len() == 1 && tbl.starts_with('#') {
                     let mut table = ct.clone();
+                    keep_server_collation(&mut table.columns);
                     skip_foreign_keys(&table.name, &mut table.columns.iter_mut().collect::<Vec<_>>(),
                         Some(&mut table.constraints), outputs)?;
                     local = Some(table);
@@ -1563,15 +1579,30 @@ impl Session {
                 change_tracking_retention_minutes,
                 change_tracking_auto_cleanup,
                 encryption,
+                collation,
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
                     self.current_db()
                 } else {
                     name.clone()
                 };
+                if let Some(name) = collation {
+                    let info = known_collation(name)?;
+                    if ["master", "tempdb", "model", "msdb"].iter().any(|db| target_db.same_name(db)) {
+                        return Err(SqlError::new(3708, 16, 5, format!(
+                            "Cannot alter the database '{target_db}' because it is a system database.")));
+                    }
+                    self.instance.set_database_collation(&target_db, info)?;
+                    if target_db.same_name(&self.current_db()) {
+                        self.runtime.write().collation = info;
+                        pockettsql_types::collation::DatabaseCollation::change(info);
+                        self.fast_stmts.clear();
+                    }
+                    let _ = self.instance.sync_connection_db_cache(&self.conn);
+                }
                 if let Some(lvl) = compatibility_level {
                     self.instance.set_database_compat_level(&target_db, *lvl)?;
-                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                    if target_db.same_name(&self.current_db()) {
                         self.runtime.write().compat_level = *lvl;
                     }
                     let _ = self.instance.sync_connection_db_cache(&self.conn);
@@ -1584,7 +1615,7 @@ impl Session {
                     )?;
                 }
                 if let Some(ct_enabled) = change_tracking {
-                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                    if target_db.same_name(&self.current_db()) {
                         pockettsql_catalog::set_database_change_tracking_options(
                             &self.conn,
                             *ct_enabled,
@@ -1612,7 +1643,7 @@ impl Session {
                         return Err(SqlError::new(226, 16, 6,
                             "ALTER DATABASE statement not allowed within multi-statement transaction."));
                     }
-                    let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
+                    let is_curr = target_db.same_name(&self.current_db());
                     let login = self.runtime.read().login_name.clone();
                     let helper = |name: &str| {
                         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, &login)));
@@ -2043,7 +2074,7 @@ impl Session {
                 let src_schema = object.schema_name().unwrap_or("dbo");
                 let obj_name = object.table_name();
                 if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {
-                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                    if !src_schema.same_name(target_schema)
                         && find_table(&self.conn, target_schema, obj_name)?.is_some()
                     {
                         return Err(SqlError::object_already_exists(&format!(
@@ -2060,7 +2091,7 @@ impl Session {
                     if self.definition_calling(src_schema, obj_name)?.is_some() {
                         return Err(SqlError::new(15348, 16, 1, "Cannot transfer a schemabound object."));
                     }
-                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                    if !src_schema.same_name(target_schema)
                         && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
                     {
                         return Err(SqlError::object_already_exists(&format!(
@@ -2125,7 +2156,7 @@ impl Session {
     }
 
     fn find_cursor(&mut self, name: &str, is_global: bool, is_var: bool) -> Result<&mut CursorState, SqlError> {
-        let key = name.to_ascii_lowercase();
+        let key = name.name_key();
         if is_var {
             return self.cursor_vars.get_mut(&key)
                 .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
@@ -2150,7 +2181,7 @@ impl Session {
                 query,
             } => {
                 let scope = if *is_global { &self.global_cursors } else { &self.cursors };
-                if scope.contains_key(&name.to_ascii_lowercase()) {
+                if scope.contains_key(&name.name_key()) {
                     return Err(SqlError::new(16915, 16, 1, format!("A cursor with the name '{name}' already exists.")));
                 }
                 // DECLARE resolves names, but the rows wait for OPEN.
@@ -2168,15 +2199,15 @@ impl Session {
                     scrollable: *scrollable,
                 };
                 if *is_global {
-                    self.global_cursors.insert(name.to_ascii_lowercase(), state);
+                    self.global_cursors.insert(name.name_key(), state);
                 } else {
-                    self.cursors.insert(name.to_ascii_lowercase(), state);
+                    self.cursors.insert(name.name_key(), state);
                 }
                 self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
             Stmt::DeclareCursorVar(var) => {
-                self.cursor_vars.insert(var.to_ascii_lowercase(), None);
+                self.cursor_vars.insert(var.name_key(), None);
                 self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
@@ -2186,7 +2217,7 @@ impl Session {
                 query,
                 ..
             } => {
-                let key = var.to_ascii_lowercase();
+                let key = var.name_key();
                 if !self.cursor_vars.contains_key(&key) {
                     return Err(SqlError::undeclared_variable(&format!("@{var}")));
                 }
@@ -2305,7 +2336,7 @@ impl Session {
                         }));
                     } else {
                         for (var_name, val) in into_vars.iter().zip(row) {
-                            let vkey = var_name.to_ascii_lowercase();
+                            let vkey = var_name.name_key();
                             if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
                                 let coerced = coerce_value(val, &ty)?;
                                 self.vars.insert(vkey, (ty, coerced));
@@ -2341,7 +2372,7 @@ impl Session {
                 is_var,
             } => {
                 self.find_cursor(name, *is_global, *is_var)?;
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 if *is_var {
                     if let Some(slot) = self.cursor_vars.get_mut(&key) {
                         *slot = None;
@@ -2368,6 +2399,19 @@ fn failed_at_run_time(error: &SqlError) -> bool {
         || matches!(error.number, 220 | 229 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
             | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
         || (error.origin == ErrorOrigin::Dml && error.number == 547)
+}
+
+fn known_collation(name: &str) -> Result<&'static pockettsql_types::CollationInfo, SqlError> {
+    pockettsql_types::CollationInfo::find(name).ok_or_else(|| SqlError::new(448, 16, 3, format!("Invalid collation '{name}'.")))
+}
+
+/// tempdb has the collation of the server, not the one of the database.
+pub(super) fn keep_server_collation<'a>(columns: impl IntoIterator<Item = &'a mut ColumnDef>) {
+    if pockettsql_types::collation::other_database_collation().is_some() {
+        for column in columns {
+            column.collation.get_or_insert_with(|| pockettsql_types::DEFAULT_COLLATION.to_owned());
+        }
+    }
 }
 
 /// Temporary tables ignore foreign keys. Remove them and report their names.

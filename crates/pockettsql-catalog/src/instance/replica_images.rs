@@ -15,6 +15,7 @@ struct Image {
     name: String,
     logical: String,
     storage: String,
+    collation: &'static str,
     file: Option<StagedFile>,
 }
 
@@ -116,6 +117,7 @@ impl Instance {
                     name: name.into(),
                     logical,
                     storage: storage.clone(),
+                    collation: stored_database_collation(&tx)?,
                     file: None,
                 });
                 if matches!(self.mode, StorageMode::Memory { .. }) {
@@ -204,6 +206,7 @@ impl Instance {
                         params![image.storage, image.name],
                     )
                     .map_err(failure)?;
+                self.record_collation(master, &image.name, image.collation)?;
                 if count != 1 {
                     return Err(SqlError::internal("Missing replication target"));
                 }

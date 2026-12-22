@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use std::collections::HashSet;
 
 use pockettsql_binder::binder::{MergeTarget, give_ctes, plan_merge};
@@ -34,7 +35,7 @@ pub(crate) fn action_events(m: &MergeStmt) -> Vec<TriggerEvent> {
 impl Session {
     /// The table that a MERGE writes, and how to read it through a view or CTE.
     pub(crate) fn merge_target(&self, m: &MergeStmt) -> Result<(TableMeta, Option<MergeTarget>), SqlError> {
-        let cte = m.target.parts.len() == 1 && m.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(m.target.table_name()));
+        let cte = m.target.parts.len() == 1 && m.ctes.iter().any(|c| c.name.same_name(m.target.table_name()));
         if !cte {
             match self.resolve_user_table(&m.target) {
                 Err(e) if e.number == 208 => {}
@@ -65,7 +66,7 @@ fn on_base_table(m: &MergeStmt, target: &TableMeta, planned: Option<&MergeTarget
     let mut m = m.clone();
     let base = |name: &mut String| -> Result<(), SqlError> {
         if let Some(plan) = planned {
-            *name = plan.columns.iter().find(|(c, _)| c.display_name.eq_ignore_ascii_case(name))
+            *name = plan.columns.iter().find(|(c, _)| c.display_name.same_name(name))
                 .and_then(|(_, base)| base.clone()).ok_or_else(|| SqlError::invalid_column(name))?;
         }
         Ok(())
@@ -259,7 +260,7 @@ pub fn execute_merge(
                 }
                 sess.validate_identity_insert(tgt_meta, columns)?;
                 for (name, expr) in columns.iter().zip(values) {
-                    let col = tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                    let col = tgt_meta.columns.iter().find(|c| c.name.same_name(name))
                         .ok_or_else(|| SqlError::invalid_column(name))?;
                     col.validate_insert_value(matches!(expr, Expr::Default), || tgt_meta.full_name(&sess.current_db()))?;
                 }
@@ -268,7 +269,7 @@ pub fn execute_merge(
                 if let MergeMatchedAction::Update(sets) = action {
                     validate_write_columns(sets.iter().map(|(name, _)| name))?;
                     for (name, _) in sets {
-                        tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                        tgt_meta.columns.iter().find(|c| c.name.same_name(name))
                             .ok_or_else(|| SqlError::invalid_column(name))?.validate_update(|| tgt_meta.full_name(&sess.current_db()))?;
                     }
                 }
@@ -667,7 +668,7 @@ fn evaluate_merge_update(
         let cidx = tgt_meta
             .columns
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(col_name))
+            .position(|c| c.name.same_name(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
         let col = &tgt_meta.columns[cidx];
         if matches!(expr, Expr::Default) {
@@ -781,7 +782,7 @@ fn evaluate_merge_insert(
             let found = tgt_meta
                 .columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(cname))
+                .position(|c| c.name.same_name(cname))
                 .ok_or_else(|| SqlError::invalid_column(cname))?;
             out.push(found);
         }

@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use std::sync::Arc;
 
 use pockettsql_binder::bind_select;
@@ -499,18 +500,18 @@ impl Session {
             let fk_name: String = r.get(9).map_err(|e| self.map_sqlite_err(e))?;
             let pk_name: Option<String> = r.get(10).map_err(|e| self.map_sqlite_err(e))?;
 
-            if pk_owner.as_ref().is_some_and(|owner| !owner.eq_ignore_ascii_case(&pk_s))
-                || fk_owner.as_ref().is_some_and(|owner| !owner.eq_ignore_ascii_case(&fk_s))
+            if pk_owner.as_ref().is_some_and(|owner| !owner.same_name(&pk_s))
+                || fk_owner.as_ref().is_some_and(|owner| !owner.same_name(&fk_s))
             {
                 continue;
             }
             if let Some(p) = &pk_tbl
-                && !p.eq_ignore_ascii_case(&pk_t)
+                && !p.same_name(&pk_t)
             {
                 continue;
             }
             if let Some(f) = &fk_tbl
-                && !f.eq_ignore_ascii_case(&fk_t)
+                && !f.same_name(&fk_t)
             {
                 continue;
             }
@@ -749,7 +750,7 @@ impl Session {
                     oid = Some(tm.object_id);
                     if let (Some(l2t), Some(l2n)) = (&l2_type, &l2_name)
                         && l2t.eq_ignore_ascii_case("COLUMN")
-                        && let Some(c) = tm.columns.iter().find(|c| c.name.eq_ignore_ascii_case(l2n))
+                        && let Some(c) = tm.columns.iter().find(|c| c.name.same_name(l2n))
                     {
                         minor = c.column_id as i64;
                     }

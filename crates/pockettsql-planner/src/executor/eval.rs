@@ -126,7 +126,7 @@ pub fn eval_expr(
         Expr::Money(value) => Ok(SqlValue::Decimal(*value)),
         Expr::Int(s) | Expr::Float(s) => SqlValue::numeric_literal(s).map(|(_, value)| value),
         Expr::String { value, is_unicode: true } => Ok(SqlValue::String(value.clone())),
-        Expr::String { value, .. } => Ok(SqlValue::String(pockettsql_types::CodePage::latin1().fit(value).into_owned())),
+        Expr::String { value, .. } => Ok(SqlValue::String(SqlType::VarChar(None).held_text(value).into_owned())),
         Expr::Binary(b) => Ok(SqlValue::Binary(b.clone())),
         Expr::Var(name) => Ok(vars.get_var(name).map(|(_, v)| v).unwrap_or(SqlValue::Null)),
         Expr::SysVar(name) => Ok(vars.get_sys_var(name).map(|(_, v)| v).unwrap_or(SqlValue::Null)),
@@ -516,7 +516,7 @@ pub(super) fn eval_scalar_function(
         "NULLIF" => {
             let collation = match args {
                 [FunctionArg::Expr(a), FunctionArg::Expr(b)] => schema.comparison_collation(a,b),
-                _ => Collation::default(),
+                _ => Collation::of_database(),
             };
             if vals.len() >= 2
                 && !vals[0].is_null()

@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 impl Session {
@@ -106,7 +107,7 @@ impl Session {
                 outputs.extend(self.execute_batch(&expanded3)?);
             }
         }
-        if !self.current_db().eq_ignore_ascii_case(&orig_db) {
+        if !self.current_db().same_name(&orig_db) {
             let _ = self.execute_batch(&format!("USE [{}]", orig_db.replace(']', "]]")));
         }
 
@@ -134,7 +135,7 @@ impl Session {
             .instance
             .list_logins_detailed()
             .into_iter()
-            .any(|(_, n, _, _, _)| n.eq_ignore_ascii_case(&login));
+            .any(|(_, n, _, _, _)| n.same_name(&login));
         if !login_exists {
             return Err(SqlError::new(
                 15007,
@@ -167,7 +168,7 @@ impl Session {
         let new_name = s_opt(find_param(params, "newname", 1))
             .ok_or_else(|| SqlError::invalid_syntax("sp_renamedb requires @newname."))?;
         let cur = self.current_db();
-        if cur.eq_ignore_ascii_case(&old_name) {
+        if cur.same_name(&old_name) {
             let _ = self.execute_batch("USE [master]")?;
         }
         self.instance.rename_database(&old_name, &new_name)?;
@@ -312,7 +313,7 @@ impl Session {
         let rows: Vec<Vec<SqlValue>> = pairs
             .into_iter()
             .filter(|(r, _)| match &filter {
-                Some(f) => r.eq_ignore_ascii_case(f),
+                Some(f) => r.same_name(f),
                 None => true,
             })
             .enumerate()
@@ -398,7 +399,7 @@ impl Session {
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
         for (sid, name, ds, opts_json) in list {
             if let Some(f) = &filter
-                && !name.eq_ignore_ascii_case(f)
+                && !name.same_name(f)
             {
                 continue;
             }
@@ -408,7 +409,7 @@ impl Session {
                     if v == serde_json::Value::Bool(true) && !flags.contains(&k) {
                         flags.push(k);
                     } else if v == serde_json::Value::Bool(false) {
-                        flags.retain(|x| !x.eq_ignore_ascii_case(&k));
+                        flags.retain(|x| !x.same_name(&k));
                     }
                 }
             }
@@ -476,7 +477,7 @@ impl Session {
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
         for (srv, rmt_user) in list {
             if let Some(fs) = &filter_srv
-                && !srv.eq_ignore_ascii_case(fs)
+                && !srv.same_name(fs)
             {
                 continue;
             }
@@ -630,7 +631,7 @@ impl Session {
         if let Some(pos) = self
             .user_stack
             .iter()
-            .rposition(|u| u.eq_ignore_ascii_case(role_name))
+            .rposition(|u| u.same_name(role_name))
         {
             self.user_stack.remove(pos);
         }
@@ -724,7 +725,7 @@ impl Session {
                 continue;
             }
             let dt = tname.unwrap_or_else(|| "nvarchar".into());
-            let dt_low = dt.to_ascii_lowercase();
+            let dt_low = dt.name_key();
             let is_char = matches!(dt_low.as_str(), "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext");
             let char_max = if is_char {
                 Some(if dt_low.starts_with('n') && max_len > 0 { max_len / 2 } else { max_len })

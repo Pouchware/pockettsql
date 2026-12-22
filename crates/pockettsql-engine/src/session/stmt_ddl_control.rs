@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use pockettsql_types::error::ErrorOrigin;
 use pockettsql_parser::{SelectAssignStmt, SetOptionStmt};
 use super::format_mstvf::*;
@@ -74,6 +75,7 @@ impl Session {
                         pockettsql_parser::AlterTableAction::AddColumn(column) => Some(&mut *column),
                         _ => None,
                     }).collect::<Vec<_>>();
+                    super::stmt_dispatch::keep_server_collation(columns.iter_mut().map(|c| &mut **c));
                     super::stmt_dispatch::skip_foreign_keys(&stmt.name, &mut columns, Some(&mut added), outputs)?;
                     local = Some(stmt);
                 }
@@ -530,7 +532,7 @@ impl Session {
                 let can_impersonate = (self.user_stack.is_empty()
                     && (self.is_sysadmin_login || self.is_current_principal_sysadmin()))
                     || caller.eq_ignore_ascii_case("dbo")
-                    || caller.eq_ignore_ascii_case(user)
+                    || caller.same_name(user)
                     || crate::security::has_impersonate_permission(&self.conn, caller, user);
                 if !can_impersonate {
                     return Err(SqlError::new(
@@ -584,7 +586,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::XmlModifyVar { var, dml } => {
-                let key = var.to_ascii_lowercase();
+                let key = var.name_key();
                 let Some((ty, cur)) = self.vars.get(&key).cloned() else {
                     return Err(SqlError::undeclared_variable(&format!("@{var}")));
                 };
@@ -840,7 +842,7 @@ impl Session {
                             } else {
                                 SqlValue::Null
                             };
-                            self.vars.insert(d.name.to_ascii_lowercase(), (base_ty, val));
+                            self.vars.insert(d.name.name_key(), (base_ty, val));
                         } else if !self.temp_tables.contains_key(&format!("@{}", d.name.trim_start_matches('@').to_ascii_lowercase())) {
                             self.create_var_from_table_type(&d.name, tt_obj)?;
                         }
@@ -851,13 +853,13 @@ impl Session {
                         } else {
                             SqlValue::Null
                         };
-                        self.vars.insert(d.name.to_ascii_lowercase(), (eff_ty, val));
+                        self.vars.insert(d.name.name_key(), (eff_ty, val));
                     }
                 }
                 Ok(FlowSignal::None)
             }
             Stmt::SetVar { name, value } => {
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 let Some((ty, _)) = self.vars.get(&key).cloned() else {
                     return Err(undeclared_target(name));
                 };
@@ -869,7 +871,7 @@ impl Session {
                 // A storage lock repeats the statement, so earlier assignments
                 // of the failed attempt must not accumulate.
                 let before: Vec<_> = sa.assignments.iter()
-                    .filter_map(|(name, _)| self.vars.get_key_value(&name.to_ascii_lowercase()))
+                    .filter_map(|(name, _)| self.vars.get_key_value(&name.name_key()))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
                 let result = self.exec_select_assign_stmt(sa);
@@ -1156,7 +1158,7 @@ impl Session {
         match name {
             TransactionName::Identifier(id) => Ok(Some(id.clone())),
             TransactionName::Variable(var) => {
-                let (ty, val) = self.vars.get(&var.to_ascii_lowercase())
+                let (ty, val) = self.vars.get(&var.name_key())
                     .ok_or_else(|| SqlError::undeclared_variable(&format!("@{var}")))?;
                 if !ty.is_string() {
                     return Err(SqlError::new(3914, 16, 0, format!(
@@ -1439,7 +1441,9 @@ impl Session {
         bound: &pockettsql_binder::BoundWrite,
         sqlite_params: &[rusqlite::types::Value],
     ) -> Option<Result<(usize, Option<i64>), SqlError>> {
+        // The writer thread does not know the collation of the request.
         if self.transaction.depth() != 0
+            || pockettsql_types::collation::other_database_collation().is_some()
             || !self.conn.is_autocommit()
             || self.trigger_depth > 0
             || self.identity_insert_table.is_some()
@@ -1658,7 +1662,7 @@ impl Session {
         let assigned_names: Vec<String> = sa
             .assignments
             .iter()
-            .map(|(n, _)| n.to_ascii_lowercase())
+            .map(|(n, _)| n.name_key())
             .collect();
         // Later assignments see the values of earlier ones.
         let is_self_ref = (!sa.from.is_empty() || sa.assignments.len() > 1)
@@ -1668,7 +1672,7 @@ impl Session {
                 .any(|(_, e)| expr_references_any_var(e, &assigned_names));
         if is_self_ref {
             for (var_name, _) in &sa.assignments {
-                if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                if !self.vars.contains_key(&var_name.name_key()) {
                     return Err(undeclared_target(var_name));
                 }
             }
@@ -1730,7 +1734,7 @@ impl Session {
                     for ((var_name, _), rw_e) in
                         sa.assignments.iter().zip(rewritten_rhs.iter())
                     {
-                        let key = var_name.to_ascii_lowercase();
+                        let key = var_name.name_key();
                         let Some((ty, _)) = self.vars.get(&key).cloned() else {
                             return Err(undeclared_target(var_name));
                         };
@@ -1787,7 +1791,7 @@ impl Session {
         self.rowcount = rs.rows.len() as i32;
         for row in rs.rows {
             for ((var_name, _), val) in sa.assignments.iter().zip(row) {
-                let key = var_name.to_ascii_lowercase();
+                let key = var_name.name_key();
                 let Some((ty, _)) = self.vars.get(&key).cloned() else {
                     return Err(undeclared_target(var_name));
                 };
@@ -1887,7 +1891,7 @@ impl Session {
         } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
             let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
                 self.vars
-                    .get(&var_name.to_ascii_lowercase())
+                    .get(&var_name.name_key())
                     .filter(|(_, v)| !v.is_null())
                     .map(|(_, v)| v.to_display_string())
                     .unwrap_or_default()
@@ -1895,7 +1899,7 @@ impl Session {
                 opt.value.clone()
             }
             .trim()
-            .to_ascii_lowercase();
+            .name_key();
             if !matches!(
                 resolved.as_str(),
                 "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym"
@@ -2067,7 +2071,7 @@ impl Session {
         } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
             let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
                 self.vars
-                    .get(&var_name.to_ascii_lowercase())
+                    .get(&var_name.name_key())
                     .filter(|(_, v)| !v.is_null())
                     .map(|(_, v)| v.to_display_string())
                     .unwrap_or_default()
@@ -2152,7 +2156,7 @@ impl Session {
                     .unwrap_or(canonical);
                 self.replay_archive(&canonical, replay_entries.into_iter().filter(|entry| entry.seq > position))?;
                 self.instance.finish_restore(&canonical, *recovery)?;
-                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                if *recovery && self.current_db().same_name(&canonical) {
                     let (_, new_conn) = self
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
@@ -2190,7 +2194,7 @@ impl Session {
                     self.replay_archive(&canonical, entries)?;
                 }
                 self.instance.finish_restore(&canonical, *recovery)?;
-                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                if *recovery && self.current_db().same_name(&canonical) {
                     let (_, new_conn) = self
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
@@ -2358,7 +2362,7 @@ impl Session {
                 if let Some(se) = split_value {
                     let v = self.eval_expr_typed(se, None)?;
                     let (num, txt) = eval_num_txt(&v);
-                    if cur_rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(&txt)) {
+                    if cur_rows.iter().any(|(_, t)| t.same_name(&txt)) {
                         return Err(SqlError::new(
                             7727,
                             16,
@@ -2372,7 +2376,7 @@ impl Session {
                     let v = self.eval_expr_typed(me, None)?;
                     let (_num, txt) = eval_num_txt(&v);
                     let before = cur_rows.len();
-                    cur_rows.retain(|(_, t)| !t.eq_ignore_ascii_case(&txt));
+                    cur_rows.retain(|(_, t)| !t.same_name(&txt));
                     if cur_rows.len() == before {
                         return Err(SqlError::new(
                             7717,
@@ -2451,7 +2455,7 @@ impl Session {
                 {
                     let val = self
                         .vars
-                        .get(&var_name.to_ascii_lowercase())
+                        .get(&var_name.name_key())
                         .map(|(_, v)| v.to_display_string())
                         .unwrap_or_default();
                     let parts: Vec<String> = val

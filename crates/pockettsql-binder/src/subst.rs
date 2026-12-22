@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 
 use pockettsql_parser::{
@@ -8,7 +9,7 @@ use pockettsql_parser::{
 pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
     match expr {
         Expr::Var(v) => map
-            .get(&v.to_ascii_lowercase())
+            .get(&v.name_key())
             .cloned()
             .unwrap_or_else(|| expr.clone()),
         Expr::Unary { op, expr: inner } => Expr::Unary {

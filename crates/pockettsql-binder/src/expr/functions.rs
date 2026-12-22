@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use crate::binder::Clause;
 use pockettsql_parser::{OrderByExpr, WindowSpec};
 use super::*;
@@ -361,7 +362,7 @@ fn lower_call_body(
                 let arg_expr = explicit
                     .or_else(|| p.default.clone())
                     .unwrap_or(Expr::Null);
-                subst.insert(p.name.to_ascii_lowercase(), arg_expr);
+                subst.insert(p.name.name_key(), arg_expr);
             }
             if let Some(ret_e) = extract_scalar_udf_return(body, &mut subst) {
                 let mut be = lower_expr(&ret_e, ctx, scope)?;
@@ -566,7 +567,7 @@ fn lower_call_body(
             let [FunctionArg::Expr(input)] = args else {
                 return Err(SqlError::new(174, 15, 1, "LEN requires 1 argument."));
             };
-            let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let coll = projected_collation(input, ctx).unwrap_or_else(|| database_collation().name);
             BoundExpr {
                 sql: format!("tsql_len({}, '{coll}')", arg_sqls[0]),
                 sql_type: arg_types[0].length_result(),
@@ -605,8 +606,12 @@ fn lower_call_body(
             }
             let unicode = arg_types.iter().any(super::is_unicode);
             let function = if unicode { "tsql_patindex" } else { "tsql_patindex_ansi" };
+            let coll = comparison_collation(args.iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e),
+                FunctionArg::Star => None,
+            }), "patindex", ctx)?;
             BoundExpr {
-                sql: format!("{function}({}, {})", arg_sqls[0], arg_sqls[1]),
+                sql: format!("{function}({}, {}, '{coll}')", arg_sqls[0], arg_sqls[1]),
                 sql_type: arg_types[1].length_result(),
                 nullable: true,
             }
@@ -620,7 +625,7 @@ fn lower_call_body(
                 _ => None,
             });
             let (sql_type, nullable) = nullif_metadata(args, &arg_types[0],
-                coll.as_deref().unwrap_or("SQL_Latin1_General_CP1_CI_AS"));
+                coll.as_deref().unwrap_or_else(|| database_collation().name));
             let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
                 sql: sql.clone(), sql_type: ty.clone(), nullable: true,
             }).collect::<Vec<_>>();
@@ -696,7 +701,7 @@ fn lower_call_body(
                 BoundExpr {
                     sql: "tsql_db_name()".into(),
                     sql_type: SqlType::NVarChar(Some(128)),
-                    nullable: false,
+                    nullable: true,
                 }
             }
         }
@@ -1018,7 +1023,7 @@ fn lower_call_body(
             } else if let Some(bytes) = ty.scalar_storage_bytes() {
                 format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
             } else if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_)) {
-                let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+                let coll = projected_collation(input, ctx).unwrap_or_else(|| database_collation().name);
                 format!("tsql_datalength_ansi({arg}, '{coll}')")
             } else {
                 format!("tsql_datalength({arg})")
@@ -1040,7 +1045,7 @@ fn lower_call_body(
                 return Err(SqlError::new(536, 16, if substring { 8 } else { 6 }, format!(
                     "Invalid length parameter passed to the {} function.", fn_upper.to_ascii_lowercase())));
             }
-            let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let coll = projected_collation(input, ctx).unwrap_or_else(|| database_collation().name);
             let domain = pockettsql_types::Collation::from_name(coll)
                 .ok_or_else(|| SqlError::new(448, 16, 1, format!("Invalid {fn_upper} collation.")))?;
             let length = match args.get(if substring { 2 } else { 1 }) {
@@ -1098,7 +1103,7 @@ fn lower_call_body(
             let [FunctionArg::Expr(source), FunctionArg::Expr(start), FunctionArg::Expr(len), FunctionArg::Expr(_)] = args else {
                 return Err(SqlError::new(174, 15, 1, "STUFF requires 4 arguments."));
             };
-            let coll = projected_collation(source, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let coll = projected_collation(source, ctx).unwrap_or_else(|| database_collation().name);
             let domain = pockettsql_types::Collation::from_name(coll)
                 .ok_or_else(|| SqlError::new(448, 16, 1, "Invalid STUFF collation."))?;
             let literal = |e: &Expr| known_int(e).map(i64::from);
@@ -1178,7 +1183,7 @@ fn lower_call_body(
                 let coll = match &args[0] {
                     FunctionArg::Expr(e) => projected_collation(e, ctx),
                     _ => None,
-                }.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+                }.unwrap_or_else(|| database_collation().name);
                 let ty = arg_types[0].replicate_result(copies);
                 let binary = u8::from(arg_types[0].is_binary());
                 (format!("tsql_replicate({}, {count}, '{ty}', '{coll}', {binary})", arg_sqls[0]), ty)
@@ -1192,7 +1197,7 @@ fn lower_call_body(
             let coll = match &args[0] {
                 FunctionArg::Expr(e) => projected_collation(e, ctx),
                 _ => None,
-            }.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            }.unwrap_or_else(|| database_collation().name);
             let sql_type = source.replace_result(pattern, replacement);
             BoundExpr {
                 sql: format!("tsql_replace_collated({}, '{coll}', '{sql_type}')", arg_sqls.join(", ")),
@@ -1231,7 +1236,7 @@ fn lower_call_body(
             let collation = match args.first() {
                 Some(FunctionArg::Expr(e)) => projected_collation(e, ctx),
                 _ => None,
-            }.and_then(pockettsql_types::Collation::from_name).unwrap_or_default();
+            }.and_then(pockettsql_types::Collation::from_name).unwrap_or_else(pockettsql_types::Collation::of_database);
             let locale = u8::from(collation.uses_turkish_casing());
             let udf = if fn_upper == "UPPER" { "tsql_upper" } else { "tsql_lower" };
             let input = arg_sqls.first().map(String::as_str).unwrap_or("NULL");
@@ -1722,7 +1727,7 @@ fn lower_call_body(
                     _ => None,
                 });
                 coll.as_deref().and_then(pockettsql_types::canonical_collation_name)
-                    .unwrap_or("SQL_Latin1_General_CP1_CI_AS")
+                    .unwrap_or_else(|| database_collation().name)
             } else if ret_ty == SqlType::UniqueIdentifier {
                 "guid"
             } else if ret_ty.is_binary() {
@@ -2199,7 +2204,7 @@ fn lower_call_body(
         let resolved_w = if let Some(ref_name) = &w.window_ref {
             let base = ctx
                 .window_defs
-                .get(&ref_name.to_ascii_lowercase())
+                .get(&ref_name.name_key())
                 .cloned()
                 .ok_or_else(|| {
                     SqlError::new(
@@ -2691,7 +2696,7 @@ fn lower_percentile_fn(
     let over_clause = if let Some(w) = over {
         let resolved_w = if let Some(ref_name) = &w.window_ref {
             ctx.window_defs
-                .get(&ref_name.to_ascii_lowercase())
+                .get(&ref_name.name_key())
                 .cloned()
                 .unwrap_or_else(|| w.clone())
         } else {

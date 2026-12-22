@@ -76,7 +76,7 @@ impl RowSchema {
 
     pub fn comparison_collation(&self, left: &Expr, right: &Expr) -> Collation {
         self.collation_slot(left).or_else(|| self.collation_slot(right))
-            .map(|i| self.cols[i].collation).unwrap_or_default()
+            .map_or_else(Collation::of_database, |i| self.cols[i].collation)
     }
 
     pub fn aggregate_collation(&self, kind: &AggFuncKind) -> Collation {

@@ -249,7 +249,7 @@ DROP VIEW IF EXISTS __view_sys_types;
 CREATE VIEW __view_sys_types AS
 SELECT name, system_type_id, user_type_id, schema_id, 1 AS principal_id,
        max_length, precision, scale,
-       CASE WHEN system_type_id IN (175, 167, 239, 231, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation_name,
+       CASE WHEN system_type_id IN (175, 167, 239, 231, 35, 99) THEN (SELECT collation_name FROM __sys_databases_cache WHERE name = tsql_db_name()) ELSE NULL END AS collation_name,
        is_nullable, 0 AS is_user_defined, 0 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
 FROM (
@@ -260,7 +260,7 @@ UNION ALL
 SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS user_type_id,
        at.schema_id AS schema_id, 1 AS principal_id,
        at.max_length AS max_length, at.precision AS precision, at.scale AS scale,
-       CASE WHEN at.system_type_id IN (175, 167, 239, 231, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation_name,
+       CASE WHEN at.system_type_id IN (175, 167, 239, 231, 35, 99) THEN (SELECT collation_name FROM __sys_databases_cache WHERE name = tsql_db_name()) ELSE NULL END AS collation_name,
        at.is_nullable AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
 FROM __sys_alias_types at
@@ -347,7 +347,7 @@ LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id;
 DROP VIEW IF EXISTS __view_sys_databases;
 CREATE VIEW __view_sys_databases AS
 SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
-       create_date, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
+       create_date, collation_name,
        compatibility_level, X'01' AS owner_sid,
        0 AS user_access, 'MULTI_USER' AS user_access_desc,
        0 AS is_read_only, 0 AS is_auto_close_on, 0 AS is_auto_shrink_on,

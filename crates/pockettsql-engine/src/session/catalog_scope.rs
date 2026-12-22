@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_parser::AlterTableAction;
 
@@ -9,10 +10,10 @@ impl Session {
         if obj.parts.len() > 3
             || obj
                 .db_name()
-                .is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
+                .is_some_and(|db| !db.same_name(&self.current_db_cached))
         {
             if let Some(db) = obj.db_name()
-                && !self.instance.list_databases()?.iter().any(|(_, name, ..)| name.eq_ignore_ascii_case(db))
+                && !self.instance.list_databases()?.iter().any(|(_, name, ..)| name.same_name(db))
             {
                 return Err(SqlError::new(2702, 16, 2, format!("Database '{db}' does not exist.")));
             }
@@ -26,11 +27,11 @@ impl Session {
 
     /// A foreign key cannot leave its database.
     fn require_local_reference(&self, key: &str, table: &ObjectName) -> Result<(), SqlError> {
-        let Some(db) = table.db_name().filter(|db| !db.eq_ignore_ascii_case(&self.current_db_cached)) else {
+        let Some(db) = table.db_name().filter(|db| !db.same_name(&self.current_db_cached)) else {
             return self.require_current_catalog(table);
         };
         let mut found = false;
-        if self.instance.list_databases()?.iter().any(|(_, name, ..)| name.eq_ignore_ascii_case(db)) {
+        if self.instance.list_databases()?.iter().any(|(_, name, ..)| name.same_name(db)) {
             let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new(db, &self.runtime.read().login_name)));
             let (_, conn) = self.instance.open_database_connection(db, runtime)?;
             found = pockettsql_catalog::find_table(&conn, table.schema_name().unwrap_or("dbo"), table.table_name())?.is_some();

@@ -478,6 +478,71 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "exec_takes_the_name_from_a_variable_and_runs_in_the_named_database",
+            setup: "DROP DATABASE IF EXISTS PtCorpusOther;\nGO\nCREATE DATABASE PtCorpusOther;\nGO\nCREATE PROC dbo.PtNamed @x INT = 1, @o INT = 0 OUTPUT AS SELECT @x AS x; SET @o = 9; RETURN 4;",
+            query: "DECLARE @p SYSNAME = 'PtNamed', @r INT, @o INT; EXEC @p; EXEC @r = @p 5, @o OUTPUT; SELECT @r AS r, @o AS o;
+                    SET @p = N'[dbo].[PtNamed]'; EXECUTE @p @x = 3; SET @p = N'sp_executesql'; EXEC @p N'SELECT @a AS a', N'@a INT', 7;
+                    BEGIN TRY SET @p = N'nosuch'; EXEC @p END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    BEGIN TRY SET @p = N'a.b.c.d.e'; EXEC @p END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    EXEC PtCorpusOther..sp_executesql N'CREATE TABLE dbo.T (A INT); INSERT T VALUES (7); EXEC (''CREATE PROC dbo.P @x INT AS SELECT DB_NAME() AS d, A + @x AS a FROM T'')';
+                    EXEC PtCorpusOther.dbo.P 1; SET @p = N'PtCorpusOther..P'; EXEC @p 2; SELECT A FROM PtCorpusOther.dbo.T;
+                    EXEC ('USE PtCorpusOther; SELECT DB_NAME() AS d'); EXEC ('SELECT N''ş日'' AS u, ''ş日'' AS v'); SELECT CASE DB_NAME() WHEN 'PtCorpusOther' THEN 1 ELSE 0 END AS other;
+                    DROP PROC dbo.PtNamed; DROP DATABASE PtCorpusOther;",
+            expected_rows: vec![
+                vec!["1"],
+                vec!["5"],
+                vec!["4", "9"],
+                vec!["3"],
+                vec!["7"],
+                vec!["2812", "Could not find stored procedure 'nosuch'."],
+                vec!["203", "The name 'a.b.c.d.e' is not a valid identifier."],
+                vec!["PtCorpusOther", "8"],
+                vec!["PtCorpusOther", "9"],
+                vec!["7"],
+                vec!["PtCorpusOther"],
+                vec!["ş日", "s?"],
+                vec!["0"],
+            ],
+        },
+        Scenario {
+            name: "names_ignore_the_case_of_every_letter",
+            setup: "",
+            query: "CREATE TABLE #Şube (Ünvan INT, Çap INT); INSERT #ŞUBE (ünvan, ÇAP) VALUES (1, 2), (3, 4); UPDATE #şube SET ÇAP += 1 WHERE ÜNVAN = 1; CREATE INDEX Öx ON #Şube (çap); DROP INDEX ÖX ON #şube;
+                    DECLARE @Ş INT = 1; WITH Çe AS (SELECT Ünvan, Çap FROM #Şube) SELECT ş.ÇAP AS a, SUM(ş.ünvan) AS b FROM çe Ş WHERE ünvan = @ş GROUP BY ş.çap ORDER BY ÇAP;
+                    SELECT Ünvan AS Büyük FROM #Şube ORDER BY BÜYÜK DESC;",
+            expected_rows: vec![
+                vec!["3", "1"],
+                vec!["3"],
+                vec!["1"],
+            ],
+        },
+        Scenario {
+            name: "a_turkish_database_compares_and_stores_like_the_server",
+            setup: "DROP DATABASE IF EXISTS PtCorpusTr;\nGO\nCREATE DATABASE PtCorpusTr COLLATE Turkish_CI_AS;",
+            query: "SELECT CAST(DATABASEPROPERTYEX('PtCorpusTr', 'Collation') AS NVARCHAR(40)) AS a, (SELECT collation_name FROM sys.databases WHERE name = 'PtCorpusTr') AS b;
+                    EXEC ('USE PtCorpusTr; CREATE TABLE dbo.K (V VARCHAR(9) NOT NULL PRIMARY KEY, C AS UPPER(V), D VARCHAR(9) DEFAULT ''ışı''); INSERT K (V) VALUES (''ip''), (''IP'')');
+                    EXEC ('USE PtCorpusTr; SELECT V, C, D FROM K ORDER BY V; SELECT V FROM K WHERE V = ''İP''; SELECT UPPER(''iı'') AS a, LOWER(''Iİ'') AS b, ''ş'' AS c, CASE WHEN ''i'' = ''I'' THEN 1 ELSE 0 END AS d, ASCII(''ğ'') AS e, PATINDEX(''%ı%'', ''AI'') AS f');
+                    EXEC ('USE PtCorpusTr; DECLARE @v VARCHAR(9) = ''iş''; DECLARE @t TABLE (V VARCHAR(9)); INSERT @t VALUES (''İP''), (@v); SELECT UPPER(t.V) AS a, K.V AS b FROM @t t LEFT JOIN K ON K.V = t.V ORDER BY t.V');
+                    EXEC ('USE PtCorpusTr; CREATE TABLE #d (V VARCHAR(9) COLLATE DATABASE_DEFAULT, W VARCHAR(9)); INSERT #d VALUES (''IP'', ''IP''); SELECT K.D AS a, d.W AS b FROM #d d JOIN K ON K.V = d.V');
+                    BEGIN TRY EXEC ('USE PtCorpusTr; CREATE TABLE #d (W VARCHAR(9)); SELECT 1 FROM #d d JOIN K ON K.V = d.W') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    BEGIN TRY EXEC ('USE PtCorpusTr; CREATE TABLE dbo.I (ID INT); EXEC (''SELECT id FROM dbo.I'')') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    BEGIN TRY EXEC ('USE PtCorpusTr; SELECT ID FROM dbo.i') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    DROP DATABASE PtCorpusTr;",
+            expected_rows: vec![
+                vec!["Turkish_CI_AS", "Turkish_CI_AS"],
+                vec!["IP", "IP", "ışı"],
+                vec!["ip", "İP", "ışı"],
+                vec!["ip"],
+                vec!["İI", "ıi", "ş", "0", "240", "2"],
+                vec!["İP", "ip"],
+                vec!["İŞ", "NULL"],
+                vec!["ışı", "IP"],
+                vec!["468", "Cannot resolve the collation conflict between \"SQL_Latin1_General_CP1_CI_AS\" and \"Turkish_CI_AS\" in the equal to operation."],
+                vec!["207", "Invalid column name 'id'."],
+                vec!["208", "Invalid object name 'dbo.i'."],
+            ],
+        },
+        Scenario {
             name: "a_fetch_count_must_be_positive",
             setup: "",
             query: "DECLARE @q TABLE (Id INT IDENTITY, Q NVARCHAR(400)); INSERT @q (Q) VALUES (N'DECLARE @o INT = 0, @n INT = 0; SELECT 1 AS a ORDER BY a OFFSET @o ROWS FETCH NEXT @n ROWS ONLY'), (N'DECLARE @n INT = -1; SELECT 1 AS a ORDER BY a OFFSET 0 ROWS FETCH NEXT @n ROWS ONLY'), (N'DECLARE @n INT = 0; SELECT 1 AS a ORDER BY a OFFSET 1 ROWS FETCH NEXT @n ROWS ONLY');

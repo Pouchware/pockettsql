@@ -7,6 +7,7 @@
 //! overflow into needed columns, concurrent `-shm` header transition) cleanly returns `None`
 //! so the caller falls back to the VDBE `__pql_raw_agg` path.
 
+use pockettsql_types::collation::Name;
 use std::path::Path;
 
 #[cfg(unix)]
@@ -419,7 +420,7 @@ fn resolve_table_scan_layout(
     let mut scan_col_phys = Vec::with_capacity(scan_cols.len());
     let mut max_phys_col = 0usize;
     for sc in scan_cols {
-        let &(cid, _, ref ty, pk) = cols.iter().find(|(_, n, _, _)| n.eq_ignore_ascii_case(sc))?;
+        let &(cid, _, ref ty, pk) = cols.iter().find(|(_, n, _, _)| n.same_name(sc))?;
         let is_rowid_alias = pk_count == 1 && pk == 1 && ty.eq_ignore_ascii_case("INTEGER");
         scan_col_phys.push((cid, is_rowid_alias));
         if cid > max_phys_col {

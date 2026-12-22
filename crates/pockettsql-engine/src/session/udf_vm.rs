@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::fast_path::builtin_static_sys_var;
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -156,7 +157,7 @@ pub(super) fn bind_and_run_udf<'c>(
             }
             None => SqlValue::Null,
         };
-        vars.insert(p.name.to_ascii_lowercase(), (eff_ty, coerced));
+        vars.insert(p.name.name_key(), (eff_ty, coerced));
     }
     let login_name = runtime.read().login_name.clone();
     let mut vm = ScalarUdfVm {
@@ -331,7 +332,7 @@ pub(super) fn eval_mstvf_json_on_conn(
 }
 
 pub(super) fn normalize_tv_name(raw: &str) -> String {
-    let t = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    let t = raw.trim().trim_start_matches('@').name_key();
     format!("@{t}")
 }
 
@@ -345,7 +346,7 @@ pub(super) fn resolve_tv_target_key(target: &ObjectName, from: &[TableRef]) -> S
             if let TableFactor::Table { name, alias, .. } = f
                 && alias
                     .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(want))
+                    .is_some_and(|a| a.same_name(want))
             {
                 return normalize_tv_name(name.table_name());
             }
@@ -384,7 +385,7 @@ pub(super) struct ScalarUdfVm<'c> {
 
 impl SessionVarsView for ScalarUdfVm<'_> {
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-        self.vars.get(&name.to_ascii_lowercase()).cloned()
+        self.vars.get(&name.name_key()).cloned()
     }
 
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
@@ -515,7 +516,7 @@ impl ScalarUdfVm<'_> {
                                     .or_insert_with(|| (cols, Vec::new()));
                             } else if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj).ok().flatten() {
                                 self.vars
-                                    .entry(d.name.to_ascii_lowercase())
+                                    .entry(d.name.name_key())
                                     .or_insert_with(|| (base_ty, SqlValue::Null));
                             }
                         } else {
@@ -523,7 +524,7 @@ impl ScalarUdfVm<'_> {
                                 .map(|(t, _)| t)
                                 .unwrap_or_else(|_| d.sql_type.clone());
                             self.vars
-                                .entry(d.name.to_ascii_lowercase())
+                                .entry(d.name.name_key())
                                 .or_insert_with(|| (base_ty, SqlValue::Null));
                         }
                     }
@@ -683,7 +684,7 @@ impl ScalarUdfVm<'_> {
                 FlowSignal::Goto(target) => {
                     if let Some(pos) = stmts
                         .iter()
-                        .position(|st| matches!(st, Stmt::Label(l) if l.eq_ignore_ascii_case(&target)))
+                        .position(|st| matches!(st, Stmt::Label(l) if l.same_name(&target)))
                     {
                         pc = pos + 1;
                     } else {
@@ -732,7 +733,7 @@ impl ScalarUdfVm<'_> {
                                 SqlValue::Null
                             };
                             self.vars
-                                .insert(d.name.to_ascii_lowercase(), (base_ty, val));
+                                .insert(d.name.name_key(), (base_ty, val));
                             continue;
                         }
                         return Err(SqlError::new(
@@ -752,12 +753,12 @@ impl ScalarUdfVm<'_> {
                         SqlValue::Null
                     };
                     self.vars
-                        .insert(d.name.to_ascii_lowercase(), (eff_ty, val));
+                        .insert(d.name.name_key(), (eff_ty, val));
                 }
                 Ok(FlowSignal::None)
             }
             Stmt::SetVar { name, value } => {
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 let Some((ty, _)) = self.vars.get(&key).cloned() else {
                     return Err(undeclared_target(name));
                 };
@@ -769,7 +770,7 @@ impl ScalarUdfVm<'_> {
                 let assigned_names: Vec<String> = sa
                     .assignments
                     .iter()
-                    .map(|(n, _)| n.to_ascii_lowercase())
+                    .map(|(n, _)| n.name_key())
                     .collect();
                 let is_self_ref = (!sa.from.is_empty() || sa.assignments.len() > 1)
                     && sa
@@ -778,7 +779,7 @@ impl ScalarUdfVm<'_> {
                         .any(|(_, e)| expr_references_any_var(e, &assigned_names));
                 if is_self_ref {
                     for (var_name, _) in &sa.assignments {
-                        if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                        if !self.vars.contains_key(&var_name.name_key()) {
                             return Err(undeclared_target(var_name));
                         }
                     }
@@ -835,7 +836,7 @@ impl ScalarUdfVm<'_> {
                             for ((var_name, _), rw_e) in
                                 sa.assignments.iter().zip(rewritten_rhs.iter())
                             {
-                                let key = var_name.to_ascii_lowercase();
+                                let key = var_name.name_key();
                                 let Some((ty, _)) = self.vars.get(&key).cloned() else {
                                     return Err(undeclared_target(var_name));
                                 };
@@ -887,7 +888,7 @@ impl ScalarUdfVm<'_> {
                 self.rowcount = rs.rows.len() as i32;
                 for row in rs.rows {
                     for ((var_name, _), val) in sa.assignments.iter().zip(row) {
-                        let key = var_name.to_ascii_lowercase();
+                        let key = var_name.name_key();
                         let Some((ty, _)) = self.vars.get(&key).cloned() else {
                             return Err(undeclared_target(var_name));
                         };
@@ -945,14 +946,14 @@ impl ScalarUdfVm<'_> {
                     if let Some(out_arg) = exec_stmt.args.iter().find(|a| a.is_output)
                         && let Expr::Var(vname) = &out_arg.value
                     {
-                        let key = vname.to_ascii_lowercase();
+                        let key = vname.name_key();
                         if let Some((ty, _)) = self.vars.get(&key).cloned() {
                             let coerced = coerce_value(reg_val, &ty)?;
                             self.vars.insert(key, (ty, coerced));
                         }
                     }
                     if let Some(rv) = &exec_stmt.return_var {
-                        let key = rv.to_ascii_lowercase();
+                        let key = rv.name_key();
                         let ty = self
                             .vars
                             .get(&key)
@@ -985,7 +986,7 @@ impl ScalarUdfVm<'_> {
                     for cname in &ins.columns {
                         let pos = cols_def
                             .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(cname))
+                            .position(|c| c.name.same_name(cname))
                             .ok_or_else(|| SqlError::invalid_column(cname))?;
                         idxs.push(pos);
                     }
@@ -1053,7 +1054,7 @@ impl ScalarUdfVm<'_> {
                 for (cname, rhs_expr) in &upd.assignments {
                     let pos = cols_def
                         .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(cname))
+                        .position(|c| c.name.same_name(cname))
                         .ok_or_else(|| SqlError::invalid_column(cname))?;
                     target_col_indices.push(pos);
                     proj.push(SelectItem::Expr {
@@ -1204,11 +1205,11 @@ impl ScalarUdfVm<'_> {
             }
             Stmt::DeclareCursor { name, query, .. } => {
                 self.cursors
-                    .insert(name.to_ascii_lowercase(), (*query.clone(), None));
+                    .insert(name.name_key(), (*query.clone(), None));
                 Ok(FlowSignal::None)
             }
             Stmt::OpenCursor { name, .. } => {
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 let Some(q) = self.cursors.get(&key).map(|(q, _)| q.clone()) else {
                     return Err(SqlError::new(
                         16916,
@@ -1229,7 +1230,7 @@ impl ScalarUdfVm<'_> {
                 into_vars,
                 ..
             } => {
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 let fetched: Option<Vec<SqlValue>> = {
                     let pre_step = match orientation {
                         FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
@@ -1266,7 +1267,7 @@ impl ScalarUdfVm<'_> {
                 if let Some(vals) = fetched {
                     self.fetch_status = 0;
                     for (vname, val) in into_vars.iter().zip(vals) {
-                        let vkey = vname.to_ascii_lowercase();
+                        let vkey = vname.name_key();
                         if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
                             let coerced = coerce_value(val, &ty)?;
                             self.vars.insert(vkey, (ty, coerced));
@@ -1278,14 +1279,14 @@ impl ScalarUdfVm<'_> {
                 Ok(FlowSignal::None)
             }
             Stmt::CloseCursor { name, .. } => {
-                let key = name.to_ascii_lowercase();
+                let key = name.name_key();
                 if let Some((_, st)) = self.cursors.get_mut(&key) {
                     *st = None;
                 }
                 Ok(FlowSignal::None)
             }
             Stmt::DeallocateCursor { name, .. } => {
-                self.cursors.remove(&name.to_ascii_lowercase());
+                self.cursors.remove(&name.name_key());
                 Ok(FlowSignal::None)
             }
             Stmt::Return(expr) => {

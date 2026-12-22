@@ -1,4 +1,5 @@
 //! Resolve each supplied argument once, before evaluating defaults or running a body.
+use pockettsql_types::collation::Name;
 use super::{RpcParam, Session, SqlError, SqlType, SqlValue, coerce_value};
 use crate::engine::SignatureKey;
 
@@ -114,7 +115,7 @@ pub(super) fn bind<'d, 'a, D, A>(
             let matches = |d: &'d D| {
                 declared(d)
                     .trim_start_matches('@')
-                    .eq_ignore_ascii_case(clean)
+                    .same_name(clean)
             };
             if declarations.get(index).is_some_and(&matches) {
                 index

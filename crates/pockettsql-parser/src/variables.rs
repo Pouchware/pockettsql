@@ -1,5 +1,6 @@
 //! Variables of a batch. The server resolves them in text order before it
 //! runs the first statement, so the errors do not depend on control flow.
+use pockettsql_types::collation::Name;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -125,7 +126,7 @@ impl Variables {
         }
         let mut declared: HashMap<String, Kind> = parameters.into_iter()
             .map(|(name, table)| {
-                (name.trim_start_matches('@').to_ascii_lowercase(), if table { Kind::Other } else { Kind::Scalar })
+                (name.trim_start_matches('@').name_key(), if table { Kind::Other } else { Kind::Scalar })
             }).collect();
         let mut errors: Vec<SqlError> = Vec::new();
         let mut mismatch = None;
@@ -135,7 +136,7 @@ impl Variables {
             let mut pending: Vec<(String, Kind)> = Vec::new();
             let mut opened = before;
             for item in statement {
-                let key = item.name.to_ascii_lowercase();
+                let key = item.name.name_key();
                 let kind = match item.role {
                     Some(Role::Scalar) => Some(Kind::Scalar),
                     Some(Role::Table) => Some(Kind::Table),

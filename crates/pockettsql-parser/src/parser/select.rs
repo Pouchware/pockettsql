@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 impl<'a> Parser<'a> {
@@ -1740,7 +1741,7 @@ fn validate_exposed_names(refs: &[TableRef]) -> Result<(), SqlError> {
             | TableFactor::Unpivot { alias: Some(a), .. } => (a.as_str(), true),
             _ => continue,
         };
-        if let Some(previous) = seen.insert(name.to_ascii_lowercase(), explicit) {
+        if let Some(previous) = seen.insert(name.name_key(), explicit) {
             let (number, message) = match (previous, explicit) {
                 (true, true) => (1011, format!("The correlation name '{name}' is specified multiple times in a FROM clause.")),
                 (false, false) => (1013, format!("The objects \"{name}\" and \"{name}\" in the FROM clause have the same exposed names. Use correlation names to distinguish them.")),

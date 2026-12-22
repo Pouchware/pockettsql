@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::dml::set_expr_references_name;
 use super::from::lower_table_ref;
 use super::*;
@@ -99,7 +100,7 @@ fn check_column_list(
                 "No column name was specified for column {} of '{relation}'.", i + 1
             )));
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
+        if !seen.insert(name.name_key()) {
             if stored {
                 return Err(SqlError::new(4506, 16, 1, format!(
                     "Column names in each view or function must be unique. Column name '{name}' in view or function '{relation}' is specified more than once."
@@ -182,7 +183,7 @@ pub(super) fn lower_ctes_into_prefix(
                     hidden: false,
                     computed_sql: None,
                 });
-                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols_with_depth);
+                ctx.ctes.insert(cte.name.name_key(), cols_with_depth);
                 let mut rq_mod = rq.clone();
                 rq_mod.projection.push(SelectItem::Expr {
                     expr: Expr::FunctionCall {
@@ -202,13 +203,13 @@ pub(super) fn lower_ctes_into_prefix(
                 });
                 let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[], false)?;
                 lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
-                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-                ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), left_info);
+                ctx.ctes.insert(cte.name.name_key(), cols);
+                ctx.cte_semantics.insert(cte.name.name_key(), left_info);
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
             } else {
-                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-                ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), left_info);
+                ctx.ctes.insert(cte.name.name_key(), cols);
+                ctx.cte_semantics.insert(cte.name.name_key(), left_info);
                 let (rsql, _, _, _, _) = lower_set_expr(right, ctx, &[])?;
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
@@ -234,8 +235,8 @@ pub(super) fn lower_ctes_into_prefix(
                     }
                 })
                 .collect();
-            ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-            ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), sub.projection_semantics);
+            ctx.ctes.insert(cte.name.name_key(), cols);
+            ctx.cte_semantics.insert(cte.name.name_key(), sub.projection_semantics);
             sub.sql
         };
         let col_list = if cte.columns.is_empty() {
@@ -247,7 +248,7 @@ pub(super) fn lower_ctes_into_prefix(
             }
             format!(" ({})", quoted.join(", "))
         };
-        cte_sqls.push(format!("{}{col_list} AS ({sub_sql})", sqlite_ident(&cte.name)));
+        cte_sqls.push(format!("{}{col_list} AS ({sub_sql})", sqlite_ident(&cte.name.name_key())));
     }
     let mut prefix = String::from(if any_recursive { "WITH RECURSIVE " } else { "WITH " });
     prefix.push_str(&cte_sqls.join(", "));
@@ -322,7 +323,7 @@ fn lower_select(
     if is_set {
         let mut seen = Vec::new();
         for (at, o) in stmt.order_by.iter().enumerate() {
-            let named = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+            let named = |name: &str| columns.iter().position(|c| c.name.same_name(name));
             if let Expr::String { value, .. } = &o.expr && named(value).is_some() {
                 continue;
             }
@@ -380,7 +381,7 @@ fn lower_select(
             } else {
                 column.name.clone()
             };
-            if columns.iter().enumerate().any(|(i,c)| i != idx && c.name.eq_ignore_ascii_case(&name)) {
+            if columns.iter().enumerate().any(|(i,c)| i != idx && c.name.same_name(&name)) {
                 return Err(SqlError::internal("Ambiguous GUID projection in ordinal ORDER BY."));
             }
             Ok(format!("tsql_guid_key({}) {dir}", sqlite_ident(&name)))
@@ -393,7 +394,7 @@ fn lower_select(
                 Expr::String { value, .. } => Some(value),
                 Expr::QuotedIdent(name) if !ctx.vars.quoted_identifier() => Some(name),
                 _ => None,
-            }.and_then(|name| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)));
+            }.and_then(|name| columns.iter().position(|c| c.name.same_name(name)));
             if let Some(at) = named {
                 obs.push(projected_order(at, if o.asc { "ASC" } else { "DESC" })?);
                 continue;
@@ -411,7 +412,7 @@ fn lower_select(
             // A name means the output column before a column of the source.
             let computed = computed_output(&stmt.body, &o.expr, ctx.vars.quoted_identifier());
             if let Some((name, expr)) = computed {
-                let mut named = columns.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(name));
+                let mut named = columns.iter().enumerate().filter(|(_, c)| c.name.same_name(name));
                 let at = named.next().map(|(i, _)| i);
                 if named.next().is_some() {
                     return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
@@ -434,7 +435,7 @@ fn lower_select(
                 Err(err) => {
                     if is_set
                         && let Expr::Ident(name) | Expr::QuotedIdent(name) = &o.expr
-                        && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                        && !columns.iter().any(|c| c.name.same_name(name))
                         && let Some(at) = renamed_column(&stmt.body, name)
                     {
                         obs.push(projected_order(at, dir)?);
@@ -444,7 +445,7 @@ fn lower_select(
                         let mut matches = columns
                             .iter()
                             .enumerate()
-                            .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                            .filter(|(_, c)| c.name.same_name(col_name));
                         if let (Some((idx, _)), None) = (matches.next(), matches.next()) {
                             obs.push(projected_order(idx, dir)?);
                             continue;
@@ -462,14 +463,14 @@ fn lower_select(
                             scope_for_order.columns.iter().position(|sc| {
                                 sc.qualifier
                                     .as_deref()
-                                    .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
-                                    && sc.display_name.eq_ignore_ascii_case(col_name)
+                                    .is_some_and(|sq| sq.same_name(q))
+                                    && sc.display_name.same_name(col_name)
                             })
                         } else {
                             let mut matches = columns
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                                .filter(|(_, c)| c.name.same_name(col_name));
                             matches.next().map(|(i, _)| i)
                         };
                         if let Some(idx) = found_idx {
@@ -489,8 +490,8 @@ fn lower_select(
                 if let Some(idx) = scope_for_order.columns.iter().position(|sc| {
                     sc.qualifier
                         .as_deref()
-                        .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
-                        && sc.display_name.eq_ignore_ascii_case(col_name)
+                        .is_some_and(|sq| sq.same_name(q))
+                        && sc.display_name.same_name(col_name)
                 }) {
                     obs.push(projected_order(idx, dir)?);
                     continue;
@@ -795,7 +796,7 @@ fn lower_set_expr(
             let mut name_counts: HashMap<String, usize> = HashMap::new();
             for c in &lcols {
                 if !c.name.is_empty() {
-                    *name_counts.entry(c.name.to_ascii_lowercase()).or_insert(0) += 1;
+                    *name_counts.entry(c.name.name_key()).or_insert(0) += 1;
                 }
             }
             let out_scope: Vec<ScopeColumn> = lcols
@@ -804,8 +805,8 @@ fn lower_set_expr(
                     let matched_qual = lscope.columns.iter().enumerate().find_map(|(si, sc)| {
                         if !used[si]
                             && sc.qualifier.is_some()
-                            && (sc.display_name.eq_ignore_ascii_case(&c.name)
-                                || sc.physical_name.eq_ignore_ascii_case(&c.name))
+                            && (sc.display_name.same_name(&c.name)
+                                || sc.physical_name.same_name(&c.name))
                         {
                             used[si] = true;
                             sc.qualifier.clone()
@@ -815,7 +816,7 @@ fn lower_set_expr(
                     });
                     let computed_sql = if !c.name.is_empty()
                         && name_counts
-                            .get(&c.name.to_ascii_lowercase())
+                            .get(&c.name.name_key())
                             .copied()
                             .unwrap_or(0)
                             == 1
@@ -921,7 +922,7 @@ fn lower_query_spec(
             if matches!(o.expr, Expr::Int(_)) { continue; }
             if let Expr::Ident(name) | Expr::QuotedIdent(name) = &o.expr
                 && q.projection.iter().any(|p| matches!(p, SelectItem::Expr {
-                    alias: Some(alias), .. } if alias.eq_ignore_ascii_case(name)))
+                    alias: Some(alias), .. } if alias.same_name(name)))
             {
                 continue;
             }
@@ -1101,13 +1102,13 @@ fn lower_query_spec(
 
 pub(crate) fn exprs_match_group(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
-        (Expr::Ident(x), Expr::Ident(y)) => x.eq_ignore_ascii_case(y),
+        (Expr::Ident(x), Expr::Ident(y)) => x.same_name(y),
         (Expr::CompoundIdent(x), Expr::CompoundIdent(y)) => {
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| l.eq_ignore_ascii_case(r))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| l.same_name(r))
         }
         (Expr::Ident(x), Expr::CompoundIdent(y)) | (Expr::CompoundIdent(y), Expr::Ident(x)) => y
             .last()
-            .map(|last| last.eq_ignore_ascii_case(x))
+            .map(|last| last.same_name(x))
             .unwrap_or(false),
         _ => a == b,
     }
@@ -1120,15 +1121,15 @@ fn find_mask_fn<'a>(
 ) -> Option<(&'a str, &'a SqlType)> {
     if let Some(q) = qual {
         for (a, meta) in aliases {
-            if a.eq_ignore_ascii_case(q)
-                && let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name))
+            if a.same_name(q)
+                && let Some(c) = meta.columns.iter().find(|c| c.name.same_name(col_name))
             {
                 return c.masking_function.as_deref().map(|mf| (mf, &c.sql_type));
             }
         }
     } else {
         for (_, meta) in aliases {
-            if let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name))
+            if let Some(c) = meta.columns.iter().find(|c| c.name.same_name(col_name))
                 && let Some(mf) = c.masking_function.as_deref()
             {
                 return Some((mf, &c.sql_type));
@@ -1197,7 +1198,7 @@ pub fn collect_rls_predicates(
                             sql_type: first_param.sql_type.clone(),
                             is_try: false,
                         };
-                        subst.insert(first_param.name.to_ascii_lowercase(), cast_arg);
+                        subst.insert(first_param.name.name_key(), cast_arg);
                     }
                     let rewritten = subst_select(query, &subst);
                     let sub = lower_correlated_subquery(&rewritten, ctx, scope)?;
@@ -1223,8 +1224,8 @@ fn renamed_column(body: &SetExpr, name: &str) -> Option<usize> {
                 return None;
             }
             q.projection.iter().position(|item| match item {
-                SelectItem::Expr { expr: Expr::Ident(column) | Expr::QuotedIdent(column), .. } => column.eq_ignore_ascii_case(name),
-                SelectItem::Expr { expr: Expr::CompoundIdent(parts), .. } => parts.last().is_some_and(|c| c.eq_ignore_ascii_case(name)),
+                SelectItem::Expr { expr: Expr::Ident(column) | Expr::QuotedIdent(column), .. } => column.same_name(name),
+                SelectItem::Expr { expr: Expr::CompoundIdent(parts), .. } => parts.last().is_some_and(|c| c.same_name(name)),
                 _ => false,
             })
         }
@@ -1242,13 +1243,13 @@ fn computed_output<'a>(body: &'a SetExpr, key: &'a Expr, quoted_identifier: bool
     };
     let SetExpr::Query(q) = body else { return None };
     q.projection.iter().find_map(|item| match item {
-        SelectItem::Expr { expr, alias: Some(alias) } if alias.eq_ignore_ascii_case(name) => {
+        SelectItem::Expr { expr, alias: Some(alias) } if alias.same_name(name) => {
             let source = match expr {
                 Expr::Ident(column) | Expr::QuotedIdent(column) => Some(column),
                 Expr::CompoundIdent(parts) => parts.last(),
                 _ => None,
             };
-            (!source.is_some_and(|column| column.eq_ignore_ascii_case(name))).then_some((name.as_str(), expr))
+            (!source.is_some_and(|column| column.same_name(name))).then_some((name.as_str(), expr))
         }
         _ => None,
     })
@@ -1260,7 +1261,7 @@ fn projected_index(expr: &Expr, cols: &[ColumnMeta]) -> Result<Option<usize>, Sq
             .filter(|&i| i < cols.len()).map(Some)
             .ok_or_else(|| SqlError::internal("Invalid projected order key.")),
         Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => {
-            let mut found = cols.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(name));
+            let mut found = cols.iter().enumerate().filter(|(_, c)| c.name.same_name(name));
             let first = found.next().map(|(i, _)| i);
             if found.next().is_some() {
                 return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
@@ -1390,21 +1391,21 @@ fn lower_group_branch(
             if let Ok(cmap) = ctx.table_crypto_map_cached(db_id, tmeta.object_id)
                 && !cmap.is_empty()
             {
-                alias_crypto.insert(alias_name.to_ascii_lowercase(), cmap);
+                alias_crypto.insert(alias_name.name_key(), cmap);
             }
         }
     }
     let find_col_crypto = |qual: Option<&str>, phys_col: &str| -> Option<ColumnCryptoMeta> {
-        let key = phys_col.to_ascii_lowercase();
+        let key = phys_col.name_key();
         if let Some(q) = qual {
             alias_crypto
-                .get(&q.to_ascii_lowercase())
+                .get(&q.name_key())
                 .and_then(|m| m.get(&key))
                 .cloned()
         } else {
             for (aname, _) in &local_aliases {
                 if let Some(cm) = alias_crypto
-                    .get(&aname.to_ascii_lowercase())
+                    .get(&aname.name_key())
                     .and_then(|m| m.get(&key))
                 {
                     return Some(cm.clone());
@@ -1417,7 +1418,7 @@ fn lower_group_branch(
     let saved_windows = std::mem::take(&mut ctx.window_defs);
     for nw in &q.window_defs {
         ctx.window_defs
-            .insert(nw.name.to_ascii_lowercase(), nw.spec.clone());
+            .insert(nw.name.name_key(), nw.spec.clone());
     }
 
     let mut expr_scope = scope.clone();
@@ -1462,7 +1463,7 @@ fn lower_group_branch(
                         is_identity: col.is_identity,
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
-                        collation: None,
+                        collation: pockettsql_types::collation::other_database_collation(),
                     });
                 }
             }
@@ -1473,7 +1474,7 @@ fn lower_group_branch(
                     .filter(|c| {
                         c.qualifier
                             .as_deref()
-                            .map(|cq| cq.eq_ignore_ascii_case(qname))
+                            .map(|cq| cq.same_name(qname))
                             .unwrap_or(false)
                     })
                     .collect();
@@ -1501,7 +1502,7 @@ fn lower_group_branch(
                         is_identity: col.is_identity,
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
-                        collation: None,
+                        collation: pockettsql_types::collation::other_database_collation(),
                     });
                 }
             }
@@ -1544,7 +1545,7 @@ fn lower_group_branch(
                 } else {
                     match expr {
                         Expr::Ident(id) if ["CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "CURRENT_DATE"]
-                            .iter().any(|f| id.eq_ignore_ascii_case(f)) => String::new(),
+                            .iter().any(|f| id.same_name(f)) => String::new(),
                         Expr::Ident(id) => id.clone(),
                         Expr::QuotedIdent(id) if ctx.vars.quoted_identifier() => id.clone(),
                         Expr::CompoundIdent(parts) => {
@@ -1581,7 +1582,7 @@ fn lower_group_branch(
                     is_identity,
                     hidden: named_columns(expr, &expr_scope).any(|c| c.hidden),
                     crypto_meta: cm.map(Box::new),
-                    collation: None,
+                    collation: pockettsql_types::collation::other_database_collation(),
                 });
             }
         }
@@ -1595,8 +1596,8 @@ fn lower_group_branch(
                 keys.iter().position(|(expr, col)| {
                     expr.is_some_and(|e| exprs_match_group(e, &o.expr)) ||
                     col.is_some_and(|c| matches!(&o.expr, Expr::CompoundIdent(parts)
-                        if parts.len() == 2 && c.display_name.eq_ignore_ascii_case(&parts[1])
-                            && c.qualifier.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(&parts[0]))))
+                        if parts.len() == 2 && c.display_name.same_name(&parts[1])
+                            && c.qualifier.as_ref().is_some_and(|q| q.same_name(&parts[0]))))
                 })
             });
             if let Some(i) = index {
@@ -1677,7 +1678,7 @@ fn lower_group_branch(
         if !col.name.is_empty()
             && !order_scope
                 .iter()
-                .any(|c| c.display_name.eq_ignore_ascii_case(&col.name))
+                .any(|c| c.display_name.same_name(&col.name))
         {
             order_scope.push(ScopeColumn {
                 qualifier: None,
@@ -1738,7 +1739,7 @@ fn for_xml_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
                 let qual = qual_name.table_name();
                 let tag = table_entries
                     .iter()
-                    .find(|(k, t)| k.eq_ignore_ascii_case(qual) || t.eq_ignore_ascii_case(qual))
+                    .find(|(k, t)| k.same_name(qual) || t.same_name(qual))
                     .map(|(k, _)| k.clone())
                     .unwrap_or_else(|| qual.to_string());
                 out.push(tag);
@@ -1750,7 +1751,7 @@ fn for_xml_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
                         let q = &parts[parts.len() - 2];
                         table_entries
                             .iter()
-                            .find(|(k, t)| k.eq_ignore_ascii_case(q) || t.eq_ignore_ascii_case(q))
+                            .find(|(k, t)| k.same_name(q) || t.same_name(q))
                             .map(|(k, _)| k.clone())
                             .unwrap_or_else(|| q.clone())
                     }

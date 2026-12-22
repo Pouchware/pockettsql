@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::helpers::*;
 use super::*;
 
@@ -470,7 +471,7 @@ pub(crate) fn find_param<'a>(params: &'a [RpcParam], name: &str, pos: usize) -> 
         .find(|p| {
             p.name
                 .as_deref()
-                .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(name))
+                .map(|n| n.trim_start_matches('@').same_name(name))
                 .unwrap_or(false)
         })
         .or_else(|| params.get(pos).filter(|p| p.name.is_none()))
@@ -1504,7 +1505,7 @@ impl Session {
                     let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &p.sql_type)?;
                     let arg_expr = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
                     let val = self.eval_expr_typed(&arg_expr, Some(&eff_ty))?;
-                    tf_vars.insert(p.name.to_ascii_lowercase(), (eff_ty, val));
+                    tf_vars.insert(p.name.name_key(), (eff_ty, val));
                 }
 
                 let at_keys: Vec<String> = self
@@ -1569,7 +1570,7 @@ impl Session {
                 let tmp_name = format!("#__mstvf_{}", self.temp_counter);
                 if let Some(mut rm) = ret_meta {
                     rm.table_name = tmp_name.clone();
-                    self.temp_tables.insert(tmp_name.to_ascii_lowercase(), rm);
+                    self.temp_tables.insert(tmp_name.name_key(), rm);
                     temps.push(tmp_name.clone());
                 }
                 Ok((

@@ -1,5 +1,6 @@
 //! A grouping-set expansion produces one relation. Window expressions
 //! consume that relation, never a single arm of the expansion.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_parser::WindowSpec;
 
@@ -152,7 +153,7 @@ pub(super) fn split(q: &QuerySpec, order: &[OrderByExpr]) -> Option<(QuerySpec, 
         }
         if let Expr::Ident(n) | Expr::QuotedIdent(n) = &o.expr
             && projection.iter().any(
-                |p| matches!(p,SelectItem::Expr{alias:Some(a),..} if a.eq_ignore_ascii_case(n)),
+                |p| matches!(p,SelectItem::Expr{alias:Some(a),..} if a.same_name(n)),
             )
         {
             continue;

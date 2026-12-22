@@ -6,7 +6,7 @@ use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue, guid_to_bytes_le,
 };
 
-use pockettsql_types::collation::DEFAULT_WIRE as DEFAULT_COLLATION;
+use pockettsql_types::collation::{DEFAULT_WIRE as DEFAULT_COLLATION, database_collation};
 
 use crate::ansi::Page;
 use crate::login7::encode_utf16le;
@@ -137,6 +137,12 @@ pub fn encode_envchange_str(buf: &mut Vec<u8>, env_type: u8, new_val: &str, old_
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
+}
+
+/// The client uses the collation for the text of its next requests.
+pub fn encode_database_collation(buf: &mut Vec<u8>, new: &pockettsql_types::CollationInfo, old: Option<&pockettsql_types::CollationInfo>) {
+    let old = old.map(|info| info.transport().0);
+    encode_envchange_bytes(buf, 7, &new.transport().0, old.as_ref().map_or(&[], |bytes| &bytes[..]));
 }
 
 pub fn encode_envchange_bytes(buf: &mut Vec<u8>, env_type: u8, new_val: &[u8], old_val: &[u8]) {
@@ -413,7 +419,7 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
 }
 
 pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
-    write_type_info_with_collation(buf, ty, DEFAULT_COLLATION);
+    write_type_info_with_collation(buf, ty, database_collation().transport().0);
 }
 
 fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u8; 5]) {
@@ -602,6 +608,10 @@ fn latin1() -> Page {
     Some(pockettsql_types::CodePage::latin1())
 }
 
+fn database_page() -> Page {
+    database_collation().transport().1
+}
+
 fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize, page: Page) {
     match ty {
         SqlType::VarChar(None) => write_plp_bytes_aligned(buf, &crate::ansi::encode(text, page), max_body),
@@ -686,7 +696,7 @@ pub fn write_type_value_with_max_body(
     val: &SqlValue,
     max_body: usize,
 ) -> Result<(), SqlError> {
-    write_cell(buf, ty, val, max_body, false, latin1())
+    write_cell(buf, ty, val, max_body, false, database_page())
 }
 
 fn write_cell(
@@ -929,10 +939,10 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             let SqlValue::String(s) = val else {
                 return Err(SqlError::internal("Invalid character variant."));
             };
-            props.extend_from_slice(&DEFAULT_COLLATION);
+            props.extend_from_slice(&database_collation().transport().0);
             props.extend_from_slice(&base_ty.max_length_bytes().to_le_bytes());
             if matches!(base_ty, SqlType::Char(_) | SqlType::VarChar(_)) {
-                data.extend_from_slice(&crate::ansi::encode(s, latin1()));
+                data.extend_from_slice(&crate::ansi::encode(s, database_page()));
             } else {
                 data = encode_utf16le(s);
             }
@@ -993,7 +1003,7 @@ pub fn encode_fast_cell_with_max_body(
     cell: FastCellRef<'_>,
     max_body: usize,
 ) -> Result<(), SqlError> {
-    encode_fast_cell(buf, ty, cell, max_body, false, latin1())
+    encode_fast_cell(buf, ty, cell, max_body, false, database_page())
 }
 
 pub fn encode_fast_column_with_max_body(

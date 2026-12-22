@@ -244,6 +244,8 @@ impl Instance {
         }
         let key = canonical.to_ascii_lowercase();
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let master = self.open_raw_db("master", Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa"))))?;
+        self.record_collation(&master, &canonical, stored_database_collation(&dst_conn)?)?;
         let dbs = self.list_databases()?;
         sync_databases_cache(&dst_conn, &dbs)?;
         self.initialized_dbs.lock().insert(key, ver);
@@ -327,7 +329,7 @@ impl Instance {
         };
         let mut count = 0;
         let mut failures = Vec::new();
-        for (_, name, _, _) in dbs {
+        for (_, name, ..) in dbs {
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
             let result = self.pin_database(&name).and_then(|_pin| {
                 let _guard = self.catalog_lock.lock();
@@ -420,7 +422,7 @@ impl Instance {
     pub fn export_user_db_snapshots(&self) -> Result<Vec<(String, Vec<u8>)>, SqlError> {
         let dbs = self.list_databases()?;
         let mut out = Vec::new();
-        for (_, name, _, _) in dbs {
+        for (_, name, ..) in dbs {
             if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "master" | "tempdb" | "model" | "msdb"

@@ -1176,7 +1176,7 @@ impl Engine {
         // Periodic Change Tracking & CDC retention cleanup across all online user databases.
         if let Ok(dbs) = self.instance.list_databases() {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            for (_, db_name, _, _) in dbs {
+            for (_, db_name, ..) in dbs {
                 if matches!(
                     db_name.to_ascii_lowercase().as_str(),
                     "master" | "tempdb" | "model" | "msdb"

@@ -13,6 +13,8 @@ pub enum Change {
 pub struct Trace {
     pub initially_active: bool,
     pub events: Vec<(usize, Change, [u8; 8])>,
+    /// `None` is the collation of the server.
+    pub collation: Option<&'static pockettsql_types::CollationInfo>,
     pub(in crate::session) position: usize,
     pub(in crate::session) base: usize,
 }
@@ -41,7 +43,7 @@ impl Session {
     }
 
     pub fn take_transaction_trace(&mut self) -> Trace {
-        self.transaction_trace.take().unwrap_or_default()
+        Trace { collation: Some(self.database_collation()), ..self.transaction_trace.take().unwrap_or_default() }
     }
 
     pub(in crate::session) fn record_transaction(&mut self, change: Change) {

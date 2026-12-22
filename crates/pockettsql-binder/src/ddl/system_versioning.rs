@@ -2,6 +2,7 @@
 //!
 //! The column catalog records the period. Triggers on the table keep the
 //! start of the period and copy the old rows to the history table.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::schema::{PeriodEnd, Versioning};
 
@@ -81,7 +82,7 @@ pub(super) fn check_definition(stmt: &CreateTableStmt, database: &str) -> Result
         return if stmt.system_versioning { Err(no_period(2)) } else { Ok(()) };
     };
     let column = |name: &str, which, number, text| declared(which)
-        .filter(|c| c.name.eq_ignore_ascii_case(name))
+        .filter(|c| c.name.same_name(name))
         .ok_or_else(|| SqlError::new(number, 16, 1, format!("Temporal 'GENERATED ALWAYS AS ROW {text}' column definition missing.")));
     let start = column(start, PeriodEnd::RowStart, 13504, "START")?;
     let end = column(end, PeriodEnd::RowEnd, 13505, "END")?;
@@ -141,7 +142,7 @@ pub(super) fn add_period(conn: &Connection, database: &str, meta: &TableMeta, st
     if meta.period().is_some() {
         return Err(SqlError::new(13597, 16, 2, format!("Temporal SYSTEM_TIME period is already defined on table '{table}'.")));
     }
-    let find = |name: &str| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| SqlError::new(
+    let find = |name: &str| meta.columns.iter().find(|c| c.name.same_name(name)).ok_or_else(|| SqlError::new(
         4924, 16, 5, format!("ADD PERIOD FOR SYSTEM_TIME failed because column '{name}' does not exist in table '{}'.", meta.table_name)));
     let (start, end) = (find(start)?, find(end)?);
     for col in [start, end] {
@@ -298,7 +299,7 @@ fn check_history(
             "table '{table}' has {} columns and table '{other}' has {} columns.", meta.columns.len(), history.columns.len())));
     }
     for (i, (own, past)) in meta.columns.iter().zip(&history.columns).enumerate() {
-        if !own.name.eq_ignore_ascii_case(&past.name) {
+        if !own.name.same_name(&past.name) {
             return Err(failed(13524, 1, format!(
                 "column '{}' at ordinal {} in history table '{other}' has a different name than the column '{}' at the same ordinal in table '{table}'.",
                 past.name, i + 1, own.name)));
@@ -375,7 +376,7 @@ pub(super) fn install_triggers(conn: &Connection, meta: &TableMeta) -> Result<()
             let stored = pockettsql_catalog::load_columns(conn, link.history_object_id)?;
             // Databases of earlier versions do not keep computed columns.
             let columns: Vec<_> = meta.columns.iter()
-                .filter(|c| stored.iter().any(|s| s.name.eq_ignore_ascii_case(&c.name))).collect();
+                .filter(|c| stored.iter().any(|s| s.name.same_name(&c.name))).collect();
             let names = columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ");
             let values = columns.iter().map(|c| if c.period == Some(PeriodEnd::RowEnd) {
                 now(end)
@@ -407,7 +408,7 @@ pub(super) fn install_triggers(conn: &Connection, meta: &TableMeta) -> Result<()
 /// Refuses an action that the versioning of the table does not allow.
 pub(super) fn check_action(conn: &Connection, database: &str, meta: &TableMeta, action: &AlterTableAction) -> Result<(), SqlError> {
     let table = full_name(database, meta);
-    let column = |name: &str| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name));
+    let column = |name: &str| meta.columns.iter().find(|c| c.name.same_name(name));
     if meta.versioning == Versioning::History {
         return Err(match action {
             AlterTableAction::AddColumn(_) => refused(13550, "Add column", &table),
@@ -459,7 +460,7 @@ pub(super) fn history_of(conn: &Connection, meta: &TableMeta) -> Result<TableMet
 pub(super) fn mirrored(action: &AlterTableAction, changed: &TableMeta) -> Option<AlterTableAction> {
     Some(match action {
         AlterTableAction::AddColumn(col) => {
-            let stored = changed.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&col.name))?;
+            let stored = changed.columns.iter().find(|c| c.name.same_name(&col.name))?;
             AlterTableAction::AddColumn(ColumnDef {
                 default: col.default.clone(),
                 default_metadata: col.default_metadata.as_ref().map(|d| Box::new(pockettsql_parser::DefaultMetadata { name: None, ..(**d).clone() })),

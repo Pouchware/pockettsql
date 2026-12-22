@@ -1,4 +1,5 @@
 //! Checks of a foreign key before the statement that declares it stores it.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_parser::ForeignKeyRef;
 
@@ -24,7 +25,7 @@ pub(super) fn check_column_count(key: &Declaration<'_>) -> Result<(), SqlError> 
     let count = SqlError::new(8139, 16, 0, format!(
         "Number of referencing columns in foreign key differs from number of referenced columns, table '{table}'."));
     let repeats = key.columns.iter().enumerate()
-        .any(|(i, name)| key.columns[..i].iter().any(|c| c.eq_ignore_ascii_case(name)));
+        .any(|(i, name)| key.columns[..i].iter().any(|c| c.same_name(name)));
     if repeats {
         return Err(SqlError::new(8136, 16, 1, format!(
             "Duplicate columns specified in FOREIGN KEY constraint key list, table '{table}'.")).followed_by(count));
@@ -60,7 +61,7 @@ pub(super) fn resolve(
     };
     let mut own = Vec::with_capacity(key.columns.len());
     for column in key.columns {
-        own.push(child.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)).ok_or_else(|| {
+        own.push(child.columns.iter().find(|c| c.name.same_name(column)).ok_or_else(|| {
             SqlError::constraint_creation(1769, 1, format!(
                 "Foreign key '{name}' references invalid column '{column}' in referencing table '{table}'."))
         })?);
@@ -88,7 +89,7 @@ pub(super) fn resolve(
         key.target.columns.clone()
     };
     for (own, other) in own.iter().zip(&names) {
-        let found = target.columns.iter().find(|c| c.name.eq_ignore_ascii_case(other)).ok_or_else(|| {
+        let found = target.columns.iter().find(|c| c.name.same_name(other)).ok_or_else(|| {
             failed(1770, format!("Foreign key '{name}' references invalid column '{other}' in referenced table '{shown}'."))
         })?;
         let (from, to) = (format!("{table}.{}", own.name), format!("{shown}.{}", found.name));

@@ -1055,7 +1055,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 }
                 "COLLATION" => {
                     if bt.is_string() {
-                        Value::Text("SQL_Latin1_General_CP1_CI_AS".into())
+                        Value::Text(pockettsql_types::collation::database_collation().name.into())
                     } else {
                         Value::Null
                     }

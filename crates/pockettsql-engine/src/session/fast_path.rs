@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_binder::lower::storage_text;
 
@@ -26,7 +27,7 @@ impl Session {
         let mut vec_decls = Vec::with_capacity(declarations.len());
         let mut names = std::collections::HashSet::new();
         for vd in declarations {
-            let name_lower = vd.name.to_ascii_lowercase();
+            let name_lower = vd.name.name_key();
             if !names.insert(name_lower.clone()) {
                 return Err(SqlError::new(134, 15, 1, format!(
                     "The variable name '@{}' has already been declared. Variable names must be unique within a query batch or stored procedure.", vd.name
@@ -91,6 +92,10 @@ impl Session {
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
         self.transaction.require_usable()?;
+        // Compiled statements assume the collation of the server.
+        if self.database_collation().name != pockettsql_types::DEFAULT_COLLATION {
+            return Ok(None);
+        }
         let _clock = self.hold_clock(true);
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
@@ -597,6 +602,10 @@ impl Session {
         rpc_args: &[(&str, FastRpcVal<'_>)],
     ) -> Result<Option<CompiledDmlOutcome>, SqlError> {
         self.transaction.require_usable()?;
+        // Compiled statements assume the collation of the server.
+        if self.database_collation().name != pockettsql_types::DEFAULT_COLLATION {
+            return Ok(None);
+        }
         let _clock = self.hold_clock(true);
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
@@ -821,7 +830,7 @@ impl Session {
                     } else {
                         ins.columns.len()
                     };
-                    if tm.columns.iter().any(|c| c.is_identity && ins.columns.iter().any(|name| name.eq_ignore_ascii_case(&c.name)))
+                    if tm.columns.iter().any(|c| c.is_identity && ins.columns.iter().any(|name| name.same_name(&c.name)))
                         || matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.iter().any(|row| row.len() != width))
                     {
                         return Ok(None);
@@ -2619,7 +2628,7 @@ fn build_parallel_raw_int_scan(
 
     let mut scan_cols: Vec<String> = Vec::new();
     let mut intern_col = |name: &str| -> usize {
-        if let Some(pos) = scan_cols.iter().position(|c| c.eq_ignore_ascii_case(name)) {
+        if let Some(pos) = scan_cols.iter().position(|c| c.same_name(name)) {
             pos
         } else {
             let pos = scan_cols.len();
@@ -2824,7 +2833,7 @@ fn build_parallel_group_by_plan(
         let SelectItem::Expr { expr: Expr::FunctionCall { args, .. }, .. } = item else { return None };
         let [pockettsql_parser::FunctionArg::Expr(arg)] = args.as_slice() else { return None };
         let column = extract_simple_col_name(arg)?;
-        let input = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+        let input = meta.columns.iter().find(|c| c.name.same_name(column))?;
         if out.sql_type != SqlType::BigInt || !matches!(input.sql_type,
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int) {
             return None;

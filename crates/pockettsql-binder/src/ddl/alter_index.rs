@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
@@ -164,7 +165,7 @@ fn alter_table_inner(
                 generator.column(&mut col)?;
                 generator.record(meta.object_id)?;
                 let col = &col;
-                if meta.storage_rowid().is_ok_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+                if meta.storage_rowid().is_ok_and(|alias| alias.same_name(&col.name))
                     && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=?1)",
                         [&meta.physical_name], |r| r.get::<_, bool>(0)).map_err(storage_error)?
                 {
@@ -357,7 +358,7 @@ fn alter_table_inner(
                 next_col_id += 1;
             }
             AlterTableAction::DropColumn { name: cname, if_exists } => {
-                let Some(pos) = meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(cname)) else {
+                let Some(pos) = meta.columns.iter().position(|c| c.name.same_name(cname)) else {
                     if *if_exists { continue; }
                     return Err(missing_column("DROP", cname, table));
                 };
@@ -390,7 +391,7 @@ fn alter_table_inner(
                 let Some(existing) = meta
                     .columns
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&col.name))
+                    .find(|c| c.name.same_name(&col.name))
                 else {
                     return Err(missing_column("ALTER", &col.name, table));
                 };
@@ -653,7 +654,7 @@ fn alter_table_inner(
                 meta = reload(conn, stmt)?;
             }
             AlterTableAction::SetColumnHidden { column, hidden } => {
-                let col = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))
+                let col = meta.columns.iter().find(|c| c.name.same_name(column))
                     .ok_or_else(|| missing_column("ALTER", column, table))?;
                 system_versioning::set_hidden(conn, &meta, col, *hidden)?;
             }
@@ -857,7 +858,7 @@ fn execute_add_constraint(
             rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
         }
         TableConstraint::Default { column, expr, name, definition } => {
-            let target = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column) && !c.is_computed)
+            let target = meta.columns.iter().find(|c| c.name.same_name(column) && !c.is_computed)
                 .ok_or_else(|| SqlError::constraint_creation(1752, 0, format!(
                     "Column '{column}' in table '{table}' is invalid for creating a default constraint.")))?;
             if target.is_identity {
@@ -1024,7 +1025,7 @@ fn create_index_inner(
         Expr::Ident(name) => Some(name),
         Expr::CompoundIdent(parts) => parts.last(),
         _ => None,
-    }).filter_map(|name| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))).map(|c| c.sql_type.clone());
+    }).filter_map(|name| meta.columns.iter().find(|c| c.name.same_name(name))).map(|c| c.sql_type.clone());
     keys::check_key_size(&stmt.name, keyed, stmt.clustered).map_err(|e| SqlError::new(e.number, e.severity, e.state, e.message))?;
     if stmt.ignore_dup_key && !stmt.unique {
         return Err(SqlError::new(1916, 16, 4, "CREATE INDEX options nonunique and ignore_dup_key are mutually exclusive."));
@@ -1046,7 +1047,7 @@ fn create_index_inner(
         let dir = if o.asc { "ASC" } else { "DESC" };
         // Existing databases may predate typed column collations. Index
         // creation must still validate the comparison key of the catalog type.
-        let key = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&name))
+        let key = meta.columns.iter().find(|c| c.name.same_name(&name))
             .ok_or_else(|| SqlError::invalid_column(&name))?;
         if key.sql_type == SqlType::Xml {
             return Err(SqlError::new(1977, 16, 1, format!(
@@ -1070,7 +1071,7 @@ fn create_index_inner(
     let used = col_names.iter().chain(&stmt.included_columns).map(String::as_str);
     determinism::check_indexed(conn, meta, &stmt.name, used)?;
     for key in &stmt.included_columns {
-        let Some(column) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(key)) else {
+        let Some(column) = meta.columns.iter().find(|c| c.name.same_name(key)) else {
             return Err(SqlError::invalid_column(key));
         };
         if matches!(column.sql_type, SqlType::Text | SqlType::NText | SqlType::Image) {
@@ -1082,7 +1083,7 @@ fn create_index_inner(
     let mut sqlite_cols = cols.clone();
     if !stmt.unique {
         for inc in &stmt.included_columns {
-            if !col_names.iter().any(|k| k.eq_ignore_ascii_case(inc)) {
+            if !col_names.iter().any(|k| k.same_name(inc)) {
                 sqlite_cols.push(format!("{} ASC", sqlite_ident(inc)));
             }
         }
@@ -1157,7 +1158,7 @@ fn create_index_inner(
         if let Some(cmeta) = meta
             .columns
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(cname))
+            .find(|c| c.name.same_name(cname))
         {
             conn.execute(
                 "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key, is_included_column) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
@@ -1178,7 +1179,7 @@ fn create_index_inner(
         if let Some(cmeta) = meta
             .columns
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(inc))
+            .find(|c| c.name.same_name(inc))
         {
             conn.execute(
                 "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key, is_included_column) VALUES (?1, ?2, ?3, ?4, 0, 0, 1)",
@@ -1319,8 +1320,8 @@ fn drop_index_inner(
     name: &str,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
+    use rusqlite::OptionalExtension;
     if record_catalog {
-        use rusqlite::OptionalExtension;
         let shown = |used: &str, state| SqlError::new(3723, 16, state, format!(
             "An explicit DROP INDEX is not allowed on index '{}.{}.{name}'. It is being used for {used} constraint enforcement.",
             meta.schema_name, meta.table_name));
@@ -1334,7 +1335,12 @@ fn drop_index_inner(
         pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, name)
             .map_err(|e| if e.number == 3725 { shown("FOREIGN KEY", 6) } else { e })?;
     }
-    let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
+    // The storage name comes from the name that created the index.
+    let stored: Option<String> = conn.query_row(
+        "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        params![meta.object_id, name], |r| r.get(0),
+    ).optional().map_err(storage_error)?;
+    let idx_phys = format!("{}__{}", meta.physical_name, stored.as_deref().unwrap_or(name).to_ascii_lowercase());
     let idx_drop = match meta.physical_name.split_once('.') {
         Some((schema_alias, _)) => {
             format!("{}.{}", sqlite_ident(schema_alias), sqlite_ident(&idx_phys))
@@ -1494,7 +1500,7 @@ impl ColumnRewrite<'_> {
 
 impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
-        let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
+        let pos = columns.iter().position(|c| c.same_name(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
         let via_function = self.conversion == ColumnConversion::StorageFunction;
         let mut markers = vec!["?"; columns.len()];

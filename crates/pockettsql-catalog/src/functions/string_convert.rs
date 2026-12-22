@@ -5,6 +5,10 @@ use pockettsql_types::culture::{Culture, at_utc};
 
 const MAX_SCALAR_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
+fn database_character(byte: u8) -> char {
+    pockettsql_types::collation::database_page().unwrap_or_else(pockettsql_types::CodePage::latin1).character(byte)
+}
+
 /// Binary conversion depends on the bound SQL type. A 16-byte binary
 /// value must not be formatted as a GUID merely because it fits one.
 fn implicit_text(input: ValueRef<'_>, binary: bool) -> rusqlite::Result<std::borrow::Cow<'_, str>> {
@@ -13,7 +17,7 @@ fn implicit_text(input: ValueRef<'_>, binary: bool) -> rusqlite::Result<std::bor
         ValueRef::Text(bytes) => Cow::Borrowed(std::str::from_utf8(bytes)
             .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid text."))?),
         ValueRef::Blob(b) if binary => Cow::Owned(b.iter().copied()
-            .map(|byte| pockettsql_types::CodePage::latin1().character(byte)).collect()),
+            .map(database_character).collect()),
         _ => Cow::Owned(value_ref_to_string(input)),
     })
 }
@@ -283,14 +287,20 @@ pub(super) fn register_string_and_convert_udfs(
         })?;
     }
     for (name, ignore_blanks) in [("tsql_patindex", false), ("tsql_patindex_ansi", true)] {
-        reg_det(conn, name, 2, move |ctx| {
+        // Stored expressions of earlier versions have two arguments.
+        for arity in [2, 3] { reg_det(conn, name, arity, move |ctx| {
+            use pockettsql_types::Collation;
             if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
                 return Ok(Value::Null);
             }
             let pat = value_ref_to_string(ctx.get_raw(0));
             let s = value_ref_to_string(ctx.get_raw(1));
-            Ok(Value::Integer(tsql_patindex_pos(&pat, &s, ignore_blanks)))
-        })?;
+            let coll = if arity == 2 { Collation::default() } else {
+                ctx.get_raw(2).as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid PATINDEX collation."))?
+            };
+            Ok(Value::Integer(tsql_patindex_pos(&pat, &s, coll, ignore_blanks)))
+        })?; }
     }
     // Keep the original three-argument entry point for stored expressions.
     for (name, arity) in [("tsql_replace_ci", 3), ("tsql_replace_collated", 5)] {
@@ -417,7 +427,7 @@ pub(super) fn register_string_and_convert_udfs(
             return Ok(Value::Null);
         };
         Ok(u8::try_from(code).map_or(Value::Null, |byte| {
-            Value::Text(pockettsql_types::CodePage::latin1().character(byte).to_string())
+            Value::Text(database_character(byte).to_string())
         }))
     })?;
     reg_det(conn, "tsql_nchar", 1, |ctx| {
@@ -1410,7 +1420,7 @@ pub(super) fn convert_value_with_style_fmt(
                     .map_err(|_| "TSQL_ERR_40510_16_1:Cannot represent an isolated UTF-16 surrogate.".to_owned())?
             }
             0 => bytes.iter().take(width.unwrap_or(usize::MAX)).copied()
-                .map(|byte| pockettsql_types::CodePage::latin1().character(byte)).collect(),
+                .map(database_character).collect(),
             1 | 2 => {
                 let pairs = width.unwrap_or(usize::MAX) / 2;
                 let prefix = style == 1 && pairs != 0;

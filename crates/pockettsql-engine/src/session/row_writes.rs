@@ -2,6 +2,7 @@
 //! Every other statement reads its rows first, by the rules of a SELECT, and
 //! then writes the target by row key. An UPDATE that assigns variables reads
 //! in clustered-key order, so each row sees the values of the previous one.
+use pockettsql_types::collation::Name;
 use super::helpers::build_target_select;
 use super::*;
 use crate::transition_output::TransitionOutput;
@@ -64,7 +65,7 @@ fn joined_view(event: TriggerEvent, view: &ObjectName) -> SqlError {
 const HIDDEN_ROW: &str = "The attempted insert or update failed because the target view either specifies WITH CHECK OPTION or spans a view that specifies WITH CHECK OPTION and one or more rows resulting from the operation did not qualify under the CHECK OPTION constraint.";
 
 fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
-    name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()))
+    name.parts.len() == 1 && ctes.iter().any(|c| c.name.same_name(name.table_name()))
 }
 
 impl Session {
@@ -98,7 +99,7 @@ impl Session {
                 return Ok(found);
             }
             found.table = if is_temp_or_var_obj(name) {
-                self.temp_tables.get(&name.table_name().to_ascii_lowercase()).cloned()
+                self.temp_tables.get(&name.table_name().name_key()).cloned()
             } else if self.is_foreign(name) {
                 None
             } else {
@@ -391,7 +392,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
         for (name, _) in &upd.assignments {
-            view.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+            view.columns.iter().find(|c| c.name.same_name(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?.validate_update(|| view.full_name(&self.current_db()))?;
         }
         let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), view, TriggerEvent::Update, shown, None)?;
@@ -434,7 +435,7 @@ impl Session {
                 let cmeta = tm
                     .columns
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .find(|c| c.name.same_name(col_name))
                     .ok_or_else(|| SqlError::invalid_column(col_name))?;
                 let cur: Option<String> = self
                     .conn

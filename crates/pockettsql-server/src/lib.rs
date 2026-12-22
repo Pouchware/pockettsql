@@ -256,7 +256,7 @@ pub async fn start_server_with_shutdown(
                         .list_databases()
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|(_, n, _, _)| n)
+                        .map(|(_, n, ..)| n)
                         .collect();
                     let (status_line, content_type, body) = if first_line.starts_with("GET /metrics") {
                         let mut prom = eng

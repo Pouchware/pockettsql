@@ -36,6 +36,7 @@ impl ColumnMeta {
         nullable: bool,
         is_identity: bool,
     ) -> Self {
+        let collation = crate::collation::other_database_collation().filter(|_| sql_type.is_string());
         Self {
             name: name.into(),
             sql_type,
@@ -43,13 +44,18 @@ impl ColumnMeta {
             is_identity,
             hidden: false,
             crypto_meta: None,
-            collation: None,
+            collation,
         }
     }
 
     pub fn with_collation(mut self, name: Option<&str>) -> Self {
-        self.collation = name.filter(|_| self.sql_type.is_string())
-            .filter(|name| *name != crate::DEFAULT_COLLATION).and_then(crate::CollationInfo::find);
+        // A column without a collation of its own has the one of the database.
+        let Some(name) = name.filter(|_| self.sql_type.is_string()) else { return self };
+        self.collation = if name == crate::DEFAULT_COLLATION && crate::collation::other_database_collation().is_none() {
+            None
+        } else {
+            crate::CollationInfo::find(name)
+        };
         self
     }
 }
@@ -79,7 +85,12 @@ pub enum ExecOutput {
     Uncounted,
     /// Text for the client that is no error, such as PRINT.
     Message(Box<SqlError>),
-    EnvDbChange { old_db: String, new_db: String },
+    EnvDbChange {
+        old_db: String,
+        new_db: String,
+        /// The old and the new collation, when they differ.
+        collations: Option<(&'static crate::CollationInfo, &'static crate::CollationInfo)>,
+    },
     ScalarReturn { sql_type: SqlType, value: SqlValue },
     ReturnValue { name: String, sql_type: SqlType, value: SqlValue },
     Error(SqlError),

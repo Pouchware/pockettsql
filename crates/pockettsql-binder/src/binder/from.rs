@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use pockettsql_parser::{SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
 use super::select::{relation_names, validate_relation_names};
@@ -100,7 +101,7 @@ pub(super) fn lower_table_ref(
                                         is_try: false,
                                     }
                                 };
-                                subst.insert(p.name.to_ascii_lowercase(), bound_arg);
+                                subst.insert(p.name.name_key(), bound_arg);
                             }
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
@@ -652,7 +653,7 @@ fn lower_table_source(
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     if name.parts.len() == 1 {
-        let key = name.table_name().to_ascii_lowercase();
+        let key = name.table_name().name_key();
         if let Some(cte_cols) = ctx.ctes.get(&key) {
             let qual = alias
                 .clone()
@@ -675,7 +676,7 @@ fn lower_table_source(
                     scope.iter().map(|c| c.display_name.clone()).collect();
                 ctx.record_projection(&qual, &cte_names, &cte_info);
             }
-            let sql = format!("{} AS {}", sqlite_ident(name.table_name()), sqlite_ident(&qual));
+            let sql = format!("{} AS {}", sqlite_ident(&key), sqlite_ident(&qual));
             return Ok((sql, scope));
         }
     }
@@ -947,7 +948,7 @@ fn expose_query(
 pub fn is_value_rowset(name: &str) -> bool {
     ["OPENJSON", "STRING_SPLIT", "MAX_CONNECTIONS", "REGEXP_MATCHES",
      "REGEXP_SPLIT_TO_TABLE", "GENERATE_SERIES"]
-        .iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
+        .iter().any(|builtin| name.same_name(builtin))
 }
 
 fn lower_table_function(
@@ -1497,7 +1498,7 @@ fn lower_table_function(
                             is_try: false,
                         }
                     };
-                    subst.insert(p.name.to_ascii_lowercase(), bound_arg);
+                    subst.insert(p.name.name_key(), bound_arg);
                 }
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
@@ -1564,13 +1565,13 @@ fn lower_pivot_factor(
     let group_cols: Vec<&ScopeColumn> = src_scope
         .iter()
         .filter(|c| {
-            !c.display_name.eq_ignore_ascii_case(for_col)
+            !c.display_name.same_name(for_col)
                 && agg_ident_name
-                    .map(|a| !c.display_name.eq_ignore_ascii_case(a))
+                    .map(|a| !c.display_name.same_name(a))
                     .unwrap_or(true)
         })
         .collect();
-    if !src_scope.iter().any(|c| c.display_name.eq_ignore_ascii_case(for_col)) {
+    if !src_scope.iter().any(|c| c.display_name.same_name(for_col)) {
         return Err(SqlError::invalid_column(for_col));
     }
 
@@ -1653,7 +1654,7 @@ fn lower_unpivot_factor(
     let (src_sql, src_scope) = lower_table_factor(source, ctx, outer_scope)?;
     let keep_cols: Vec<&ScopeColumn> = src_scope
         .iter()
-        .filter(|c| !in_cols.iter().any(|ic| ic.eq_ignore_ascii_case(&c.display_name)))
+        .filter(|c| !in_cols.iter().any(|ic| ic.same_name(&c.display_name)))
         .collect();
     let qual = alias.clone().unwrap_or_else(|| "__unpiv".to_string());
     let mut val_type = SqlType::NVarChar(None);
@@ -1661,7 +1662,7 @@ fn lower_unpivot_factor(
     for (i, ic) in in_cols.iter().enumerate() {
         let target_col = src_scope
             .iter()
-            .find(|c| c.display_name.eq_ignore_ascii_case(ic))
+            .find(|c| c.display_name.same_name(ic))
             .ok_or_else(|| SqlError::invalid_column(ic))?;
         if i == 0 {
             val_type = target_col.sql_type.clone();

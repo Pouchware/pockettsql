@@ -464,12 +464,13 @@ pub(super) fn register_json_format_udfs(
         let name = value_ref_to_string(ctx.get_raw(0));
         let prop = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase();
         // SAFETY: the borrowed connection stays inside this synchronous call.
-        let recovery: Option<String> = unsafe { ctx.get_connection()? }.query_row(
-            "SELECT recovery_model_desc FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-            [name.trim_end_matches(' ')], |r| r.get(0)).optional()?;
-        let Some(recovery) = recovery else { return Ok(Value::Null) };
+        let row: Option<(String, String)> = unsafe { ctx.get_connection()? }.query_row(
+            "SELECT recovery_model_desc, collation_name FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            [name.trim_end_matches(' ')], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((recovery, collation)) = row else { return Ok(Value::Null) };
+        let info = pockettsql_types::CollationInfo::find(&collation).unwrap_or_else(pockettsql_types::CollationInfo::server);
         Ok(match prop.as_str() {
-            "collation" => property("SQL_Latin1_General_CP1_CI_AS"),
+            "collation" => property(info.name),
             "status" => property("ONLINE"),
             "updateability" => property("READ_WRITE"),
             "useraccess" => property("MULTI_USER"),
@@ -482,9 +483,9 @@ pub(super) fn register_json_format_udfs(
             | "issubscribed" | "issyncwithbackup" | "istornpagedetectionenabled" => property(0),
             "isverifiedclone" => property(0u8),
             "isxtpsupported" => property(1u8),
-            "comparisonstyle" => property(196_609),
-            "lcid" => property(1033),
-            "sqlsortorder" => property(52u8),
+            "comparisonstyle" => property(info.comparison_style()),
+            "lcid" => property(info.lcid as i32),
+            "sqlsortorder" => property(info.wire()[4]),
             "version" => property(ver.db_internal_version() as i32),
             _ => Value::Null,
         })

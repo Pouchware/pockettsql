@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use pockettsql_catalog::find_table;
 use pockettsql_types::{ExecOutput, ResultSet, SqlError, SqlType, SqlValue};
 use rusqlite::params;
@@ -206,7 +207,7 @@ impl Session {
         {
             let lvl = new_lvl_p.value.as_i64()?.unwrap_or(160) as i32;
             let _ = self.instance.set_database_compat_level(&db, lvl);
-            if db.eq_ignore_ascii_case(&self.current_db()) {
+            if db.same_name(&self.current_db()) {
                 self.runtime.write().compat_level = lvl;
             }
             outputs.push(ExecOutput::message(format!(

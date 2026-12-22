@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::from::select_body_has_into;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
@@ -20,14 +21,14 @@ pub fn validate_write_columns<'a>(names: impl ExactSizeIterator<Item = &'a Strin
         format!("The column name '{name}' is specified more than once in the SET clause or column list of an INSERT. A column cannot be assigned more than one value in the same clause. Modify the clause to make sure that a column is updated only once. If this statement updates or inserts columns into a view, column aliasing can conceal the duplication in your code."));
     if names.len() <= 8 {
         for (i, name) in names.clone().enumerate().skip(1) {
-            if names.clone().take(i).any(|prior| prior.eq_ignore_ascii_case(name)) {
+            if names.clone().take(i).any(|prior| prior.same_name(name)) {
                 return Err(duplicate(name));
             }
         }
     } else {
         let mut seen = std::collections::HashSet::with_capacity(names.len());
         for name in names {
-            if !seen.insert(name.to_ascii_lowercase()) {
+            if !seen.insert(name.name_key()) {
                 return Err(duplicate(name));
             }
         }
@@ -265,14 +266,14 @@ fn lower_insert_source(
         for cname in &stmt.columns {
             let found = cols
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(cname))
+                .find(|c| c.name.same_name(cname))
                 .ok_or_else(|| SqlError::invalid_column(cname))?;
             resolved.push(found.clone());
         }
         for c in cols {
             if !c.is_identity
                 && !c.is_computed
-                && !resolved.iter().any(|r| r.name.eq_ignore_ascii_case(&c.name))
+                && !resolved.iter().any(|r| r.name.same_name(&c.name))
                 && let Some(sql) = column_default(c, meta, ctx)?
             {
                 omitted_defaults.push(sql);
@@ -314,7 +315,7 @@ fn lower_insert_source(
                         let sql = column_default(col, meta, ctx)?.unwrap_or_else(|| "NULL".into());
                         vals.push(Field::Ready(sql));
                     } else {
-                        let is_enc = enc_cols.contains_key(&col.name.to_ascii_lowercase());
+                        let is_enc = enc_cols.contains_key(&col.name.name_key());
                         if is_enc {
                             let be = lower_expr(expr, ctx, &[])?;
                             vals.push(Field::Ready(be.sql));
@@ -385,7 +386,7 @@ fn lower_insert_source(
             let mut proj = Vec::with_capacity(target_cols.len());
             for ((src, tgt), name) in sub.columns.iter().zip(&target_cols).zip(&aliases) {
                 tgt.validate_insert_value(false, || meta.full_name(&ctx.vars.current_database()))?;
-                if enc_cols.contains_key(&tgt.name.to_ascii_lowercase()) {
+                if enc_cols.contains_key(&tgt.name.name_key()) {
                     proj.push(name.clone());
                     continue;
                 }
@@ -440,7 +441,7 @@ pub fn bind_insert_transition(
     let mut projection = Vec::new();
     let mut columns = Vec::new();
     for c in &meta.columns {
-        let value = targets.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
+        let value = targets.iter().position(|t| t.name.same_name(&c.name))
             .map_or("NULL", |i| names[i].as_str());
         projection.push(value);
         columns.push(ColumnMeta::new(c.name.clone(), c.sql_type.clone(), true, false));
@@ -564,7 +565,7 @@ impl SetList {
             if matches!(expr, Expr::Default) {
                 return Ok(column_default(meta, into.meta, ctx)?.unwrap_or_else(|| "NULL".to_owned()));
             }
-            if into.encrypted.contains(&meta.name.to_ascii_lowercase()) {
+            if into.encrypted.contains(&meta.name.name_key()) {
                 return Ok(lower_expr(expr, ctx, scope)?.sql);
             }
             let value = normalize_literal_for_column(expr, &meta.sql_type, ctx, scope)?;
@@ -574,7 +575,7 @@ impl SetList {
             let mut slots = HashMap::new();
             for v in &stmt.var_assignments {
                 let (ty, _) = ctx.resolve_var(&v.name)?;
-                let key = v.name.to_ascii_lowercase();
+                let key = v.name.name_key();
                 if !slots.contains_key(&key) {
                     slots.insert(key.clone(), list.variables.len());
                     list.variables.push((key, ty));
@@ -582,7 +583,7 @@ impl SetList {
             }
             ctx.running = Some(slots.clone());
             for v in &stmt.var_assignments {
-                let slot = slots[&v.name.to_ascii_lowercase()];
+                let slot = slots[&v.name.name_key()];
                 let ty = list.variables[slot].1.clone();
                 let value = if let Some(name) = &v.column {
                     if let Some(prefix) = &v.prefix {
@@ -592,7 +593,7 @@ impl SetList {
                     let meta = resolve(name)?;
                     check_shared_type(&ty, &meta)?;
                     let shared = list.variables.len() + list.shared.len();
-                    list.shared.insert(meta.name.to_ascii_lowercase(), shared);
+                    list.shared.insert(meta.name.name_key(), shared);
                     let value = assign(&v.value, &meta, ctx)?;
                     let stored = crate::expr::BoundExpr { sql: value, sql_type: meta.sql_type.clone(), nullable: true };
                     format!("tsql_running_set({shared}, {})", variable_value(stored, &ty, ctx)?)
@@ -605,7 +606,7 @@ impl SetList {
         }
         for (name, expr) in &stmt.assignments {
             let meta = resolve(name)?;
-            let value = match list.shared.get(&meta.name.to_ascii_lowercase()) {
+            let value = match list.shared.get(&meta.name.name_key()) {
                 Some(slot) => format!("tsql_running({slot}, NULL)"),
                 None => assign(expr, &meta, ctx)?,
             };
@@ -689,7 +690,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         })
         .collect();
 
-    let find = |name: &str| cols.iter().find(|c| c.name.eq_ignore_ascii_case(name)).cloned();
+    let find = |name: &str| cols.iter().find(|c| c.name.same_name(name)).cloned();
     let set_target = SetTarget {
         meta: &target_meta,
         schema: stmt.target.schema_name().unwrap_or("dbo"),
@@ -750,7 +751,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         output_columns,
         output_into: output_into.map(Box::new),
         assignments_fit: enc_cols.is_empty() && stmt.assignments.iter().all(|(name,e)|
-            cols.iter().any(|c| c.name.eq_ignore_ascii_case(name) && fits_literal(e,c))),
+            cols.iter().any(|c| c.name.same_name(name) && fits_literal(e,c))),
         track_identity: false,
     })
 }
@@ -938,7 +939,7 @@ fn lower_output_clause(
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 if let SelectItem::QualifiedWildcard(q) = item
-                    && !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(q.table_name())))
+                    && !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.same_name(q.table_name())))
                 {
                     return Err(SqlError::new(4104, 16, 1, format!("Cannot bind '{}.*'.", q.display())));
                 }
@@ -1052,7 +1053,7 @@ fn assignment_sql(
 pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
     match se {
         SetExpr::Query(q) => q.from.iter().flat_map(TableRef::relations).any(|relation| match relation {
-            TableFactor::Table { name, .. } => name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case(target),
+            TableFactor::Table { name, .. } => name.parts.len() == 1 && name.table_name().same_name(target),
             TableFactor::Derived { query, .. } => set_expr_references_name(&query.body, target),
             _ => false,
         }),
@@ -1148,7 +1149,7 @@ fn bind_row_assignment(
     let targets: Vec<_> = if names.is_empty() && !matches!(origin, RowSource::Bulk { .. }) {
         columns.iter().filter(|c| !c.is_computed && !c.is_identity && !c.hidden).collect()
     } else {
-        names.iter().map(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        names.iter().map(|name| columns.iter().find(|c| c.name.same_name(name))
             .ok_or_else(|| SqlError::invalid_column(name))).collect::<Result<_, _>>()?
     };
     if targets.len() != source.len() {
@@ -1207,7 +1208,7 @@ fn bind_row_assignment(
         }
     } else {
         let projection = columns.iter().map(|c| {
-            projected.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
+            projected.iter().position(|t| t.name.same_name(&c.name))
                 .map_or("NULL", |i| values[i].as_str())
         }).collect::<Vec<_>>();
         format!("SELECT {}", projection.join(", "))

@@ -8,6 +8,7 @@ mod statement;
 pub(super) mod snapshot;
 pub(super) mod failure;
 pub(super) use state::State;
+use pockettsql_types::collation::Name;
 use state::RollbackTarget;
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -87,8 +88,12 @@ impl Session {
         self.temp_definitions.clear();
         self.purge_retired_temp_storage()?;
 
-        // SQLite owns attachments until DETACH or connection close. Preserve
-        // the mapping while a retained transaction may still use them.
+        self.detach_databases()
+    }
+
+    /// SQLite owns attachments until DETACH or connection close. Preserve
+    /// the mapping while a retained transaction may still use them.
+    pub(super) fn detach_databases(&mut self) -> Result<(), SqlError> {
         if !self.transaction.storage_active() && !self.attached_dbs.borrow().is_empty() {
             self.fast_stmts.clear();
             self.conn.flush_prepared_statement_cache();
@@ -224,7 +229,7 @@ impl Session {
         self.sync_runtime_set_options();
 
         let cur = self.current_db();
-        if !skip_tran && !cur.eq_ignore_ascii_case(&self.initial_db) {
+        if !skip_tran && !cur.same_name(&self.initial_db) {
             let pin = self.instance.pin_database(&self.initial_db)?;
             let (canonical, conn) = self
                 .instance
@@ -293,6 +298,7 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let _clock = self.hold_clock(true);
+        let _collation = self.enter_database_collation();
         {
             let mut rt = self.runtime.write();
             (rt.ignore_duplicates, rt.duplicates_ignored) = (true, 0);
@@ -447,7 +453,7 @@ impl Session {
         let mut source = Vec::with_capacity(target_cols.len());
         let mut ignored_identity = None;
         for (index, name) in target_cols.iter().enumerate() {
-            let column = tm.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+            let column = tm.columns.iter().find(|c| c.name.same_name(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?;
             if column.is_identity && !pending.keep_identity && !explicit_columns {
                 ignored_identity = Some(index);
@@ -487,7 +493,7 @@ impl Session {
             // Read the live catalog inside the statement transaction. The
             // caller may have spent minutes sending rows after INSERT BULK.
             let current = if pending.is_temp {
-                session.temp_tables.get(&obj.table_name().to_ascii_lowercase()).cloned()
+                session.temp_tables.get(&obj.table_name().name_key()).cloned()
             } else {
                 find_table(&session.conn, &tm.schema_name, &tm.table_name)?
             };
@@ -504,12 +510,12 @@ impl Session {
                 &obj, &target_cols, &source, tm, &session.conn, session, pending.keep_nulls,
             )?;
             let explicit_id = tm.custom_identity().filter(|id| {
-                target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+                target_cols.iter().any(|name| name.same_name(&id.name))
             });
             let retain = persistent && target.generates_identity
                 && session.order_bulk_identity(tm, &target_cols, &mut rows)?;
             let observe = !pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
-                !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+                !target_cols.iter().any(|n| n.same_name(&c.name))
             })?;
             let bypass = if persistent && !pending.check_constraints {
                 session.invalidate_bulk_trust(tm.object_id, need_replay_sql)?
@@ -579,7 +585,7 @@ impl Session {
             let table = format!("[{}].[{}]",
                 tm.schema_name.replace(']', "]]"), tm.table_name.replace(']', "]]"));
             let preserve = tm.columns.iter().any(|c| c.is_identity
-                && target_cols.iter().any(|name| name.eq_ignore_ascii_case(&c.name)));
+                && target_cols.iter().any(|name| name.same_name(&c.name)));
             // One wire operation must have one STOPAT boundary, even when the
             // generated VALUES statements need to be split for the parser.
             replay_sql.push_str("BEGIN TRANSACTION;\n");
@@ -597,7 +603,7 @@ impl Session {
             // column default and an explicit SQL NULL in the replay journal.
             let substitute: Vec<_> = target_cols.iter().map(|name| {
                 !pending.keep_nulls && tm.columns.iter().any(|c|
-                    c.name.eq_ignore_ascii_case(name) && c.default_expr.is_some())
+                    c.name.same_name(name) && c.default_expr.is_some())
             }).collect();
             for chunk in rows.chunks(200).filter(|_| !target_cols.is_empty()) {
                 let row_tuples: Vec<String> = chunk
@@ -1207,6 +1213,7 @@ impl Session {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
+        let _collation = self.enter_database_collation();
         self.reset_clean = false;
         self.release_read_snapshot();
         let (outputs, fatal_err) = self.execute_batch_core(sql);
@@ -1220,6 +1227,7 @@ impl Session {
     }
 
     pub fn execute_batch_stream(&mut self, sql: &str) -> Vec<ExecOutput> {
+        let _collation = self.enter_database_collation();
         self.reset_clean = false;
         self.release_read_snapshot();
         let out = self.execute_batch_core(sql).0;
@@ -1744,7 +1752,7 @@ impl Session {
                 .instance
                 .list_databases()?
                 .into_iter()
-                .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&self.current_db_cached))
+                .find(|(_, n, ..)| n.same_name(&self.current_db_cached))
                 .map(|(id, ..)| id)
                 .unwrap_or(1);
             sync_dm_tran_locks_cache(

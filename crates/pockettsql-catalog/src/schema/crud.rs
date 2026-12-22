@@ -1,17 +1,46 @@
 use super::*;
 
+/// Id, name, creation date, compatibility level and collation of a database.
+pub type DatabaseRow = (i64, String, String, i32, String);
+
+const DATABASE_COLLATION: &str = "__sys_database_collation";
+
+/// The collation that a database file carries. The row in master has the same
+/// value; a restored file brings its own.
+pub fn stored_database_collation(conn: &Connection) -> Result<&'static str, SqlError> {
+    let known: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)", [DATABASE_COLLATION], |r| r.get(0))
+        .map_err(storage_error)?;
+    if !known {
+        return Ok(pockettsql_types::DEFAULT_COLLATION);
+    }
+    let name: String = conn.query_row(&format!("SELECT name FROM {DATABASE_COLLATION}"), [], |r| r.get(0)).map_err(storage_error)?;
+    Ok(pockettsql_types::canonical_collation_name(&name).unwrap_or(pockettsql_types::DEFAULT_COLLATION))
+}
+
+pub fn store_database_collation(conn: &Connection, name: &str) -> Result<(), SqlError> {
+    if name == stored_database_collation(conn)? {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {DATABASE_COLLATION} (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL)"
+    )).map_err(storage_error)?;
+    conn.execute(&format!("INSERT OR REPLACE INTO {DATABASE_COLLATION} VALUES (1, ?1)"), [name]).map_err(storage_error)?;
+    Ok(())
+}
+
 pub fn sync_databases_cache(
     conn: &Connection,
-    dbs: &[(i64, String, String, i32)],
+    dbs: &[DatabaseRow],
 ) -> Result<(), SqlError> {
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT database_id, name, create_date, compatibility_level FROM __sys_databases_cache ORDER BY database_id",
+        "SELECT database_id, name, create_date, compatibility_level, collation_name FROM __sys_databases_cache ORDER BY database_id",
     ) && let Ok(rows) = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i32>(3)?,
+            r.get::<_, String>(4)?,
         ))
     }) {
         let mut cur = Vec::with_capacity(dbs.len());
@@ -38,10 +67,10 @@ pub fn sync_databases_cache(
     let refresh = |conn: &Connection| {
         conn.execute("DELETE FROM __sys_databases_cache", [])
             .map_err(storage_error)?;
-        for (id, name, created, compat) in dbs {
+        for (id, name, created, compat, collation) in dbs {
             conn.execute(
-                "INSERT INTO __sys_databases_cache (database_id, name, create_date, compatibility_level) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, created, compat],
+                "INSERT INTO __sys_databases_cache (database_id, name, create_date, compatibility_level, collation_name) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, created, compat, collation],
             )
             .map_err(storage_error)?;
         }
@@ -383,6 +412,7 @@ pub fn find_table_in_catalog(
         .map_err(|e| SqlError::internal(e.to_string()))?
     };
 
+    let row = row.filter(|(_, _, _, stored, ..)| pockettsql_types::collation::database_accepts(stored, table_name));
     let Some((object_id, schema_id, schema_name, table_name, physical_name, filegroup)) = row else {
         return Ok(None);
     };
@@ -1474,11 +1504,11 @@ fn busy_cache_commit_releases_writer_and_preserves_previous_snapshot() {
         let writer = Connection::open(&path).unwrap();
         writer.busy_timeout(std::time::Duration::ZERO).unwrap();
         writer.execute_batch("PRAGMA journal_mode=DELETE;
-            CREATE TABLE __sys_databases_cache(database_id INTEGER, name TEXT, create_date TEXT, compatibility_level INTEGER);
-            INSERT INTO __sys_databases_cache VALUES(1,'old','2020',150);").unwrap();
+            CREATE TABLE __sys_databases_cache(database_id INTEGER, name TEXT, create_date TEXT, compatibility_level INTEGER, collation_name TEXT);
+            INSERT INTO __sys_databases_cache VALUES(1,'old','2020',150,'Greek_CI_AS');").unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT * FROM __sys_databases_cache;").unwrap();
-        let replacement = [(2, "new".to_owned(), "2026".to_owned(), 160)];
+        let replacement = [(2, "new".to_owned(), "2026".to_owned(), 160, "Turkish_CI_AS".to_owned())];
         let err = sync_databases_cache(&writer, &replacement).unwrap_err();
         assert_eq!(err.origin, pockettsql_types::error::ErrorOrigin::StorageLock, "{err:?}");
         assert!(writer.is_autocommit());

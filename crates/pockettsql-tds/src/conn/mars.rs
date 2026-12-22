@@ -165,6 +165,7 @@ pub(super) async fn handle_mars_connection(
                         ih.interrupt();
                     })),
                     task: tokio::task::spawn_blocking(move || {
+                        let _collation = sess.enter_database_collation();
                         let restored = environment.apply(&mut sess);
                         let publish = restored.is_ok();
                         let out = match restored {

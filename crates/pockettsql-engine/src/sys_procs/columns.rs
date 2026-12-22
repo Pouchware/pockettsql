@@ -1,5 +1,6 @@
 //! `sp_columns` and `sp_columns_100`. ODBC and JDBC drivers read the columns
 //! of a table from them, by position and in the types of ODBC.
+use pockettsql_types::collation::Name;
 use super::{col, s_opt, sql_like_match};
 use crate::rpc::RpcParam;
 use crate::session::{Session, find_param};
@@ -112,7 +113,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let text = |name, at| s_opt(find_param(params, name, at));
         let database = self.current_db();
-        if text("table_qualifier", 2).is_some_and(|q| !q.eq_ignore_ascii_case(&database)) {
+        if text("table_qualifier", 2).is_some_and(|q| !q.same_name(&database)) {
             return Err(SqlError::new(15250, 16, 1,
                 "The database name component of the object qualifier must be the name of the current database."));
         }
@@ -120,7 +121,7 @@ impl Session {
         let accepts = |pattern: &Option<String>, name: &str| pattern.as_ref().is_none_or(|p| if patterns {
             sql_like_match(p, name)
         } else {
-            p.eq_ignore_ascii_case(name)
+            p.same_name(name)
         });
         let (table, owner, column) = (text("table_name", 0), text("table_owner", 1), text("column_name", 3));
         let odbc3 = text("ODBCVer", if modern { 5 } else { 4 }).is_some_and(|v| v == "3");

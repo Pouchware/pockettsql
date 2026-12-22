@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
@@ -86,6 +87,7 @@ impl Session {
     }
 
     fn execute_rpc_core(&mut self, call: RpcCall) -> (Vec<ExecOutput>, Result<(), SqlError>) {
+        let _collation = self.enter_database_collation();
         self.cancel_pending_bulk();
         self.reset_clean = false;
         self.release_read_snapshot();
@@ -567,7 +569,7 @@ impl Session {
                         .unwrap_or_else(|| self.runtime.read().login_name.clone());
                     let cur_login = self.runtime.read().login_name.clone();
                     if !self.is_current_principal_sysadmin() {
-                        if !target.eq_ignore_ascii_case(&cur_login) {
+                        if !target.same_name(&cur_login) {
                             return Err(SqlError::new(
                                 15247,
                                 16,
@@ -1083,11 +1085,52 @@ impl Session {
     }
 
 
+    /// The procedure that `EXEC @name` runs.
+    fn named_procedure(&self, variable: &str) -> Result<ObjectName, SqlError> {
+        let (sql_type, value) = self.vars.get(&variable.name_key())
+            .ok_or_else(|| SqlError::undeclared_variable(variable))?;
+        if !matches!(sql_type, SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)) {
+            return Err(ends_batch(SqlError::new(8199, 16, 1,
+                "In EXECUTE <procname>, procname can only be a literal or variable of type char, varchar, nchar, or nvarchar.")));
+        }
+        if value.is_null() {
+            return Ok(ObjectName::single(""));
+        }
+        let text = value.to_display_string();
+        match pockettsql_parser::parse_object_name(&text) {
+            Ok(name) if name.parts.len() <= 4 => Ok(name),
+            Err(_) if !text.is_empty() && !text.contains('.') => Ok(ObjectName::single(text)),
+            _ => Err(ends_batch(SqlError::new(203, 16, 2, format!("The name '{text}' is not a valid identifier.")))),
+        }
+    }
+
+    /// The other database whose procedure EXEC runs.
+    fn called_database(&self, name: &ObjectName) -> Result<Option<String>, SqlError> {
+        let bare = name.table_name().to_ascii_lowercase();
+        let Some(database) = name.db_name().filter(|db| !db.is_empty() && !db.same_name(&self.current_db_cached))
+        else { return Ok(None) };
+        // The other system procedures do not depend on the database here.
+        if bare != "sp_executesql" && (bare.starts_with("sp_") || bare.starts_with("xp_")) {
+            return Ok(None);
+        }
+        if self.instance.resolve_database_name(database)?.is_none() {
+            return Err(SqlError::new(911, 16, 4, format!(
+                "Database '{database}' does not exist. Make sure that the name is entered correctly.")));
+        }
+        Ok(Some(database.to_owned()))
+    }
+
     pub(super) fn run_exec_stmt(
         &mut self,
         exec_stmt: &ExecStmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        if let Some(variable) = &exec_stmt.name_variable {
+            let named = ExecStmt {
+                name_variable: None, proc_name: self.named_procedure(variable)?, ..exec_stmt.clone()
+            };
+            return self.run_exec_stmt(&named, outputs);
+        }
         if let Some(srv_name) = &exec_stmt.at_server {
             let cfg = self.instance.get_linked_server(srv_name)?.ok_or_else(|| {
                 SqlError::new(
@@ -1139,12 +1182,12 @@ impl Session {
                         }
                     });
                 if let Some(ref tdb) = target_db
-                    && !tdb.eq_ignore_ascii_case(&prev_db)
+                    && !tdb.same_name(&prev_db)
                 {
                     self.execute_batch(&format!("USE [{}]", tdb.replace(']', "]]")))?;
                 }
                 let exec_res = self.execute_batch(&rendered);
-                if target_db.is_some() && !self.current_db().eq_ignore_ascii_case(&prev_db) {
+                if target_db.is_some() && !self.current_db().same_name(&prev_db) {
                     let _ = self.execute_batch(&format!("USE [{}]", prev_db.replace(']', "]]")));
                 }
                 outputs.extend(exec_res?);
@@ -1159,7 +1202,7 @@ impl Session {
             return Ok(());
         }
         if let Some(rv) = &exec_stmt.return_var
-            && !self.vars.contains_key(&rv.to_ascii_lowercase())
+            && !self.vars.contains_key(&rv.name_key())
         {
             return Err(SqlError::undeclared_variable(rv));
         }
@@ -1168,11 +1211,11 @@ impl Session {
         let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
         for (idx, arg) in exec_stmt.args.iter().enumerate() {
             if let Expr::Var(v) = &arg.value {
-                let vkey = v.to_ascii_lowercase();
+                let vkey = v.name_key();
                 if self.cursor_vars.contains_key(&vkey) {
                     if arg.is_output {
                         cursor_out_targets.push((
-                            arg.name.as_ref().map(|n| n.trim_start_matches('@').to_ascii_lowercase()),
+                            arg.name.as_ref().map(|n| n.trim_start_matches('@').name_key()),
                             idx,
                             vkey,
                         ));
@@ -1206,13 +1249,15 @@ impl Session {
                     continue;
                 }
             }
-            let val = self.eval_expr_typed(&arg.value, None)?;
+            let text = exec_stmt.dynamic.then(|| unicode_text(&arg.value));
+            let value = text.as_ref().unwrap_or(&arg.value);
+            let val = self.eval_expr_typed(value, None)?;
             if arg.is_output
                 && let Expr::Var(v) = &arg.value {
                     caller_var_refs.push((idx, v.clone()));
                 }
-            let sql_type = match &arg.value {
-                Expr::Var(name) => self.vars.get(&name.to_ascii_lowercase()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
+            let sql_type = match value {
+                Expr::Var(name) => self.vars.get(&name.name_key()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
                 Expr::String { is_unicode: false, .. } => SqlType::VarChar(None),
                 _ => val.default_type(),
             };
@@ -1225,6 +1270,14 @@ impl Session {
         }
 
         let proc_name = exec_stmt.proc_name.display();
+        if !exec_stmt.dynamic && exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql") {
+            check_statement_types(&rpc_params)?;
+        }
+        // The procedure of another database runs in that database.
+        let database = self.current_db();
+        if let Some(other) = self.called_database(&exec_stmt.proc_name)? {
+            self.switch_database(&other)?;
+        }
         self.cursor_output_handoff.clear();
         let mut rpc_outputs = Vec::new();
         // EXEC accumulates results in a child vector before appending them
@@ -1232,9 +1285,6 @@ impl Session {
         let parent_base = self.transaction_trace.as_mut().map(|trace| {
             std::mem::replace(&mut trace.base, trace.position)
         });
-        if !exec_stmt.dynamic && exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql") {
-            check_statement_types(&rpc_params)?;
-        }
         let rpc_res = self.execute_rpc_into(
             RpcCall {
                 proc_name,
@@ -1243,10 +1293,16 @@ impl Session {
             },
             &mut rpc_outputs,
         );
+        let returned = if self.transaction.depth() == 0 && self.current_db() != database {
+            self.switch_database(&database)
+        } else {
+            Ok(())
+        };
         if let (Some(trace), Some(base)) = (&mut self.transaction_trace, parent_base) {
             trace.base = base;
             trace.position = base + outputs.len() + rpc_outputs.len();
         }
+        returned?;
         let handoff = std::mem::take(&mut self.cursor_output_handoff);
         if !handoff.is_empty() && !cursor_out_targets.is_empty() {
             let mut pos_cur_idx = 0usize;
@@ -1296,14 +1352,14 @@ impl Session {
         let mut positional = 0;
         for (idx, caller) in caller_var_refs {
             let slot = if let Some(name) = &exec_stmt.args[idx].name {
-                returned.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim_start_matches('@')))
+                returned.iter().find(|(n, _, _)| n.same_name(name.trim_start_matches('@')))
             } else {
                 let result = returned.get(positional);
                 positional += 1;
                 result
             };
             if let Some((_, source, value)) = slot
-                && let Some((target, current)) = self.vars.get_mut(&caller.to_ascii_lowercase())
+                && let Some((target, current)) = self.vars.get_mut(&caller.name_key())
             {
                 *current = super::rpc_arguments::convert_parameter(value.clone(), source, target, 2)?;
             }
@@ -1312,7 +1368,7 @@ impl Session {
         // value unchanged. Never store the source in a differently typed slot.
         let assign_return = |session: &mut Self, status: Option<SqlValue>| -> Result<(), SqlError> {
             if let Some(rv) = &exec_stmt.return_var {
-                let (ty, current) = session.vars.get_mut(&rv.to_ascii_lowercase())
+                let (ty, current) = session.vars.get_mut(&rv.name_key())
                     .ok_or_else(|| SqlError::undeclared_variable(rv))?;
                 match coerce_value(status.or(return_val).unwrap_or(SqlValue::Int(0)), ty) {
                     Ok(value) => *current = value,
@@ -1520,6 +1576,10 @@ impl Session {
         let parent_batch = self.in_execute_batch;
         self.in_execute_batch |= needs_wal_sql;
         let tables = self.enter_table_scope();
+        // USE lasts until the end of the batch that has it. The client does
+        // not see the change.
+        let database = self.current_db();
+        let nested = std::mem::replace(&mut self.quiet_database_change, true);
         let last_res = self.with_module_options(|session| {
             for (name, table_type, argument) in table_params {
                 session.bind_table_parameter(&name, &table_type, argument)?;
@@ -1535,6 +1595,13 @@ impl Session {
             }
             last_res
         });
+        self.quiet_database_change = nested;
+        // An open transaction holds its database.
+        let last_res = if self.transaction.depth() == 0 && self.current_db() != database {
+            self.switch_database(&database).and(last_res)
+        } else {
+            last_res
+        };
         self.leave_table_scope(tables);
         self.in_execute_batch = parent_batch;
         self.ownership_chain_schema = saved_chain;
@@ -1560,7 +1627,7 @@ impl Session {
         }
 
         for (local_name, out_name) in output_names {
-            if let Some((ty, val)) = final_child_vars.get(&local_name.to_ascii_lowercase()) {
+            if let Some((ty, val)) = final_child_vars.get(&local_name.name_key()) {
                 outputs.push(ExecOutput::ReturnValue {
                     name: out_name.unwrap_or_else(|| format!("@{local_name}")),
                     sql_type: ty.clone(),
@@ -1689,6 +1756,23 @@ impl Session {
     }
 
 
+}
+
+fn ends_batch(mut error: SqlError) -> SqlError {
+    error.aborts_batch = true;
+    error
+}
+
+/// The text of `EXEC(...)` is Unicode, so its literals keep every character.
+/// A `varchar` variable in it has lost the others before.
+fn unicode_text(expr: &Expr) -> Expr {
+    match expr {
+        Expr::String { value, .. } => Expr::String { value: value.clone(), is_unicode: true },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op, left: Box::new(unicode_text(left)), right: Box::new(unicode_text(right)),
+        },
+        _ => expr.clone(),
+    }
 }
 
 /// `EXEC(...)` accepts any text, but sp_executesql only Unicode.

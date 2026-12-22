@@ -1,4 +1,5 @@
 //! Validate the statement namespace before publishing any of its objects.
+use pockettsql_types::collation::Name;
 use super::*;
 use std::collections::HashSet;
 
@@ -210,7 +211,7 @@ pub(super) fn check_own_column<'a>(
 ) -> Result<(), SqlError> {
     let Some(expr) = &column.check_expr else { return Ok(()) };
     let sql = lower_ddl_expr(expr, conn, scope)?;
-    for other in columns.filter(|name| !name.eq_ignore_ascii_case(&column.name)) {
+    for other in columns.filter(|name| !name.same_name(&column.name)) {
         if dependents::uses(&sql, other)? {
             return Err(SqlError::constraint_creation(8141, 0, format!(
                 "Column CHECK constraint for column '{}' references another column, table '{table}'.", column.name)));

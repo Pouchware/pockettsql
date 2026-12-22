@@ -301,6 +301,7 @@ impl<'a> Parser<'a> {
             let mut change_tracking_retention_minutes: Option<i64> = None;
             let mut change_tracking_auto_cleanup: Option<bool> = None;
             let mut encryption: Option<bool> = None;
+            let mut collation = None;
             while !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
                 && !self.check_kw("GO")
@@ -363,6 +364,8 @@ impl<'a> Parser<'a> {
                         let _ = self.eat_kw("OFF");
                     }
                     encryption = Some(on);
+                } else if self.eat_kw("COLLATE") {
+                    collation = Some(self.parse_identifier()?);
                 } else {
                     self.advance();
                 }
@@ -372,6 +375,7 @@ impl<'a> Parser<'a> {
                 || read_committed_snapshot.is_some()
                 || change_tracking.is_some()
                 || encryption.is_some()
+                || collation.is_some()
             {
                 return Ok(Stmt::AlterDatabase {
                     name,
@@ -382,6 +386,7 @@ impl<'a> Parser<'a> {
                     change_tracking_retention_minutes,
                     change_tracking_auto_cleanup,
                     encryption,
+                    collation,
                 });
             }
             return Ok(Stmt::NoOp);
@@ -1538,6 +1543,7 @@ impl<'a> Parser<'a> {
             let result_sets = self.parse_optional_result_sets()?;
             return Ok(ExecStmt {
                 dynamic: true,
+                name_variable: None,
                 proc_name: ObjectName::single("sp_executesql"),
                 return_var: None,
                 args,
@@ -1561,7 +1567,16 @@ impl<'a> Parser<'a> {
             return_var = Some(v);
         }
 
-        let proc_name = self.parse_object_name()?;
+        let name_variable = match self.peek() {
+            Some(Token { kind: TokenKind::Var(name), .. }) if !implicit => Some(name.clone()),
+            _ => None,
+        };
+        let proc_name = if let Some(name) = &name_variable {
+            self.advance();
+            ObjectName::single(format!("@{name}"))
+        } else {
+            self.parse_object_name()?
+        };
         if implicit
             && matches!(
                 self.peek().map(|t| &t.kind),
@@ -1665,6 +1680,7 @@ impl<'a> Parser<'a> {
 
         Ok(ExecStmt {
             dynamic: false,
+            name_variable,
             proc_name,
             return_var,
             args,

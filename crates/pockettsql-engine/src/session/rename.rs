@@ -1,4 +1,5 @@
 //! sp_rename.
+use pockettsql_types::collation::Name;
 use super::format_mstvf::find_param;
 use super::*;
 use pockettsql_binder::ddl::{self, ColumnUse};
@@ -140,7 +141,7 @@ impl Session {
     }
 
     fn rename_target(&self, name: &ObjectName, class: Option<&str>) -> Result<Option<Target>, SqlError> {
-        let own = |database: Option<&str>| database.is_none_or(|d| d.eq_ignore_ascii_case(&self.current_db()));
+        let own = |database: Option<&str>| database.is_none_or(|d| d.same_name(&self.current_db()));
         if matches!(class, None | Some("OBJECT")) && own(name.db_name())
             && let Some(target) = self.rename_object(name.schema_name().unwrap_or("dbo"), name.table_name())?
         {
@@ -160,7 +161,7 @@ impl Session {
             _ => return Ok(None),
         };
         let Some(meta) = find_table(&self.conn, schema, table)? else { return Ok(None) };
-        if class != Some("INDEX") && let Some(column) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(item)) {
+        if class != Some("INDEX") && let Some(column) = meta.columns.iter().find(|c| c.name.same_name(item)) {
             let column = column.name.clone();
             return Ok(Some(Target::Column(meta, column)));
         }
@@ -211,7 +212,7 @@ impl Session {
         for definition in definitions {
             let tokens = tokenize(&definition)?;
             let names = |name: &str| tokens.iter().any(|t| matches!(&t.kind,
-                TokenKind::Ident(id) | TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.eq_ignore_ascii_case(name)));
+                TokenKind::Ident(id) | TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.same_name(name)));
             if names("SCHEMABINDING") && names(&meta.table_name) && column.is_none_or(names) {
                 return Ok(true);
             }
@@ -225,13 +226,13 @@ impl Session {
             .query_row(&format!("SELECT EXISTS({sql})"), args, |r| r.get::<_, bool>(0)).map_err(|e| self.map_sqlite_err(e));
         const OBJECT: &str = "SELECT 1 FROM __view_sys_objects WHERE schema_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND object_id<>?3";
         match target {
-            Target::Column(meta, old) => Ok(!old.eq_ignore_ascii_case(new)
-                && meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(new))),
-            Target::Index(meta, old) => Ok(!old.eq_ignore_ascii_case(new) && exists(
+            Target::Column(meta, old) => Ok(!old.same_name(new)
+                && meta.columns.iter().any(|c| c.name.same_name(new))),
+            Target::Index(meta, old) => Ok(!old.same_name(new) && exists(
                 "SELECT 1 FROM __sys_indexes WHERE object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 &[&meta.object_id, &new])?),
             Target::Table(meta) => exists(OBJECT, &[&meta.schema_id, &new, &meta.object_id]),
-            Target::Constraint(meta, _, old) => Ok(!old.eq_ignore_ascii_case(new)
+            Target::Constraint(meta, _, old) => Ok(!old.same_name(new)
                 && exists(OBJECT, &[&meta.schema_id, &new, &-1i64])?),
             Target::Row { catalog: "__sys_alias_types", schema, id, .. } => exists(
                 "SELECT 1 FROM __sys_alias_types WHERE schema_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND user_type_id<>?3",

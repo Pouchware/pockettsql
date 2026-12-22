@@ -1,5 +1,6 @@
 //! Observe the candidate row after assignment conversion, without evaluating
 //! a source query, sequence or UPDATE expression a second time.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::functions::WriteCandidate;
 use pockettsql_parser::{InsertSource, InsertStmt};
@@ -21,7 +22,7 @@ impl Session {
             if ins.columns.is_empty() {
                 c.is_computed || c.sql_type == SqlType::RowVersion
             } else {
-                !ins.columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+                !ins.columns.iter().any(|n| n.same_name(&c.name))
             }
         };
         self.omitted_key_needs_observer(table, omitted)
@@ -74,7 +75,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
         if target.is_none() && !pockettsql_binder::binder::simple_insert_operands(ins)
-            && let Some(table) = self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase()).cloned()
+            && let Some(table) = self.temp_tables.get(&ins.table.table_name().name_key()).cloned()
             && !self.temp_key_columns(&table).0.is_empty()
         {
             // Observe the rows, so that the error can name the duplicate value.
@@ -99,7 +100,7 @@ impl Session {
             && ins.output.as_ref().is_none_or(|o| o.into_table.is_none())
             && self.identity_insert_table.is_none()
             && table.columns.iter().any(|c| {
-                c.is_identity && !ins.columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+                c.is_identity && !ins.columns.iter().any(|n| n.same_name(&c.name))
             })
             && self.triggers_for_table_cached(table.object_id)?.is_empty()
         {
@@ -188,7 +189,7 @@ impl Session {
                         if count > 0
                             && table.columns.iter().any(|c| {
                                 c.is_identity
-                                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+                                    && !names.iter().any(|n| n.same_name(&c.name))
                             })
                         {
                             s.retain_identity_prefix(table, count)?;
@@ -213,7 +214,7 @@ impl Session {
         let keys = if table.object_id < 0 {
             let (names, filtered) = self.temp_key_columns(table);
             table.columns.iter()
-                .filter(|c| names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+                .filter(|c| names.iter().any(|n| n.same_name(&c.name)))
                 .map(|c| (c.column_id, filtered)).collect()
         } else {
             self
@@ -257,7 +258,7 @@ impl Session {
                     && !u
                         .assignments
                         .iter()
-                        .any(|(name, _)| columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))
+                        .any(|(name, _)| columns.iter().any(|(c, _)| c.same_name(name)))
             })
         {
             return Ok(None);
@@ -349,7 +350,7 @@ impl Session {
         let rt = self.runtime.read();
         let row = rt.write_candidates.iter().rev().find(|row| row.object_id == oid)?;
         columns.iter().map(|column| {
-            let index = row.columns.iter().position(|(name, _)| name.eq_ignore_ascii_case(column))?;
+            let index = row.columns.iter().position(|(name, _)| name.same_name(column))?;
             Some((row.values.get(index)?.clone(), row.columns[index].1.clone()))
         }).collect()
     }

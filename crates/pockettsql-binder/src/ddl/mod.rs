@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use chrono::{Datelike, Utc};
 use pockettsql_catalog::{
     ColumnCatalogMeta, TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
@@ -7,6 +8,7 @@ use pockettsql_parser::{definition,
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
     ObjectName, OrderByExpr, ReferentialAction, TableConstraint,
 };
+use pockettsql_types::collation::database_collation;
 use pockettsql_types::{SqlError, SqlType, SqlValue, canonical_collation_name};
 use rusqlite::{Connection, params};
 
@@ -49,7 +51,7 @@ pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlErr
         )
         .ok();
     if existing.is_some() {
-        let first = if ["dbo", "sys", "guest", "information_schema"].iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        let first = if ["dbo", "sys", "guest", "information_schema"].iter().any(|s| s.same_name(name)) {
             SqlError::new(2760, 16, 1, format!(
                 "The specified schema name \"{name}\" either does not exist or you do not have permission to use it."))
         } else {
@@ -63,7 +65,7 @@ pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlErr
 
 pub fn execute_drop_schema(conn: &Connection, name: &str, if_exists: bool) -> Result<(), SqlError> {
     if matches!(
-        name.to_ascii_lowercase().as_str(),
+        name.name_key().as_str(),
         "dbo" | "sys" | "information_schema" | "guest"
     ) {
         return Err(SqlError::new(
@@ -222,7 +224,7 @@ fn create_table_inner(
     let mut phys = bare_phys.clone();
     if !filegroup.eq_ignore_ascii_case("PRIMARY") {
         let fg_safe: String = filegroup
-            .to_ascii_lowercase()
+            .name_key()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
@@ -231,7 +233,7 @@ fn create_table_inner(
             && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1))
         {
             for alias in rows.flatten() {
-                if alias.eq_ignore_ascii_case(&expected_alias) {
+                if alias.same_name(&expected_alias) {
                     phys = format!("{alias}.{bare_phys}");
                     break;
                 }
@@ -263,7 +265,7 @@ fn create_table_inner(
     for col in &stmt.columns {
         let is_pk_col = table_pk_cols
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&col.name));
+            .any(|p| p.same_name(&col.name));
         let mut bound = build_column_sql_with_scope_named(
             col,
             is_pk_col,
@@ -275,7 +277,7 @@ fn create_table_inner(
         col_defs_sql.push(std::mem::take(&mut bound.sql));
         resolved.push(bound);
     }
-    let key_column = |name: &str| stmt.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).map(|i| {
+    let key_column = |name: &str| stmt.columns.iter().position(|c| c.name.same_name(name)).map(|i| {
         (resolved[i].ty.clone(), stmt.columns[i].nullable == Some(true) && stmt.columns[i].computed_expr.is_none())
     });
     let size = |name: &str, columns: &[String], clustered| keys::check_key_size(
@@ -326,7 +328,7 @@ fn create_table_inner(
         }
     } else if table_pk_cols.len() == 1 {
         let pk_name = &table_pk_cols[0];
-        let pk_col_def = stmt.columns.iter().find(|c| c.name.eq_ignore_ascii_case(pk_name));
+        let pk_col_def = stmt.columns.iter().find(|c| c.name.same_name(pk_name));
         let handled_inline = pk_col_def
             .map(|c| c.is_primary_key || (c.identity.is_some() && c.sql_type.is_integer()))
             .unwrap_or(false);
@@ -378,7 +380,7 @@ fn create_table_inner(
         let col_ty = &resolved[idx].ty;
         let is_pk = table_pk_cols
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&col.name));
+            .any(|p| p.same_name(&col.name));
         let nullable = if is_pk {
             false
         } else {
@@ -495,7 +497,7 @@ fn create_table_inner(
             if let Some(col_idx) = stmt
                 .columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(pk_col))
+                .position(|c| c.name.same_name(pk_col))
             {
                 conn.execute(
                     "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?4, ?2, ?3, ?2, ?5)",
@@ -566,7 +568,7 @@ fn create_table_inner(
                 if let Some(col_idx) = stmt
                     .columns
                     .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(uq_col))
+                    .position(|c| c.name.same_name(uq_col))
                 {
                     conn.execute(
                         "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
@@ -661,12 +663,12 @@ pub fn build_temp_table_ddl(
     for col in columns {
         let is_pk_col = table_pk_cols
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&col.name));
+            .any(|p| p.same_name(&col.name));
         let bound = build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?;
         parts.push(bound.sql);
         types.push((bound.ty, catalog_default(col.default.as_ref(), conn)?, bound.collation));
     }
-    let key_column = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).map(|i| {
+    let key_column = |name: &str| columns.iter().position(|c| c.name.same_name(name)).map(|i| {
         (types[i].0.clone(), columns[i].nullable == Some(true) && columns[i].computed_expr.is_none())
     });
     keys::check_key_columns(table, &table_pk_cols, true, key_column)?;
@@ -676,7 +678,7 @@ pub fn build_temp_table_ddl(
         }
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
-        c.computed_expr.is_none() && c.name.eq_ignore_ascii_case(&table_pk_cols[0])
+        c.computed_expr.is_none() && c.name.same_name(&table_pk_cols[0])
             && (c.is_primary_key || (c.identity.is_some() && c.sql_type.is_integer()))
     });
     if !table_pk_cols.is_empty() && !inline_pk {
@@ -754,13 +756,13 @@ pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection
 }
 
 fn is_computed(columns: &[ColumnDef], name: &str) -> bool {
-    columns.iter().any(|c| c.computed_expr.is_some() && c.name.eq_ignore_ascii_case(name))
+    columns.iter().any(|c| c.computed_expr.is_some() && c.name.same_name(name))
 }
 
 /// The constraints that a computed column accepts depend on PERSISTED.
 fn check_computed(conn: &Connection, table: &str, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Result<(), SqlError> {
     let indexed = |name: &str| declaration::inline_indexes(constraints)
-        .any(|i| i.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)));
+        .any(|i| i.column.as_deref().is_some_and(|c| c.same_name(name)));
     for column in columns.iter().filter(|c| c.computed_expr.is_some()) {
         let stored = column.check_expr.is_some() || column.references.is_some() || column.nullable == Some(false);
         if column.default.is_some() || column.identity.is_some() || column.nullable == Some(true)
@@ -774,7 +776,7 @@ fn check_computed(conn: &Connection, table: &str, columns: &[ColumnDef], constra
     for constraint in constraints {
         if let TableConstraint::ForeignKey { columns: names, .. } = constraint
             && let Some(name) = names.iter().find(|name| columns.iter()
-                .any(|c| c.computed_expr.is_some() && !c.persisted && c.name.eq_ignore_ascii_case(name)))
+                .any(|c| c.computed_expr.is_some() && !c.persisted && c.name.same_name(name)))
         {
             return Err(not_persisted(name, table, "FOREIGN KEY CONSTRAINT"));
         }
@@ -844,7 +846,7 @@ fn declare_foreign_key(
     ).map_err(error)?;
     let id = conn.last_insert_rowid();
     let find = |table: &TableMeta, name: &str| table.columns.iter()
-        .find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.column_id)
+        .find(|c| c.name.same_name(name)).map(|c| c.column_id)
         .ok_or_else(|| SqlError::invalid_column(name));
     for (i, (own, other)) in key.columns.iter().zip(&names).enumerate() {
         conn.execute(
@@ -930,7 +932,7 @@ fn build_column_sql_with_scope_named(
         let expr_sql = pockettsql_catalog::functions::generated_expression(conn, &expr_sql, row_column)
             .map_err(|e| SqlError::internal(e.to_string()))?;
         let collation = be.sql_type.is_string().then(|| {
-            crate::expr::projected_collation(comp_expr, &ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS")
+            crate::expr::projected_collation(comp_expr, &ctx).unwrap_or_else(|| database_collation().name)
         });
         let sqlite_ty = match collation {
             Some(name) => format!("TEXT COLLATE {name}"),
@@ -986,9 +988,8 @@ fn build_column_sql_with_scope_named(
 
     if col.encrypted_with.is_some() {
         parts.push("BLOB".into());
-    } else if let Some(col_raw) = &col.collation
-        && eff_ty.is_string()
-    {
+    } else if eff_ty.is_string() {
+        let col_raw = col.collation.as_deref().unwrap_or("DATABASE_DEFAULT");
         let canon = canonical_collation_name(col_raw).ok_or_else(|| {
             SqlError::new(448, 16, 2, format!("Invalid collation '{col_raw}'."))
         })?;
@@ -1116,7 +1117,7 @@ impl DdlScope {
             computed_sql: None,
         });
         if let Some(collation) = ddl_collation(ty, label) {
-            self.semantics.insert(name.to_ascii_lowercase(), crate::binder::ProjectionSemantics {
+            self.semantics.insert(name.name_key(), crate::binder::ProjectionSemantics {
                 collation: Some(collation), ..Default::default()
             });
         }

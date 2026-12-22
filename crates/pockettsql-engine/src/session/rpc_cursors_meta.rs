@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
@@ -448,8 +449,8 @@ impl Session {
                 if let Some(arg) = table_arg.filter(|a| !a.is_empty()) {
                     let clean = arg.replace(['[', ']'], "");
                     let (schema, table) = split_two_part_name(&clean);
-                    if !table.eq_ignore_ascii_case(&tm.table_name)
-                        || schema.is_some_and(|s| !s.eq_ignore_ascii_case(&tm.schema_name))
+                    if !table.same_name(&tm.table_name)
+                        || schema.is_some_and(|s| !s.same_name(&tm.schema_name))
                     {
                         return Err(SqlError::invalid_object(&arg));
                     }
@@ -459,7 +460,7 @@ impl Session {
                 if keys.is_empty()
                     || keys
                         .iter()
-                        .any(|k| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&k.name)))
+                        .any(|k| !cols.iter().any(|c| c.name.same_name(&k.name)))
                 {
                     return Err(unsupported());
                 }
@@ -498,7 +499,7 @@ impl Session {
                         .map(|n| n.trim_start_matches('@'))
                         .or_else(|| cols.get(i).map(|c| c.name.as_str()))
                         .ok_or_else(unsupported)?;
-                    if !tm.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
+                    if !tm.columns.iter().any(|c| c.name.same_name(col)) {
                         return Err(SqlError::invalid_column(col));
                     }
                     names.push(quote(col));
@@ -665,7 +666,7 @@ impl Session {
         } else if let Some((name, c)) = self
             .cursors
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(identity.trim()))
+            .find(|(k, _)| k.same_name(identity.trim()))
         {
             rows.push(vec![
                 SqlValue::String(name.clone()),
@@ -948,7 +949,7 @@ impl Session {
         let mut cek_ordinals: HashMap<(u32, u32), i32> = HashMap::new();
         let mut param_rows = Vec::with_capacity(declared_names.len());
         for (idx, pname) in declared_names.iter().enumerate() {
-            let key = pname.trim_start_matches('@').to_ascii_lowercase();
+            let key = pname.trim_start_matches('@').name_key();
             if let Some(cm) = param_crypto.get(&key) {
                 let ord = *cek_ordinals.entry((cm.database_id, cm.cek_id)).or_insert_with(|| {
                     let next = cek_list.len() as i32;
@@ -1068,7 +1069,7 @@ impl Session {
                 )
                 && !cmap.is_empty()
             {
-                table_maps.push((alias.map(|s| s.to_ascii_lowercase()), tm, cmap));
+                table_maps.push((alias.map(|s| s.name_key()), tm, cmap));
             }
         };
 
@@ -1092,9 +1093,9 @@ impl Session {
                             for row in rows {
                                 for (expr, cname) in row.iter().zip(target_names.iter()) {
                                     if let Expr::Var(vname) = expr
-                                        && let Some(cm) = cmap.get(&cname.to_ascii_lowercase())
+                                        && let Some(cm) = cmap.get(&cname.name_key())
                                     {
-                                        out.insert(vname.to_ascii_lowercase(), cm.clone());
+                                        out.insert(vname.name_key(), cm.clone());
                                     }
                                 }
                             }
@@ -1115,7 +1116,7 @@ impl Session {
                     if let Expr::Var(vname) = expr
                         && let Some(cm) = find_crypto_in_maps(&table_maps, None, cname)
                     {
-                        out.insert(vname.to_ascii_lowercase(), cm);
+                        out.insert(vname.name_key(), cm);
                     }
                 }
                 if let Some(w) = &upd.where_clause {
@@ -1234,7 +1235,7 @@ impl Session {
         }
         impl SessionVarsView for DescribeVars {
             fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-                self.vars.get(&name.to_ascii_lowercase()).cloned()
+                self.vars.get(&name.name_key()).cloned()
             }
             fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
                 self.fallback.get_sys_var(name)
@@ -1250,7 +1251,7 @@ impl Session {
         let mut vars_map = HashMap::new();
         for (name, ty) in undeclared {
             vars_map.insert(
-                name.trim_start_matches('@').to_ascii_lowercase(),
+                name.trim_start_matches('@').name_key(),
                 (ty, SqlValue::Null),
             );
         }

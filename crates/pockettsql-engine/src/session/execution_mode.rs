@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::{ParsedBatchEntry, Session, Stmt};
 use std::borrow::Cow;
 
@@ -25,7 +26,7 @@ impl ExecutionMode {
         for (index, option) in OPTIONS[..2].iter().enumerate() {
             if self.0[index]
                 && !matches!(stmt, Stmt::SetOption(opt)
-                if opt.option.eq_ignore_ascii_case(option) && opt.value.eq_ignore_ascii_case("OFF"))
+                if opt.option.same_name(option) && opt.value.eq_ignore_ascii_case("OFF"))
             {
                 return Dispatch::Skip;
             }
@@ -45,7 +46,7 @@ impl ExecutionMode {
     fn set(&mut self, option: &str, on: bool) -> bool {
         if let Some(index) = OPTIONS
             .iter()
-            .position(|name| option.eq_ignore_ascii_case(name))
+            .position(|name| option.same_name(name))
         {
             self.0[index] = on;
             true

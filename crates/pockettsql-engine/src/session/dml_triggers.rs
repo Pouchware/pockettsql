@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use crate::transition_output::TransitionOutput;
 use super::udf_vm::bind_and_run_udf;
 use super::format_mstvf::*;
@@ -130,7 +131,7 @@ impl Session {
         } else if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
             self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rs.rows))?;
         } else {
-            if dest.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db())) {
+            if dest.db_name().is_some_and(|db| !db.same_name(&self.current_db())) {
                 return Err(SqlError::internal("Cross-database SELECT INTO is unsupported."));
             }
             create_copy(&self.conn, dest, col_defs, &rs.rows)?;
@@ -324,7 +325,7 @@ impl Session {
         for (idx, p) in cp.params.iter().enumerate() {
             bindings.check_direction(idx, params, &p.name, p.is_output)?;
             if p.is_cursor {
-                proc_cursor_vars.insert(p.name.to_ascii_lowercase(), None);
+                proc_cursor_vars.insert(p.name.name_key(), None);
                 continue;
             }
             let provided = bindings.position(idx).map(|pos| &params[pos]);
@@ -340,7 +341,7 @@ impl Session {
                             }
                         },
                     };
-                    proc_vars.insert(p.name.to_ascii_lowercase(), (alias_ty, val));
+                    proc_vars.insert(p.name.name_key(), (alias_ty, val));
                     continue;
                 }
                 tvp_payloads.push((p.name.clone(), tt_obj.clone(), provided));
@@ -357,7 +358,7 @@ impl Session {
                     }
                 }
             };
-            proc_vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), val));
+            proc_vars.insert(p.name.name_key(), (p.sql_type.clone(), val));
         }
 
         if !cached && !self.transaction.schema_changed() {
@@ -418,7 +419,7 @@ impl Session {
                 continue;
             }
             if p.is_cursor && p.is_output {
-                if let Some(Some(cs)) = proc_out_cursor_vars.get(&p.name.to_ascii_lowercase()) {
+                if let Some(Some(cs)) = proc_out_cursor_vars.get(&p.name.name_key()) {
                     self.cursor_output_handoff
                         .insert(format!("@{}", p.name.to_ascii_lowercase()), cs.clone());
                 }
@@ -426,7 +427,7 @@ impl Session {
             }
             if p.is_output {
                 let (ty, val) = proc_vars
-                    .get(&p.name.to_ascii_lowercase())
+                    .get(&p.name.name_key())
                     .cloned()
                     .unwrap_or_else(|| (p.sql_type.clone(), SqlValue::Null));
                 outputs.push(ExecOutput::ReturnValue {
@@ -476,7 +477,7 @@ impl Session {
 
     /// The object belongs to another database.
     pub(super) fn is_foreign(&self, obj: &ObjectName) -> bool {
-        obj.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
+        obj.db_name().is_some_and(|db| !db.same_name(&self.current_db_cached))
     }
 
     pub(super) fn resolve_instead_of_target(
@@ -660,7 +661,7 @@ impl Session {
                 .map(|(db, _)| db.clone()).ok_or_else(|| SqlError::invalid_object(&table.table_name))?,
         };
         Ok(format!("{}.{}.{}#{}", db, table.schema_name.to_ascii_lowercase(),
-            table.table_name.to_ascii_lowercase(), table.object_id))
+            table.table_name.name_key(), table.object_id))
     }
 
     pub(crate) fn validate_identity_insert(&self, table: &TableMeta, columns: &[String]) -> Result<(), SqlError> {
@@ -669,7 +670,7 @@ impl Session {
 
     fn validate_identity_in(&self, table: &TableMeta, columns: &[String], alias: Option<&str>) -> Result<(), SqlError> {
         if let Some(id) = table.columns.iter().find(|c| c.is_identity)
-            && columns.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+            && columns.iter().any(|name| name.same_name(&id.name))
         {
             let key = self.identity_insert_key(table, alias)?;
             if self.identity_insert_table.as_deref() != Some(key.as_str()) {
@@ -690,7 +691,7 @@ impl Session {
         let target = pockettsql_binder::binder::BindContext::new(&self.conn, self)
             .resolve_insert_target(&ins.table)?;
         if let Some(at) = target.table.columns.iter().find(|c| c.is_identity)
-            .and_then(|id| ins.columns.iter().position(|name| name.eq_ignore_ascii_case(&id.name)))
+            .and_then(|id| ins.columns.iter().position(|name| name.same_name(&id.name)))
         {
             if ins.table.table_name().starts_with('@') {
                 return Err(SqlError::new(1077, 16, 1, "INSERT into an identity column not allowed on table variables."));
@@ -801,7 +802,7 @@ impl Session {
         let target_sql = target.sql;
         if let Some(id_col) = resolved.columns.iter().find(|c| c.is_identity)
         {
-            if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
+            if ins.columns.iter().any(|c| c.same_name(&id_col.name)) {
                 explicit_id_col = Some(id_col.clone());
             } else if resolved.custom_identity().is_some() {
                 if self.has_staged_ops() {
@@ -1408,7 +1409,7 @@ impl Session {
                     .instance
                     .list_databases()?
                     .into_iter()
-                    .find(|(_, n, _, _)| n.eq_ignore_ascii_case(database))
+                    .find(|(_, n, ..)| n.same_name(database))
                     .map(|(id, ..)| id as i32)
                     .unwrap_or(1);
                 let page_count: i32 = self

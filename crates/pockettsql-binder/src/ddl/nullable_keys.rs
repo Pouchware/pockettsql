@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 const UQ_GUARD: &str = "__uq_null_";
@@ -54,7 +55,7 @@ pub fn create_null_guard(
         let col = meta
             .columns
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(column))
+            .find(|c| c.name.same_name(column))
             .ok_or_else(|| SqlError::internal("Unknown UNIQUE key column"))?;
         let id = sqlite_ident(column);
         if !col.nullable || col.is_primary_key {

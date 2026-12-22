@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -59,7 +60,7 @@ impl Session {
         let rtree_name = format!(
             "__rtree_{}_{}",
             tm.object_id,
-            clean_col.to_ascii_lowercase()
+            clean_col.name_key()
         );
         let rtree_ident = sqlite_ident(&rtree_name);
         let phys_ident = sqlite_ident(&tm.physical_name);
@@ -201,8 +202,8 @@ impl Session {
         let sid = ensure_schema(&self.conn, schema)?;
         let phys = format!(
             "{}__queue_{}",
-            schema.to_ascii_lowercase(),
-            name.to_ascii_lowercase()
+            schema.name_key(),
+            name.name_key()
         );
         let act_proc_str = activation_proc.map(|p| {
             if p.schema_name().is_some() {
@@ -391,7 +392,7 @@ impl Session {
             )
             .map_err(|e| self.map_sqlite_err(e))?;
 
-        let key = handle_var.to_ascii_lowercase();
+        let key = handle_var.name_key();
         let ty = self
             .vars
             .get(&key)
@@ -949,7 +950,7 @@ impl Session {
             let en: i64 = r.get(2).map_err(|e| SqlError::internal(e.to_string()))?;
             let desc: Option<String> = r.get(3).map_err(|e| SqlError::internal(e.to_string()))?;
             if let Some(nf) = &name_filter
-                && !jname.eq_ignore_ascii_case(nf)
+                && !jname.same_name(nf)
             {
                 continue;
             }

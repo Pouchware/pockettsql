@@ -55,6 +55,8 @@ pub struct SessionRuntimeInfo {
     pub session_context: HashMap<String, String>,
     pub server_version: SqlServerVersion,
     pub compat_level: i32,
+    /// The collation of the current database.
+    pub collation: &'static pockettsql_types::CollationInfo,
     pub datefirst: i32,
     pub dateformat: String,
     pub arithabort: bool,
@@ -141,6 +143,7 @@ impl Default for SessionRuntimeInfo {
             session_context: HashMap::new(),
             server_version: SqlServerVersion::Sql2022,
             compat_level: 160,
+            collation: pockettsql_types::CollationInfo::server(),
             datefirst: 7,
             dateformat: "mdy".into(),
             arithabort: true,

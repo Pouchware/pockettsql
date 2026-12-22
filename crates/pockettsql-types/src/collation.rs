@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
@@ -21,6 +22,11 @@ pub enum Collation {
 }
 
 impl Collation {
+    /// The rules of the current database.
+    pub fn of_database() -> Self {
+        other_database_collation().and_then(|info| Self::from_name(info.name)).unwrap_or_default()
+    }
+
     /// Width of `varchar` text in bytes.
     pub fn varchar_bytes(self, text: &str) -> usize {
         if matches!(self, Self::Latin1General100CiAsUtf8 | Self::TurkishCiAsUtf8) || text.is_ascii() {
@@ -233,7 +239,89 @@ static FAMILIES: LazyLock<Vec<[&'static str; 6]>> = LazyLock::new(|| {
 });
 static KNOWN: LazyLock<RwLock<HashMap<String, &'static CollationInfo>>> = LazyLock::new(RwLock::default);
 pub const DEFAULT_WIRE: [u8; 5] = [0x09, 0x04, 0xd0, 0x00, 0x34];
-static DEFAULT_INFO: LazyLock<Option<&'static CollationInfo>> = LazyLock::new(|| CollationInfo::read(DEFAULT_COLLATION));
+static DEFAULT_INFO: LazyLock<&'static CollationInfo> = LazyLock::new(|| CollationInfo::read(DEFAULT_COLLATION).expect("server collation"));
+
+thread_local! {
+    /// The collation of the database whose request runs on this thread, when
+    /// it is not the collation of the server.
+    static DATABASE: Cell<Option<&'static CollationInfo>> = const { Cell::new(None) };
+}
+
+/// The collation of literals, variables and new columns.
+pub fn database_collation() -> &'static CollationInfo {
+    DATABASE.get().unwrap_or_else(CollationInfo::server)
+}
+
+/// The database collation, unless it is the one of the server.
+pub fn other_database_collation() -> Option<&'static CollationInfo> {
+    DATABASE.get()
+}
+
+/// Names of columns, tables, variables and so on.
+pub trait Name {
+    /// Equal without regard to case. A database with other rules refuses
+    /// some of these names, see [`database_accepts`].
+    fn same_name(&self, other: &str) -> bool;
+
+    /// The key of the name in a map. Equal names have one key.
+    fn name_key(&self) -> String;
+}
+
+impl Name for str {
+    fn same_name(&self, other: &str) -> bool {
+        self.eq_ignore_ascii_case(other)
+            || !(self.is_ascii() && other.is_ascii()) && self.name_key() == other.name_key()
+    }
+
+    fn name_key(&self) -> String {
+        if self.is_ascii() {
+            return self.to_ascii_lowercase();
+        }
+        let turkish = Collation::of_database().uses_turkish_casing();
+        self.chars().flat_map(|c| match c {
+            'İ' | 'ı' if turkish => 'i'.to_lowercase(),
+            _ => c.to_lowercase(),
+        }).collect()
+    }
+}
+
+/// A database compares names by its collation, so `ID` is not `id` in a
+/// Turkish database.
+pub fn database_accepts(stored: &str, written: &str) -> bool {
+    stored == written || other_database_collation().is_none() || {
+        let rules = Collation::of_database();
+        rules.fold(stored) == rules.fold(written)
+    }
+}
+
+/// The code page of literals and variables. `None` keeps every character.
+pub fn database_page() -> Option<&'static CodePage> {
+    DATABASE.get().map_or_else(|| Some(CodePage::latin1()), CollationInfo::page)
+}
+
+/// A request moves between threads and can run requests in other databases.
+/// The guard brings the outer database back.
+#[must_use]
+pub struct DatabaseCollation(Option<&'static CollationInfo>, std::marker::PhantomData<*const ()>);
+
+impl DatabaseCollation {
+    pub fn enter(info: &'static CollationInfo) -> Self {
+        let outer = DATABASE.get();
+        Self::change(info);
+        Self(outer, std::marker::PhantomData)
+    }
+
+    /// `USE` changes the database of the request that runs.
+    pub fn change(info: &'static CollationInfo) {
+        DATABASE.set((info.name != DEFAULT_COLLATION).then_some(info));
+    }
+}
+
+impl Drop for DatabaseCollation {
+    fn drop(&mut self) {
+        DATABASE.set(self.0);
+    }
+}
 
 /// The options of Windows collations: binary, or case, accent, kana and width,
 /// then the ones that `generation` added.
@@ -258,13 +346,18 @@ fn windows_options(family: &str, options: &str, generation: &str) -> bool {
 }
 
 impl CollationInfo {
+    /// The collation of the server, of master and of tempdb.
+    pub fn server() -> &'static Self {
+        *DEFAULT_INFO
+    }
+
     pub fn find(raw: &str) -> Option<&'static Self> {
         if raw == DEFAULT_COLLATION {
-            return *DEFAULT_INFO;
+            return Some(*DEFAULT_INFO);
         }
         let key = raw.trim().trim_matches(|c| matches!(c, '[' | ']' | '"')).to_ascii_uppercase();
         let key = match key.as_str() {
-            "DATABASE_DEFAULT" | "DEFAULT" => return *DEFAULT_INFO,
+            "DATABASE_DEFAULT" | "DEFAULT" => return Some(database_collation()),
             // Names in schemas of earlier versions and of other servers.
             "LATIN1_GENERAL_100_CI_AS_UTF8" => "LATIN1_GENERAL_100_CI_AS_SC_UTF8".to_owned(),
             "LATIN1_GENERAL_100_CI_AI_UTF8" => "LATIN1_GENERAL_100_CI_AI_SC_UTF8".to_owned(),

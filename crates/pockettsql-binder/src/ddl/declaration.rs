@@ -1,5 +1,6 @@
 //! Errors that a declaration contains on its own. The server finds them when
 //! it compiles the batch, so no statement of the batch runs.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_parser::{InlineIndex, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList};
 
@@ -123,7 +124,7 @@ fn key_names(index: &CreateIndexStmt) -> impl Iterator<Item = &String> {
 fn check_index(index: &CreateIndexStmt) -> Result<(), SqlError> {
     let mut seen = std::collections::HashSet::new();
     for (name, state) in key_names(index).map(|name| (name, 1)).chain(index.included_columns.iter().map(|name| (name, 2))) {
-        if !seen.insert(name.to_ascii_lowercase()) {
+        if !seen.insert(name.name_key()) {
             return Err(SqlError::new(1909, 16, state, format!(
                 "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
         }
@@ -157,7 +158,7 @@ pub fn check_indexes(
         return Err(SqlError::new(8112, 16, 0, format!(
             "Cannot add more than one clustered index for constraints on table '{}'.", table.display())));
     }
-    let find = |name: &str| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name));
+    let find = |name: &str| columns.iter().find(|c| c.name.same_name(name));
     let mut names = std::collections::HashSet::new();
     for InlineIndex { index, column, .. } in inline_indexes(constraints) {
         if column.as_deref().and_then(find).is_some_and(|c| c.is_unique || c.is_primary_key) {
@@ -165,7 +166,7 @@ pub fn check_indexes(
                 "Both an index and a PRIMARY KEY constraint have been defined inline, with the definition of column '{}', table '{}'. Defining both an index and a PRIMARY KEY constraint inline with the column definition is not allowed.",
                 column.as_deref().unwrap_or_default(), table.display())));
         }
-        if !names.insert(index.name.to_ascii_lowercase()) {
+        if !names.insert(index.name.name_key()) {
             return Err(SqlError::new(8168, 16, 1, format!(
                 "Cannot create, drop, enable, or disable more than one constraint, column, index, or trigger named '{}' in this context. Duplicate names are not allowed.",
                 index.name)));
@@ -185,7 +186,7 @@ pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {
     let table = stmt.name.table_name();
     let mut seen = std::collections::HashSet::new();
     for column in &stmt.columns {
-        if !seen.insert(column.name.to_ascii_lowercase()) {
+        if !seen.insert(column.name.name_key()) {
             return Err(SqlError::new(2705, 16, 3, format!(
                 "Column names in each table must be unique. Column name '{}' in table '{table}' is specified more than once.",
                 column.name)));
@@ -201,7 +202,7 @@ pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {
     })) {
         foreign_keys::check_column_count(&foreign_keys::Declaration { name: "", table: &stmt.name, columns, target })?;
     }
-    let find = |name: &str| stmt.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+    let find = |name: &str| stmt.columns.iter().find(|c| c.name.same_name(name))
         .map(|c| (declared_type(c), c.nullable == Some(true) && c.computed_expr.is_none()));
     keys::check_key_columns(table, &key, true, find)?;
     for constraint in &stmt.constraints {

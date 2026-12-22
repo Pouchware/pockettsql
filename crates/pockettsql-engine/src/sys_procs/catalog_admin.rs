@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 impl Session {
@@ -19,7 +20,7 @@ impl Session {
         let db = self.current_db();
         if let Some(q) = &qualifier
             && !q.is_empty()
-            && !q.eq_ignore_ascii_case(&db)
+            && !q.same_name(&db)
         {
             return Err(SqlError::new(
                 15250,
@@ -51,7 +52,7 @@ impl Session {
                 let ok = if use_pattern {
                     sql_like_match(pat, &pname)
                 } else {
-                    pname.eq_ignore_ascii_case(pat)
+                    pname.same_name(pat)
                 };
                 if !ok {
                     continue;
@@ -61,7 +62,7 @@ impl Session {
                 let ok = if use_pattern {
                     sql_like_match(opat, &owner)
                 } else {
-                    owner.eq_ignore_ascii_case(opat)
+                    owner.same_name(opat)
                 };
                 if !ok {
                     continue;
@@ -297,7 +298,7 @@ impl Session {
         let dbs = self.instance.list_databases()?;
         let rows = dbs
             .into_iter()
-            .map(|(_, name, _, _)| {
+            .map(|(_, name, ..)| {
                 vec![
                     SqlValue::String(name),
                     SqlValue::Int(8192),
@@ -326,7 +327,7 @@ impl Session {
         let matched: Vec<_> = if let Some(ref fname) = filter {
             let list: Vec<_> = dbs
                 .into_iter()
-                .filter(|(_, n, _, _)| n.eq_ignore_ascii_case(fname))
+                .filter(|(_, n, ..)| n.same_name(fname))
                 .collect();
             if list.is_empty() {
                 return Err(SqlError::new(
@@ -342,7 +343,7 @@ impl Session {
         };
         let rows: Vec<Vec<SqlValue>> = matched
             .iter()
-            .map(|(id, name, cdate, compat)| {
+            .map(|(id, name, cdate, compat, _)| {
                 vec![
                     SqlValue::String(name.clone()),
                     SqlValue::String("8.00 MB".into()),
@@ -437,7 +438,7 @@ impl Session {
         let rows: Vec<_> = if let Some(ref fname) = filter {
             all_rows
                 .into_iter()
-                .filter(|r| r[0].to_display_string().eq_ignore_ascii_case(fname))
+                .filter(|r| r[0].to_display_string().same_name(fname))
                 .collect()
         } else {
             all_rows
@@ -859,7 +860,7 @@ impl Session {
             let rname: String = r.get(0).map_err(|e| SqlError::internal(e.to_string()))?;
             let pid: i64 = r.get(1).map_err(|e| SqlError::internal(e.to_string()))?;
             if let Some(ref flt) = filter
-                && !rname.eq_ignore_ascii_case(flt)
+                && !rname.same_name(flt)
             {
                 continue;
             }
@@ -905,7 +906,7 @@ impl Session {
             let mname: String = r.get(1).map_err(|e| SqlError::internal(e.to_string()))?;
             let sid: Vec<u8> = r.get(2).map_err(|e| SqlError::internal(e.to_string()))?;
             if let Some(ref flt) = filter
-                && !rname.eq_ignore_ascii_case(flt)
+                && !rname.same_name(flt)
             {
                 continue;
             }
@@ -954,7 +955,7 @@ impl Session {
             let def_sch: String = r.get(2).map_err(|e| SqlError::internal(e.to_string()))?;
             let uid: i64 = r.get(3).map_err(|e| SqlError::internal(e.to_string()))?;
             if let Some(ref flt) = filter
-                && !uname.eq_ignore_ascii_case(flt)
+                && !uname.same_name(flt)
             {
                 continue;
             }
@@ -1021,7 +1022,7 @@ impl Session {
             .into_iter()
             .filter(|(_, n, _, _, _, _, _, _, is_adv)| {
                 if let Some(ref pat) = cname_opt {
-                    n.to_ascii_lowercase().contains(&pat.to_ascii_lowercase())
+                    n.name_key().contains(&pat.name_key())
                 } else {
                     !is_adv || show_adv
                 }

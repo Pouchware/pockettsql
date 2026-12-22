@@ -1,3 +1,4 @@
+pub(crate) use pockettsql_types::collation::Name;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -385,6 +386,8 @@ pub struct Session {
     archiving_suppressed: bool,
     replication_suppressed: bool,
     in_execute_batch: bool,
+    /// A dynamic batch runs. Its USE ends with it.
+    quiet_database_change: bool,
     journal: replay::Journal,
     replica_vote: Option<(Arc<dyn pockettsql_catalog::ReplicationHook>, u64)>,
     replica_boundary: bool,
@@ -676,6 +679,11 @@ unsafe fn raw_col_value_ref<'a>(
 }
 
 
+/// A database that distinguishes `ID` from `id` keeps the answer for each.
+fn object_key(name: &str) -> String {
+    if pockettsql_types::collation::other_database_collation().is_some() { name.to_owned() } else { name.name_key() }
+}
+
 impl Session {
     pub fn new(
         instance: Arc<Instance>,
@@ -924,6 +932,7 @@ impl Session {
             archiving_suppressed: false,
             replication_suppressed: false,
             in_execute_batch: false,
+            quiet_database_change: false,
             journal: replay::Journal::default(),
             replica_vote: None,
             replica_boundary: false,
@@ -1101,7 +1110,7 @@ impl Session {
             .last()
             .map(|s| s.as_str())
             .unwrap_or(rt.login_name.as_str())
-            .to_ascii_lowercase();
+            .name_key();
         who == "sa"
             || who == "dbo"
             || rt
@@ -1320,6 +1329,16 @@ impl Session {
         }
     }
 
+    /// The default collation of literals, variables and new columns while
+    /// this session runs on the current thread.
+    pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
+        pockettsql_types::collation::DatabaseCollation::enter(self.database_collation())
+    }
+
+    pub fn database_collation(&self) -> &'static pockettsql_types::CollationInfo {
+        self.runtime.read().collation
+    }
+
     #[inline]
     pub fn has_replication_hook(&self) -> bool {
         self.instance.has_replication_hook()
@@ -1346,7 +1365,7 @@ impl Session {
     #[inline]
     pub fn can_reset_connection_inline(&self, skip_tran: bool) -> bool {
         self.temp_tables.is_empty()
-            && (skip_tran || self.current_db_cached.eq_ignore_ascii_case(&self.initial_db))
+            && (skip_tran || self.current_db_cached.same_name(&self.initial_db))
     }
 
     pub(super) fn lock_wait(&self) -> pockettsql_catalog::locks::LockWait<'_> {
@@ -1395,7 +1414,7 @@ impl Session {
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
         self.catalog_cache.sync_ver(cur_ver);
-        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let key = (schema.name_key(), object_key(name));
         {
             let guard = self.catalog_cache.inner.read();
             if let Some(hit) = guard.tables.get(&key) {
@@ -1425,8 +1444,8 @@ impl Session {
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
         self.catalog_cache.sync_ver(cur_ver);
         let key = (
-            schema.to_ascii_lowercase(),
-            name.to_ascii_lowercase(),
+            schema.name_key(),
+            name.name_key(),
             obj_type.map(|t| t.to_ascii_uppercase()),
         );
         {
@@ -1584,7 +1603,7 @@ impl Session {
         let tbl = obj.table_name();
         if obj.parts.len() == 1
             && (tbl.starts_with('#') || tbl.starts_with('@'))
-            && let Some(tm) = self.temp_tables.get(&tbl.to_ascii_lowercase())
+            && let Some(tm) = self.temp_tables.get(&tbl.name_key())
         {
             return Ok(tm.clone());
         }
@@ -1628,12 +1647,12 @@ impl SessionVarsView for Session {
     fn check_output_destination(&self, name: &ObjectName, target: &TableMeta, names: &[String]) -> Result<(), SqlError> {
         if !name.table_name().starts_with("##")
             && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))
-            && self.temp_tables.get(&name.table_name().to_ascii_lowercase())
+            && self.temp_tables.get(&name.table_name().name_key())
                 .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
         {
             return self.validate_identity_insert(target, names);
         }
-        if name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
+        if name.db_name().is_some_and(|db| !db.same_name(&self.current_db_cached))
             || name.table_name().starts_with("##")
         {
             return Err(SqlError::internal("OUTPUT INTO across database catalogs is unsupported."));
@@ -1664,7 +1683,7 @@ impl SessionVarsView for Session {
     }
 
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-        self.vars.get(&name.to_ascii_lowercase()).cloned()
+        self.vars.get(&name.name_key()).cloned()
     }
 
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
@@ -1771,7 +1790,7 @@ impl SessionVarsView for Session {
     }
 
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
-        self.temp_tables.get(&name.to_ascii_lowercase()).cloned()
+        self.temp_tables.get(&name.name_key()).cloned()
     }
 
     fn get_xml_doc(&self, handle: i32) -> Option<String> {
@@ -1859,7 +1878,7 @@ impl SessionVarsView for Session {
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
         self.catalog_cache.sync_ver(cur_ver);
-        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let key = (schema.name_key(), object_key(name));
         {
             let guard = self.catalog_cache.inner.read();
             if let Some(hit) = guard.synonyms.get(&key) {
@@ -1970,7 +1989,7 @@ impl SessionVarsView for Session {
     }
 
     fn attach_external_db(&self, db: &str) -> Result<Option<String>, SqlError> {
-        if db.eq_ignore_ascii_case(&self.current_db_cached) {
+        if db.same_name(&self.current_db_cached) {
             return Ok(Some("main".to_string()));
         }
         self.attachment_epoch.set(self.attachment_epoch.get().wrapping_add(1));
@@ -1983,7 +2002,7 @@ impl SessionVarsView for Session {
         let alias = format!(
             "__ext_{}",
             canonical
-                .to_ascii_lowercase()
+                .name_key()
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                 .collect::<String>()

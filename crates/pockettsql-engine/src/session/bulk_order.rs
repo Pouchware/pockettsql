@@ -1,4 +1,5 @@
 //! Select the input order before generating bulk identity values.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_planner::{SqlKey, stats::column_collation};
 
@@ -43,7 +44,7 @@ impl Session {
             table
                 .columns
                 .iter()
-                .any(|c| c.is_identity && c.name.eq_ignore_ascii_case(name))
+                .any(|c| c.is_identity && c.name.same_name(name))
         };
         let retain = indexes
             .iter()
@@ -74,11 +75,11 @@ impl Session {
             let column = table
                 .columns
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
+                .find(|c| c.name.same_name(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?;
             let pos = names
                 .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
+                .position(|n| n.same_name(name))
                 .ok_or_else(|| {
                     SqlError::internal(
                         "Bulk identity ordering by an omitted unique key is not supported.",

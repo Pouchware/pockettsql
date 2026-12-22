@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 
 use pockettsql_catalog::{
@@ -185,8 +186,8 @@ pub(crate) fn named_columns<'a>(expr: &'a Expr, scope: &'a [ScopeColumn]) -> imp
         },
         _ => None,
     };
-    scope.iter().filter(move |c| named.is_some_and(|(qualifier, name)| c.display_name.eq_ignore_ascii_case(name)
-        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.eq_ignore_ascii_case(q)))))
+    scope.iter().filter(move |c| named.is_some_and(|(qualifier, name)| c.display_name.same_name(name)
+        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.same_name(q)))))
 }
 
 /// Whether an expression is only a reference to an identity column.
@@ -396,23 +397,23 @@ impl<'a> BindContext<'a> {
         let columns = columns.iter().filter(|c| c.sql_type.is_string()).map(|c| {
             let collation = c.collation_name.as_deref().and_then(pockettsql_types::canonical_collation_name)
                 .unwrap_or(pockettsql_types::DEFAULT_COLLATION);
-            (c.name.to_ascii_lowercase(), ProjectionSemantics { collation: Some(collation), ..Default::default() })
+            (c.name.name_key(), ProjectionSemantics { collation: Some(collation), ..Default::default() })
         }).collect();
-        self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
+        self.relation_semantics.insert(qual.name_key(), columns);
     }
 
     fn record_projection(&mut self, qual: &str, names: &[String], values: &[ProjectionSemantics]) {
         let columns = names.iter().zip(values).filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (name.to_ascii_lowercase(), *value)).collect();
-        self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
+            .map(|(name, value)| (name.name_key(), *value)).collect();
+        self.relation_semantics.insert(qual.name_key(), columns);
     }
 
     pub(crate) fn column_semantics(&self, qual: Option<&str>, col: &str) -> ProjectionSemantics {
         let lookup = |relations: &RelationSemantics| {
             if relations.is_empty() { return None; }
-            let name = col.to_ascii_lowercase();
+            let name = col.name_key();
             if let Some(q) = qual {
-                relations.get(&q.to_ascii_lowercase())?.get(&name).copied()
+                relations.get(&q.name_key())?.get(&name).copied()
             } else {
                 relations.values().find_map(|cols| cols.get(&name).copied())
             }
@@ -421,8 +422,8 @@ impl<'a> BindContext<'a> {
             return info;
         }
         if let Some(column) = self.table_aliases.iter().rev()
-            .filter(|(alias, _)| qual.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
-            .find_map(|(_, meta)| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+            .filter(|(alias, _)| qual.is_none_or(|q| alias.same_name(q)))
+            .find_map(|(_, meta)| meta.columns.iter().find(|c| c.name.same_name(col)))
         {
             let collation = if column.sql_type.is_string() {
                 pockettsql_types::canonical_collation_name(column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT"))
@@ -477,7 +478,7 @@ impl<'a> BindContext<'a> {
     }
 
     pub fn push_var_param(&mut self, name: &str, val: SqlValue) -> usize {
-        self.bind_param(BoundParamOrigin::Var(name.to_ascii_lowercase()), val)
+        self.bind_param(BoundParamOrigin::Var(name.name_key()), val)
     }
 
     fn bind_param(&mut self, origin: BoundParamOrigin, val: SqlValue) -> usize {
@@ -504,7 +505,7 @@ impl<'a> BindContext<'a> {
 
     pub fn resolve_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
         match self.module_params {
-            Some(params) => params.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+            Some(params) => params.iter().find(|p| p.name.same_name(name))
                 .map(|p| (p.sql_type.clone(), SqlValue::Null)),
             None => self.vars.get_var(name),
         }
@@ -568,11 +569,11 @@ impl<'a> BindContext<'a> {
             _ => return Ok(false),
         };
         let table = self.table_aliases.iter().rev()
-            .filter(|(alias, _)| qualifier.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
-            .find(|(_, meta)| meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)));
+            .filter(|(alias, _)| qualifier.is_none_or(|q| alias.same_name(q)))
+            .find(|(_, meta)| meta.columns.iter().any(|c| c.name.same_name(name)));
         let Some((_, meta)) = table else { return Ok(false) };
         let encrypted = self.table_crypto_map_cached(0, meta.object_id)?;
-        Ok(encrypted.keys().any(|column| column.eq_ignore_ascii_case(name)))
+        Ok(encrypted.keys().any(|column| column.same_name(name)))
     }
 
     pub fn find_temporal_meta_cached(
@@ -679,7 +680,7 @@ impl<'a> BindContext<'a> {
 
         // A failed lookup in an explicit database must never redirect a
         // write to a same-named table in the current catalog.
-        if obj.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.vars.current_database()))
+        if obj.db_name().is_some_and(|db| !db.same_name(&self.vars.current_database()))
             || table.starts_with("##")
         {
             return Err(SqlError::invalid_object(&obj.display()));

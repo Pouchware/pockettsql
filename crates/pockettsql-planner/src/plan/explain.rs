@@ -36,7 +36,8 @@ pub fn try_plan_and_execute(
     vars: &dyn SessionVarsView,
     cfg: PlannerConfig,
 ) -> Result<Option<pockettsql_types::ResultSet>, SqlError> {
-    if !sel.xml_namespaces.is_empty() {
+    // The planner compares and reads text by the collation of the server.
+    if !sel.xml_namespaces.is_empty() || pockettsql_types::collation::other_database_collation().is_some() {
         return Ok(None);
     }
     let rw = rewrite_select(sel);

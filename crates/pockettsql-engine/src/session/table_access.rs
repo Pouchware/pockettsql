@@ -1,5 +1,6 @@
 //! Detect table access before implicit transaction dispatch. A FROM clause
 //! can name only constants, and a scalar expression can read a real table.
+use pockettsql_types::collation::Name;
 use pockettsql_parser::*;
 
 #[derive(Default)]
@@ -78,7 +79,7 @@ impl<'a> Access<'a> {
                     || !self
                         .ctes
                         .iter()
-                        .any(|cte| cte.eq_ignore_ascii_case(name.table_name()))
+                        .any(|cte| cte.same_name(name.table_name()))
             }
             TableFactor::Derived { query, .. } => self.select(query),
             TableFactor::Values { rows, .. } => rows.iter().any(|row| self.any(row)),

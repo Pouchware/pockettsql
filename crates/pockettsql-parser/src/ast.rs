@@ -141,6 +141,7 @@ pub enum Stmt {
     Delete(DeleteStmt),
     CreateDatabase {
         name: String,
+        collation: Option<String>,
     },
     DropDatabase {
         name: String,
@@ -155,6 +156,7 @@ pub enum Stmt {
         change_tracking_retention_minutes: Option<i64>,
         change_tracking_auto_cleanup: Option<bool>,
         encryption: Option<bool>,
+        collation: Option<String>,
     },
     UseDatabase {
         name: String,
@@ -739,6 +741,8 @@ pub enum ResultSetsSpec {
 pub struct ExecStmt {
     /// `EXEC('text')`, which the parser writes as sp_executesql.
     pub dynamic: bool,
+    /// `EXEC @name`: the variable gives the name, and `proc_name` only shows it.
+    pub name_variable: Option<String>,
     pub proc_name: ObjectName,
     pub return_var: Option<String>,
     pub args: Vec<ExecArg>,

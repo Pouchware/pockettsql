@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 pub(super) fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef]) -> bool {
@@ -11,7 +12,7 @@ pub(super) fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef])
                 if let TableFactor::Table { name, alias, .. } = f
                     && alias
                         .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(want))
+                        .is_some_and(|a| a.same_name(want))
                 {
                     return name.parts.len() == 1 && name.table_name().starts_with('@');
                 }
@@ -90,14 +91,14 @@ pub(super) fn build_columns_updated_entry(
     let mut mask = vec![0u8; nbytes];
     let mut names = Vec::with_capacity(updated_col_names.len());
     for uc in updated_col_names {
-        let lower = uc.to_ascii_lowercase();
+        let lower = uc.name_key();
         if !names.contains(&lower) {
             names.push(lower);
         }
         if let Some(pos) = meta
             .columns
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(uc))
+            .position(|c| c.name.same_name(uc))
         {
             mask[pos / 8] |= 1u8 << (pos % 8);
         }
@@ -259,7 +260,7 @@ pub(super) fn build_target_select(
             let expr = assignments
                 .and_then(|asgs| {
                     asgs.iter()
-                        .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
+                        .find(|(n, _)| n.same_name(&c.name))
                         .map(|(_, e)| e.clone())
                 })
                 .unwrap_or_else(|| Expr::CompoundIdent(vec![name.clone(), c.name.clone()]));
@@ -394,7 +395,7 @@ pub(super) fn collect_crypto_tables_from_factor(
             )
             && !cmap.is_empty()
         {
-            let qual = alias.as_deref().unwrap_or(tname).to_ascii_lowercase();
+            let qual = alias.as_deref().unwrap_or(tname).name_key();
             out.push((Some(qual), tm, cmap));
         }
     }
@@ -416,12 +417,12 @@ pub(super) fn find_crypto_in_maps(
     qual: Option<&str>,
     col_name: &str,
 ) -> Option<ColumnCryptoMeta> {
-    let key = col_name.to_ascii_lowercase();
+    let key = col_name.name_key();
     for (qopt, tm, cmap) in maps {
         let qmatch = match qual {
             Some(q) => {
-                qopt.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(q))
-                    || tm.table_name.eq_ignore_ascii_case(q)
+                qopt.as_deref().is_some_and(|x| x.same_name(q))
+                    || tm.table_name.same_name(q)
             }
             None => true,
         };
@@ -453,13 +454,13 @@ pub(super) fn collect_param_crypto_from_expr(
                 (extract_col_ref(left), right.as_ref())
             {
                 if let Some(cm) = find_crypto_in_maps(maps, q, cname) {
-                    out.insert(vname.to_ascii_lowercase(), cm);
+                    out.insert(vname.name_key(), cm);
                 }
             } else if let (Expr::Var(vname), Some((q, cname))) =
                 (left.as_ref(), extract_col_ref(right))
                 && let Some(cm) = find_crypto_in_maps(maps, q, cname)
             {
-                out.insert(vname.to_ascii_lowercase(), cm);
+                out.insert(vname.name_key(), cm);
             }
             collect_param_crypto_from_expr(left, maps, out);
             collect_param_crypto_from_expr(right, maps, out);
@@ -475,7 +476,7 @@ pub(super) fn collect_param_crypto_from_expr(
             {
                 for item in list {
                     if let Expr::Var(vname) = item {
-                        out.insert(vname.to_ascii_lowercase(), cm.clone());
+                        out.insert(vname.name_key(), cm.clone());
                     }
                 }
             }
@@ -547,7 +548,7 @@ pub(super) fn decode_nclob_bytes(bytes: &[u8]) -> String {
 
 pub(super) fn expr_references_any_var(expr: &Expr, names: &[String]) -> bool {
     match expr {
-        Expr::Var(v) => names.iter().any(|n| n.eq_ignore_ascii_case(v)),
+        Expr::Var(v) => names.iter().any(|n| n.same_name(v)),
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }

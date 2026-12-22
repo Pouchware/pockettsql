@@ -1,4 +1,5 @@
 //! PRIMARY KEY and UNIQUE constraints of a table that already exists.
+use pockettsql_types::collation::Name;
 use super::*;
 
 /// A key declaration that a statement adds to a table.
@@ -32,7 +33,7 @@ pub(super) fn check_key_columns(
             return Err(SqlError::constraint_creation(1911, 1, format!(
                 "Column name '{name}' does not exist in the target table or view.")));
         };
-        if columns[..i].iter().any(|c| c.eq_ignore_ascii_case(name)) {
+        if columns[..i].iter().any(|c| c.same_name(name)) {
             return Err(SqlError::constraint_creation(1909, 1, format!(
                 "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
         }
@@ -100,7 +101,7 @@ pub(super) fn duplicate_key(
     let list = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
     let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
     let types: Vec<_> = columns.iter()
-        .filter_map(|name| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| &c.sql_type))
+        .filter_map(|name| meta.columns.iter().find(|c| c.name.same_name(name)).map(|c| &c.sql_type))
         .collect();
     let value = conn.query_row(
         &format!("SELECT {list} FROM {}{filter} GROUP BY {list} HAVING COUNT(*) > 1 ORDER BY {list} LIMIT 1",
@@ -145,7 +146,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
         require_no_primary_key(conn, meta)?;
     }
     check_key_columns(&meta.table_name, key.columns, key.primary, |name| {
-        meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| (c.sql_type.clone(), c.nullable))
+        meta.columns.iter().find(|c| c.name.same_name(name)).map(|c| (c.sql_type.clone(), c.nullable))
     })?;
     determinism::check_indexed(conn, meta, &key.name, key.columns.iter().map(String::as_str)).map_err(as_constraint)?;
     let clustered = match key.clustered {
@@ -157,7 +158,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
     };
     let id = allocate_index_id(conn, meta, clustered).map_err(as_constraint)?;
     check_key_size(&key.name, key.columns.iter().filter_map(|name|
-        meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.sql_type.clone())), clustered)?;
+        meta.columns.iter().find(|c| c.name.same_name(name)).map(|c| c.sql_type.clone())), clustered)?;
     conn.execute_batch(&storage_index_sql(meta, &key.name, key.columns)).map_err(|e| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
             as_constraint(duplicate_key(conn, meta, &key.name, key.columns, None))

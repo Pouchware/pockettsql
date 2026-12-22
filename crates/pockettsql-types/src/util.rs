@@ -238,7 +238,7 @@ pub fn like_collated(
 }
 
 /// Full T-SQL `PATINDEX(pattern, text)` returning 1-based start position or 0 if not found.
-pub fn tsql_patindex_pos(pat: &str, text: &str, ignore_blanks: bool) -> i64 {
+pub fn tsql_patindex_pos(pat: &str, text: &str, collation: crate::Collation, ignore_blanks: bool) -> i64 {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, None);
     let mut end_start = tokens.len();
@@ -259,12 +259,12 @@ pub fn tsql_patindex_pos(pat: &str, text: &str, ignore_blanks: bool) -> i64 {
     let max_start = if has_lead_pct { t.len() } else { 0 };
     for start in 0..=max_start {
         if !has_trail_pct {
-            if match_like_tokens(&t[start..], core, crate::Collation::default(), ignore_blanks) {
+            if match_like_tokens(&t[start..], core, collation, ignore_blanks) {
                 return (start + 1) as i64;
             }
         } else {
             for end in start..=t.len() {
-                if match_like_tokens(&t[start..end], core, crate::Collation::default(), false) {
+                if match_like_tokens(&t[start..end], core, collation, false) {
                     return (start + 1) as i64;
                 }
             }

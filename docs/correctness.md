@@ -4503,4 +4503,29 @@ Differences that remain:
 - `nvarchar` values with two collations are joined; the server gives 451. `CONCAT` gives 468.
 - `UPPER` and `LOWER` of a UTF-8 value keep the declared length; the server makes it longer.
 - `CHECKSUM` and `BINARY_CHECKSUM` have other values than on the server.
-- `CREATE DATABASE ... COLLATE` has no effect.
+
+### Databases with another collation
+
+Measured on SQL Server 2022 and 2025. `CREATE DATABASE` and `ALTER DATABASE ... COLLATE` set the
+collation of new columns, literals, variables, parameters and function results. Earlier versions
+accepted the clause and ignored it. The server keeps `SQL_Latin1_General_CP1_CI_AS`, also in
+tempdb, so a `#temp` column compared with a column of a Turkish database gives 468 unless it has
+`COLLATE DATABASE_DEFAULT`. A table variable has the collation of the database. Column and table
+names follow the collation too: in a Turkish database `ID` is not `id` (207, 208). A backup and a
+replica carry the collation.
+
+Names with other letters than ASCII ignore the case, so `ünvan` finds the column `Ünvan`. Earlier
+versions gave 207 or 208.
+
+`USE` in `EXEC (...)` and `sp_executesql` ends with that batch. `EXEC other.dbo.proc` and
+`EXEC other..sp_executesql` run in the other database, and `EXEC @name` takes the name from a
+variable. The text of `EXEC (...)` is Unicode.
+
+Differences that remain:
+
+- A batch or procedure of another database cannot run inside a transaction or `INSERT ... EXEC`
+  (50000), because a session holds one database for the whole transaction.
+- System procedures other than `sp_executesql` ignore the database in their name.
+- Two names that differ only in case cannot exist together in a case-sensitive database.
+- `ALTER DATABASE ... COLLATE` does not check for objects that depend on the collation (5075, 5072).
+- Statements in these databases do not use the compiled fast path.

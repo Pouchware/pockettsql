@@ -1,4 +1,5 @@
 //! Objects that use a column and so prevent a change of it.
+use pockettsql_types::collation::Name;
 use super::*;
 
 /// What ALTER COLUMN changes. DROP COLUMN has none, and every object blocks it.
@@ -71,7 +72,7 @@ fn blocks(kind: Kind, change: Option<ColumnChange>) -> bool {
 pub(super) fn uses(sql: &str, column: &str) -> Result<bool, SqlError> {
     use pockettsql_parser::{TokenKind, tokenize};
     Ok(tokenize(sql)?.iter().any(|t| matches!(&t.kind,
-        TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.eq_ignore_ascii_case(column))))
+        TokenKind::QuotedIdent(id) | TokenKind::BracketIdent(id) if id.same_name(column))))
 }
 
 /// The names of the columns that a stored expression uses, without repeats.
@@ -148,7 +149,7 @@ fn dependents(conn: &Connection, meta: &TableMeta, column: &ColumnCatalogMeta) -
         "SELECT name, columns_json||char(10)||COALESCE(filter_definition,'') FROM __sys_user_stats WHERE object_id=?1 ORDER BY stats_id", [oid])?
     {
         let (columns, filter) = rest.split_once('\n').unwrap_or((&rest, ""));
-        if columns.split(',').any(|c| c.trim().eq_ignore_ascii_case(name)) || uses(filter, name)? {
+        if columns.split(',').any(|c| c.trim().same_name(name)) || uses(filter, name)? {
             found.push((Kind::Index, format!("The statistics '{statistics}' is dependent on column '{name}'.")));
         }
     }

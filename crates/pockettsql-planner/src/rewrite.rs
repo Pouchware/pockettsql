@@ -755,6 +755,7 @@ pub fn simplify_expr_with_nullability(expr: &Expr, is_non_nullable: &dyn Fn(&Exp
 
 /// Equality of two `varchar` constants in the default collation.
 fn same_text(a: &str, b: &str) -> bool {
-    let page = pockettsql_types::CodePage::latin1();
-    pockettsql_types::compare_ci_as(&page.fit(a), &page.fit(b)).is_eq()
+    let rules = pockettsql_types::Collation::of_database();
+    let key = |s: &str| rules.fold(pockettsql_types::SqlType::VarChar(None).held_text(s).trim_end_matches(' '));
+    key(a) == key(b)
 }

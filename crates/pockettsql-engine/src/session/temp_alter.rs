@@ -1,5 +1,6 @@
 //! ALTER TABLE and constraint diagnostics for local temporary tables, which
 //! have no rows in the system catalog.
+use pockettsql_types::collation::Name;
 use super::*;
 
 use super::security_ddl::DuplicateKey;
@@ -84,7 +85,7 @@ impl TempDefinition {
 }
 
 fn same(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    a.same_name(b)
 }
 
 fn missing(action: &str, column: &str, table: &TableMeta) -> SqlError {
@@ -475,7 +476,7 @@ impl Session {
     }
 
     pub(super) fn alter_temp_table(&mut self, stmt: &AlterTableStmt) -> Result<(), SqlError> {
-        let key = stmt.name.table_name().to_ascii_lowercase();
+        let key = stmt.name.table_name().name_key();
         let old = self.temp_tables.get(&key).cloned().ok_or_else(|| SqlError::new(4902, 16, 1, format!(
             "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", stmt.name.table_name())))?;
         let mut definition = self.temp_definitions.get(&old.physical_name).cloned()

@@ -108,6 +108,7 @@ use pockettsql_engine::session::transaction_events::{Change, Trace};
 
 pub(crate) struct Notifications {
     active: bool,
+    collation: Option<&'static pockettsql_types::CollationInfo>,
     events: std::iter::Peekable<std::vec::IntoIter<(usize, Change, [u8; 8])>>,
 }
 
@@ -121,12 +122,19 @@ impl From<Trace> for Notifications {
     fn from(trace: Trace) -> Self {
         Self {
             active: trace.initially_active,
+            collation: trace.collation,
             events: trace.events.into_iter().peekable(),
         }
     }
 }
 
 impl Notifications {
+    /// Output parameters and variants have the collation of the database.
+    pub fn enter_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
+        pockettsql_types::collation::DatabaseCollation::enter(
+            self.collation.unwrap_or_else(pockettsql_types::CollationInfo::server))
+    }
+
     pub fn emit(&mut self, buf: &mut Vec<u8>, position: usize) {
         while let Some((_, change, id)) = self.events.next_if(|e| e.0 <= position) {
             self.active = matches!(change, Change::Begin);

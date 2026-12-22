@@ -3,6 +3,7 @@
 //! Tables, modules, synonyms and sequences share one namespace in a schema.
 //! The numbers, states and spellings are measurements of SQL Server 2022: some
 //! errors repeat the name as written, others only its last part.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_parser::{AlterTableAction, ModuleWrite};
 
@@ -44,7 +45,7 @@ fn cannot_drop(state: u8, word: &str, name: &str) -> SqlError {
 fn unique_columns<'a>(names: impl Iterator<Item = &'a str>, table: &str) -> Result<(), SqlError> {
     let mut seen = HashSet::new();
     for name in names {
-        if !seen.insert(name.to_ascii_lowercase()) {
+        if !seen.insert(name.name_key()) {
             return Err(duplicate_column(3, name, table));
         }
     }
@@ -85,7 +86,7 @@ impl Session {
     pub(super) fn uncallable(&self, called: &str) -> Result<Option<SqlError>, SqlError> {
         let name = ObjectName { parts: called.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect() };
         if let Some(db) = name.db_name().filter(|db| !db.is_empty())
-            && !self.instance.list_databases()?.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(db))
+            && !self.instance.list_databases()?.iter().any(|(_, known, ..)| known.same_name(db))
         {
             return Ok(Some(SqlError::new(911, 16, 4, format!(
                 "Database '{db}' does not exist. Make sure that the name is entered correctly."))));
@@ -144,7 +145,7 @@ impl Session {
         let exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)",
             params![schema], |row| row.get(0)).map_err(|e| self.map_sqlite_err(e))?;
-        if exists || ["dbo", "sys", "information_schema", "guest"].iter().any(|s| s.eq_ignore_ascii_case(schema)) {
+        if exists || ["dbo", "sys", "information_schema", "guest"].iter().any(|s| s.same_name(schema)) {
             return Ok(());
         }
         Err(SqlError::new(2760, 16, 1, format!(
@@ -206,7 +207,7 @@ impl Session {
             .and_then(Iterator::collect::<Result<Vec<_>, _>>).map_err(|e| self.map_sqlite_err(e))?;
         Ok(definitions.into_iter().find(|(_, definition)| {
             pockettsql_parser::definition::called_functions(definition).iter()
-                .any(|(s, f)| s.eq_ignore_ascii_case(schema) && f.eq_ignore_ascii_case(function))
+                .any(|(s, f)| s.same_name(schema) && f.same_name(function))
         }).map(|(user, _)| user))
     }
 
@@ -261,7 +262,7 @@ impl Session {
             _ => None,
         });
         for name in keys.chain(index.included_columns.iter().map(String::as_str)) {
-            if !table.columns.iter().any(|column| column.name.eq_ignore_ascii_case(name)) {
+            if !table.columns.iter().any(|column| column.name.same_name(name)) {
                 return Err(SqlError::new(1911, 16, 1, format!(
                     "Column name '{name}' does not exist in the target table or view.")));
             }
@@ -290,7 +291,7 @@ impl Session {
         unique_columns(added(), stmt.name.table_name())?;
         let table = self.resolve_user_table(&stmt.name)?;
         for name in added() {
-            if table.columns.iter().any(|column| column.name.eq_ignore_ascii_case(name)) {
+            if table.columns.iter().any(|column| column.name.same_name(name)) {
                 return Err(duplicate_column(4, name, &shown));
             }
         }
@@ -300,7 +301,7 @@ impl Session {
     pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {
         let table = name.table_name();
         if is_temp_or_var_obj(name) && !table.starts_with("##") {
-            return table.starts_with('@') || self.temp_tables.contains_key(&table.to_ascii_lowercase());
+            return table.starts_with('@') || self.temp_tables.contains_key(&table.name_key());
         }
         self.resolve_user_table(name).is_ok()
     }
@@ -372,7 +373,7 @@ impl Session {
                 }
             }
             Stmt::DropDatabase { name, if_exists: false } => {
-                if self.instance.list_databases()?.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(name)) {
+                if self.instance.list_databases()?.iter().any(|(_, known, ..)| known.same_name(name)) {
                     return Ok(());
                 }
                 Err(cannot_drop(1, "database", name))

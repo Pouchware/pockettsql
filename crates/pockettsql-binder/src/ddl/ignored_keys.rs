@@ -1,5 +1,6 @@
 //! Keys with IGNORE_DUP_KEY. An INSERT skips each row that repeats such a key.
 //! MERGE and UPDATE report the violation like for any other key.
+use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::schema::identity_state_table;
 
@@ -21,7 +22,7 @@ pub fn install_ignored_keys(conn: &Connection, meta: &TableMeta, keys: &[Vec<Str
     for key in keys {
         let mut terms = Vec::with_capacity(key.len());
         for name in key {
-            let column = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+            let column = meta.columns.iter().find(|c| c.name.same_name(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?;
             let stored = crate::expr::BoundExpr {
                 sql: format!("k.{}", sqlite_ident(&column.name)),

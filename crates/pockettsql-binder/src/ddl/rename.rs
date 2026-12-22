@@ -1,5 +1,6 @@
 //! Change the name of a table, a column, an index or a constraint in the
 //! catalog together with the storage objects that contain the name.
+use pockettsql_types::collation::Name;
 use super::*;
 
 fn storage(error: rusqlite::Error) -> SqlError {
@@ -53,7 +54,7 @@ fn rename_clause(conn: &Connection, meta: &TableMeta, old: &str, new: &str) -> R
     let prefix = format!("CONSTRAINT {} ", sqlite_ident(old));
     let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
     let Some(clause) = clauses.iter_mut()
-        .find(|c| c.trim_start().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix)))
+        .find(|c| c.trim_start().get(..prefix.len()).is_some_and(|start| start.same_name(&prefix)))
     else { return Ok(()) };
     *clause = format!("CONSTRAINT {} {}", sqlite_ident(new), &clause.trim_start()[prefix.len()..]);
     pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, None)
@@ -121,7 +122,7 @@ pub fn column_use(conn: &Connection, meta: &TableMeta, column: &str) -> Result<O
     }
     if meta.columns.iter().any(|c| c.is_computed) {
         let clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
-        for computed in meta.columns.iter().filter(|c| c.is_computed && !c.name.eq_ignore_ascii_case(column)) {
+        for computed in meta.columns.iter().filter(|c| c.is_computed && !c.name.same_name(column)) {
             let quoted = sqlite_ident(&computed.name);
             let definition = clauses.iter().find_map(|sql| sql.trim_start().strip_prefix(&quoted));
             if definition.is_some_and(|sql| dependents::uses(sql, column).unwrap_or(true)) {
@@ -160,7 +161,7 @@ pub fn rename_column(conn: &Connection, meta: &TableMeta, old: &str, new: &str) 
                     .collect::<Result<Vec<_>, _>>()).map_err(storage)?;
             for (id, list) in rows {
                 let changed = list.split(',')
-                    .map(|name| if name.trim().eq_ignore_ascii_case(old) { new } else { name })
+                    .map(|name| if name.trim().same_name(old) { new } else { name })
                     .collect::<Vec<_>>().join(",");
                 if changed != list {
                     conn.execute(&format!("UPDATE {table} SET {field}=?2 WHERE rowid=?1"), params![id, changed]).map_err(storage)?;

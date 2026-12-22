@@ -1,9 +1,11 @@
+use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 
 use pockettsql_catalog::find_fulltext_index;
 use pockettsql_parser::{
     BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
 };
+use pockettsql_types::collation::database_collation;
 use pockettsql_types::{SqlError, SqlType, SqlValue, parse_guid_str};
 
 use crate::binder::{BindContext, ScopeColumn};
@@ -66,7 +68,7 @@ impl BoundExpr {
 }
 
 pub(crate) fn unicode_order_suffix(ty: &SqlType, name: Option<&str>) -> &'static str {
-    let name = name.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+    let name = name.unwrap_or_else(|| database_collation().name);
     if pockettsql_types::collation::comparison_name(name, ty) == pockettsql_types::collation::UNICODE_WORD {
         " COLLATE TSQL_UNICODE_WORD_CI_AS"
     } else { "" }
@@ -281,7 +283,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
             v.sql_type = ty.clone();
         }
     } else if let Some(lhs) = values.first_mut() && lhs.sql_type.is_string() {
-        let coll = collation.as_deref().unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+        let coll = collation.as_deref().unwrap_or_else(|| database_collation().name);
         let coll = pockettsql_types::collation::comparison_name(coll, &lhs.sql_type);
         lhs.sql = format!("({}) COLLATE {coll}", lhs.sql);
     }
@@ -603,7 +605,7 @@ fn lower_with_origin(
 ) -> Result<BoundExpr, SqlError> {
     let mut value = lower_value(expr, ctx, scope, identity)?;
     if value.sql_type.is_string() && text_input(expr).is_some() {
-        let name = projected_collation(expr, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+        let name = projected_collation(expr, ctx).unwrap_or_else(|| database_collation().name);
         value.sql = format!("({} COLLATE {name})", value.sql);
     }
     Ok(value)
@@ -681,7 +683,7 @@ fn lower_value(
         Expr::Var(name) => {
             let (ty, val) = ctx.resolve_var(name)?;
             let idx = ctx.push_var_param(name, val);
-            let slot = ctx.running.as_ref().and_then(|slots| slots.get(&name.to_ascii_lowercase()));
+            let slot = ctx.running.as_ref().and_then(|slots| slots.get(&name.name_key()));
             Ok(BoundExpr {
                 sql: slot.map_or_else(|| format!("?{idx}"), |slot| format!("tsql_running({slot}, ?{idx})")),
                 sql_type: ty,
@@ -715,7 +717,7 @@ fn lower_value(
             let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
             if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
                 let key = pockettsql_catalog::schema::storage_rowid(scope.iter()
-                    .filter(|c| c.qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(&parts[0])))
+                    .filter(|c| c.qualifier.as_deref().is_some_and(|q| q.same_name(&parts[0])))
                     .map(|c| c.physical_name.as_str()))?;
                 return Ok(BoundExpr {
                     sql: format!("{}.{key}", sqlite_ident(&parts[0])),
@@ -1720,7 +1722,7 @@ fn lower_value(
             let canon = pockettsql_types::canonical_collation_name(collation).ok_or_else(|| {
                 SqlError::new(448, 16, 1, format!("Invalid collation '{collation}'."))
             })?;
-            let page = pockettsql_types::CollationInfo::find(canon).map_or(1252, |info| info.code_page);
+            let page = pockettsql_types::CollationInfo::find(canon).unwrap_or_else(database_collation).code_page;
             let sql = if be.sql_type.is_ansi() && page != helpers::code_page(expr, ctx) {
                 format!("tsql_fit({}, {page})", be.sql)
             } else {

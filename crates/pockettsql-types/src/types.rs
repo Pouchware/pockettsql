@@ -127,7 +127,10 @@ impl SqlType {
     /// Text in a variable or parameter of this type. The types without N hold
     /// only the characters of the database code page.
     pub fn held_text<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.is_ansi() { crate::CodePage::latin1().fit(s) } else { std::borrow::Cow::Borrowed(s) }
+        match crate::collation::database_page().filter(|_| self.is_ansi()) {
+            Some(page) => page.fit(s),
+            None => std::borrow::Cow::Borrowed(s),
+        }
     }
 
     /// `char`, `varchar` and `text`.

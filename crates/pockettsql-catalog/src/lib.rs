@@ -46,7 +46,7 @@ pub use schema::{
     find_module, find_synonym, find_table, find_table_type, find_temporal_meta,
     find_triggers_for_table, initialize_db_catalog, load_columns, load_table_indexes,
     physical_table_name, record_check_constraint, resolve_sql_type_alias, resolve_system_view,
-    set_trigger_disabled, sync_configs_cache, sync_databases_cache,
+    set_trigger_disabled, sync_configs_cache, sync_databases_cache, store_database_collation, stored_database_collation, DatabaseRow,
     sync_dm_hadr_replica_states_cache, sync_dm_tran_locks_cache, sync_messages_cache,
     sync_server_role_members_cache, sync_server_principals_cache, sync_syslogins_cache, upsert_extended_property, upsert_module,
     upsert_module_parameters, upsert_temporal_meta, upsert_trigger, upsert_trigger_with_scope,

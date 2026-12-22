@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 use super::write_candidate::KeyValues;
@@ -85,7 +86,7 @@ impl DuplicateKey {
         let mut rows = stmt.query(rusqlite::params_from_iter(params)).ok()?;
         let row = rows.next().ok()??;
         self.columns.iter().map(|key| {
-            let i = input.columns.iter().position(|(name, _)| name.eq_ignore_ascii_case(key))?;
+            let i = input.columns.iter().position(|(name, _)| name.same_name(key))?;
             Some((row.get(i).ok()?, input.columns[i].1.clone()))
         }).collect()
     }
@@ -468,7 +469,7 @@ impl Session {
         constraints: &[TableConstraint],
         if_not_exists: bool,
     ) -> Result<TableMeta, SqlError> {
-        if if_not_exists && let Some(existing) = self.temp_tables.get(&name.to_ascii_lowercase()) {
+        if if_not_exists && let Some(existing) = self.temp_tables.get(&name.name_key()) {
             return Ok(existing.clone());
         }
         self.create_temp_storage(name, columns, constraints, InitialRows::Copied(&[]))
@@ -484,7 +485,7 @@ impl Session {
     pub(super) fn create_temp_storage(
         &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial: InitialRows<'_>,
     ) -> Result<TableMeta, SqlError> {
-        let key = name.to_ascii_lowercase();
+        let key = name.name_key();
         if let Some(existing) = self.temp_tables.get(&key) {
             let mut error = SqlError::object_already_exists(name);
             // The compiler already sees a table of an earlier batch.
@@ -513,13 +514,13 @@ impl Session {
         for c in constraints {
             if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
                 for pc in pkc {
-                    pk_cols.push(pc.to_ascii_lowercase());
+                    pk_cols.push(pc.name_key());
                 }
             }
         }
         for col in columns {
-            if col.is_primary_key && !pk_cols.contains(&col.name.to_ascii_lowercase()) {
-                pk_cols.push(col.name.to_ascii_lowercase());
+            if col.is_primary_key && !pk_cols.contains(&col.name.name_key()) {
+                pk_cols.push(col.name.name_key());
             }
         }
 
@@ -534,7 +535,7 @@ impl Session {
                         .unwrap_or_else(|_| (col.sql_type.clone(), None))
                 };
                 let eff_nullable = col.nullable.or(alias_null);
-                let is_pk = col.is_primary_key || pk_cols.contains(&col.name.to_ascii_lowercase());
+                let is_pk = col.is_primary_key || pk_cols.contains(&col.name.name_key());
                 let col_collation = if eff_ty.is_string() {
                     Some(
                         types[i].2.unwrap_or(pockettsql_types::DEFAULT_COLLATION).to_string(),
@@ -666,7 +667,7 @@ impl Session {
     }
 
     pub(super) fn drop_temp_table(&mut self, name: &str, if_exists: bool) -> Result<(), SqlError> {
-        let key = name.to_ascii_lowercase();
+        let key = name.name_key();
         if let Some(meta) = self.temp_tables.get(&key) {
             self.conn
                 .execute_batch(&format!(
@@ -920,7 +921,7 @@ impl Session {
         self.temp_tables.retain(|key, meta| key.starts_with('@') || physical.contains(&meta.physical_name));
         for (phys, meta) in &self.dropped_temps {
             if physical.contains(phys) {
-                self.temp_tables.insert(meta.table_name.to_ascii_lowercase(), meta.clone());
+                self.temp_tables.insert(meta.table_name.name_key(), meta.clone());
             }
         }
         let mut rt = self.runtime.write();
@@ -1110,7 +1111,7 @@ impl Session {
         let mut cte_names: Vec<String> = sel
             .ctes
             .iter()
-            .map(|c| c.name.to_ascii_lowercase())
+            .map(|c| c.name.name_key())
             .collect();
         for c in &sel.ctes {
             self.check_select_permissions_inner(&c.query, user, &cte_names)?;
@@ -1126,7 +1127,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let mut cte_names = outer_ctes.to_vec();
         for c in &sel.ctes {
-            cte_names.push(c.name.to_ascii_lowercase());
+            cte_names.push(c.name.name_key());
             self.check_select_permissions_inner(&c.query, user, &cte_names)?;
         }
         self.check_set_expr_permissions(&sel.body, user, &mut cte_names)
@@ -1163,7 +1164,7 @@ impl Session {
             TableFactor::Table { name, .. } => {
                 if is_temp_or_var_obj(name)
                     || (name.schema_name().is_none()
-                        && cte_names.contains(&name.table_name().to_ascii_lowercase()))
+                        && cte_names.contains(&name.table_name().name_key()))
                 {
                     return Ok(());
                 }
@@ -1331,7 +1332,7 @@ impl Session {
         let matching: Vec<_> = all_idxs
             .into_iter()
             .filter(|(_, nm, ..)| match index_name {
-                Some(target) => nm.eq_ignore_ascii_case(target),
+                Some(target) => nm.same_name(target),
                 None => true,
             })
             .collect();
@@ -1438,7 +1439,7 @@ impl Session {
                                     col_exprs.push(format!("{} {dir}", sqlite_ident(&cname)));
                                     key_names.push(cname);
                                 } else if !is_unique
-                                    && !key_names.iter().any(|k| k.eq_ignore_ascii_case(&cname))
+                                    && !key_names.iter().any(|k| k.same_name(&cname))
                                 {
                                     col_exprs.push(format!("{} ASC", sqlite_ident(&cname)));
                                 }

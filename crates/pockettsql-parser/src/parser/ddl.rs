@@ -40,13 +40,14 @@ impl<'a> Parser<'a> {
                 return Ok(Stmt::NoOp);
             }
             let name = self.parse_identifier()?;
+            let mut collation = None;
             loop {
                 if self.eat_kw("CONTAINMENT") {
                     if self.eat_tok(&TokenKind::Eq) {
                         let _ = self.parse_identifier()?;
                     }
                 } else if self.eat_kw("COLLATE") {
-                    let _ = self.parse_identifier()?;
+                    collation = Some(self.parse_identifier()?);
                 } else if self.eat_kw("ON") {
                     let _ = self.eat_kw("PRIMARY");
                     loop {
@@ -97,7 +98,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            return Ok(Stmt::CreateDatabase { name });
+            return Ok(Stmt::CreateDatabase { name, collation });
         }
         if !or_alter && self.eat_kw("SCHEMA") {
             let name = if self.eat_kw("AUTHORIZATION") {

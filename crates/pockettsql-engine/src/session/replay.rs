@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::{ParsedBatchEntry, Session, SqlError, SqlType, Stmt, helpers::render_tsql_literal};
 
 /// Transaction control changes replay semantics even though it does not
@@ -37,7 +38,7 @@ fn local_statement(stmt: &Stmt) -> bool {
             "SHOWPLAN_ALL",
         ]
         .iter()
-        .any(|name| opt.option.eq_ignore_ascii_case(name)),
+        .any(|name| opt.option.same_name(name)),
         _ => false,
     }
 }
@@ -234,6 +235,7 @@ impl Session {
         parsed: &ParsedBatchEntry,
         inputs: Option<StatementInputs>,
     ) -> Result<(), SqlError> {
+        let _collation = self.enter_database_collation();
         if !self.archiving_suppressed
             || !self.replication_suppressed
             || self.pending_bulk.is_some()
@@ -274,7 +276,7 @@ impl Session {
             }
             outcome
         } else if let Some((db, checkpoint)) = restore
-            && self.current_db().eq_ignore_ascii_case(db)
+            && self.current_db().same_name(db)
             && self.terminal_replay(parsed)
         {
             // Only a terminal outer COMMIT can safely acknowledge the entry.
@@ -319,7 +321,7 @@ impl Session {
             ));
         }
         if let Some((canonical, checkpoint)) = restore {
-            if !self.current_db().eq_ignore_ascii_case(canonical) {
+            if !self.current_db().same_name(canonical) {
                 return Err(SqlError::internal(
                     "Replay changed the restore target database",
                 ));
@@ -382,7 +384,7 @@ impl Session {
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .next()
                 .unwrap_or_default();
-            names.insert(name.to_ascii_lowercase());
+            names.insert(name.name_key());
         }
         let mut record = String::new();
         for name in names {

@@ -1,5 +1,6 @@
 //! SQLite takes a value from any row for a column that is not grouped.
 //! SQL Server refuses such a query, so check it before it is lowered.
+use pockettsql_types::collation::Name;
 use super::group_windows::children;
 use super::*;
 use pockettsql_parser::WindowSpec;
@@ -107,7 +108,7 @@ enum Place { SelectList, Having, OrderBy }
 pub(super) fn is_aggregate_name(name: &str) -> bool {
     ["COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP", "STRING_AGG", "CHECKSUM_AGG",
      "APPROX_COUNT_DISTINCT", "APPROX_PERCENTILE_CONT", "APPROX_PERCENTILE_DISC"]
-        .iter().any(|a| name.eq_ignore_ascii_case(a))
+        .iter().any(|a| name.same_name(a))
 }
 
 fn is_aggregate(e: &Expr) -> bool {
@@ -135,7 +136,7 @@ fn parts(e: &mut Expr) -> Vec<&mut Expr> {
 
 fn takes_datepart(name: &str) -> bool {
     ["DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC", "DATE_BUCKET"]
-        .iter().any(|f| name.eq_ignore_ascii_case(f))
+        .iter().any(|f| name.same_name(f))
 }
 
 fn has_aggregate(e: &mut Expr) -> bool {
@@ -226,7 +227,7 @@ impl Block<'_> {
             let output = match &o.expr {
                 Expr::Int(n) => n.parse::<usize>().ok().and_then(|n| outputs.get(n.wrapping_sub(1))).map(|(_, expr)| expr),
                 Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => {
-                    let mut named = outputs.iter().filter(|(output, _)| output.eq_ignore_ascii_case(name));
+                    let mut named = outputs.iter().filter(|(output, _)| output.same_name(name));
                     let first = named.next();
                     if named.next().is_some() {
                         return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
@@ -270,8 +271,8 @@ impl Block<'_> {
     /// An expression of ORDER BY reads the columns of FROM and no alias.
     fn unbound_alias(&self, e: &mut Expr, outputs: &[(&str, Expr)]) -> Option<String> {
         if let Expr::Ident(name) = e {
-            return (outputs.iter().any(|(output, _)| output.eq_ignore_ascii_case(name))
-                && !self.scope.iter().any(|c| c.display_name.eq_ignore_ascii_case(name))).then(|| name.clone());
+            return (outputs.iter().any(|(output, _)| output.same_name(name))
+                && !self.scope.iter().any(|c| c.display_name.same_name(name))).then(|| name.clone());
         }
         parts(e).into_iter().find_map(|part| self.unbound_alias(part, outputs))
     }
@@ -280,7 +281,7 @@ impl Block<'_> {
         let qualifier = if let SelectItem::QualifiedWildcard(name) = wildcard { Some(name.table_name().to_owned()) } else { None };
         self.scope.iter().enumerate()
             .filter(move |(_, c)| !c.hidden && qualifier.as_ref()
-                .is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(q))))
+                .is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.same_name(q))))
             .map(|(at, _)| at)
     }
 
@@ -288,8 +289,8 @@ impl Block<'_> {
     /// ambiguous one and an outer reference are left to the binder.
     fn local(&self, names: &[&str]) -> Option<usize> {
         let (column, rest) = names.split_last()?;
-        let mut found = self.scope.iter().enumerate().filter(|(_, c)| c.display_name.eq_ignore_ascii_case(column)
-            && rest.last().is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(q))));
+        let mut found = self.scope.iter().enumerate().filter(|(_, c)| c.display_name.same_name(column)
+            && rest.last().is_none_or(|q| c.qualifier.as_ref().is_some_and(|name| name.same_name(q))));
         let (at, _) = found.next()?;
         (found.next().is_none()).then_some(at)
     }
@@ -351,7 +352,7 @@ impl Block<'_> {
         let Some(qualifier) = &column.qualifier else { return column.display_name.clone() };
         let table = self.query.from.iter().flat_map(TableRef::relations).find_map(|factor| match factor {
             TableFactor::Table { name, alias, .. }
-                if alias.as_deref().unwrap_or(name.table_name()).eq_ignore_ascii_case(qualifier) => Some(name.parts.join(".")),
+                if alias.as_deref().unwrap_or(name.table_name()).same_name(qualifier) => Some(name.parts.join(".")),
             _ => None,
         });
         format!("{}.{}", table.as_ref().unwrap_or(qualifier), column.display_name)

@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use chrono::Utc;
 use pockettsql_catalog::{ensure_schema, find_module, find_table};
 use pockettsql_parser::{ObjectName, PermKind, SecurableClass};
@@ -23,7 +24,7 @@ fn find_principal_id(conn: &Connection, name: &str, req_type: Option<&str>) -> R
         .optional()
         .map_err(|e| SqlError::internal(e.to_string()))?;
     match (row, req_type) {
-        (Some((pid, ty)), Some(req)) if ty.eq_ignore_ascii_case(req) => Ok(Some(pid)),
+        (Some((pid, ty)), Some(req)) if ty.same_name(req) => Ok(Some(pid)),
         (Some((pid, _)), None) => Ok(Some(pid)),
         _ => Ok(None),
     }
@@ -244,7 +245,7 @@ pub(crate) fn exec_permission_stmt(
             SecurableClass::Schema => ("SCHEMA", lookup(
                 "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![name])?.ok_or_else(|| missing("schema"))?),
-            SecurableClass::Database if name.eq_ignore_ascii_case(db_name) => ("DATABASE", 0),
+            SecurableClass::Database if name.same_name(db_name) => ("DATABASE", 0),
             SecurableClass::Database => return Err(missing("database")),
             SecurableClass::Type => ("TYPE", lookup(
                 "SELECT t.id FROM (SELECT user_type_id AS id, schema_id, name FROM __sys_alias_types
@@ -443,7 +444,7 @@ pub(crate) fn check_object_permission_with_chain(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or_else(|_| ("dbo".to_string(), object_id.to_string()));
-    if ownership_chain_schema.is_some_and(|cs| cs.eq_ignore_ascii_case(&schema_name)) {
+    if ownership_chain_schema.is_some_and(|cs| cs.same_name(&schema_name)) {
         return Ok(());
     }
     let principals = collect_principal_and_roles(conn, user);

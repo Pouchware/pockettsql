@@ -1,5 +1,6 @@
 //! Computed columns that cannot be stored or indexed.
 
+use pockettsql_types::collation::Name;
 use super::*;
 use rusqlite::OptionalExtension;
 use pockettsql_parser::definition::{called_functions, calls_nondeterministic};
@@ -30,7 +31,7 @@ pub(super) fn check_declared(
 ) -> Result<(), SqlError> {
     let key = |name: &str| constraints.iter().any(|c| match c {
         TableConstraint::PrimaryKey { columns, .. } | TableConstraint::Unique { columns, .. } =>
-            columns.iter().any(|c| c.eq_ignore_ascii_case(name)),
+            columns.iter().any(|c| c.same_name(name)),
         _ => false,
     });
     for column in columns {
@@ -53,7 +54,7 @@ pub(super) fn check_indexed<'a>(
     conn: &Connection, meta: &TableMeta, index: &str, names: impl Iterator<Item = &'a str>,
 ) -> Result<(), SqlError> {
     for name in names {
-        let Some(column) = meta.columns.iter().find(|c| c.is_computed && c.name.eq_ignore_ascii_case(name)) else { continue };
+        let Some(column) = meta.columns.iter().find(|c| c.is_computed && c.name.same_name(name)) else { continue };
         let definition: Option<String> = conn.query_row(
             "SELECT computed_definition FROM __sys_columns WHERE object_id=?1 AND column_id=?2",
             params![meta.object_id, column.column_id], |r| r.get(0),

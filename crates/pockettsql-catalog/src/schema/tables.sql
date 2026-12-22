@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS __sys_databases_cache (
     database_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
     create_date TEXT NOT NULL,
-    compatibility_level INTEGER NOT NULL DEFAULT 160
+    compatibility_level INTEGER NOT NULL DEFAULT 160,
+    collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'
 );
 
 CREATE TABLE IF NOT EXISTS __sys_servers_cache (

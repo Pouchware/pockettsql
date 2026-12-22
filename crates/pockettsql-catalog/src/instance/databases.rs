@@ -5,9 +5,40 @@ impl Instance {
     pub fn get_database_compat_level(&self, name: &str) -> Result<i32, SqlError> {
         let dbs = self.list_databases()?;
         dbs.into_iter()
-            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, _, _, c)| c)
+            .find(|(_, n, ..)| n.eq_ignore_ascii_case(name))
+            .map(|(_, _, _, level, _)| level)
             .ok_or_else(|| SqlError::database_not_found(name))
+    }
+
+    pub fn database_collation(&self, name: &str) -> Result<&'static CollationInfo, SqlError> {
+        let dbs = self.list_databases()?;
+        let row = dbs.iter().find(|(_, n, ..)| n.eq_ignore_ascii_case(name)).ok_or_else(|| SqlError::database_not_found(name))?;
+        Ok(CollationInfo::find(&row.4).unwrap_or_else(CollationInfo::server))
+    }
+
+    /// Existing columns keep their collation.
+    pub fn set_database_collation(&self, name: &str, collation: &'static CollationInfo) -> Result<(), SqlError> {
+        let canonical = self.resolve_database_name(name)?.ok_or_else(|| SqlError::database_not_found(name))?;
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", Arc::clone(&rt))?;
+        let _guard = self.catalog_lock.lock();
+        let conn = self.open_raw_db(&canonical, rt)?;
+        retry_locked(|| store_database_collation(&conn, collation.name))?;
+        self.record_collation(&master, &canonical, collation.name)?;
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let dbs = retry_locked(|| self.list_databases_from(&master))?;
+        sync_databases_cache(&master, &dbs)?;
+        self.initialized_dbs.lock().insert("master".to_string(), ver);
+        self.bump_db_schema_version(&canonical);
+        Ok(())
+    }
+
+    pub(super) fn record_collation(&self, master: &Connection, name: &str, collation: &str) -> Result<(), SqlError> {
+        retry_locked(|| master.execute(
+            "UPDATE __master_databases SET collation_name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![collation, name],
+        ).map_err(storage_error))?;
+        Ok(())
     }
 
     pub fn set_database_compat_level(&self, name: &str, level: i32) -> Result<(), SqlError> {
@@ -56,6 +87,10 @@ impl Instance {
     }
 
     pub fn create_database(&self, name: &str) -> Result<(), SqlError> {
+        self.create_database_with(name, pockettsql_types::DEFAULT_COLLATION)
+    }
+
+    pub fn create_database_with(&self, name: &str, collation: &str) -> Result<(), SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
         let _guard = self.catalog_lock.lock();
@@ -83,12 +118,13 @@ impl Instance {
                 .map_err(storage_error)?;
         }
         initialize_db_catalog(&conn)?;
+        store_database_collation(&conn, collation)?;
         let mut keys = self.storage_keys.write();
         crate::schema::catalog_transaction(&master, |master| {
         master
             .execute(
-                "INSERT INTO __master_databases (name, create_date, compatibility_level) VALUES (?1, ?2, ?3)",
-                params![name, now, def_compat],
+                "INSERT INTO __master_databases (name, create_date, compatibility_level, collation_name) VALUES (?1, ?2, ?3, ?4)",
+                params![name, now, def_compat, collation],
             )
             .map_err(storage_error)?;
 
@@ -416,9 +452,9 @@ impl Instance {
         bypass_restoring: bool,
     ) -> Result<(String, Connection), SqlError> {
         let dbs = self.list_databases()?;
-        let (_, canonical, _, compat) = dbs
+        let (_, canonical, _, compat, collation) = dbs
             .into_iter()
-            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(db_name))
+            .find(|(_, n, ..)| n.eq_ignore_ascii_case(db_name))
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
         if !bypass_restoring && self.is_database_restoring(&canonical) {
             return Err(SqlError::new(
@@ -433,6 +469,7 @@ impl Instance {
             rt_w.db_name = canonical.clone();
             rt_w.server_version = self.sql_version();
             rt_w.compat_level = compat;
+            rt_w.collation = CollationInfo::find(&collation).unwrap_or_else(CollationInfo::server);
         }
         let conn = self.open_raw_db(&canonical, runtime)?;
         self.ensure_db_initialized(&canonical, &conn)?;

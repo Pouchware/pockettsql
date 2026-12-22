@@ -10,6 +10,7 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_service_queues ADD COLUMN activation_procedure TEXT NULL",
         "ALTER TABLE __sys_service_queues ADD COLUMN max_queue_readers INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE __sys_databases_cache ADD COLUMN compatibility_level INTEGER NOT NULL DEFAULT 160",
+        "ALTER TABLE __sys_databases_cache ADD COLUMN collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'",
         "ALTER TABLE __sys_indexes ADD COLUMN is_unique_constraint INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_indexes ADD COLUMN has_filter INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_indexes ADD COLUMN filter_definition TEXT NULL",

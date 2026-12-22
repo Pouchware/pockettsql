@@ -1,5 +1,6 @@
 //! The number of arguments that each built-in function takes. SQL Server
 //! checks it before anything else.
+use pockettsql_types::collation::Name;
 use pockettsql_parser::{Expr, FunctionArg};
 use pockettsql_types::{SqlError, SqlType, SqlValue};
 
@@ -40,7 +41,7 @@ pub(super) fn check(name: &str, count: usize, compat: i32) -> Result<(), SqlErro
         ("CHOOSE", 0 | 1) | ("CHECKSUM" | "BINARY_CHECKSUM", 0) => {
             let least = if name == "CHOOSE" { 2 } else { 1 };
             return Err(SqlError::new(1076, 15, 1, format!(
-                "Function '{}' requires at least {least} argument(s).", name.to_ascii_lowercase())));
+                "Function '{}' requires at least {least} argument(s).", name.name_key())));
         }
         _ => {}
     }
@@ -53,7 +54,7 @@ pub(super) fn check(name: &str, count: usize, compat: i32) -> Result<(), SqlErro
     let shown = match name {
         "TRIM" => "Trim".to_owned(),
         _ if is_aggregate(name) => name.to_owned(),
-        _ => name.to_ascii_lowercase(),
+        _ => name.name_key(),
     };
     let state = if compat >= 170 && matches!(name, "JSON_VALUE" | "JSON_QUERY") { 2 } else { 1 };
     Err(if min == max {

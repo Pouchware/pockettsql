@@ -533,10 +533,12 @@ fn execute_merge_inner(
             &rows.deleted, &rows.columns(m, tgt_meta), outputs)?;
     }
     sess.set_rowcount(affected);
-    outputs.push(ExecOutput::RowCount {
-        count: pending_count,
-        is_select: false,
-    });
+    if !sess.is_nocount() {
+        outputs.push(ExecOutput::RowCount {
+            count: pending_count,
+            is_select: false,
+        });
+    }
 
     Ok(())
 }

@@ -133,5 +133,20 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["2"],
             ],
         },
+        Scenario {
+            name: "pivot_aggregates_have_their_own_types",
+            setup: "CREATE TABLE PvT (R NVARCHAR(5), M CHAR(2), D DECIMAL(9, 2), S SMALLINT, V VARCHAR(5)); INSERT PvT VALUES (N'a', 'm1', 1.25, 3, 'x'), (N'a', 'm1', 2, 4, 'y'), (N'b', 'm2', 5, 30000, 'z'), (N'b', 'm2', 5, 30000, NULL);",
+            query: "SELECT * FROM (SELECT R, M, D FROM PvT) s PIVOT (AVG(D) FOR M IN ([m1], [m2])) p ORDER BY R; SELECT * FROM (SELECT R, M, S FROM PvT) s PIVOT (SUM(S) FOR M IN ([m1], [m2])) p ORDER BY R;
+                    SELECT * FROM (SELECT R, M, V FROM PvT) s PIVOT (COUNT_BIG(V) FOR M IN ([m1], [m2])) p ORDER BY R; SELECT * FROM (SELECT R, M, S FROM PvT) s PIVOT (VARP(S) FOR M IN ([m1], [m2])) p ORDER BY R;
+                    SELECT SQL_VARIANT_PROPERTY(m1, 'BaseType'), SQL_VARIANT_PROPERTY(m1, 'Precision'), SQL_VARIANT_PROPERTY(m1, 'Scale') FROM (SELECT M, D FROM PvT) s PIVOT (SUM(D) FOR M IN ([m1], [m2])) p;",
+            expected_rows: vec![],
+        },
+        Scenario {
+            name: "split_and_translate_keep_the_string_type",
+            setup: "",
+            query: "SELECT value, SQL_VARIANT_PROPERTY(value, 'BaseType'), SQL_VARIANT_PROPERTY(value, 'MaxLength') FROM STRING_SPLIT('a,bc', ','); SELECT SQL_VARIANT_PROPERTY(value, 'BaseType'), SQL_VARIANT_PROPERTY(value, 'MaxLength') FROM STRING_SPLIT('a,bc', N',');
+                    DECLARE @c CHAR(6) = 'a,b'; SELECT value, DATALENGTH(value) FROM STRING_SPLIT(@c, ','); SELECT SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'BaseType'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'MaxLength'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', N'a', 'b'), 'BaseType');",
+            expected_rows: vec![],
+        },
     ]
 }

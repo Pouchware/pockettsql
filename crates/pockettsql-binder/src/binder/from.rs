@@ -1,6 +1,7 @@
 use pockettsql_parser::{SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
 use super::select::{relation_names, validate_relation_names};
+use crate::expr::is_unicode;
 
 // Outer joins synthesize NULLs even for NOT NULL base columns. Widen
 // the result scope only, preserving catalog declarations and other aliases.
@@ -992,8 +993,16 @@ fn lower_table_function(
                     "Procedure or function STRING_SPLIT has too many arguments specified.",
                 ));
             }
-            let s_sql = lower_expr(&args[0], ctx, outer_scope)?.sql;
-            let sep_sql = lower_expr(&args[1], ctx, outer_scope)?.sql;
+            let text = lower_expr(&args[0], ctx, outer_scope)?;
+            let separator = lower_expr(&args[1], ctx, outer_scope)?;
+            let unicode = is_unicode(&text.sql_type) || is_unicode(&separator.sql_type);
+            let length = match text.sql_type {
+                SqlType::Char(n) | SqlType::NChar(n) | SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => Some(n),
+                SqlType::Null => Some(1),
+                _ => None,
+            };
+            let value_type = if unicode { SqlType::NVarChar(length) } else { SqlType::VarChar(length) };
+            let (s_sql, sep_sql) = (text.sql, separator.sql);
             let call_sql = if let Some(ord_arg) = args.get(2) {
                 let ord_sql = lower_expr(ord_arg, ctx, outer_scope)?.sql;
                 format!("tsql_split_json({s_sql}, {sep_sql}, {ord_sql})")
@@ -1007,8 +1016,8 @@ fn lower_table_function(
                     qualifier: Some(qual.clone()),
                     display_name: "value".into(),
                     physical_name: "value".into(),
-                    sql_type: SqlType::NVarChar(None),
-                    nullable: false,
+                    sql_type: value_type,
+                    nullable: text.nullable,
                     is_identity: false,
                     hidden: false,
                     computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
@@ -1578,12 +1587,9 @@ fn lower_pivot_factor(
                     .unwrap_or(true)
         })
         .collect();
-    let agg_bound = lower_expr(agg_col, ctx, &src_scope)?;
-    let for_col_ref = src_scope
-        .iter()
-        .find(|c| c.display_name.eq_ignore_ascii_case(for_col))
-        .map(|c| c.sql_ref())
-        .ok_or_else(|| SqlError::invalid_column(for_col))?;
+    if !src_scope.iter().any(|c| c.display_name.eq_ignore_ascii_case(for_col)) {
+        return Err(SqlError::invalid_column(for_col));
+    }
 
     let qual = alias.clone().unwrap_or_else(|| "__piv".to_string());
     let mut proj_parts: Vec<String> = Vec::new();
@@ -1606,19 +1612,31 @@ fn lower_pivot_factor(
         });
     }
 
-    let agg_upper = agg_func.to_ascii_uppercase();
     for val in in_values {
-        let v_idx = ctx.push_param(SqlValue::String(val.clone()));
-        proj_parts.push(format!(
-            "{agg_upper}(CASE WHEN {for_col_ref} = ?{v_idx} COLLATE SQL_Latin1_General_CP1_CI_AS THEN {} END) AS {}",
-            agg_bound.sql,
-            sqlite_ident(val)
-        ));
+        // An aggregate like any other, over the rows of this value only.
+        let aggregate = Expr::FunctionCall {
+            name: ObjectName::single(agg_func),
+            distinct: false,
+            args: vec![FunctionArg::Expr(Expr::Case {
+                operand: None,
+                when_clauses: vec![(Expr::BinaryOp {
+                    op: BinaryOp::Eq,
+                    left: Box::new(Expr::QuotedIdent(for_col.to_owned())),
+                    right: Box::new(Expr::String { value: val.clone(), is_unicode: true }),
+                }, agg_col.clone())],
+                else_clause: None,
+            })],
+            within_group: None,
+            over: None,
+            ignore_nulls: false,
+        };
+        let bound = lower_in(Clause::Select, &aggregate, ctx, &src_scope)?;
+        proj_parts.push(format!("{} AS {}", bound.sql, sqlite_ident(val)));
         out_scope.push(ScopeColumn {
             qualifier: Some(qual.clone()),
             display_name: val.clone(),
             physical_name: val.clone(),
-            sql_type: agg_bound.sql_type.clone(),
+            sql_type: bound.sql_type,
             nullable: true,
             is_identity: false,
             hidden: false,

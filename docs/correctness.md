@@ -4305,6 +4305,14 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### PIVOT and string function types
+
+Measured on SQL Server 2022. `PIVOT` uses the result type of its aggregate: `SUM` of `smallint` is
+`int` and `AVG` of `decimal(9,2)` is `decimal(38,6)`. Earlier versions returned the column type, so
+an average lost digits, and refused `COUNT_BIG`, `STDEV` and `VAR`. `STRING_SPLIT` returns the type
+and length of its input, with the blanks of a `char` value. `TRANSLATE` returns `varchar(8000)` or
+`nvarchar(4000)`. `MERGE` sends no row count under `SET NOCOUNT ON`.
+
 ### Writes through views and common table expressions
 
 Measured on SQL Server 2022 and 2025. `INSERT` into a view or CTE writes the table behind it,

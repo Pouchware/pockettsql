@@ -620,7 +620,7 @@ fn lower_value(
             Ok(BoundExpr {
                 sql: format!("?{idx}"),
                 sql_type: ty,
-                nullable: false,
+                nullable: name.trim_start_matches('@').eq_ignore_ascii_case("IDENTITY"),
             })
         }
         Expr::QuotedIdent(name) => {

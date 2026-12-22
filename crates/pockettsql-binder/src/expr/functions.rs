@@ -862,8 +862,8 @@ fn lower_call_body(
                 "tsql_applock_test({}, {}, {}, {})",
                 arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3]
             ),
-            sql_type: SqlType::SmallInt,
-            nullable: true,
+            sql_type: SqlType::Int,
+            nullable: false,
         },
         "KEY_GUID" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
@@ -1145,10 +1145,11 @@ fn lower_call_body(
         }
         "TRANSLATE" => BoundExpr {
             sql: format!("tsql_translate({})", arg_sqls.join(", ")),
-            sql_type: arg_types
-                .first()
-                .cloned()
-                .unwrap_or(SqlType::NVarChar(None)),
+            sql_type: match arg_types.first() {
+                Some(large @ (SqlType::VarChar(None) | SqlType::NVarChar(None))) => large.clone(),
+                _ if arg_types.iter().any(is_unicode) => SqlType::NVarChar(Some(4000)),
+                _ => SqlType::VarChar(Some(8000)),
+            },
             nullable: true,
         },
         "CHANGE_TRACKING_MIN_VALID_VERSION" => {

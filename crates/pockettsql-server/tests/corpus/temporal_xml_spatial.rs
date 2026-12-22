@@ -79,7 +79,7 @@ SELECT 1 WHERE 1 = 1 / 0') END TRY
                     EXEC('CREATE TRIGGER dbo.trg_r ON dbo.trg_t AFTER INSERT AS
 IF EXISTS (SELECT 1 FROM inserted WHERE a = 1) DECLARE @x INT = 1 / 0
 IF EXISTS (SELECT 1 FROM inserted WHERE a = 2) ROLLBACK
-IF EXISTS (SELECT 1 FROM inserted WHERE a = 2) INSERT dbo.trg_t VALUES (20)');
+INSERT dbo.trg_t SELECT a + 20 FROM inserted WHERE a = 2');
                     BEGIN TRY INSERT dbo.trg_t VALUES (1) END TRY
                     BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_LINE(), ERROR_PROCEDURE(), @@TRANCOUNT END CATCH;
                     BEGIN TRY INSERT dbo.trg_t VALUES (2) END TRY
@@ -92,7 +92,7 @@ IF EXISTS (SELECT 1 FROM inserted WHERE a = 2) INSERT dbo.trg_t VALUES (20)');
                     SELECT a FROM dbo.trg_t ORDER BY a;
                     DROP TABLE dbo.trg_t;",
             expected_rows: vec![vec!["8134", "2", "trg_r", "0"], vec!["3609", "0"], vec!["8134", "-1"],
-                vec!["3"], vec!["20"]],
+                vec!["3"]],
         },
         Scenario {
             name: "undeclared_variables_fail_the_whole_batch",

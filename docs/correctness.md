@@ -4076,7 +4076,7 @@ Known differences: the text after a syntax error is not checked; `sql:variable()
   XACT_ABORT ON, conversion errors, THROW, 1088, 2760 and 4701 end the batch.
 - A trigger starts with XACT_ABORT ON. An error in it left the row in the table
   and the caller continued. It now ends the batch and rolls back. After ROLLBACK
-  in a trigger the rows in `inserted` stay readable and the batch ends with 3609;
+  in a trigger `inserted` is empty but readable, and the batch ends with 3609;
   an error that the trigger caught ends it with 3616.
 - ROLLBACK recreated table variables in the user's database, not in temporary
   storage, because SQLite stores their definition without TEMP.

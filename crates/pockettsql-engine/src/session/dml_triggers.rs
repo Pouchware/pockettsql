@@ -257,6 +257,57 @@ impl Session {
         Ok(())
     }
 
+    /// SET inside a module or a dynamic batch lasts until it ends.
+    pub(super) fn with_module_options<T>(&mut self, execute: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_set = (
+            self.nocount,
+            self.xact_abort,
+            self.ansi_nulls,
+            self.ansi_warnings,
+            self.ansi_padding,
+            self.arithabort,
+            self.arithignore,
+            self.concat_null_yields_null,
+            self.quoted_identifier,
+            self.implicit_transactions,
+            self.cursor_close_on_commit,
+            self.ansi_null_dflt_on,
+            self.numeric_roundabort,
+            self.datefirst,
+            self.dateformat.clone(),
+            self.language.clone(),
+            self.lock_timeout_ms,
+            self.rowcount_limit,
+            self.textsize,
+            self.isolation_level,
+        );
+        let result = execute(self);
+        (
+            self.nocount,
+            self.xact_abort,
+            self.ansi_nulls,
+            self.ansi_warnings,
+            self.ansi_padding,
+            self.arithabort,
+            self.arithignore,
+            self.concat_null_yields_null,
+            self.quoted_identifier,
+            self.implicit_transactions,
+            self.cursor_close_on_commit,
+            self.ansi_null_dflt_on,
+            self.numeric_roundabort,
+            self.datefirst,
+            self.dateformat,
+            self.language,
+            self.lock_timeout_ms,
+            self.rowcount_limit,
+            self.textsize,
+            self.isolation_level,
+        ) = saved_set;
+        self.sync_runtime_set_options();
+        result
+    }
+
     pub(super) fn run_user_procedure(
         &mut self,
         definition: &str,
@@ -388,51 +439,8 @@ impl Session {
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
         let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.transaction.depth();
-        let saved_set = (
-            self.nocount,
-            self.xact_abort,
-            self.ansi_nulls,
-            self.ansi_warnings,
-            self.ansi_padding,
-            self.arithabort,
-            self.arithignore,
-            self.concat_null_yields_null,
-            self.quoted_identifier,
-            self.implicit_transactions,
-            self.cursor_close_on_commit,
-            self.ansi_null_dflt_on,
-            self.numeric_roundabort,
-            self.datefirst,
-            self.dateformat.clone(),
-            self.language.clone(),
-            self.lock_timeout_ms,
-            self.rowcount_limit,
-            self.textsize,
-        );
         let caller = self.module_name.replace(called.into());
-        let exec_res = self.exec_stmt_list(&cp.body, outputs);
-        (
-            self.nocount,
-            self.xact_abort,
-            self.ansi_nulls,
-            self.ansi_warnings,
-            self.ansi_padding,
-            self.arithabort,
-            self.arithignore,
-            self.concat_null_yields_null,
-            self.quoted_identifier,
-            self.implicit_transactions,
-            self.cursor_close_on_commit,
-            self.ansi_null_dflt_on,
-            self.numeric_roundabort,
-            self.datefirst,
-            self.dateformat,
-            self.language,
-            self.lock_timeout_ms,
-            self.rowcount_limit,
-            self.textsize,
-        ) = saved_set;
-        self.sync_runtime_set_options();
+        let exec_res = self.with_module_options(|session| session.exec_stmt_list(&cp.body, outputs));
         self.ownership_chain_schema = prev_chain;
         self.module_name = caller;
         self.proc_id_stack.pop();
@@ -1383,7 +1391,6 @@ impl Session {
         self.nestlevel += 1;
 
         let entry_count = self.rowcount;
-        let caller_abort = self.xact_abort;
         let in_transaction = self.transaction.depth() > 0;
         let was_doomed = self.transaction.doomed();
         let mut trig_res = Ok(());
@@ -1416,9 +1423,10 @@ impl Session {
                 self.hoist_declares(&ct.body);
                 let caller = self.module_name.replace(t.name.as_str().into());
                 // A trigger starts with XACT_ABORT ON whatever its caller set.
-                self.xact_abort = true;
-                let result = self.exec_stmt_list(&ct.body, outputs);
-                self.xact_abort = caller_abort;
+                let result = self.with_module_options(|session| {
+                    session.xact_abort = true;
+                    session.exec_stmt_list(&ct.body, outputs)
+                });
                 self.module_name = caller;
                 match result {
                     Ok(FlowSignal::Goto(label)) => {

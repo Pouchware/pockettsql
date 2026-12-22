@@ -439,7 +439,9 @@ impl Session {
     ) -> Result<TableMeta, SqlError> {
         let key = name.to_ascii_lowercase();
         if self.temp_tables.contains_key(&key) {
-            return Err(SqlError::object_already_exists(name));
+            let mut error = SqlError::object_already_exists(name);
+            error.state = 1;
+            return Err(error);
         }
 
         let next = self.temp_counter.checked_add(1)
@@ -767,8 +769,9 @@ impl Session {
     pub(super) fn snapshot_table_vars(&self) -> Vec<TableVarSnapshot> {
         let mut out = Vec::new();
         for (k, meta) in &self.temp_tables {
-            // A trigger can still read its rows after it rolls back.
-            if !k.starts_with('@') && k != "inserted" && k != "deleted" {
+            // After ROLLBACK a trigger finds these empty, but they exist.
+            let transition = k == "inserted" || k == "deleted";
+            if !k.starts_with('@') && !transition {
                 continue;
             }
             let phys = &meta.physical_name;
@@ -792,7 +795,7 @@ impl Session {
             }
             let mut saved_rows = Vec::new();
             let sel_sql = format!("SELECT * FROM {}", sqlite_ident(phys));
-            if let Ok(mut qstmt) = self.conn.prepare(&sel_sql) {
+            if !transition && let Ok(mut qstmt) = self.conn.prepare(&sel_sql) {
                 let ncols = qstmt.column_count();
                 if let Ok(mut qrows) = qstmt.query([]) {
                     while let Ok(Some(r)) = qrows.next() {

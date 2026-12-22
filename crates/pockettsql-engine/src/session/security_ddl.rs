@@ -1090,11 +1090,8 @@ impl Session {
     ) -> Result<(), SqlError> {
         match se {
             SetExpr::Query(q) => {
-                for tref in &q.from {
-                    self.check_table_factor_permissions(&tref.factor, user, cte_names)?;
-                    for j in &tref.joins {
-                        self.check_table_factor_permissions(&j.right, user, cte_names)?;
-                    }
+                for relation in q.from.iter().flat_map(TableRef::relations) {
+                    self.check_table_factor_permissions(relation, user, cte_names)?;
                 }
                 Ok(())
             }

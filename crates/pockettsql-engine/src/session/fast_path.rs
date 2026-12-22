@@ -1309,12 +1309,7 @@ pub(super) fn set_expr_is_compiled_cacheable(se: &SetExpr) -> bool {
 }
 
 pub(super) fn table_ref_is_compiled_cacheable(tr: &pockettsql_parser::TableRef) -> bool {
-    if !factor_is_compiled_cacheable(&tr.factor) {
-        return false;
-    }
-    tr.joins
-        .iter()
-        .all(|j| factor_is_compiled_cacheable(&j.right))
+    tr.relations().into_iter().all(factor_is_compiled_cacheable)
 }
 
 pub(super) fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
@@ -1352,7 +1347,8 @@ pub(super) fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
         }
         TableFactor::XmlNodes { .. }
         | TableFactor::Pivot { .. }
-        | TableFactor::Unpivot { .. } => false,
+        | TableFactor::Unpivot { .. }
+        | TableFactor::Nested(_) => false,
     }
 }
 

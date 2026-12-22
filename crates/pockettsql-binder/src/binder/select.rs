@@ -1562,11 +1562,8 @@ fn for_xml_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
             _ => {}
         }
     };
-    for tr in &q.from {
-        push_tf(&tr.factor, &mut table_entries);
-        for j in &tr.joins {
-            push_tf(&j.right, &mut table_entries);
-        }
+    for relation in q.from.iter().flat_map(TableRef::relations) {
+        push_tf(relation, &mut table_entries);
     }
     let default_tbl = table_entries
         .first()

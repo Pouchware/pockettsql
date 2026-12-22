@@ -1039,63 +1039,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_from_list(&mut self) -> Result<Vec<TableRef>, SqlError> {
         let mut refs = Vec::new();
         loop {
-            let factor = self.parse_table_factor()?;
-            let mut joins = Vec::new();
-            loop {
-                let (join_type, hint) = if self.eat_kw("INNER") {
-                    let h = self.parse_join_hint();
-                    self.expect_kw("JOIN")?;
-                    (JoinType::Inner, h)
-                } else if self.eat_kw("LEFT") {
-                    let _ = self.eat_kw("OUTER");
-                    let h = self.parse_join_hint();
-                    self.expect_kw("JOIN")?;
-                    (JoinType::Left, h)
-                } else if self.eat_kw("RIGHT") {
-                    let _ = self.eat_kw("OUTER");
-                    let h = self.parse_join_hint();
-                    self.expect_kw("JOIN")?;
-                    (JoinType::Right, h)
-                } else if self.eat_kw("FULL") {
-                    let _ = self.eat_kw("OUTER");
-                    let h = self.parse_join_hint();
-                    self.expect_kw("JOIN")?;
-                    (JoinType::Full, h)
-                } else if self.eat_kw("CROSS") {
-                    if self.eat_kw("APPLY") {
-                        (JoinType::CrossApply, None)
-                    } else {
-                        self.expect_kw("JOIN")?;
-                        (JoinType::Cross, None)
-                    }
-                } else if self.eat_kw("OUTER") {
-                    self.expect_kw("APPLY")?;
-                    (JoinType::OuterApply, None)
-                } else if let Some(h) = self.parse_join_hint() {
-                    self.expect_kw("JOIN")?;
-                    (JoinType::Inner, Some(h))
-                } else if self.eat_kw("JOIN") {
-                    (JoinType::Inner, None)
-                } else {
-                    break;
-                };
-
-                let right = self.parse_table_factor()?;
-                let on = match join_type {
-                    JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => None,
-                    _ => {
-                        self.expect_kw("ON")?;
-                        Some(self.parse_expr()?)
-                    }
-                };
-                joins.push(Join {
-                    join_type,
-                    hint,
-                    right,
-                    on,
-                });
-            }
-            refs.push(TableRef { factor, joins });
+            refs.push(self.parse_table_ref()?);
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
@@ -1104,6 +1048,73 @@ impl<'a> Parser<'a> {
             validate_exposed_names(&refs)?;
         }
         Ok(refs)
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef, SqlError> {
+        let factor = self.parse_table_factor()?;
+        let joins = self.parse_joins()?;
+        Ok(joined(factor, joins))
+    }
+
+    fn parse_joins(&mut self) -> Result<Vec<Join>, SqlError> {
+        let mut joins = Vec::new();
+        while let Some((join_type, hint)) = self.parse_join_type()? {
+            let mut right = self.parse_table_factor()?;
+            let on = match join_type {
+                JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => None,
+                _ => {
+                    // `a JOIN b JOIN c ON … ON …` joins b and c first.
+                    let inner = self.parse_joins()?;
+                    if !inner.is_empty() {
+                        right = TableFactor::Nested(Box::new(joined(right, inner)));
+                    }
+                    self.expect_kw("ON")?;
+                    Some(self.parse_expr()?)
+                }
+            };
+            joins.push(Join { join_type, hint, right, on });
+        }
+        Ok(joins)
+    }
+
+    fn parse_join_type(&mut self) -> Result<Option<(JoinType, Option<JoinHint>)>, SqlError> {
+        Ok(Some(if self.eat_kw("INNER") {
+            let h = self.parse_join_hint();
+            self.expect_kw("JOIN")?;
+            (JoinType::Inner, h)
+        } else if self.eat_kw("LEFT") {
+            let _ = self.eat_kw("OUTER");
+            let h = self.parse_join_hint();
+            self.expect_kw("JOIN")?;
+            (JoinType::Left, h)
+        } else if self.eat_kw("RIGHT") {
+            let _ = self.eat_kw("OUTER");
+            let h = self.parse_join_hint();
+            self.expect_kw("JOIN")?;
+            (JoinType::Right, h)
+        } else if self.eat_kw("FULL") {
+            let _ = self.eat_kw("OUTER");
+            let h = self.parse_join_hint();
+            self.expect_kw("JOIN")?;
+            (JoinType::Full, h)
+        } else if self.eat_kw("CROSS") {
+            if self.eat_kw("APPLY") {
+                (JoinType::CrossApply, None)
+            } else {
+                self.expect_kw("JOIN")?;
+                (JoinType::Cross, None)
+            }
+        } else if self.eat_kw("OUTER") {
+            self.expect_kw("APPLY")?;
+            (JoinType::OuterApply, None)
+        } else if let Some(h) = self.parse_join_hint() {
+            self.expect_kw("JOIN")?;
+            (JoinType::Inner, Some(h))
+        } else if self.eat_kw("JOIN") {
+            (JoinType::Inner, None)
+        } else {
+            return Ok(None);
+        }))
     }
 
     pub(super) fn parse_table_factor(&mut self) -> Result<TableFactor, SqlError> {
@@ -1209,7 +1220,29 @@ impl<'a> Parser<'a> {
                     columns,
                 });
             }
-            let query = Box::new(self.parse_subquery()?);
+            let start = self.pos;
+            let subquery = if self.check_kw("SELECT") || self.check_kw("WITH") {
+                Some(self.parse_subquery()?)
+            } else if self.check_tok(&TokenKind::LParen) {
+                self.parse_subquery().ok().filter(|_| self.check_tok(&TokenKind::RParen))
+            } else {
+                None
+            };
+            let Some(query) = subquery.map(Box::new) else {
+                self.pos = start;
+                let inner = self.parse_table_ref()?;
+                if inner.joins.is_empty() {
+                    return Err(self.unexpected());
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                // A join has no name of its own.
+                let end = self.pos;
+                if self.parse_optional_alias(false)?.is_some() {
+                    self.pos = end;
+                    return Err(self.unexpected());
+                }
+                return Ok(TableFactor::Nested(Box::new(inner)));
+            };
             self.expect_tok(&TokenKind::RParen)?;
             let alias = self
                 .parse_optional_alias(false)?
@@ -1659,11 +1692,20 @@ impl<'a> Parser<'a> {
 
 // Each FROM list introduces its own namespace. A nested SELECT may shadow
 // an outer alias, but a join and a comma share the same scope.
+/// Joins are left-associative, so parentheses around the first one add nothing.
+fn joined(factor: TableFactor, joins: Vec<Join>) -> TableRef {
+    match factor {
+        TableFactor::Nested(mut inner) => {
+            inner.joins.extend(joins);
+            *inner
+        }
+        factor => TableRef { factor, joins },
+    }
+}
+
 fn validate_exposed_names(refs: &[TableRef]) -> Result<(), SqlError> {
     let mut seen = std::collections::HashMap::new();
-    for factor in refs.iter().flat_map(|r| {
-        std::iter::once(&r.factor).chain(r.joins.iter().map(|j| &j.right))
-    }) {
+    for factor in refs.iter().flat_map(TableRef::relations) {
         let (name, explicit) = match factor {
             TableFactor::Table { alias: None, name, .. } => (name.table_name(), false),
             TableFactor::Table { alias: Some(a), .. }

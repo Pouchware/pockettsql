@@ -1040,24 +1040,10 @@ fn assignment_sql(
 
 pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
     match se {
-        SetExpr::Query(q) => q.from.iter().any(|tr| {
-            let f_hit = match &tr.factor {
-                TableFactor::Table { name, .. } => {
-                    name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case(target)
-                }
-                TableFactor::Derived { query, .. } => set_expr_references_name(&query.body, target),
-                _ => false,
-            };
-            f_hit
-                || tr.joins.iter().any(|j| match &j.right {
-                    TableFactor::Table { name, .. } => {
-                        name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case(target)
-                    }
-                    TableFactor::Derived { query, .. } => {
-                        set_expr_references_name(&query.body, target)
-                    }
-                    _ => false,
-                })
+        SetExpr::Query(q) => q.from.iter().flat_map(TableRef::relations).any(|relation| match relation {
+            TableFactor::Table { name, .. } => name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case(target),
+            TableFactor::Derived { query, .. } => set_expr_references_name(&query.body, target),
+            _ => false,
         }),
         SetExpr::SetOp { left, right, .. } => {
             set_expr_references_name(left, target) || set_expr_references_name(right, target)

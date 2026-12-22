@@ -1027,6 +1027,32 @@ pub struct TableRef {
     pub joins: Vec<Join>,
 }
 
+impl TableRef {
+    /// Every relation in order, also inside nested joins.
+    pub fn relations(&self) -> Vec<&TableFactor> {
+        let mut out = Vec::with_capacity(1 + self.joins.len());
+        for factor in std::iter::once(&self.factor).chain(self.joins.iter().map(|j| &j.right)) {
+            match factor {
+                TableFactor::Nested(inner) => out.extend(inner.relations()),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Every ON condition, also inside nested joins.
+    pub fn conditions(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
+        for factor in std::iter::once(&self.factor).chain(self.joins.iter().map(|j| &j.right)) {
+            if let TableFactor::Nested(inner) = factor {
+                out.extend(inner.conditions());
+            }
+        }
+        out.extend(self.joins.iter().filter_map(|j| j.on.as_ref()));
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableFuncCol {
     pub name: String,
@@ -1053,6 +1079,8 @@ pub struct TableSample {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableFactor {
+    /// A join in parentheses, or one that comes before the ON of an outer join.
+    Nested(Box<TableRef>),
     Table {
         name: ObjectName,
         system_time: Option<SystemTimeClause>,

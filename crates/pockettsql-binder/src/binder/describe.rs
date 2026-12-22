@@ -66,19 +66,11 @@ fn resolve_tbl_cols_for_desc(conn: Option<&Connection>, obj: &ObjectName) -> Vec
 
 fn collect_from_scope_for_desc(conn: Option<&Connection>, from: &[TableRef]) -> DescScope {
     let mut scope = Vec::new();
-    for tr in from {
-        if let TableFactor::Table { name, alias, .. } = &tr.factor {
+    for relation in from.iter().flat_map(TableRef::relations) {
+        if let TableFactor::Table { name, alias, .. } = relation {
             let cols = resolve_tbl_cols_for_desc(conn, name);
             if !cols.is_empty() {
                 scope.push((Some(alias.clone().unwrap_or_else(|| name.table_name().to_string())), cols));
-            }
-        }
-        for j in &tr.joins {
-            if let TableFactor::Table { name, alias, .. } = &j.right {
-                let cols = resolve_tbl_cols_for_desc(conn, name);
-                if !cols.is_empty() {
-                    scope.push((Some(alias.clone().unwrap_or_else(|| name.table_name().to_string())), cols));
-                }
             }
         }
     }
@@ -279,12 +271,8 @@ fn collect_vars_in_set_expr(
                     collect_vars_in_expr(expr, &scope, conn, declared, out);
                 }
             }
-            for tr in &q.from {
-                for j in &tr.joins {
-                    if let Some(on) = &j.on {
-                        collect_vars_in_expr(on, &scope, conn, declared, out);
-                    }
-                }
+            for on in q.from.iter().flat_map(TableRef::conditions) {
+                collect_vars_in_expr(on, &scope, conn, declared, out);
             }
             if let Some(w) = &q.where_clause {
                 collect_vars_in_expr(w, &scope, conn, declared, out);

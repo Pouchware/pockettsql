@@ -561,6 +561,10 @@ pub(super) fn lower_table_factor(
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     match factor {
+        TableFactor::Nested(inner) => {
+            let (sql, scope) = lower_table_ref(inner, ctx, outer_scope)?;
+            Ok((format!("({sql})"), scope))
+        }
         TableFactor::Table {
             name,
             system_time,

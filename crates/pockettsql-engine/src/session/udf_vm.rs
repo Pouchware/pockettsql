@@ -341,8 +341,7 @@ pub(super) fn resolve_tv_target_key(target: &ObjectName, from: &[TableRef]) -> S
     }
     let want = target.table_name();
     for tr in from {
-        let factors = std::iter::once(&tr.factor).chain(tr.joins.iter().map(|j| &j.right));
-        for f in factors {
+        for f in tr.relations() {
             if let TableFactor::Table { name, alias, .. } = f
                 && alias
                     .as_deref()
@@ -1564,19 +1563,7 @@ pub(super) fn rewrite_set_expr_for_tv(
             nq.from = q
                 .from
                 .iter()
-                .map(|tr| pockettsql_parser::TableRef {
-                    factor: rewrite_factor_for_tv(&tr.factor, tvs, inject_idx_for),
-                    joins: tr
-                        .joins
-                        .iter()
-                        .map(|j| pockettsql_parser::Join {
-                            join_type: j.join_type,
-                            hint: j.hint,
-                            right: rewrite_factor_for_tv(&j.right, tvs, inject_idx_for),
-                            on: j.on.as_ref().map(|o| rewrite_expr_for_tv(o, tvs)),
-                        })
-                        .collect(),
-                })
+                .map(|tr| rewrite_table_ref_for_tv(tr, tvs, inject_idx_for))
                 .collect();
             SetExpr::Query(nq)
         }
@@ -1594,12 +1581,33 @@ pub(super) fn rewrite_set_expr_for_tv(
     }
 }
 
+fn rewrite_table_ref_for_tv(
+    tr: &TableRef,
+    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    inject_idx_for: Option<&str>,
+) -> TableRef {
+    TableRef {
+        factor: rewrite_factor_for_tv(&tr.factor, tvs, inject_idx_for),
+        joins: tr
+            .joins
+            .iter()
+            .map(|j| pockettsql_parser::Join {
+                join_type: j.join_type,
+                hint: j.hint,
+                right: rewrite_factor_for_tv(&j.right, tvs, inject_idx_for),
+                on: j.on.as_ref().map(|o| rewrite_expr_for_tv(o, tvs)),
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn rewrite_factor_for_tv(
     tf: &TableFactor,
     tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
     inject_idx_for: Option<&str>,
 ) -> TableFactor {
     match tf {
+        TableFactor::Nested(inner) => TableFactor::Nested(Box::new(rewrite_table_ref_for_tv(inner, tvs, inject_idx_for))),
         TableFactor::Table { name, alias, .. } if name.parts.len() == 1 => {
             let tv_key = normalize_tv_name(name.table_name());
             let Some((cols_def, rows_vec)) = tvs.get(&tv_key) else {

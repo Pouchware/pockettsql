@@ -88,9 +88,7 @@ impl<'a> Relations<'a> {
         }
     }
     fn target(&mut self, n: &'a ObjectName, from: &'a [TableRef]) {
-        let alias = n.parts.len()==1 && from.iter().flat_map(|t|
-            std::iter::once(&t.factor).chain(t.joins.iter().map(|j| &j.right))
-        ).any(|f| matches!(f,TableFactor::Table{alias:Some(a),..} if a.eq_ignore_ascii_case(n.table_name())));
+        let alias = n.parts.len()==1 && from.iter().flat_map(TableRef::relations).any(|f| matches!(f,TableFactor::Table{alias:Some(a),..} if a.eq_ignore_ascii_case(n.table_name())));
         if !alias {
             self.table(n);
         }
@@ -154,15 +152,19 @@ impl<'a> Relations<'a> {
     }
     fn sources(&mut self, from: &'a [TableRef]) {
         for t in from {
-            self.factor(&t.factor);
-            for j in &t.joins {
-                self.factor(&j.right);
-                self.exprs(&j.on);
-            }
+            self.source(t);
+        }
+    }
+    fn source(&mut self, t: &'a TableRef) {
+        self.factor(&t.factor);
+        for j in &t.joins {
+            self.factor(&j.right);
+            self.exprs(&j.on);
         }
     }
     fn factor(&mut self, f: &'a TableFactor) {
         match f {
+            TableFactor::Nested(inner) => self.source(inner),
             TableFactor::Table {
                 name,
                 system_time,

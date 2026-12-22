@@ -95,19 +95,30 @@ impl Access {
     }
 }
 
-/// An entry of the FROM list, and its first relation or the one of join n.
-type Place = (usize, usize);
+/// The position of a relation in the FROM clause, nested joins included.
+type Place = usize;
 
-fn places(from: &[TableRef]) -> impl Iterator<Item = Place> + '_ {
-    from.iter().enumerate().flat_map(|(i, entry)| (0..=entry.joins.len()).map(move |j| (i, j)))
+fn places(from: &[TableRef]) -> std::ops::Range<Place> {
+    0..from.iter().map(|entry| entry.relations().len()).sum()
 }
 
-fn relation(from: &[TableRef], (i, j): Place) -> &TableFactor {
-    if j == 0 { &from[i].factor } else { &from[i].joins[j - 1].right }
+fn relation(from: &[TableRef], place: Place) -> &TableFactor {
+    from.iter().flat_map(TableRef::relations).nth(place).expect("the place comes from this FROM clause")
 }
 
-fn relation_mut(from: &mut [TableRef], (i, j): Place) -> &mut TableFactor {
-    if j == 0 { &mut from[i].factor } else { &mut from[i].joins[j - 1].right }
+fn relation_mut(from: &mut [TableRef], place: Place) -> &mut TableFactor {
+    fn find<'f>(entry: &'f mut TableRef, left: &mut usize) -> Option<&'f mut TableFactor> {
+        std::iter::once(&mut entry.factor).chain(entry.joins.iter_mut().map(|j| &mut j.right)).find_map(|factor| match factor {
+            TableFactor::Nested(inner) => find(inner, left),
+            _ if *left == 0 => Some(factor),
+            _ => {
+                *left -= 1;
+                None
+            }
+        })
+    }
+    let mut left = place;
+    from.iter_mut().find_map(|entry| find(entry, &mut left)).expect("the place comes from this FROM clause")
 }
 
 fn explicit_alias(factor: &TableFactor) -> Option<&str> {
@@ -115,6 +126,7 @@ fn explicit_alias(factor: &TableFactor) -> Option<&str> {
         TableFactor::Table { alias, .. } | TableFactor::TableFunction { alias, .. }
         | TableFactor::Pivot { alias, .. } | TableFactor::Unpivot { alias, .. } => alias.as_deref(),
         TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } | TableFactor::XmlNodes { alias, .. } => Some(alias),
+        TableFactor::Nested(_) => None,
     }
 }
 
@@ -165,7 +177,7 @@ fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef]) -> R
         },
         joins: Vec::new(),
     });
-    Ok((from, (0, 0)))
+    Ok((from, 0))
 }
 
 /// The FROM clause with the target in it, and the name that exposes the target.
@@ -345,10 +357,9 @@ impl Opener<'_, '_> {
 
     /// Every relation with its name and its columns.
     fn relations(&self, from: &[TableRef], ctes: &[Cte]) -> Vec<(Place, String, Vec<String>)> {
-        places(from).map(|p| {
-            let factor = relation(from, p);
-            (p, exposed_name(factor).to_owned(), self.columns_of(factor, ctes))
-        }).collect()
+        from.iter().flat_map(TableRef::relations).enumerate()
+            .map(|(place, r)| (place, exposed_name(r).to_owned(), self.columns_of(r, ctes)))
+            .collect()
     }
 
     fn columns_of(&self, factor: &TableFactor, ctes: &[Cte]) -> Vec<String> {
@@ -489,13 +500,27 @@ struct Statement<'a> {
 }
 
 /// An outer join can give a row without a target row.
-fn target_can_be_missing(from: &[TableRef], (i, j): Place) -> bool {
-    from[i].joins.iter().enumerate().any(|(n, join)| match join.join_type {
-        JoinType::Full => true,
-        JoinType::Right => j <= n,
-        JoinType::Left | JoinType::OuterApply => j == n + 1,
-        _ => false,
-    })
+fn target_can_be_missing(from: &[TableRef], place: Place) -> bool {
+    /// None when the relation is not in this entry.
+    fn optional(entry: &TableRef, left: &mut usize) -> Option<bool> {
+        let factors: Vec<_> = std::iter::once(&entry.factor).chain(entry.joins.iter().map(|j| &j.right)).collect();
+        let (at, inside) = factors.into_iter().enumerate().find_map(|(at, factor)| match factor {
+            TableFactor::Nested(inner) => optional(inner, left).map(|inside| (at, inside)),
+            _ if *left == 0 => Some((at, false)),
+            _ => {
+                *left -= 1;
+                None
+            }
+        })?;
+        Some(inside || entry.joins.iter().enumerate().any(|(n, join)| match join.join_type {
+            JoinType::Full => at <= n + 1,
+            JoinType::Right => at <= n,
+            JoinType::Left | JoinType::OuterApply => at == n + 1,
+            _ => false,
+        }))
+    }
+    let mut left = place;
+    from.iter().find_map(|entry| optional(entry, &mut left)).unwrap_or(false)
 }
 
 impl Statement<'_> {

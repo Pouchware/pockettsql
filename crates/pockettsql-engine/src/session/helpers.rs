@@ -7,8 +7,7 @@ pub(super) fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef])
     if target.parts.len() == 1 {
         let want = target.table_name();
         for tr in from {
-            let factors = std::iter::once(&tr.factor).chain(tr.joins.iter().map(|j| &j.right));
-            for f in factors {
+            for f in tr.relations() {
                 if let TableFactor::Table { name, alias, .. } = f
                     && alias
                         .as_deref()
@@ -407,9 +406,8 @@ pub(super) fn collect_crypto_tables_from_tref(
     db_id: u32,
     out: &mut Vec<(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)>,
 ) {
-    collect_crypto_tables_from_factor(sess, &tr.factor, db_id, out);
-    for j in &tr.joins {
-        collect_crypto_tables_from_factor(sess, &j.right, db_id, out);
+    for relation in tr.relations() {
+        collect_crypto_tables_from_factor(sess, relation, db_id, out);
     }
 }
 

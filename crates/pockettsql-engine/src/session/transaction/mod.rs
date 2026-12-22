@@ -1699,12 +1699,11 @@ impl Session {
                     }
                 }
                 for tr in &q.from {
-                    Self::collect_tf_sys_views(&tr.factor, flags);
-                    for j in &tr.joins {
-                        Self::collect_tf_sys_views(&j.right, flags);
-                        if let Some(on_expr) = &j.on {
-                            Self::collect_expr_sys_views(on_expr, flags);
-                        }
+                    for relation in tr.relations() {
+                        Self::collect_tf_sys_views(relation, flags);
+                    }
+                    for on_expr in tr.conditions() {
+                        Self::collect_expr_sys_views(on_expr, flags);
                     }
                 }
                 if let Some(w) = &q.where_clause {
@@ -1834,11 +1833,7 @@ impl Session {
         };
         let db_now = self.current_db();
         for tref in &q.from {
-            let mut factors: Vec<&TableFactor> = vec![&tref.factor];
-            for j in &tref.joins {
-                factors.push(&j.right);
-            }
-            for f in factors {
+            for f in tref.relations() {
                 let TableFactor::Table { name, hints, .. } = f else {
                     continue;
                 };

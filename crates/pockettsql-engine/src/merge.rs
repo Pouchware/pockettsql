@@ -395,6 +395,7 @@ fn materialize_merge_source(
             .unwrap_or_else(|| name.table_name().to_string()),
         TableFactor::Pivot { alias, .. } => alias.clone().unwrap_or_else(|| "__piv".into()),
         TableFactor::Unpivot { alias, .. } => alias.clone().unwrap_or_else(|| "__unpiv".into()),
+        TableFactor::Nested(_) => String::new(),
     };
 
     let sel = SelectStmt {

@@ -350,6 +350,7 @@ fn subst_table_ref(tr: &TableRef, map: &HashMap<String, Expr>) -> TableRef {
 
 fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
     match tf {
+        TableFactor::Nested(inner) => TableFactor::Nested(Box::new(subst_table_ref(inner, map))),
         TableFactor::Derived {
             query,
             alias,

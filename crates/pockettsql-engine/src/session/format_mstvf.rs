@@ -360,10 +360,7 @@ pub(super) fn factor_has_4part_table(tf: &TableFactor) -> bool {
 
 pub(super) fn set_expr_has_4part_table(se: &SetExpr) -> bool {
     match se {
-        SetExpr::Query(q) => q.from.iter().any(|tr| {
-            factor_has_4part_table(&tr.factor)
-                || tr.joins.iter().any(|j| factor_has_4part_table(&j.right))
-        }),
+        SetExpr::Query(q) => q.from.iter().flat_map(TableRef::relations).any(factor_has_4part_table),
         SetExpr::SetOp { left, right, .. } => {
             set_expr_has_4part_table(left) || set_expr_has_4part_table(right)
         }
@@ -1137,20 +1134,9 @@ impl Session {
                 let mut changed = false;
                 let mut new_from = Vec::with_capacity(q.from.len());
                 for tr in &q.from {
-                    let (new_fac, f_ch) = self.materialize_mstvfs_in_factor(&tr.factor, temps)?;
-                    changed |= f_ch;
-                    let mut new_joins = Vec::with_capacity(tr.joins.len());
-                    for j in &tr.joins {
-                        let (nj_fac, j_ch) = self.materialize_mstvfs_in_factor(&j.right, temps)?;
-                        changed |= j_ch;
-                        let mut nj = j.clone();
-                        nj.right = nj_fac;
-                        new_joins.push(nj);
-                    }
-                    new_from.push(pockettsql_parser::TableRef {
-                        factor: new_fac,
-                        joins: new_joins,
-                    });
+                    let (rewritten, tr_changed) = self.materialize_mstvfs_in_table_ref(tr, temps)?;
+                    changed |= tr_changed;
+                    new_from.push(rewritten);
                 }
                 if !changed {
                     return Ok((se.clone(), false));
@@ -1192,12 +1178,29 @@ impl Session {
         }
     }
 
+    fn materialize_mstvfs_in_table_ref(
+        &mut self, tr: &TableRef, temps: &mut Vec<String>,
+    ) -> Result<(TableRef, bool), SqlError> {
+        let (factor, mut changed) = self.materialize_mstvfs_in_factor(&tr.factor, temps)?;
+        let mut joins = tr.joins.clone();
+        for join in &mut joins {
+            let (right, join_changed) = self.materialize_mstvfs_in_factor(&join.right, temps)?;
+            changed |= join_changed;
+            join.right = right;
+        }
+        Ok((TableRef { factor, joins }, changed))
+    }
+
     pub(super) fn materialize_mstvfs_in_factor(
         &mut self,
         tf: &TableFactor,
         temps: &mut Vec<String>,
     ) -> Result<(TableFactor, bool), SqlError> {
         match tf {
+            TableFactor::Nested(inner) => {
+                let (inner, changed) = self.materialize_mstvfs_in_table_ref(inner, temps)?;
+                Ok((TableFactor::Nested(Box::new(inner)), changed))
+            }
             TableFactor::Table { name, alias, .. } if name.parts.len() == 4 => {
                 let server = &name.parts[0];
                 let remote_db = &name.parts[1];

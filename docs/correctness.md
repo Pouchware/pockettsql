@@ -4287,6 +4287,10 @@ every join in the `FROM` clause as an inner join, rejected `APPLY`, took the las
 matching row instead of the first, and did not run the triggers of a table that
 the statement named by an alias, a view or a CTE.
 
+A join in parentheses, and a join that comes before the `ON` of an outer join
+(`a LEFT JOIN b JOIN c ON … ON …`), works in every `FROM` clause. The target of
+an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
+
 `OUTPUT` reads the columns of every joined relation. Differences that remain:
 
 - When a target row matches several source rows, the server takes the first row

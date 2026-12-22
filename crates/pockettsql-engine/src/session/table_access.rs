@@ -63,16 +63,16 @@ impl<'a> Access<'a> {
     }
 
     fn sources(&mut self, tables: &'a [TableRef]) -> bool {
-        tables.iter().any(|t| {
-            self.factor(&t.factor)
-                || t.joins
-                    .iter()
-                    .any(|j| self.factor(&j.right) || self.optional(j.on.as_ref()))
-        })
+        tables.iter().any(|t| self.source(t))
+    }
+
+    fn source(&mut self, t: &'a TableRef) -> bool {
+        self.factor(&t.factor) || t.joins.iter().any(|j| self.factor(&j.right) || self.optional(j.on.as_ref()))
     }
 
     fn factor(&mut self, f: &'a TableFactor) -> bool {
         match f {
+            TableFactor::Nested(inner) => self.source(inner),
             TableFactor::Table { name, .. } => {
                 name.parts.len() != 1
                     || !self

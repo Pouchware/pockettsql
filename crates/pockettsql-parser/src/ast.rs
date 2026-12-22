@@ -887,6 +887,7 @@ pub struct ProcParam {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateViewStmt {
     pub name: ObjectName,
+    pub check_option: bool,
     pub write: ModuleWrite,
     pub columns: Vec<String>,
     pub query: Box<SelectStmt>,
@@ -1163,6 +1164,8 @@ pub struct OutputClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: ObjectName,
+    /// Only when the target is one of them.
+    pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub columns: Vec<String>,
     pub output: Option<OutputClause>,

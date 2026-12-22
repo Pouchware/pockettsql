@@ -575,6 +575,9 @@ impl Session {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => self.exec_select_stmt(sel, outputs),
             Stmt::Insert(ins) => {
+                let through = self.insert_through(ins)?;
+                let through_view = through.as_ref().is_some_and(|t| t.written.through_view);
+                let ins = through.as_ref().map_or(ins, |t| &t.stmt);
                 if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_insert(ins, &self.conn, self)?;
                     return self.emit_showplan(&bound.sql, outputs);
@@ -587,7 +590,7 @@ impl Session {
                         self.check_table_clustered_index_enabled(tm.object_id, &ins.table.display())?;
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        if !self.is_current_principal_sysadmin() {
+                        if !through_view && !self.is_current_principal_sysadmin() {
                             crate::security::check_object_permission_with_chain(
                                 &self.conn,
                                 &db_now,
@@ -613,7 +616,11 @@ impl Session {
                     || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
                         .is_some_and(|t| t.custom_identity().is_some());
                 let res = self.skipping_duplicates(outputs, |s, out| {
-                    s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out)
+                    match &through {
+                        Some(t) if !t.written.checks.is_empty() => s.with_view_checks(&t.written.table, &t.written.checks, &["INSERT"], out,
+                            |s, out| s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out)),
+                        _ => s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out),
+                    }
                 });
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
@@ -929,6 +936,7 @@ impl Session {
             Stmt::CreateView(cv) => {
                 let source = bind_select(&cv.query, &self.conn, self)?;
                 pockettsql_binder::binder::validate_view_projection(cv, &source.columns)?;
+                let columns = view_columns(cv, source.columns);
                 let schema = cv.name.schema_name().unwrap_or("dbo");
                 self.run_with_ddl_trigger(
                     "CREATE_VIEW",
@@ -938,15 +946,8 @@ impl Session {
                     &cv.raw_sql,
                     outputs,
                     |s| {
-                        upsert_module(
-                            &s.conn,
-                            schema,
-                            cv.name.table_name(),
-                            "V",
-                            &cv.raw_sql,
-                            cv.write.replaces(),
-                        )?;
-                        Ok(())
+                        let id = upsert_module(&s.conn, schema, cv.name.table_name(), "V", &cv.raw_sql, cv.write.replaces())?;
+                        pockettsql_catalog::schema::save_view_columns(&s.conn, id, &columns)
                     },
                 )?;
                 outputs.push(ExecOutput::Done);
@@ -1336,10 +1337,14 @@ impl Session {
         let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
-            if let Some(meta) = &target.table {
+            let run = |session: &mut Self, out: &mut Vec<ExecOutput>| if let Some(meta) = &target.table {
                 session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_rows(upd, &target, o))
             } else {
                 session.exec_update_rows(upd, &target, out)
+            };
+            match &target.checks {
+                Some((table, checks)) => session.with_view_checks(table, checks, &["UPDATE"], out, run),
+                None => run(session, out),
             }
         });
         self.current_dml_verb = verb;
@@ -2360,7 +2365,7 @@ impl Session {
 fn failed_at_run_time(error: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
     matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
-        || matches!(error.number, 220 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
+        || matches!(error.number, 220 | 229 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
             | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
         || (error.origin == ErrorOrigin::Dml && error.number == 547)
 }
@@ -2392,4 +2397,12 @@ pub(super) fn skip_foreign_keys(
         "Skipping FOREIGN KEY constraint '{}' definition for temporary table. FOREIGN KEY constraints are not enforced on local or global temporary tables.",
         name.as_deref().unwrap_or(table)))));
     Ok(())
+}
+
+/// The result columns of a view, with the names of its column list.
+pub(crate) fn view_columns(view: &pockettsql_parser::CreateViewStmt, mut columns: Vec<pockettsql_types::ColumnMeta>) -> Vec<pockettsql_types::ColumnMeta> {
+    for (column, name) in columns.iter_mut().zip(&view.columns) {
+        column.name.clone_from(name);
+    }
+    columns
 }

@@ -498,6 +498,9 @@ impl<'a> Parser<'a> {
             if xml_namespaces.is_empty() {
                 if self.check_kw("INSERT") {
                     let mut ins = self.parse_insert()?;
+                    if ins.table.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(ins.table.table_name())) {
+                        ins.ctes.clone_from(&ctes);
+                    }
                     if let InsertSource::Select(ref mut sel) = ins.source {
                         let mut combined = ctes;
                         combined.append(&mut sel.ctes);
@@ -1367,8 +1370,12 @@ impl<'a> Parser<'a> {
                 "DATETIME2" => SqlType::DateTime2(self.parse_u8()?),
                 "DATETIMEOFFSET" => SqlType::DateTimeOffset(self.parse_u8()?),
                 "FLOAT" => {
-                    let _bits = self.parse_u16()?;
-                    SqlType::Float
+                    match self.parse_u16()? {
+                        0 => return Err(SqlError::new(1001, 15, 1, format!(
+                            "Line {0}: Length or precision specification 0 is invalid.", self.current_line())).with_line(self.current_line())),
+                        1..=24 => SqlType::Real,
+                        _ => SqlType::Float,
+                    }
                 }
                 "VECTOR" => {
                     let dims = self.parse_u16()?;

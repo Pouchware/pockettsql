@@ -165,7 +165,8 @@ pub enum PeriodEnd {
 impl ColumnCatalogMeta {
     fn writable(&self) -> Result<(), SqlError> {
         if self.is_computed {
-            return Err(SqlError::new(271, 16, 1, format!("Cannot modify computed column '{}'.", self.name)));
+            return Err(SqlError::new(271, 16, 1, format!(
+                "The column \"{}\" cannot be modified because it is either a computed column or is the result of a UNION operator.", self.name)));
         }
         Ok(())
     }

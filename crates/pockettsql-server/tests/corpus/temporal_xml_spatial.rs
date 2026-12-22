@@ -578,5 +578,77 @@ INSERT dbo.trg_t SELECT a + 20 FROM inserted WHERE a = 2');
                 vec!["FK__FkOrders__Parent__"],
             ],
         },
+        Scenario {
+            name: "insert_through_views_and_ctes",
+            setup: "CREATE TABLE IvA (Id INT IDENTITY PRIMARY KEY, V INT NOT NULL, N NVARCHAR(20) NULL DEFAULT N'd', C AS V * 2); CREATE TABLE IvB (K INT PRIMARY KEY, T INT NULL);
+                    EXEC ('CREATE VIEW IvV AS SELECT Id, V AS Val, N FROM IvA'); EXEC ('CREATE VIEW IvW AS SELECT Val AS Z, N FROM IvV'); EXEC ('CREATE VIEW IvJ AS SELECT a.Id, a.V, b.K, b.T FROM IvA a JOIN IvB b ON a.V = b.K');",
+            query: "INSERT IvV (Val) VALUES (1); INSERT IvW VALUES (2, N'b'); INSERT IvV (Val) OUTPUT inserted.* VALUES (3); INSERT IvW (Z) OUTPUT inserted.Z, inserted.Z + 1 AS q VALUES (4), (5); INSERT IvJ (V) VALUES (6); INSERT IvJ (K, T) SELECT 7, 8;
+                    WITH c (x, y) AS (SELECT K, T FROM IvB) INSERT c (x) OUTPUT inserted.x VALUES (9); WITH c AS (SELECT K, T FROM IvB) INSERT c SELECT K + 100, T FROM c;
+                    BEGIN TRY EXEC ('INSERT IvJ (V, K) VALUES (1, 2)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('INSERT IvV VALUES (1)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT Id, V, N, C FROM IvA ORDER BY Id; SELECT K, T FROM IvB ORDER BY K;",
+            expected_rows: vec![
+                vec!["3", "3", "d"],
+                vec!["4", "5"],
+                vec!["5", "6"],
+                vec!["9"],
+                vec!["4405"],
+                vec!["213"],
+                vec!["1", "1", "d", "2"],
+                vec!["2", "2", "b", "4"],
+                vec!["3", "3", "d", "6"],
+                vec!["4", "4", "d", "8"],
+                vec!["5", "5", "d", "10"],
+                vec!["6", "6", "d", "12"],
+                vec!["7", "8"],
+                vec!["9", "NULL"],
+                vec!["107", "8"],
+                vec!["109", "NULL"],
+            ],
+        },
+        Scenario {
+            name: "check_option_keeps_rows_visible",
+            setup: "CREATE TABLE CoT (A INT); EXEC ('CREATE VIEW CoV AS SELECT A FROM CoT WHERE A > 5 WITH CHECK OPTION'); EXEC ('CREATE VIEW CoW AS SELECT A FROM CoV WHERE A < 100'); EXEC ('CREATE VIEW CoX AS SELECT A FROM CoW WHERE A < 50 WITH CHECK OPTION');",
+            query: "INSERT CoW VALUES (200); INSERT CoX VALUES (20), (30);
+                    BEGIN TRY INSERT CoW VALUES (1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY INSERT CoX VALUES (20), (60) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY UPDATE CoX SET A = A + 25 END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY MERGE CoX t USING (SELECT 60 x) s ON t.A = s.x WHEN NOT MATCHED THEN INSERT (A) VALUES (x); END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    UPDATE CoX SET A = A + 1; SELECT A FROM CoT ORDER BY A;",
+            expected_rows: vec![
+                vec!["550"],
+                vec!["550"],
+                vec!["550"],
+                vec!["550"],
+                vec!["21"],
+                vec!["31"],
+                vec!["200"],
+            ],
+        },
+        Scenario {
+            name: "views_keep_their_columns_in_the_catalog",
+            setup: "CREATE TABLE VcT (A INT NOT NULL, B NVARCHAR(10) NULL, D DECIMAL(9, 2) NULL, F FLOAT(10) NULL, S SYSNAME); EXEC ('CREATE VIEW VcV (X, B, D, F) AS SELECT A, B, D * 2, F FROM VcT'); EXEC ('CREATE VIEW VcW AS SELECT * FROM VcT');",
+            query: "SELECT name, column_id, TYPE_NAME(system_type_id), max_length, precision, scale, is_nullable FROM sys.columns WHERE object_id = OBJECT_ID('VcV') ORDER BY column_id;
+                    SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'VcW' ORDER BY ORDINAL_POSITION; ALTER TABLE VcT ADD Z INT NULL;
+                    SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('VcW'); EXEC sp_refreshview 'VcW'; SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('VcW'); SELECT COL_LENGTH('VcV', 'B');
+                    CREATE TABLE #c (q SYSNAME, o SYSNAME, t SYSNAME, c SYSNAME, dt SMALLINT, tn SYSNAME, p INT, l INT, s SMALLINT NULL, r SMALLINT NULL, n SMALLINT, rm VARCHAR(254) NULL, d NVARCHAR(4000) NULL, st SMALLINT, ds SMALLINT NULL, oc INT NULL, op INT, nn VARCHAR(254), ss TINYINT);
+                    INSERT #c EXEC sp_columns 'VcV'; SELECT t, c, dt, tn, p, l, s, r, n, st, ds, oc, op, nn, ss FROM #c ORDER BY op; DROP VIEW VcV; SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'VcV';",
+            expected_rows: vec![
+                vec!["X", "1", "int", "4", "10", "0", "0"],
+                vec!["B", "2", "nvarchar", "20", "0", "0", "1"],
+                vec!["D", "3", "decimal", "9", "11", "2", "1"],
+                vec!["F", "4", "real", "4", "24", "0", "1"],
+                vec!["A", "int", "NO"],
+                vec!["B", "nvarchar", "YES"],
+                vec!["D", "decimal", "YES"],
+                vec!["F", "real", "YES"],
+                vec!["S", "nvarchar", "NO"],
+                vec!["5"],
+                vec!["6"],
+                vec!["20"],
+                vec!["VcV", "X", "4", "int", "10", "4", "0", "10", "0", "4", "NULL", "NULL", "1", "NO", "56"],
+                vec!["VcV", "B", "-9", "nvarchar", "10", "20", "NULL", "NULL", "1", "-9", "NULL", "20", "2", "YES", "39"],
+                vec!["VcV", "D", "3", "decimal", "11", "13", "2", "10", "1", "3", "NULL", "NULL", "3", "YES", "106"],
+                vec!["VcV", "F", "7", "real", "7", "4", "NULL", "10", "1", "7", "NULL", "NULL", "4", "YES", "109"],
+                vec!["0"],
+            ],
+        },
     ]
 }

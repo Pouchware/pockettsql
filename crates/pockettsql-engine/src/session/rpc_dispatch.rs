@@ -405,7 +405,7 @@ impl Session {
                     self.run_sp_tables(&call.params, &mut outputs)?;
                 }
                 "SP_COLUMNS" | "DBO.SP_COLUMNS" | "SYS.SP_COLUMNS" => {
-                    self.run_sp_columns(&call.params, &mut outputs)?;
+                    self.run_sp_columns(&call.params, false, &mut outputs)?;
                 }
                 "SP_PKEYS" | "DBO.SP_PKEYS" | "SYS.SP_PKEYS" => {
                     self.run_sp_pkeys(&call.params, &mut outputs)?;
@@ -450,7 +450,7 @@ impl Session {
                     self.run_sp_databases(&call.params, &mut outputs)?;
                 }
                 "SP_COLUMNS_100" | "DBO.SP_COLUMNS_100" | "SYS.SP_COLUMNS_100" => {
-                    self.run_sp_columns(&call.params, &mut outputs)?;
+                    self.run_sp_columns(&call.params, true, &mut outputs)?;
                 }
                 "SP_SPROC_COLUMNS_100" | "DBO.SP_SPROC_COLUMNS_100" | "SYS.SP_SPROC_COLUMNS_100" => {
                     self.run_sp_sproc_columns(&call.params, &mut outputs)?;

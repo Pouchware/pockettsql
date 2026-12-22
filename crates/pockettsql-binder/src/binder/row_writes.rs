@@ -72,6 +72,7 @@ impl RowPlan {
 /// The table that a statement writes through its target.
 pub struct WrittenTable {
     pub table: TableMeta,
+    pub name: ObjectName,
     /// The name of the table in the statement or in the view.
     pub written: String,
     /// A view leads to the table, so its permissions do not matter.
@@ -80,6 +81,14 @@ pub struct WrittenTable {
     pub foreign: bool,
     /// The views between the target and the table, and whether each is joined.
     pub views: Vec<(ObjectName, bool)>,
+    pub checks: Vec<ViewCheck>,
+}
+
+/// A view with CHECK OPTION. It must show every row that the statement writes.
+pub struct ViewCheck {
+    /// Reads the visible rows with the key of their base row.
+    pub query: SelectStmt,
+    pub key: String,
 }
 
 struct Access {
@@ -226,7 +235,9 @@ struct Opener<'c, 'a> {
     through_view: bool,
     /// A query around the current relation joins it with another one.
     joined: bool,
+    insert: bool,
     views: Vec<(ObjectName, bool)>,
+    checks: Vec<ViewCheck>,
     depth: usize,
 }
 
@@ -256,6 +267,12 @@ impl Opener<'_, '_> {
         SqlError::new(4403, 16, 1, format!("Cannot update the view or function '{}' because {reason}.", self.shown))
     }
 
+    fn open(mut self, factor: &mut TableFactor, ctes: &mut [Cte], wanted: Option<&[String]>) -> Result<Access, SqlError> {
+        let mut access = self.relation(factor, ctes, wanted)?;
+        access.base.checks = self.checks;
+        Ok(access)
+    }
+
     /// `wanted` has the columns that an UPDATE sets. None is a DELETE.
     fn relation(&mut self, factor: &mut TableFactor, ctes: &mut [Cte], wanted: Option<&[String]>) -> Result<Access, SqlError> {
         let qualifier = exposed_name(factor).to_owned();
@@ -270,18 +287,22 @@ impl Opener<'_, '_> {
                         sql, key: None,
                         columns: table.columns.iter().map(|c| (c.name.clone(), Some(c.name.clone()))).collect(),
                         base: WrittenTable {
-                            table, written: name.display(), through_view: self.through_view,
+                            table, name: name.clone(), written: name.display(), through_view: self.through_view,
                             views: std::mem::take(&mut self.views),
+                            checks: Vec::new(),
                             foreign: name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.ctx.vars.current_database())),
                         },
                     }),
-                    Ok(_) => Err(SqlError::invalid_object(&name.display())),
+                    Ok(_) => Err(SqlError::new(259, 16, 1, "Ad hoc updates to system catalogs are not allowed.")),
                     Err(missing) => {
                         let Some(view) = self.view(name)? else { return Err(missing) };
                         self.through_view = true;
                         self.views.push((name.clone(), self.joined));
                         let (mut query, mut columns) = (view.query, view.columns);
                         let access = self.query(&mut query, &mut columns, &mut [], wanted)?;
+                        if view.check_option && let Some(key) = &access.key {
+                            self.checks.push(ViewCheck { query: (*query).clone(), key: key.clone() });
+                        }
                         *factor = TableFactor::Derived { query, alias: qualifier, columns };
                         Ok(access)
                     }
@@ -299,7 +320,7 @@ impl Opener<'_, '_> {
     ) -> Result<Access, SqlError> {
         let ctes = if query.ctes.is_empty() { ctes } else { query.ctes.as_mut_slice() };
         let SetExpr::Query(q) = &mut query.body else {
-            if wanted.is_some() && self.derived {
+            if self.insert || (wanted.is_some() && self.derived) {
                 return Err(self.computed());
             }
             let reason = "the definition contains a UNION operator";
@@ -483,7 +504,102 @@ fn open(
     let joined = places(from).len() > 1;
     let factor = relation_mut(from, place);
     let derived = !matches!(factor, TableFactor::Table { .. });
-    Opener { ctx, shown: target.display(), derived, through_view: false, joined, views: Vec::new(), depth: 0 }.relation(factor, ctes, wanted)
+    Opener { ctx, shown: target.display(), derived, through_view: false, joined, insert: false, views: Vec::new(), checks: Vec::new(), depth: 0 }
+        .open(factor, ctes, wanted)
+}
+
+/// An INSERT into a view or CTE, as an INSERT into the table behind it.
+pub struct InsertThrough {
+    pub stmt: InsertStmt,
+    pub written: WrittenTable,
+}
+
+pub fn insert_through(stmt: &InsertStmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<InsertThrough, SqlError> {
+    let ctx = BindContext::new(conn, vars);
+    let target = || TableFactor::Table {
+        name: stmt.table.clone(), system_time: None, tablesample: None, hints: Vec::new(), alias: None,
+    };
+    let opener = || Opener {
+        ctx: &ctx, shown: stmt.table.display(), derived: false, through_view: false, joined: false, insert: true, views: Vec::new(), checks: Vec::new(), depth: 0,
+    };
+    let reach = |columns: &[String]| opener().open(&mut target(), &mut stmt.ctes.clone(), Some(columns));
+    let visible = opener().columns_of(&target(), &stmt.ctes);
+    if visible.is_empty() {
+        return Err(SqlError::invalid_object(&stmt.table.display()));
+    }
+    let given = match &stmt.source {
+        _ if !stmt.columns.is_empty() => None,
+        InsertSource::Values(rows) => rows.first().map(Vec::len),
+        InsertSource::Select(query) => Some(bind_select(query, conn, vars)?.columns.len()),
+        InsertSource::Exec(_) => Some(visible.len()),
+        InsertSource::DefaultValues => None,
+    };
+    let columns = if given.is_some() {
+        let generated = |c: &String| reach(std::slice::from_ref(c)).is_ok_and(|a| a.column(c).is_some_and(|c| c.is_identity));
+        visible.iter().filter(|c| !generated(c)).cloned().collect()
+    } else {
+        stmt.columns.clone()
+    };
+    if let Some(given) = given.filter(|n| *n != columns.len() && !matches!(stmt.source, InsertSource::Exec(_))) {
+        return Err(if given > columns.len() && given <= visible.len() {
+            SqlError::new(8101, 16, 1, format!(
+                "An explicit value for the identity column in table '{}' can only be specified when a column list is used and IDENTITY_INSERT is ON.",
+                stmt.table.display()))
+        } else {
+            SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition.")
+        });
+    }
+    let access = reach(&columns)?;
+    let columns = columns.iter().map(|c| access.column(c).map(|c| c.name.clone()).ok_or_else(|| SqlError::invalid_column(c)))
+        .collect::<Result<_, _>>()?;
+    let output = stmt.output.as_ref().map(|out| base_output(out, &access)).transpose()?;
+    let base = &access.base;
+    let table = if base.foreign || base.table.object_id <= 0 {
+        base.name.clone()
+    } else {
+        ObjectName { parts: vec![base.table.schema_name.clone(), base.table.table_name.clone()] }
+    };
+    Ok(InsertThrough { stmt: InsertStmt { table, columns, output, ctes: Vec::new(), ..stmt.clone() }, written: access.base })
+}
+
+/// OUTPUT names the columns of the view or CTE. Read them from the table.
+fn base_output(out: &OutputClause, access: &Access) -> Result<OutputClause, SqlError> {
+    fn new_column(e: &Expr) -> Option<&String> {
+        match e {
+            Expr::CompoundIdent(parts) => match parts.as_slice() {
+                [.., q, name] if q.eq_ignore_ascii_case("inserted") => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn rename(e: &mut Expr, access: &Access) -> Result<(), SqlError> {
+        if let Some(name) = new_column(e) {
+            let base = access.column(name).ok_or_else(|| SqlError::invalid_column(name))?.name.clone();
+            *e = Expr::CompoundIdent(vec!["inserted".into(), base]);
+            return Ok(());
+        }
+        children(e).into_iter().try_for_each(|e| rename(e, access))
+    }
+    check_new_columns(out, access)?;
+    let mut items = Vec::new();
+    for item in &out.items {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                let alias = alias.clone().or_else(|| new_column(expr).cloned());
+                let mut expr = expr.clone();
+                rename(&mut expr, access)?;
+                items.push(SelectItem::Expr { expr, alias });
+            }
+            SelectItem::QualifiedWildcard(q) if q.table_name().eq_ignore_ascii_case("inserted") => {
+                items.extend(access.columns.iter().filter_map(|(name, base)| Some(SelectItem::Expr {
+                    expr: Expr::CompoundIdent(vec!["inserted".into(), base.clone()?]), alias: Some(name.clone()),
+                })));
+            }
+            other => items.push(other.clone()),
+        }
+    }
+    Ok(OutputClause { items, into_table: out.into_table.clone() })
 }
 
 /// The rows that a statement reads.

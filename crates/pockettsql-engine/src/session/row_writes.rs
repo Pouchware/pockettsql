@@ -5,7 +5,7 @@
 use super::helpers::build_target_select;
 use super::*;
 use crate::transition_output::TransitionOutput;
-use pockettsql_binder::binder::{named_target, sole_target, updated_columns, written_table};
+use pockettsql_binder::binder::{InsertThrough, ViewCheck, WrittenTable, bind_select, named_target, sole_target, updated_columns, written_table};
 use pockettsql_binder::{BoundWrite, RowPlan, plan_delete, plan_update};
 use pockettsql_catalog::TriggerMeta;
 
@@ -20,6 +20,8 @@ pub(super) struct WriteTarget {
     instead_of: Option<(TableMeta, Vec<TriggerMeta>)>,
     /// The caller needs permissions on the table itself.
     pub checked: bool,
+    /// The views with CHECK OPTION, and the table that they check.
+    pub checks: Option<(TableMeta, Vec<ViewCheck>)>,
 }
 
 /// The rows of a plan, in a TEMP table.
@@ -59,6 +61,8 @@ fn joined_view(event: TriggerEvent, view: &ObjectName) -> SqlError {
         view.display()))
 }
 
+const HIDDEN_ROW: &str = "The attempted insert or update failed because the target view either specifies WITH CHECK OPTION or spans a view that specifies WITH CHECK OPTION and one or more rows resulting from the operation did not qualify under the CHECK OPTION constraint.";
+
 fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
     name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()))
 }
@@ -81,7 +85,7 @@ impl Session {
         ctes: &[pockettsql_parser::Cte], columns: Option<&[String]>,
     ) -> Result<WriteTarget, SqlError> {
         let mut found = WriteTarget {
-            shown: target.display(), table: None, planned: !from.is_empty() && sole_target(target, from).is_none(), instead_of: None, checked: true,
+            shown: target.display(), table: None, planned: !from.is_empty() && sole_target(target, from).is_none(), instead_of: None, checked: true, checks: None,
         };
         if let Some(name) = named_target(target, from, ctes)? {
             found.instead_of = self.resolve_instead_of_target(name, event)?;
@@ -114,11 +118,98 @@ impl Session {
                 return Err(if *joined { joined_view(event, view) } else { skipped_trigger(view) });
             }
         }
+        self.check_view_permission(&written, event)?;
         found.planned = true;
         found.checked = !written.through_view;
         found.shown = written.written;
+        if !written.checks.is_empty() && event == TriggerEvent::Update {
+            found.checks = Some((written.table.clone(), written.checks));
+        }
         found.table = (!written.foreign).then_some(written.table);
         Ok(found)
+    }
+
+    /// The permissions of the first view replace those of the table.
+    pub(super) fn check_view_permission(&self, written: &WrittenTable, event: TriggerEvent) -> Result<(), SqlError> {
+        let Some((view, _)) = written.views.first().filter(|_| !self.is_current_principal_sysadmin()) else { return Ok(()) };
+        let resolved = self.resolve_synonym_obj(view)?;
+        let view = resolved.as_ref().unwrap_or(view);
+        if self.is_foreign(view) {
+            return Ok(());
+        }
+        let Some(module) = self.find_module_cached(view.schema_name().unwrap_or("dbo"), view.table_name(), Some("V"))? else {
+            return Ok(());
+        };
+        let action = match event {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Update => "UPDATE",
+            TriggerEvent::Delete => "DELETE",
+        };
+        crate::security::check_object_permission_with_chain(
+            &self.conn, &self.current_db(), self.current_user_name(), module.object_id, action,
+            self.ownership_chain_schema.as_deref(),
+        )
+    }
+
+    /// Run a write whose rows must stay visible through the views.
+    pub(crate) fn with_view_checks(
+        &mut self, table: &TableMeta, checks: &[ViewCheck], events: &[&str], outputs: &mut Vec<ExecOutput>,
+        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        if checks.is_empty() {
+            return execute(self, outputs);
+        }
+        let key = table.storage_rowid()?;
+        let mut hidden = Vec::new();
+        for check in checks {
+            let bound = bind_select(&check.query, &self.conn, self)?;
+            let mut read = self.conn.prepare(&bound.sql).map_err(|e| self.map_sqlite_err(e))?;
+            for (i, value) in bound.params.iter().enumerate() {
+                read.raw_bind_parameter(i + 1, sql_value_to_sqlite_param(value)).map_err(|e| self.map_sqlite_err(e))?;
+            }
+            // A trigger cannot have parameters.
+            let sql = read.expanded_sql().ok_or_else(|| SqlError::internal("Out of memory in CHECK OPTION."))?;
+            hidden.push(format!("NOT EXISTS(SELECT 1 FROM ({sql}) v WHERE v.{} = NEW.{key})", sqlite_ident(&check.key)));
+        }
+        let hidden = hidden.join(" OR ");
+        let (db, name) = table.physical_name.split_once('.')
+            .unwrap_or((if table.object_id < 0 { "temp" } else { "main" }, &table.physical_name));
+        let target = format!("{}.{}", sqlite_ident(db), sqlite_ident(name));
+        self.with_write_scope(true, outputs, |s, out| {
+            let token: i64 = s.conn.query_row("SELECT random()", [], |r| r.get(0)).map_err(|e| s.map_sqlite_err(e))?;
+            let trigger = |event: &str| sqlite_ident(&format!("__pql_view_{token}_{event}"));
+            for event in events {
+                s.conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER {} AFTER {event} ON {target} WHEN {hidden} BEGIN SELECT RAISE(ABORT, 'TSQL_ERR_550_16_1:{HIDDEN_ROW}'); END",
+                    trigger(event))).map_err(|e| s.map_sqlite_err(e))?;
+            }
+            execute(s, out)?;
+            events.iter().try_for_each(|event| s.conn.execute_batch(&format!("DROP TRIGGER temp.{}", trigger(event))))
+                .map_err(|e| s.map_sqlite_err(e))
+        })
+    }
+
+    /// The INSERT into the table behind a view or CTE. None is an INSERT that
+    /// names a table, or a view with an INSTEAD OF trigger.
+    pub(super) fn insert_through(&self, ins: &InsertStmt) -> Result<Option<InsertThrough>, SqlError> {
+        if ins.ctes.is_empty() {
+            let local = !self.is_foreign(&ins.table);
+            if is_temp_or_var_obj(&ins.table)
+                || (local && self.find_table_cached(ins.table.schema_name().unwrap_or("dbo"), ins.table.table_name())?.is_some())
+                || pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(&ins.table).is_ok()
+                || self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)?.is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let found = pockettsql_binder::binder::insert_through(ins, &self.conn, self)?;
+        for (view, _) in &found.written.views {
+            if self.resolve_instead_of_target(view, TriggerEvent::Insert)?.is_some() {
+                return Err(skipped_trigger(view));
+            }
+        }
+        self.check_view_permission(&found.written, TriggerEvent::Insert)?;
+        Ok(Some(found))
     }
 
     pub(super) fn exec_update_rows(

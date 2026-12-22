@@ -31,13 +31,27 @@ impl Session {
                         }
                     }
                 }
+                let events = crate::merge::action_events(m);
+                let mut checked = Vec::new();
+                if let Some(plan) = &planned {
+                    for event in &events {
+                        self.check_view_permission(&plan.base, *event)?;
+                        match event {
+                            TriggerEvent::Insert => checked.push("INSERT"),
+                            TriggerEvent::Update => checked.push("UPDATE"),
+                            TriggerEvent::Delete => {}
+                        }
+                    }
+                }
+                let checks = planned.as_ref().map_or(&[][..], |p| p.base.checks.as_slice());
                 let prev_verb = self.current_dml_verb;
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "MERGE";
                 self.current_dml_target_oid = target_oid;
                 let skips = std::mem::replace(&mut self.runtime.write().ignore_duplicates, false);
                 let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
-                    crate::merge::execute_merge(session, m, &target, planned.as_ref(), out)
+                    session.with_view_checks(&target, checks, &checked, out,
+                        |s, out| crate::merge::execute_merge(s, m, &target, planned.as_ref(), out))
                 });
                 self.runtime.write().ignore_duplicates = skips;
                 self.current_dml_verb = prev_verb;

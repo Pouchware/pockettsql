@@ -26,7 +26,7 @@ mod from;
 pub use from::is_value_rowset;
 mod group_windows;
 mod row_writes;
-pub use row_writes::{MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
+pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};

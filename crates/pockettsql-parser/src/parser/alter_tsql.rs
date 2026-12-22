@@ -585,7 +585,9 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 // Re-parse full column def after putting back? Parse rest directly:
+                let start = self.pos;
                 let mut col = ColumnDef::new(col_name, self.parse_sql_type_or_alias()?);
+                let sysname = self.wrote_sysname(start);
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);
                 }
@@ -594,6 +596,9 @@ impl<'a> Parser<'a> {
                     col.nullable = Some(false);
                 } else if self.eat_kw("NULL") {
                     col.nullable = Some(true);
+                }
+                if sysname {
+                    col.nullable = col.nullable.or(Some(false));
                 }
                 actions.push(AlterTableAction::AlterColumn(col));
             }

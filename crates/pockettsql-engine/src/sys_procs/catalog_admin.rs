@@ -836,6 +836,9 @@ impl Session {
         if find_module(&self.conn, schema, mname, None)?.is_none() {
             return Err(SqlError::invalid_object(&name));
         }
+        if let Some(view) = find_module(&self.conn, schema, mname, Some("V"))? {
+            self.refresh_view(&view)?;
+        }
         self.invalidate_db_schema();
         Ok(())
     }

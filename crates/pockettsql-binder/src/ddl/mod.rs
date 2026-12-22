@@ -195,7 +195,7 @@ fn create_table_inner(
     }
 
     declaration::check_table(stmt)?;
-    validate_rowversion_count(stmt.columns.iter().map(|col| &col.sql_type))?;
+    validate_rowversion_count(stmt.name.table_name(), stmt.columns.iter().map(|col| (col.name.as_str(), &col.sql_type)))?;
 
     let schema_id = ensure_schema(conn, schema_name)?;
     let mut declarations = constraint_names::Declarations::default();
@@ -650,7 +650,7 @@ pub fn build_temp_table_ddl(
     conn: &Connection,
 ) -> Result<(String, Vec<TempColumn>), SqlError> {
     validate_identity_count(phys, columns.iter().filter(|c| c.identity.is_some()).count())?;
-    validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
+    validate_rowversion_count(table, columns.iter().map(|col| (col.name.as_str(), &col.sql_type)))?;
     let (table_pk_cols, _) = primary_key(&ObjectName::single(table), columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     check_computed(conn, table, columns, constraints)?;
@@ -898,9 +898,10 @@ fn validate_identity_type(ty: &SqlType, column: &str, nullable: Option<bool>, ta
     Ok(())
 }
 
-fn validate_rowversion_count<'a>(columns: impl Iterator<Item = &'a SqlType>) -> Result<(), SqlError> {
-    if columns.filter(|ty| **ty == SqlType::RowVersion).nth(1).is_some() {
-        return Err(SqlError::new(2738, 16, 1, "A table can only have one timestamp column."));
+fn validate_rowversion_count<'a>(table: &str, columns: impl Iterator<Item = (&'a str, &'a SqlType)>) -> Result<(), SqlError> {
+    if let Some((column, _)) = columns.filter(|(_, ty)| **ty == SqlType::RowVersion).nth(1) {
+        return Err(SqlError::new(2738, 16, 2, format!(
+            "A table can only have one timestamp column. Because table '{table}' already has one, the column '{column}' cannot be added.")));
     }
     Ok(())
 }

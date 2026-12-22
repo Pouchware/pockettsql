@@ -544,7 +544,8 @@ SELECT
     NULL AS DOMAIN_SCHEMA,
     NULL AS DOMAIN_NAME
 FROM __sys_columns c
-JOIN __sys_tables t ON t.object_id = c.object_id
+JOIN (SELECT object_id, name, schema_id FROM __sys_tables
+      UNION ALL SELECT object_id, name, schema_id FROM __sys_modules WHERE object_type = 'V') t ON t.object_id = c.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_index_columns;

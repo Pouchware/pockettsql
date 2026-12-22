@@ -1019,6 +1019,7 @@ impl<'a> Parser<'a> {
             col.persisted = self.eat_kw("PERSISTED");
             return self.parse_column_options(col);
         }
+        let start = self.pos;
         let sql_type = if name.eq_ignore_ascii_case("TIMESTAMP")
             && (matches!(
                 self.peek().map(|t| &t.kind),
@@ -1030,7 +1031,19 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_sql_type_or_alias()?
         };
-        self.parse_column_options(Self::empty_column(name, sql_type))
+        let sysname = self.wrote_sysname(start);
+        let mut col = self.parse_column_options(Self::empty_column(name, sql_type))?;
+        if sysname {
+            col.nullable = col.nullable.or(Some(false));
+        }
+        Ok(col)
+    }
+
+    /// The type from this token on is `sysname`, which takes no NULL unless
+    /// the column allows it.
+    pub(super) fn wrote_sysname(&self, start: usize) -> bool {
+        self.slice_raw(start, self.pos).rsplit('.').next()
+            .is_some_and(|t| t.trim().trim_matches(['[', ']', '"']).eq_ignore_ascii_case("sysname"))
     }
 
     fn empty_column(name: String, sql_type: SqlType) -> ColumnDef {
@@ -1757,7 +1770,8 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw("AS")?;
         let query = Box::new(self.parse_subquery()?);
-        if self.check_kw("WITH") && self.check_kw_at(1, "CHECK") {
+        let check_option = self.check_kw("WITH") && self.check_kw_at(1, "CHECK");
+        if check_option {
             self.advance();
             self.expect_kw("CHECK")?;
             self.expect_kw("OPTION")?;
@@ -1765,6 +1779,7 @@ impl<'a> Parser<'a> {
         let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateView(CreateViewStmt {
             name,
+            check_option,
             write,
             columns,
             query,

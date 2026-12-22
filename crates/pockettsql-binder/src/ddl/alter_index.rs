@@ -308,7 +308,7 @@ fn alter_table_inner(
                 if matches!(col.sql_type, SqlType::RowVersion) {
                     let key = pockettsql_catalog::schema::storage_rowid(meta.columns.iter()
                         .map(|c| c.name.as_str()).chain(std::iter::once(col.name.as_str())))?;
-                    validate_rowversion_count(meta.columns.iter().map(|c| &c.sql_type).chain(std::iter::once(&resolved_ty)))?;
+                    validate_rowversion_count(&meta.table_name, meta.columns.iter().map(|c| (c.name.as_str(), &c.sql_type)).chain(std::iter::once((col.name.as_str(), &resolved_ty))))?;
                     if pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?.is_some_and(|t| t.enabled) {
                         return Err(SqlError::internal("Adding ROWVERSION during system versioning is unsupported."));
                     }

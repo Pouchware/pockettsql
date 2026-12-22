@@ -4305,6 +4305,28 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### Writes through views and common table expressions
+
+Measured on SQL Server 2022 and 2025. `INSERT` into a view or CTE writes the table behind it,
+through nested views and joins, with the column names of the view in `OUTPUT`. Earlier versions
+reported 208. A view with `WITH CHECK OPTION` refuses a row that it would not show, also when
+the statement names another view on top of it. This covers `INSERT`, `UPDATE` and `MERGE`.
+Earlier versions accepted such rows. A write through a view needs the permission on the first
+view, not on the table. Earlier versions did not check it for `UPDATE`, `DELETE` and `MERGE`.
+
+A view keeps its columns in `sys.columns` and `INFORMATION_SCHEMA.COLUMNS` from the time that it
+is created. `sp_refreshview` and `sp_refreshsqlmodule` read them again. A view from an earlier
+version has no columns there until then. `sp_columns` and `sp_columns_100` return the ODBC types,
+lengths and TDS type numbers of the server.
+
+`float(1)` to `float(24)` is `real`. Existing `float(n)` columns keep the type `float`. A
+`sysname` column does not take NULL unless the column allows it.
+
+Known differences: `sys.columns` and `sp_columns` show `sysname` as `nvarchar`, and the alias type
+of a view column as its base type. `float(54)` and higher is accepted in a column. An
+`INSTEAD OF` trigger does not run when a statement reaches its view through a CTE or another view.
+Such a statement ends with error 50000 here.
+
 ### System-versioned tables
 
 Measured on SQL Server 2022 and 2025. The column catalog keeps the `SYSTEM_TIME` period and

@@ -78,6 +78,7 @@ mod write_candidate;
 mod insert_flow;
 mod udf_vm;
 
+pub(crate) use stmt_dispatch::view_columns;
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
 use fast_path::builtin_static_sys_var;
 

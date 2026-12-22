@@ -56,6 +56,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(InsertStmt {
+            ctes: Vec::new(),
             table,
             top,
             columns,

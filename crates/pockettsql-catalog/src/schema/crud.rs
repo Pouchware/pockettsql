@@ -626,6 +626,27 @@ pub fn find_module(
     }))
 }
 
+/// Keep the columns that a view has when it is created or refreshed. A later
+/// change of its tables does not change them.
+pub fn save_view_columns(conn: &Connection, object_id: i64, columns: &[pockettsql_types::ColumnMeta]) -> Result<(), SqlError> {
+    let failed = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    conn.execute("DELETE FROM __sys_columns WHERE object_id = ?1", params![object_id]).map_err(failed)?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO __sys_columns (object_id, column_id, name, type_spec, system_type_id, max_length, precision, scale,
+                                    is_nullable, is_identity, collation_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)").map_err(failed)?;
+    for (at, column) in (1i64..).zip(columns) {
+        let ty = &column.sql_type;
+        let (precision, scale) = ty.catalog_precision_scale();
+        insert.execute(params![
+            object_id, at, column.name, ty.serialize_spec(), i64::from(ty.system_type_id()), i64::from(ty.max_length_bytes()),
+            precision, scale, column.nullable, column.is_identity,
+            ty.is_string().then_some("SQL_Latin1_General_CP1_CI_AS"),
+        ]).map_err(failed)?;
+    }
+    Ok(())
+}
+
 pub fn drop_module(
     conn: &Connection,
     schema_name: &str,
@@ -634,11 +655,9 @@ pub fn drop_module(
     if_exists: bool,
 ) -> Result<(), SqlError> {
     if let Some(m) = find_module(conn, schema_name, name, Some(expected_type))? {
-        conn.execute(
-            "DELETE FROM __sys_modules WHERE object_id = ?1",
-            params![m.object_id],
-        )
-        .map_err(|e| SqlError::internal(e.to_string()))?;
+        for sql in ["DELETE FROM __sys_modules WHERE object_id = ?1", "DELETE FROM __sys_columns WHERE object_id = ?1"] {
+            conn.execute(sql, params![m.object_id]).map_err(|e| SqlError::internal(e.to_string()))?;
+        }
         return Ok(());
     }
     if if_exists {

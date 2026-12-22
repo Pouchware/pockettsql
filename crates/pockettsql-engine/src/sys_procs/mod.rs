@@ -15,6 +15,7 @@ use crate::session::{Session, find_param, split_two_part_name};
 
 
 mod catalog_admin;
+mod columns;
 mod p2_procs;
 mod security_linked;
 
@@ -393,111 +394,6 @@ impl Session {
                 col("TABLE_NAME", SqlType::NVarChar(Some(128)), false),
                 col("TABLE_TYPE", SqlType::VarChar(Some(32)), true),
                 col("REMARKS", SqlType::VarChar(Some(254)), true),
-            ],
-            rows,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_columns(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let name_pat = s_opt(find_param(params, "table_name", 0));
-        let owner_pat = s_opt(find_param(params, "table_owner", 1));
-        let col_pat = s_opt(find_param(params, "column_name", 3));
-        let db = self.current_db();
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                r#"
-                SELECT s.name, t.name, c.name, c.system_type_id, tp.name, c.max_length,
-                       c.precision, c.scale, c.is_nullable, c.default_definition, c.column_id
-                FROM __sys_columns c
-                JOIN __sys_tables t ON t.object_id = c.object_id
-                JOIN __sys_schemas s ON s.schema_id = t.schema_id
-                LEFT JOIN __sys_types tp ON tp.system_type_id = c.system_type_id AND tp.user_type_id = c.system_type_id
-                WHERE t.is_user_table = 1
-                ORDER BY s.name, t.name, c.column_id
-                "#,
-            )
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let mut iter = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
-        let mut rows = Vec::new();
-        while let Some(r) = iter.next().map_err(|e| self.map_sqlite_err(e))? {
-            let owner: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
-            let tbl: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
-            let cname: String = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
-            let stype_id: i32 = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
-            let tname: Option<String> = r.get(4).map_err(|e| self.map_sqlite_err(e))?;
-            let max_len: i32 = r.get(5).map_err(|e| self.map_sqlite_err(e))?;
-            let prec: i32 = r.get(6).map_err(|e| self.map_sqlite_err(e))?;
-            let scale: i32 = r.get(7).map_err(|e| self.map_sqlite_err(e))?;
-            let is_null: i32 = r.get(8).map_err(|e| self.map_sqlite_err(e))?;
-            let def_expr: Option<String> = r.get(9).map_err(|e| self.map_sqlite_err(e))?;
-            let col_id: i32 = r.get(10).map_err(|e| self.map_sqlite_err(e))?;
-
-            if let Some(pat) = &name_pat
-                && !sql_like_match(pat, &tbl)
-            {
-                continue;
-            }
-            if let Some(opat) = &owner_pat
-                && !sql_like_match(opat, &owner)
-            {
-                continue;
-            }
-            if let Some(cpat) = &col_pat
-                && !sql_like_match(cpat, &cname)
-            {
-                continue;
-            }
-            rows.push(vec![
-                SqlValue::String(db.clone()),
-                SqlValue::String(owner),
-                SqlValue::String(tbl),
-                SqlValue::String(cname),
-                SqlValue::SmallInt(odbc_data_type(stype_id)),
-                SqlValue::String(tname.unwrap_or_else(|| "nvarchar".into())),
-                SqlValue::Int(if prec > 0 { prec } else { max_len }),
-                SqlValue::Int(max_len),
-                SqlValue::SmallInt(scale as i16),
-                SqlValue::SmallInt(10),
-                SqlValue::SmallInt(if is_null != 0 { 1 } else { 0 }),
-                SqlValue::Null,
-                def_expr.map(SqlValue::String).unwrap_or(SqlValue::Null),
-                SqlValue::SmallInt(odbc_data_type(stype_id)),
-                SqlValue::Null,
-                SqlValue::Int(max_len),
-                SqlValue::Int(col_id),
-                SqlValue::String(if is_null != 0 { "YES" } else { "NO" }.into()),
-                SqlValue::TinyInt(stype_id as u8),
-            ]);
-        }
-
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![
-                col("TABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
-                col("TABLE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("TABLE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
-                col("DATA_TYPE", SqlType::SmallInt, false),
-                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("PRECISION", SqlType::Int, true),
-                col("LENGTH", SqlType::Int, true),
-                col("SCALE", SqlType::SmallInt, true),
-                col("RADIX", SqlType::SmallInt, true),
-                col("NULLABLE", SqlType::SmallInt, false),
-                col("REMARKS", SqlType::VarChar(Some(254)), true),
-                col("COLUMN_DEF", SqlType::NVarChar(Some(4000)), true),
-                col("SQL_DATA_TYPE", SqlType::SmallInt, false),
-                col("SQL_DATETIME_SUB", SqlType::SmallInt, true),
-                col("CHAR_OCTET_LENGTH", SqlType::Int, true),
-                col("ORDINAL_POSITION", SqlType::Int, false),
-                col("IS_NULLABLE", SqlType::VarChar(Some(254)), true),
-                col("SS_DATA_TYPE", SqlType::TinyInt, true),
             ],
             rows,
         }));
@@ -947,9 +843,14 @@ impl Session {
                 }
             })
             .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
+        self.refresh_view(&m)
+    }
+
+    pub(crate) fn refresh_view(&self, m: &pockettsql_catalog::ModuleMeta) -> Result<(), SqlError> {
         let batch = parse_batch(&m.definition)?;
         if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
-            let _ = bind_select(&cv.query, &self.conn, self)?;
+            let columns = crate::session::view_columns(cv, bind_select(&cv.query, &self.conn, self)?.columns);
+            pockettsql_catalog::schema::save_view_columns(&self.conn, m.object_id, &columns)?;
         }
         Ok(())
     }

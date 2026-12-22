@@ -284,7 +284,7 @@ pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
     if matches!(err.origin, ErrorOrigin::Attention { statement_terminated: true })
         || (err.origin == ErrorOrigin::ColumnRewrite && matches!(err.number, 241 | 245 | 1505 | 8114))
         || (matches!(err.origin, ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite)
-            && matches!(err.number, 220 | 232 | 244 | 248 | 515 | 547 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152))
+            && matches!(err.number, 220 | 232 | 244 | 248 | 515 | 547 | 550 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152))
     {
         encode_info_at(buf, 3621, 0, 0, "The statement has been terminated.",
             err.shown_line(), err.procedure.as_deref().unwrap_or_default());

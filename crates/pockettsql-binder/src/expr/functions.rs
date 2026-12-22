@@ -1966,7 +1966,7 @@ fn lower_call_body(
         }
         "COL_LENGTH" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!(
-                "(SELECT c.max_length FROM __sys_columns c JOIN __sys_tables t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                "(SELECT c.max_length FROM __sys_columns c JOIN (SELECT object_id, name, schema_id FROM __sys_tables UNION ALL SELECT object_id, name, schema_id FROM __sys_modules WHERE object_type = 'V') t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0], arg_sqls[1]
             ),
             sql_type: SqlType::SmallInt,

@@ -3,6 +3,29 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "pivot_takes_the_whole_join_on_its_left",
+            setup: "CREATE TABLE PvA (id INT, n VARCHAR(9)); CREATE TABLE PvS (aid INT, m INT, amt INT, k1 INT, k2 INT); INSERT PvA VALUES (1, 'x'), (2, 'y'); INSERT PvS VALUES (1, 1, 10, 1, 2), (1, 2, 20, 3, NULL), (2, 1, 5, 4, 5), (1, 1, 3, 6, 7);",
+            query: "SELECT * FROM PvA a JOIN (SELECT aid, m, amt FROM PvS) s ON s.aid = a.id PIVOT (SUM(s.amt) FOR s.m IN ([1], [2])) p ORDER BY id;
+                    SELECT p.n, p.[1], z.id FROM PvA a CROSS JOIN (SELECT m, amt FROM PvS) s PIVOT (MAX(amt) FOR m IN ([1], [2])) p LEFT JOIN PvA z ON z.id = p.id AND z.id > 1 ORDER BY p.n;
+                    SELECT * FROM PvA a JOIN PvS s PIVOT (SUM(amt) FOR m IN ([1], [2])) p ON p.aid = a.id ORDER BY id, k1;
+                    SELECT * FROM PvA a JOIN (SELECT aid, k1, k2 FROM PvS WHERE m = 2 OR aid = 2) s ON s.aid = a.id UNPIVOT (v FOR c IN (k1, k2)) u ORDER BY id, c;
+                    BEGIN TRY EXEC ('SELECT a.n FROM PvA a JOIN PvS s ON s.aid = a.id PIVOT (SUM(amt) FOR m IN ([1])) p') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;",
+            expected_rows: vec![
+                vec!["1", "x", "1", "13", "20"],
+                vec!["2", "y", "2", "5", "NULL"],
+                vec!["x", "10", "NULL"],
+                vec!["y", "10", "2"],
+                vec!["1", "x", "1", "1", "2", "10", "NULL"],
+                vec!["1", "x", "1", "3", "NULL", "NULL", "20"],
+                vec!["1", "x", "1", "6", "7", "3", "NULL"],
+                vec!["2", "y", "2", "4", "5", "5", "NULL"],
+                vec!["1", "x", "1", "3", "k1"],
+                vec!["2", "y", "2", "4", "k1"],
+                vec!["2", "y", "2", "5", "k2"],
+                vec!["4104", "The multi-part identifier \"a.n\" could not be bound."],
+            ],
+        },
+        Scenario {
             name: "analytics_rank_distinct_before_ties",
             setup: "CREATE TABLE RankPlants(plant INT, line INT);
                     INSERT RankPlants VALUES (1,2),(1,2),(1,NULL),(2,3);",

@@ -1121,7 +1121,7 @@ pub enum TableFactor {
         source: Box<TableFactor>,
         agg_func: String,
         agg_col: Expr,
-        for_col: String,
+        for_col: Expr,
         in_values: Vec<String>,
         alias: Option<String>,
     },

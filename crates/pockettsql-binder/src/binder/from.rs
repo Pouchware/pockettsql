@@ -1545,37 +1545,46 @@ fn lower_table_function(
     }
 }
 
+/// PIVOT over a join cannot show two columns with one name.
+fn repeated_column(columns: &[&ScopeColumn], relation: &str) -> Option<SqlError> {
+    let repeated = columns.iter().enumerate()
+        .find(|(i, c)| columns[..*i].iter().any(|before| before.display_name.same_name(&c.display_name)))?.1;
+    Some(SqlError::new(8156, 16, 1, format!(
+        "The column '{}' was specified multiple times for '{relation}'.", repeated.display_name)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_pivot_factor(
     source: &TableFactor,
     agg_func: &str,
     agg_col: &Expr,
-    for_col: &str,
+    for_col: &Expr,
     in_values: &[String],
     alias: &Option<String>,
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     let (src_sql, src_scope) = lower_table_factor(source, ctx, outer_scope)?;
-    let agg_ident_name = match agg_col {
-        Expr::Ident(id) => Some(id.as_str()),
-        Expr::CompoundIdent(p) => p.last().map(|s| s.as_str()),
-        _ => None,
+    let used = |column: &ScopeColumn, by: &Expr| match by {
+        Expr::Ident(name) => column.display_name.same_name(name),
+        Expr::CompoundIdent(parts) => {
+            let mut parts = parts.iter().rev();
+            parts.next().is_some_and(|name| column.display_name.same_name(name))
+                && parts.next().is_none_or(|q| column.qualifier.as_deref().is_some_and(|own| own.same_name(q)))
+        }
+        _ => false,
     };
+    // Every column that does not resolve has its own error.
+    let failures = [agg_col, for_col].map(|column| lower_in(Clause::Select, column, ctx, &src_scope).err());
     let group_cols: Vec<&ScopeColumn> = src_scope
         .iter()
-        .filter(|c| {
-            !c.display_name.same_name(for_col)
-                && agg_ident_name
-                    .map(|a| !c.display_name.same_name(a))
-                    .unwrap_or(true)
-        })
+        .filter(|c| !c.hidden && !used(c, for_col) && !used(c, agg_col))
         .collect();
-    if !src_scope.iter().any(|c| c.display_name.same_name(for_col)) {
-        return Err(SqlError::invalid_column(for_col));
-    }
-
     let qual = alias.clone().unwrap_or_else(|| "__piv".to_string());
+    let failures = failures.into_iter().flatten().chain(repeated_column(&group_cols, &qual));
+    if let Some(error) = failures.reduce(SqlError::followed_by) {
+        return Err(error);
+    }
     let mut proj_parts: Vec<String> = Vec::new();
     let mut group_refs: Vec<String> = Vec::new();
     let mut out_scope: Vec<ScopeColumn> = Vec::new();
@@ -1605,7 +1614,7 @@ fn lower_pivot_factor(
                 operand: None,
                 when_clauses: vec![(Expr::BinaryOp {
                     op: BinaryOp::Eq,
-                    left: Box::new(Expr::QuotedIdent(for_col.to_owned())),
+                    left: Box::new(for_col.clone()),
                     right: Box::new(Expr::String { value: val.clone(), is_unicode: true }),
                 }, agg_col.clone())],
                 else_clause: None,
@@ -1654,10 +1663,14 @@ fn lower_unpivot_factor(
     let (src_sql, src_scope) = lower_table_factor(source, ctx, outer_scope)?;
     let keep_cols: Vec<&ScopeColumn> = src_scope
         .iter()
-        .filter(|c| !in_cols.iter().any(|ic| ic.same_name(&c.display_name)))
+        .filter(|c| !c.hidden && !in_cols.iter().any(|ic| ic.same_name(&c.display_name)))
         .collect();
     let qual = alias.clone().unwrap_or_else(|| "__unpiv".to_string());
+    if let Some(error) = repeated_column(&keep_cols, &qual) {
+        return Err(error);
+    }
     let mut val_type = SqlType::NVarChar(None);
+    let mut val_nullable = false;
     let mut branches = Vec::with_capacity(in_cols.len());
     for (i, ic) in in_cols.iter().enumerate() {
         let target_col = src_scope
@@ -1667,13 +1680,14 @@ fn lower_unpivot_factor(
         if i == 0 {
             val_type = target_col.sql_type.clone();
         }
+        val_nullable |= target_col.nullable;
         let mut proj: Vec<String> = keep_cols
             .iter()
             .map(|kc| format!("{} AS {}", kc.sql_ref(), sqlite_ident(&kc.display_name)))
             .collect();
         let k_idx = ctx.push_param(SqlValue::String(target_col.display_name.clone()));
-        proj.push(format!("?{k_idx} AS {}", sqlite_ident(for_col)));
         proj.push(format!("{} AS {}", target_col.sql_ref(), sqlite_ident(val_col)));
+        proj.push(format!("?{k_idx} AS {}", sqlite_ident(for_col)));
         branches.push(format!(
             "SELECT {} FROM {src_sql} WHERE {} IS NOT NULL",
             proj.join(", "),
@@ -1695,20 +1709,20 @@ fn lower_unpivot_factor(
         .collect();
     out_scope.push(ScopeColumn {
         qualifier: Some(qual.clone()),
-        display_name: for_col.to_string(),
-        physical_name: for_col.to_string(),
-        sql_type: SqlType::NVarChar(Some(128)),
-        nullable: false,
+        display_name: val_col.to_string(),
+        physical_name: val_col.to_string(),
+        sql_type: val_type,
+        nullable: val_nullable,
         is_identity: false,
         hidden: false,
         computed_sql: None,
     });
     out_scope.push(ScopeColumn {
         qualifier: Some(qual.clone()),
-        display_name: val_col.to_string(),
-        physical_name: val_col.to_string(),
-        sql_type: val_type,
-        nullable: false,
+        display_name: for_col.to_string(),
+        physical_name: for_col.to_string(),
+        sql_type: SqlType::NVarChar(Some(128)),
+        nullable: true,
         is_identity: false,
         hidden: false,
         computed_sql: None,

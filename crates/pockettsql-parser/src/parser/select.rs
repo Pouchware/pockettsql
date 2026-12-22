@@ -1073,29 +1073,35 @@ impl<'a> Parser<'a> {
 
     fn parse_table_ref(&mut self) -> Result<TableRef, SqlError> {
         let factor = self.parse_table_factor()?;
-        let joins = self.parse_joins()?;
-        Ok(joined(factor, joins))
+        self.parse_joins(factor)
     }
 
-    fn parse_joins(&mut self) -> Result<Vec<Join>, SqlError> {
-        let mut joins = Vec::new();
-        while let Some((join_type, hint)) = self.parse_join_type()? {
-            let mut right = self.parse_table_factor()?;
+    fn parse_joins(&mut self, left: TableFactor) -> Result<TableRef, SqlError> {
+        let mut tree = joined(left);
+        loop {
+            // PIVOT takes the whole join on its left.
+            if self.check_kw("PIVOT") || self.check_kw("UNPIVOT") {
+                let source = if tree.joins.is_empty() { tree.factor } else { TableFactor::Nested(Box::new(tree)) };
+                tree = joined(self.parse_pivots(source)?);
+                continue;
+            }
+            let Some((join_type, hint)) = self.parse_join_type()? else { return Ok(tree) };
+            let mut right = match join_type {
+                JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => self.parse_table_factor_inner()?,
+                _ => self.parse_table_factor()?,
+            };
             let on = match join_type {
                 JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => None,
                 _ => {
                     // `a JOIN b JOIN c ON … ON …` joins b and c first.
-                    let inner = self.parse_joins()?;
-                    if !inner.is_empty() {
-                        right = TableFactor::Nested(Box::new(joined(right, inner)));
-                    }
+                    let inner = self.parse_joins(right)?;
+                    right = if inner.joins.is_empty() { inner.factor } else { TableFactor::Nested(Box::new(inner)) };
                     self.expect_kw("ON")?;
                     Some(self.parse_condition()?)
                 }
             };
-            joins.push(Join { join_type, hint, right, on });
+            tree.joins.push(Join { join_type, hint, right, on });
         }
-        Ok(joins)
     }
 
     fn parse_join_type(&mut self) -> Result<Option<(JoinType, Option<JoinHint>)>, SqlError> {
@@ -1139,7 +1145,11 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_table_factor(&mut self) -> Result<TableFactor, SqlError> {
-        let mut tf = self.parse_table_factor_inner()?;
+        let factor = self.parse_table_factor_inner()?;
+        self.parse_pivots(factor)
+    }
+
+    fn parse_pivots(&mut self, mut tf: TableFactor) -> Result<TableFactor, SqlError> {
         while self.check_kw("PIVOT") || self.check_kw("UNPIVOT") {
             if self.eat_kw("PIVOT") {
                 self.expect_tok(&TokenKind::LParen)?;
@@ -1148,7 +1158,8 @@ impl<'a> Parser<'a> {
                 let agg_col = self.parse_expr()?;
                 self.expect_tok(&TokenKind::RParen)?;
                 self.expect_kw("FOR")?;
-                let for_col = self.parse_identifier()?;
+                let mut for_col = self.parse_object_name()?.parts;
+                let for_col = if for_col.len() == 1 { Expr::Ident(for_col.remove(0)) } else { Expr::CompoundIdent(for_col) };
                 self.expect_kw("IN")?;
                 self.expect_tok(&TokenKind::LParen)?;
                 let mut in_values = Vec::new();
@@ -1252,7 +1263,7 @@ impl<'a> Parser<'a> {
             let Some(query) = subquery.map(Box::new) else {
                 self.pos = start;
                 let inner = self.parse_table_ref()?;
-                if inner.joins.is_empty() {
+                if inner.joins.is_empty() && !matches!(inner.factor, TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }) {
                     return Err(self.unexpected());
                 }
                 self.expect_tok(&TokenKind::RParen)?;
@@ -1717,13 +1728,10 @@ impl<'a> Parser<'a> {
 // Each FROM list introduces its own namespace. A nested SELECT may shadow
 // an outer alias, but a join and a comma share the same scope.
 /// Joins are left-associative, so parentheses around the first one add nothing.
-fn joined(factor: TableFactor, joins: Vec<Join>) -> TableRef {
+fn joined(factor: TableFactor) -> TableRef {
     match factor {
-        TableFactor::Nested(mut inner) => {
-            inner.joins.extend(joins);
-            *inner
-        }
-        factor => TableRef { factor, joins },
+        TableFactor::Nested(inner) => *inner,
+        factor => TableRef { factor, joins: Vec::new() },
     }
 }
 

@@ -128,7 +128,8 @@ pub fn scenarios() -> Vec<Scenario> {
                     SELECT n, i, d FROM FireLog ORDER BY n; SELECT * FROM FireT ORDER BY id;
                     BEGIN TRY EXEC ('UPDATE t SET a = 1 OUTPUT inserted.a FROM FireT t') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
                     BEGIN TRY EXEC ('UPDATE FireV SET dbl = 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
-                    EXEC ('CREATE TRIGGER FireVt ON FireV INSTEAD OF UPDATE AS INSERT FireLog SELECT k, aa FROM inserted'); UPDATE v SET aa = 99 FROM FireV v JOIN FireT t ON t.id = v.k; SELECT i, d FROM FireLog WHERE d = 99 ORDER BY i;",
+                    EXEC ('CREATE TRIGGER FireVt ON FireV INSTEAD OF UPDATE AS INSERT FireLog SELECT k, aa FROM inserted'); UPDATE v SET aa = 99 FROM FireV v WHERE v.k > 0; SELECT i, d FROM FireLog WHERE d = 99 ORDER BY i;
+                    BEGIN TRY EXEC ('UPDATE v SET aa = 98 FROM FireV v JOIN FireT t ON t.id = v.k') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
             expected_rows: vec![
                 vec!["1", "1", "1"],
                 vec!["2", "5", "5"],
@@ -145,6 +146,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["4406", "Update or insert of view or function 'FireV' failed because it contains a derived or constant field."],
                 vec!["1", "99"],
                 vec!["2", "99"],
+                vec!["414", "UPDATE is not allowed because the statement updates view \"FireV\" which participates in a join and has an INSTEAD OF UPDATE trigger."],
             ],
         },
         Scenario {

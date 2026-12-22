@@ -356,6 +356,7 @@ fn check_scenario(
                 if l.starts_with("Changed database context to ")
                     || l.starts_with("Nonqualified transactions are being rolled back")
                     || l.starts_with("Warning: Null value is eliminated")
+                    || l == "Duplicate key was ignored."
                     || l.starts_with("Caution: Changing any part of an object name")
                 {
                     return None;

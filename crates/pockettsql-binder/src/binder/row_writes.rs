@@ -77,6 +77,8 @@ pub struct WrittenTable {
     pub through_view: bool,
     /// The table belongs to another database.
     pub foreign: bool,
+    /// The views between the target and the table, and whether each is joined.
+    pub views: Vec<(ObjectName, bool)>,
 }
 
 struct Access {
@@ -221,6 +223,9 @@ struct Opener<'c, 'a> {
     derived: bool,
     /// A view, instead of a CTE or a derived table, leads to the table.
     through_view: bool,
+    /// A query around the current relation joins it with another one.
+    joined: bool,
+    views: Vec<(ObjectName, bool)>,
     depth: usize,
 }
 
@@ -265,6 +270,7 @@ impl Opener<'_, '_> {
                         columns: table.columns.iter().map(|c| (c.name.clone(), Some(c.name.clone()))).collect(),
                         base: WrittenTable {
                             table, written: name.display(), through_view: self.through_view,
+                            views: std::mem::take(&mut self.views),
                             foreign: name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.ctx.vars.current_database())),
                         },
                     }),
@@ -272,6 +278,7 @@ impl Opener<'_, '_> {
                     Err(missing) => {
                         let Some(view) = self.view(name)? else { return Err(missing) };
                         self.through_view = true;
+                        self.views.push((name.clone(), self.joined));
                         let (mut query, mut columns) = (view.query, view.columns);
                         let access = self.query(&mut query, &mut columns, &mut [], wanted)?;
                         *factor = TableFactor::Derived { query, alias: qualifier, columns };
@@ -327,6 +334,7 @@ impl Opener<'_, '_> {
                 "View or function '{}' is not updatable because the modification affects multiple base tables.", self.shown)));
         }
         let Some(place) = place.or_else(|| names.first().map(|(p, ..)| *p)) else { return Err(self.computed()) };
+        self.joined |= names.len() > 1;
         let access = self.relation(relation_mut(&mut q.from, place), ctes, wanted.is_some().then_some(&inner))?;
 
         let qualifier = exposed_name(relation(&q.from, place)).to_owned();
@@ -471,9 +479,10 @@ pub fn written_table(
 fn open(
     target: &ObjectName, from: &mut [TableRef], place: Place, ctes: &mut [Cte], wanted: Option<&[String]>, ctx: &BindContext<'_>,
 ) -> Result<Access, SqlError> {
+    let joined = places(from).len() > 1;
     let factor = relation_mut(from, place);
     let derived = !matches!(factor, TableFactor::Table { .. });
-    Opener { ctx, shown: target.display(), derived, through_view: false, depth: 0 }.relation(factor, ctes, wanted)
+    Opener { ctx, shown: target.display(), derived, through_view: false, joined, views: Vec::new(), depth: 0 }.relation(factor, ctes, wanted)
 }
 
 /// The rows that a statement reads.

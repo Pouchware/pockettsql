@@ -344,31 +344,19 @@ impl Session {
         }
     }
 
-    pub(super) fn candidate_key(&self, oid: i64, columns: &[String]) -> Option<String> {
+    /// The values of a key in the row that the statement last tried to write.
+    pub(super) fn candidate_key(&self, oid: i64, columns: &[String]) -> Option<KeyValues> {
         let rt = self.runtime.read();
-        let row = rt
-            .write_candidates
-            .iter()
-            .rev()
-            .find(|row| row.object_id == oid)?;
-        let mut parts = Vec::with_capacity(columns.len());
-        for column in columns {
-            let index = row
-                .columns
-                .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(column))?;
-            let value =
-                sqlite_value_to_sql_value(row.values.get(index)?.into(), &row.columns[index].1)
-                    .ok()?;
-            parts.push(if value.is_null() {
-                "<NULL>".into()
-            } else {
-                value.to_display_string()
-            });
-        }
-        Some(parts.join(", "))
+        let row = rt.write_candidates.iter().rev().find(|row| row.object_id == oid)?;
+        columns.iter().map(|column| {
+            let index = row.columns.iter().position(|(name, _)| name.eq_ignore_ascii_case(column))?;
+            Some((row.values.get(index)?.clone(), row.columns[index].1.clone()))
+        }).collect()
     }
 }
+
+/// The stored value and the type of every column of a key.
+pub(super) type KeyValues = Vec<(rusqlite::types::Value, SqlType)>;
 
 #[cfg(test)]
 mod tests {

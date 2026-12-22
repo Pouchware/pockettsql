@@ -4299,3 +4299,16 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - `OUTPUT inserted.*` through a view with a computed column fails with 404. The
   server computes the column when it only reads the written row.
 - A view with `UNION ALL` reports 4426, not the partitioning error 4440.
+- A view with an `INSTEAD OF` trigger that the statement joins gives 414 or 415, like
+  on the server. The server finds this error at compile time, so a `TRY` block in the
+  same batch cannot catch it there.
+- When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
+  runs the trigger. PocketTSQL gives error 50000 and writes nothing. `MERGE` into a
+  view gives 208.
+
+### Rows that repeat several unique keys
+
+Measured on SQL Server 2022 and 2025. The server reports the repeated key with the
+lowest index id, so a primary key comes before the other keys. An `INSERT` does the
+same. Difference: `UPDATE`, `MERGE`, temporary tables and filtered indexes report the
+newest index, so the error can be 2601 instead of 2627.

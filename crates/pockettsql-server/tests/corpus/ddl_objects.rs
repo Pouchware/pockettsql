@@ -475,11 +475,11 @@ pub fn scenarios() -> Vec<Scenario> {
                     CREATE UNIQUE INDEX sk_b ON SkipKey (b) WITH (IGNORE_DUP_KEY = ON);
                     CREATE TABLE SkipLog (a INT);",
             query: "INSERT SkipKey (a, b) VALUES (1, 'x'), (1, 'y'), (2, 'X'), (3, NULL), (4, NULL), (5, 'z'); SELECT @@ROWCOUNT, @@ERROR;
-                    INSERT SkipKey (a, b) OUTPUT inserted.a INTO SkipLog SELECT 5, 'n' UNION ALL SELECT 6, 'n'; SELECT @@ROWCOUNT;
+                    INSERT SkipKey (a, b) OUTPUT inserted.a INTO SkipLog SELECT 5, 'm' UNION ALL SELECT 6, 'n'; SELECT @@ROWCOUNT;
                     INSERT SkipKey (a, b) EXEC ('SELECT 6, ''q'' UNION ALL SELECT 7, ''r'''); SELECT @@ROWCOUNT;
                     SELECT id, a, b FROM SkipKey ORDER BY a; SELECT a FROM SkipLog; SELECT IDENT_CURRENT('SkipKey');
                     BEGIN TRY UPDATE SkipKey SET a = 1 WHERE a = 3 END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
-                    BEGIN TRY MERGE SkipKey t USING (VALUES (1)) s(a) ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a); END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY MERGE SkipKey t USING (VALUES (1)) s(a) ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, 'new'); END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
                     BEGIN TRY INSERT SkipKey (a, b) VALUES (1, 'x'); SELECT 'skipped' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
                     SELECT name, ignore_dup_key FROM sys.indexes WHERE object_id = OBJECT_ID('SkipKey') ORDER BY name;
                     ALTER INDEX sk_b ON SkipKey SET (IGNORE_DUP_KEY = OFF);
@@ -500,7 +500,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["6"],
                 vec!["10"],
                 vec!["2627"],
-                vec!["2601"],
+                vec!["2627"],
                 vec!["skipped"],
                 vec!["sk_b", "1"],
                 vec!["sk_p", "1"],

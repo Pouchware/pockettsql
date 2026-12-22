@@ -1,5 +1,6 @@
 use super::*;
 
+use super::write_candidate::KeyValues;
 use super::temp_alter::{InitialRows, TempDefinition, temp_full_name};
 use pockettsql_binder::binder::SingleInsertInput;
 
@@ -17,37 +18,76 @@ pub(super) struct DuplicateKey {
 
 impl DuplicateKey {
     fn error(self, session: &Session, input: Option<DiagnosticInput<'_>>) -> SqlError {
-        let value = session.candidate_key(self.oid, &self.columns)
-            .or_else(|| input.and_then(|(row,params)| self.project_key(session,row,params)));
-        let object = format!("{}.{}", self.schema, self.table);
-        let name = self.name;
-        let (number, mut message) = if self.primary || self.constraint {
-            let kind = if self.primary { "PRIMARY" } else { "UNIQUE" };
+        let key = self.first_repeated(session, input).unwrap_or(self);
+        let value = key.values(session, input).and_then(|values| {
+            values.iter().map(|(value, ty)| {
+                let value = sqlite_value_to_sql_value(value.into(), ty).ok()?;
+                Some(if value.is_null() { "<NULL>".into() } else { value.to_display_string() })
+            }).collect::<Option<Vec<String>>>()
+        });
+        let object = format!("{}.{}", key.schema, key.table);
+        let name = key.name;
+        let (number, mut message) = if key.primary || key.constraint {
+            let kind = if key.primary { "PRIMARY" } else { "UNIQUE" };
             (2627, format!("Violation of {kind} KEY constraint '{name}'. Cannot insert duplicate key in object '{object}'."))
         } else {
             (2601, format!("Cannot insert duplicate key row in object '{object}' with unique index '{name}'."))
         };
         if let Some(value) = value {
-            message.push_str(&format!(" The duplicate key value is ({value})."));
+            message.push_str(&format!(" The duplicate key value is ({}).", value.join(", ")));
         }
         SqlError::new(number, 14, 1, message)
     }
 
+    /// SQLite checks the newest index first, but the server reports the
+    /// repeated key with the lowest index id. Only an INSERT can ask the table
+    /// again, because an UPDATE finds the row that it changes.
+    fn first_repeated(&self, session: &Session, input: Option<DiagnosticInput<'_>>) -> Option<DuplicateKey> {
+        if self.oid <= 0 || session.current_dml_verb != "INSERT" {
+            return None;
+        }
+        let table = session.find_table_cached(&self.schema, &self.table).ok()??;
+        let (db, name) = table.physical_name.split_once('.').unwrap_or(("main", &table.physical_name));
+        let keys = session.conn.prepare_cached(
+            "SELECT name, is_primary_key, is_unique_constraint, columns_json FROM main.__sys_indexes
+             WHERE object_id=?1 AND is_unique=1 AND is_disabled=0 AND has_filter=0
+               AND index_id < (SELECT index_id FROM main.__sys_indexes WHERE object_id=?1 AND name=?2 COLLATE NOCASE)
+             ORDER BY index_id")
+            .and_then(|mut stmt| stmt.query_map(params![self.oid, self.name], |r| Ok(DuplicateKey {
+                oid: self.oid, schema: self.schema.clone(), table: self.table.clone(), name: r.get(0)?,
+                primary: r.get(1)?, constraint: r.get(2)?,
+                columns: r.get::<_, String>(3)?.split(',').map(str::to_owned).collect(),
+            }))?.collect::<rusqlite::Result<Vec<_>>>())
+            .ok()?;
+        keys.into_iter().find(|key| {
+            let Some(values) = key.values(session, input) else { return false };
+            // The key columns have their collation in the table.
+            let terms: Vec<String> = key.columns.iter().enumerate()
+                .map(|(i, column)| format!("{} IS ?{}", sqlite_ident(column), i + 1)).collect();
+            session.conn.prepare(&format!(
+                "SELECT 1 FROM {}.{} WHERE {}", sqlite_ident(db), sqlite_ident(name), terms.join(" AND ")))
+                .and_then(|mut stmt| stmt.exists(rusqlite::params_from_iter(values.iter().map(|(value, _)| value))))
+                .unwrap_or(false)
+        })
+    }
+
+    fn values(&self, session: &Session, input: Option<DiagnosticInput<'_>>) -> Option<KeyValues> {
+        session.candidate_key(self.oid, &self.columns)
+            .or_else(|| input.and_then(|(row, params)| self.project_key(session, row, params)))
+    }
+
     // Preserve the original violation if its optional detail cannot be
     // reconstructed. Never run another INSERT or evaluate arbitrary DML.
-    fn project_key(&self, session: &Session, input: &SingleInsertInput, params: &[rusqlite::types::Value]) -> Option<String> {
+    fn project_key(&self, session: &Session, input: &SingleInsertInput, params: &[rusqlite::types::Value]) -> Option<KeyValues> {
         if self.oid != input.object_id { return None; }
         let mut stmt = session.conn.prepare(&input.sql).ok()?;
         if !stmt.readonly() || stmt.column_count() < input.columns.len() { return None; }
         let mut rows = stmt.query(rusqlite::params_from_iter(params)).ok()?;
         let row = rows.next().ok()??;
-        let mut parts = Vec::with_capacity(self.columns.len());
-        for key in &self.columns {
-            let i = input.columns.iter().position(|(name,_)| name.eq_ignore_ascii_case(key))?;
-            let value = sqlite_value_to_sql_value(row.get_ref(i).ok()?, &input.columns[i].1).ok()?;
-            parts.push(if value.is_null() { "<NULL>".into() } else { value.to_display_string() });
-        }
-        Some(parts.join(", "))
+        self.columns.iter().map(|key| {
+            let i = input.columns.iter().position(|(name, _)| name.eq_ignore_ascii_case(key))?;
+            Some((row.get(i).ok()?, input.columns[i].1.clone()))
+        }).collect()
     }
 }
 

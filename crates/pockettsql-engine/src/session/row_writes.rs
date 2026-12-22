@@ -46,6 +46,13 @@ pub(super) fn sole_delete(del: &DeleteStmt) -> Option<DeleteStmt> {
     Some(DeleteStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..del.clone() })
 }
 
+fn joined_view(event: TriggerEvent, view: &ObjectName) -> SqlError {
+    let (number, verb) = if event == TriggerEvent::Update { (414, "UPDATE") } else { (415, "DELETE") };
+    SqlError::new(number, 16, 1, format!(
+        "{verb} is not allowed because the statement updates view \"{}\" which participates in a join and has an INSTEAD OF {verb} trigger.",
+        view.display()))
+}
+
 fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
     name.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()))
 }
@@ -74,6 +81,9 @@ impl Session {
             found.instead_of = self.resolve_instead_of_target(name, event)?;
             if let Some((table, _)) = &found.instead_of {
                 found.checked = !table.physical_name.is_empty();
+                if !found.checked && found.planned {
+                    return Err(joined_view(event, name));
+                }
                 found.table = found.checked.then(|| table.clone());
                 return Ok(found);
             }
@@ -92,6 +102,16 @@ impl Session {
             }
         }
         let written = written_table(target, alias, from, ctes, columns, &self.conn, self)?;
+        for (view, joined) in &written.views {
+            if self.resolve_instead_of_target(view, event)?.is_some() {
+                // Writing the table would bypass the trigger.
+                return Err(if *joined { joined_view(event, view) } else {
+                    SqlError::new(50000, 16, 1, format!(
+                        "PocketTSQL cannot run the INSTEAD OF trigger of view '{}' for a statement that names the view through a CTE or another view.",
+                        view.display()))
+                });
+            }
+        }
         found.planned = true;
         found.checked = !written.through_view;
         found.shown = written.written;

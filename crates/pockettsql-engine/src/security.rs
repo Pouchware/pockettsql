@@ -726,7 +726,7 @@ pub(crate) fn check_ddl_permission(
 pub(crate) fn denied_ddl(stmt: &pockettsql_parser::Stmt) -> Option<SqlError> {
     use pockettsql_parser::Stmt;
     let drop = |kind: &str, name: &ObjectName| Some(SqlError::new(3701, 14, 20, format!(
-        "Cannot drop the {kind} '{}', because it does not exist or you do not have permission.", name.display())));
+        "Cannot drop the {kind} '{}', because it does not exist or you do not have permission.", name.table_name())));
     let find = |state, name: &ObjectName| Some(SqlError::new(1088, 16, state, format!(
         "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", name.display())));
     match stmt {

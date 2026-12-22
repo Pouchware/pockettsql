@@ -403,7 +403,9 @@ impl Session {
                     &self.conn,
                     self.current_user_name(),
                     self.is_current_principal_sysadmin(),
-                )?;
+                )
+                .map_err(|_| SqlError::new(15151, 16, 1, format!(
+                    "Cannot drop the user '{name}', because it does not exist or you do not have permission.")))?;
                 crate::security::exec_drop_user(&self.conn, name, *if_exists)?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
@@ -785,7 +787,7 @@ impl Session {
                     ));
                 }
                 if !partitions.is_empty() {
-                    self.truncate_partitions(&tm, partitions)?;
+                    self.truncate_partitions(&tm, &name.display(), partitions)?;
                     self.rowcount = 0;
                     outputs.push(ExecOutput::Done);
                     return Ok(FlowSignal::None);

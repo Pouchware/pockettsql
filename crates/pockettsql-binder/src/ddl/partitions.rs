@@ -563,10 +563,10 @@ pub fn require_table_partition(conn: &Connection, table: &TableMeta, number: i64
 }
 
 /// Empty the partitions whose numbers are in the ranges.
-pub fn truncate_partitions(conn: &Connection, table: &TableMeta, ranges: &[(i64, i64)]) -> Result<(), SqlError> {
+pub fn truncate_partitions(conn: &Connection, table: &TableMeta, written: &str, ranges: &[(i64, i64)]) -> Result<(), SqlError> {
     let name = &table.table_name;
     let place = table_partitioning(conn, table.object_id)?.ok_or_else(|| SqlError::new(7729, 16, 3, format!(
-        "Cannot specify partition number in the truncate table statement as the table '{name}' is not partitioned.")))?;
+        "Cannot specify partition number in the truncate table statement as the table '{written}' is not partitioned.")))?;
     for number in ranges.iter().flat_map(|(first, last)| [*first, *last]) {
         if !(1..=place.fanout).contains(&number) {
             return Err(SqlError::new(7722, 16, 2, format!(

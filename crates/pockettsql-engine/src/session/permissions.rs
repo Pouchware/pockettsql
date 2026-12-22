@@ -15,6 +15,9 @@ pub(super) struct ReadObject {
     pub(super) columns: BTreeSet<i64>,
 }
 
+/// The place of a table among the objects read, and its columns.
+type ScopeTable = (usize, Vec<(i64, String)>);
+
 impl Session {
     fn needs_permissions(&self) -> bool {
         let user = self.current_user_name();
@@ -66,7 +69,7 @@ impl Session {
     pub(super) fn read_objects(&self, reads: &Reads<'_>) -> Result<Vec<ReadObject>, SqlError> {
         let mut objects: Vec<ReadObject> = Vec::new();
         // The object of each table of each scope, with its columns.
-        let mut scopes: Vec<Vec<Option<(usize, Vec<(i64, String)>)>>> = Vec::with_capacity(reads.scopes.len());
+        let mut scopes: Vec<Vec<Option<ScopeTable>>> = Vec::with_capacity(reads.scopes.len());
         for scope in &reads.scopes {
             let mut tables = Vec::with_capacity(scope.tables.len());
             for table in &scope.tables {

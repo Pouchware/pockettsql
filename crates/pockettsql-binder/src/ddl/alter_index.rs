@@ -430,7 +430,7 @@ fn alter_table_inner(
                     // Without NULL or NOT NULL the column accepts NULL afterwards.
                     col.nullable.or(alias_nullable).unwrap_or(true)
                 };
-                let conversion = ColumnConversion::bind(&existing.name, &existing.sql_type, &eff_ty)?;
+                let conversion = ColumnConversion::bind(&existing.name, &existing.sql_type, &eff_ty);
                 let target_collation = if eff_ty.is_string() {
                     let raw = col.collation.as_deref().unwrap_or("DATABASE_DEFAULT");
                     Some(canonical_collation_name(raw).ok_or_else(|| {
@@ -443,6 +443,7 @@ fn alter_table_inner(
                     (&existing.sql_type, existing.nullable, existing.collation_name.as_deref()),
                     (&eff_ty, nullable, target_collation),
                 )))?;
+                let conversion = conversion?;
                 let full_name = if database.is_empty() { format!("{schema}.{table}") }
                     else { format!("{database}.{schema}.{table}") };
                 if !nullable {
@@ -1090,7 +1091,11 @@ fn create_index_inner(
     }
     let next_idx = match kept {
         Some(id) => id,
-        None if record_catalog => keys::allocate_index_id(conn, meta, stmt.clustered)?,
+        None if record_catalog => keys::allocate_index_id(conn, meta, stmt.clustered).map_err(|mut error| {
+            // The server repeats the name of the table as the statement wrote it.
+            error.message = error.message.replacen(&format!("'{}.{}'", meta.schema_name, meta.table_name), &format!("'{}'", stmt.table.display()), 1);
+            error
+        })?,
         None => 0,
     };
     let mut cols = Vec::with_capacity(stmt.columns.len());

@@ -1175,9 +1175,12 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("WITH") {
             return Ok(());
         }
+        let (mut bound, mut native) = (false, false);
         loop {
             let name = self.parse_identifier()?;
             let option = name.to_ascii_uppercase();
+            bound |= option == "SCHEMABINDING";
+            native |= option == "NATIVE_COMPILATION";
             match option.as_str() {
                 "EXECUTE" | "EXEC" if kind != "VIEW" => {
                     self.expect_kw("AS")?;
@@ -1211,6 +1214,10 @@ impl<'a> Parser<'a> {
                 _ => return Err(SqlError::new(195, 15, 1, format!("'{name}' is not a recognized option."))),
             }
             if !self.eat_tok(&TokenKind::Comma) {
+                if bound && !native && kind == "PROCEDURE" {
+                    return Err(SqlError::new(10796, 15, 1,
+                        "The SCHEMABINDING option is supported only for natively compiled modules, and is required for those modules."));
+                }
                 return Ok(());
             }
         }

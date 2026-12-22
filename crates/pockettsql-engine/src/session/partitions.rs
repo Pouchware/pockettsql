@@ -54,12 +54,12 @@ impl Session {
         Ok(FlowSignal::None)
     }
 
-    pub(super) fn truncate_partitions(&self, table: &TableMeta, ranges: &[PartitionRange]) -> Result<(), SqlError> {
+    pub(super) fn truncate_partitions(&self, table: &TableMeta, written: &str, ranges: &[PartitionRange]) -> Result<(), SqlError> {
         let ranges = ranges.iter().map(|(first, last)| {
             let first = self.partition_number(first)?;
             Ok((first, last.as_ref().map_or(Ok(first), |last| self.partition_number(last))?))
         }).collect::<Result<Vec<_>, SqlError>>()?;
-        partitions::truncate_partitions(&self.conn, table, &ranges)
+        partitions::truncate_partitions(&self.conn, table, written, &ranges)
     }
 
     /// Check the partition number of ALTER INDEX ... REBUILD or REORGANIZE.

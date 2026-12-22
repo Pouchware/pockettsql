@@ -336,7 +336,15 @@ impl Session {
             }
             Stmt::DeclareTable { name, columns, .. } =>
                 unique_columns(columns.iter().map(|c| c.name.as_str()), &format!("@{}", name.trim_start_matches('@'))),
-            Stmt::CreateView(view) => self.check_module(&view.name, Kind::View, view.write),
+            Stmt::CreateView(view) => {
+                self.check_module(&view.name, Kind::View, view.write)?;
+                if stmt.module_reads().iter().flat_map(|reads| &reads.scopes).flat_map(|scope| &scope.tables)
+                    .any(|table| table.name.table_name().starts_with('#'))
+                {
+                    return Err(SqlError::new(4508, 16, 1, "Views or functions are not allowed on temporary tables. Table names that begin with '#' denote temporary tables."));
+                }
+                Ok(())
+            }
             Stmt::CreateProcedure(procedure) if procedure.name.table_name().starts_with('#') => Ok(()),
             Stmt::CreateProcedure(procedure) => self.check_module(&procedure.name, Kind::Procedure, procedure.write),
             Stmt::CreateFunction(function) => self.check_module(&function.name, Kind::Function, function.write),

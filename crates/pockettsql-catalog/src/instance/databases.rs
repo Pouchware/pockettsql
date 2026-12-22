@@ -153,9 +153,8 @@ impl Instance {
             name.to_ascii_lowercase().as_str(),
             "master" | "tempdb" | "model" | "msdb"
         ) {
-            return Err(SqlError::internal(format!(
-                "Cannot drop system database '{name}'."
-            )));
+            return Err(SqlError::new(3708, 16, 4, format!(
+                "Cannot drop the database '{name}' because it is a system database.")));
         }
         let _restore = self.exclude_restore()?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));

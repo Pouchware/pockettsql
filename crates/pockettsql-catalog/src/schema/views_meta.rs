@@ -109,9 +109,9 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("type", TINYINT, false), ("type_desc", NV60, true), ("is_unique", BIT, true),
             ("data_space_id", INT, false), ("ignore_dup_key", BIT, true),
             ("is_primary_key", BIT, true), ("is_unique_constraint", BIT, true),
-            ("fill_factor", TINYINT, false), ("is_padded", BIT, true), ("is_disabled", BIT, false),
+            ("fill_factor", TINYINT, false), ("is_padded", BIT, true), ("is_disabled", BIT, true),
             ("is_hypothetical", BIT, true), ("allow_row_locks", BIT, true),
-            ("allow_page_locks", BIT, true), ("has_filter", BIT, false),
+            ("allow_page_locks", BIT, true), ("has_filter", BIT, true),
             ("filter_definition", NVMAX, true), ("auto_created", BIT, true),
         ])),
         ("SYS", "STATS") => Some(view("__view_sys_stats", &[

@@ -1148,6 +1148,7 @@ impl Session {
             .optional()
             .map_err(|e| SqlError::internal(e.to_string()))?;
         if let Some(idx_name) = disabled_idx {
+            let display_name = display_name.rsplit('.').next().unwrap_or(display_name);
             return Err(SqlError::new(
                 8655,
                 16,

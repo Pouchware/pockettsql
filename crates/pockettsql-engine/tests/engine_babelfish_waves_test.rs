@@ -2018,7 +2018,7 @@ fn wave20_babelfish_100_compat() {
          COMMIT TRAN @tn WITH (DELAYED_DURABILITY = OFF);
          CREATE TABLE dbo.w20_ts (id INT PRIMARY KEY, timestamp);
          INSERT INTO dbo.w20_ts (id) VALUES (1);
-         TRUNCATE TABLE dbo.w20_ts WITH (PARTITIONS (1));",
+         TRUNCATE TABLE dbo.w20_ts;",
     )
     .unwrap();
 
@@ -2311,7 +2311,7 @@ GO
     sess.execute_batch("GRANT CREATE VIEW TO p0_lowpriv;").unwrap();
     sess.execute_batch("EXECUTE AS USER = 'p0_lowpriv';").unwrap();
     let err_ddl = sess.execute_batch("DROP TABLE dbo.p0_tx;").unwrap_err();
-    assert_eq!(err_ddl.number, 262);
+    assert_eq!(err_ddl.number, 3701);
     sess.execute_batch("REVERT;").unwrap();
 
     // 5. USE <same db> preserves active transaction and #temp tables

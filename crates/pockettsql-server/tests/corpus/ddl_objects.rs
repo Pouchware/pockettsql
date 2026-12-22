@@ -532,5 +532,185 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["9829"],
             ],
         },
+        Scenario {
+            name: "partitioned_tables_switch_split_and_merge",
+            setup: "CREATE PARTITION FUNCTION PtF (INT) AS RANGE RIGHT FOR VALUES (10, 20); CREATE PARTITION SCHEME PtS AS PARTITION PtF ALL TO ([PRIMARY]); CREATE TABLE PtT (id INT NOT NULL, v VARCHAR(5), CONSTRAINT PtPk PRIMARY KEY (id)) ON PtS (id); CREATE TABLE PtO (id INT NOT NULL CONSTRAINT PtOk PRIMARY KEY, v VARCHAR(5)); INSERT PtT VALUES (1, 'a'), (10, 'b'), (15, 'c'), (20, 'd'), (NULLIF(25, 0), 'e');",
+            query: "SELECT id, $PARTITION.PtF(id) FROM PtT ORDER BY id;
+                    SELECT partition_number, rows FROM sys.partitions WHERE object_id = OBJECT_ID('PtT') ORDER BY 1;
+                    ALTER TABLE PtT SWITCH PARTITION 2 TO PtO; SELECT id FROM PtO ORDER BY id; SELECT id FROM PtT ORDER BY id;
+                    ALTER PARTITION SCHEME PtS NEXT USED [PRIMARY]; ALTER PARTITION FUNCTION PtF () SPLIT RANGE (22); SELECT id, $PARTITION.PtF(id) FROM PtT ORDER BY id;
+                    ALTER PARTITION FUNCTION PtF () MERGE RANGE (10); SELECT partition_number, rows FROM sys.partitions WHERE object_id = OBJECT_ID('PtT') ORDER BY 1;
+                    TRUNCATE TABLE PtT WITH (PARTITIONS (3)); SELECT id FROM PtT ORDER BY id;
+                    BEGIN TRY EXEC ('ALTER TABLE PtT SWITCH PARTITION 9 TO PtO') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('DROP PARTITION SCHEME PtS') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX PtPk ON PtT REBUILD PARTITION = 8') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;",
+            expected_rows: vec![
+                vec!["1", "1"],
+                vec!["10", "2"],
+                vec!["15", "2"],
+                vec!["20", "3"],
+                vec!["25", "3"],
+                vec!["1", "1"],
+                vec!["2", "2"],
+                vec!["3", "2"],
+                vec!["10"],
+                vec!["15"],
+                vec!["1"],
+                vec!["20"],
+                vec!["25"],
+                vec!["1", "1"],
+                vec!["20", "3"],
+                vec!["25", "4"],
+                vec!["1", "1"],
+                vec!["2", "1"],
+                vec!["3", "1"],
+                vec!["1"],
+                vec!["20"],
+                vec!["1", "4950 1 ALTER TABLE SWITCH statement failed because partition number 9 does not exist in table 'db.dbo.PtT'."],
+                vec!["2", "7717 1 The partition scheme \"PtS\" is currently being used to partition one or more tables."],
+                vec!["3", "7722 2 Invalid partition number 8 specified for index 'PtPk', partition number can range from 1 to 3."],
+            ],
+        },
+        Scenario {
+            name: "column_and_module_permissions",
+            setup: "CREATE TABLE PmT (id INT, secret INT, open_col INT); INSERT PmT VALUES (1, 2, 3); EXEC ('CREATE VIEW PmV AS SELECT id, secret FROM PmT'); EXEC ('CREATE PROCEDURE PmP AS SELECT secret FROM PmT'); EXEC ('CREATE FUNCTION PmF (@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END'); CREATE USER PmU WITHOUT LOGIN; GRANT SELECT ON PmT (id, open_col) TO PmU; GRANT UPDATE ON PmT (open_col) TO PmU; GRANT EXECUTE ON PmP TO PmU;",
+            query: "EXECUTE AS USER = 'PmU';
+                    SELECT id, open_col FROM PmT; EXEC PmP;
+                    BEGIN TRY EXEC ('SELECT secret FROM PmT') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('SELECT id FROM PmT WHERE secret = 2') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('SELECT * FROM PmT') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('SELECT id FROM PmV') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('SELECT dbo.PmF(1)') END TRY BEGIN CATCH SELECT 5, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('UPDATE PmT SET secret = 1') END TRY BEGIN CATCH SELECT 6, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    UPDATE PmT SET open_col = 9 WHERE id = 1;
+                    BEGIN TRY EXEC ('DELETE PmT') END TRY BEGIN CATCH SELECT 7, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    BEGIN TRY EXEC ('INSERT PmT (id) SELECT id FROM PmV') END TRY BEGIN CATCH SELECT 8, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', REPLACE(ERROR_MESSAGE(), DB_NAME(), 'db')) END CATCH;
+                    REVERT; SELECT open_col FROM PmT; SELECT permission_name, state_desc, minor_id FROM sys.database_permissions WHERE major_id = OBJECT_ID('PmT') ORDER BY 1, 3;",
+            expected_rows: vec![
+                vec!["1", "3"],
+                vec!["2"],
+                vec!["1", "230 1 The SELECT permission was denied on the column 'secret' of the object 'PmT', database 'db', schema 'dbo'."],
+                vec!["2", "230 1 The SELECT permission was denied on the column 'secret' of the object 'PmT', database 'db', schema 'dbo'."],
+                vec!["3", "230 1 The SELECT permission was denied on the column 'secret' of the object 'PmT', database 'db', schema 'dbo'."],
+                vec!["4", "229 5 The SELECT permission was denied on the object 'PmV', database 'db', schema 'dbo'."],
+                vec!["5", "229 5 The EXECUTE permission was denied on the object 'PmF', database 'db', schema 'dbo'."],
+                vec!["6", "230 1 The UPDATE permission was denied on the column 'secret' of the object 'PmT', database 'db', schema 'dbo'."],
+                vec!["7", "229 5 The DELETE permission was denied on the object 'PmT', database 'db', schema 'dbo'."],
+                vec!["8", "229 5 The SELECT permission was denied on the object 'PmV', database 'db', schema 'dbo'."],
+                vec!["9"],
+                vec!["SELECT", "GRANT", "1"],
+                vec!["SELECT", "GRANT", "3"],
+                vec!["UPDATE", "GRANT", "3"],
+            ],
+        },
+        Scenario {
+            name: "schema_binding_keeps_what_a_module_reads",
+            setup: "CREATE TABLE SbT (id INT NOT NULL, a INT, b INT); EXEC ('CREATE VIEW dbo.SbV WITH SCHEMABINDING AS SELECT id, a FROM dbo.SbT'); EXEC ('CREATE VIEW dbo.SbO AS SELECT id FROM dbo.SbT');",
+            query: "BEGIN TRY EXEC ('DROP TABLE SbT') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER TABLE SbT DROP COLUMN a') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER TABLE SbT ALTER COLUMN a BIGINT') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    ALTER TABLE SbT DROP COLUMN b; ALTER TABLE SbT ADD c INT;
+                    BEGIN TRY EXEC ('CREATE VIEW dbo.SbX WITH SCHEMABINDING AS SELECT id FROM SbT') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE VIEW dbo.SbX WITH SCHEMABINDING AS SELECT * FROM dbo.SbT') END TRY BEGIN CATCH SELECT 5, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE VIEW dbo.SbX WITH SCHEMABINDING AS SELECT id FROM dbo.SbO') END TRY BEGIN CATCH SELECT 6, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE VIEW dbo.SbX AS SELECT id FROM #t') END TRY BEGIN CATCH SELECT 7, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    SELECT OBJECTPROPERTY(OBJECT_ID('SbV'), 'IsSchemaBound'), OBJECTPROPERTY(OBJECT_ID('SbO'), 'IsSchemaBound'); DROP VIEW SbV; DROP TABLE SbT; SELECT OBJECT_ID('SbT');",
+            expected_rows: vec![
+                vec!["1", "3729 1 Cannot DROP TABLE 'SbT' because it is being referenced by object 'SbV'."],
+                vec!["2", "4922 9 ALTER TABLE DROP COLUMN a failed because one or more objects access this column."],
+                vec!["3", "4922 9 ALTER TABLE ALTER COLUMN a failed because one or more objects access this column."],
+                vec!["4", "4512 3 Cannot schema bind view 'dbo.SbX' because name 'SbT' is invalid for schema binding. Names must be in two-part format and an object cannot reference itself."],
+                vec!["5", "1054 6 Syntax '*' is not allowed in schema-bound objects."],
+                vec!["6", "4513 2 Cannot schema bind view 'dbo.SbX'. 'dbo.SbO' is not schema bound."],
+                vec!["7", "4508 1 Views or functions are not allowed on temporary tables. Table names that begin with '#' denote temporary tables."],
+                vec!["1", "0"],
+                vec!["NULL"],
+            ],
+        },
+        Scenario {
+            name: "indexed_view_keys_stay_unique",
+            setup: "CREATE TABLE IvT (id INT NOT NULL PRIMARY KEY, g INT NOT NULL, q INT NOT NULL); INSERT IvT VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7); EXEC ('CREATE VIEW dbo.IvS WITH SCHEMABINDING AS SELECT g, SUM(q) AS s, COUNT_BIG(*) AS n FROM dbo.IvT GROUP BY g'); EXEC ('CREATE VIEW dbo.IvQ WITH SCHEMABINDING AS SELECT id, q FROM dbo.IvT WHERE g = 2'); EXEC ('CREATE VIEW dbo.IvU AS SELECT id FROM dbo.IvT'); CREATE UNIQUE CLUSTERED INDEX IvC ON IvS (g); CREATE UNIQUE CLUSTERED INDEX IvD ON IvQ (q);",
+            query: "INSERT IvT VALUES (4, 1, 7); SELECT * FROM IvS WITH (NOEXPAND) ORDER BY g;
+                    BEGIN TRY EXEC ('INSERT IvT VALUES (5, 2, 7)') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('UPDATE IvT SET g = 2 WHERE id = 4') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE CLUSTERED INDEX x ON IvU (id)') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE INDEX IvN ON IvQ (id) INCLUDE (zz)') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    CREATE INDEX IvN ON IvQ (id); SELECT name, index_id, type_desc FROM sys.indexes WHERE object_id = OBJECT_ID('IvQ') ORDER BY 2;
+                    DROP INDEX IvD ON IvQ; SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID('IvQ'); INSERT IvT VALUES (5, 2, 7); SELECT id FROM IvQ ORDER BY id;",
+            expected_rows: vec![
+                vec!["1", "18", "3"],
+                vec!["2", "7", "1"],
+                vec!["1", "2601 1 Cannot insert duplicate key row in object 'dbo.IvQ' with unique index 'IvD'. The duplicate key value is (7)."],
+                vec!["2", "2601 1 Cannot insert duplicate key row in object 'dbo.IvQ' with unique index 'IvD'. The duplicate key value is (7)."],
+                vec!["3", "1939 1 Cannot create index on view 'IvU' because the view is not schema bound."],
+                vec!["4", "1911 1 Column name 'zz' does not exist in the target table or view."],
+                vec!["IvD", "1", "CLUSTERED"],
+                vec!["IvN", "2", "NONCLUSTERED"],
+                vec!["0"],
+                vec!["3"],
+                vec!["5"],
+            ],
+        },
+        Scenario {
+            name: "columnstore_and_xml_indexes",
+            setup: "CREATE TABLE CsT (id INT NOT NULL CONSTRAINT CsPk PRIMARY KEY NONCLUSTERED, a INT, c AS a + 1); INSERT CsT VALUES (1, 5), (2, 6); CREATE CLUSTERED COLUMNSTORE INDEX CsC ON CsT; CREATE TABLE CsX (id INT NOT NULL CONSTRAINT CsXp PRIMARY KEY, d XML, a INT); CREATE NONCLUSTERED COLUMNSTORE INDEX CsN ON CsX (a, id) WHERE a > 1; CREATE PRIMARY XML INDEX XmP ON CsX (d); CREATE XML INDEX XmV ON CsX (d) USING XML INDEX XmP FOR VALUE; INSERT CsX VALUES (1, '<a>4</a>', 2);",
+            query: "SELECT OBJECT_NAME(object_id), name, index_id, type_desc FROM sys.indexes WHERE object_id IN (OBJECT_ID('CsT'), OBJECT_ID('CsX')) ORDER BY 1, 3;
+                    ALTER TABLE CsT ADD e INT; SELECT index_id, index_column_id, column_id, key_ordinal, is_included_column FROM sys.index_columns WHERE object_id = OBJECT_ID('CsT') ORDER BY 1, 2;
+                    SELECT name, using_xml_index_id, secondary_type_desc FROM sys.xml_indexes WHERE object_id = OBJECT_ID('CsX') ORDER BY index_id;
+                    UPDATE CsT SET a = 7 WHERE id = 2; SELECT id, a, c FROM CsT ORDER BY id; SELECT d.value('(/a)[1]', 'INT') FROM CsX;
+                    BEGIN TRY EXEC ('CREATE COLUMNSTORE INDEX x ON CsT (a)') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE CLUSTERED COLUMNSTORE INDEX x ON CsX') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE COLUMNSTORE INDEX x ON CsX (a)') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE PRIMARY XML INDEX x ON CsX (a)') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE XML INDEX x ON CsX (d) USING XML INDEX nope FOR PATH') END TRY BEGIN CATCH SELECT 5, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE TRIGGER CsG ON CsT AFTER INSERT AS SELECT 1') END TRY BEGIN CATCH SELECT 6, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    DROP INDEX XmP ON CsX; SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID('CsX') ORDER BY index_id;",
+            expected_rows: vec![
+                vec!["CsT", "CsC", "1", "CLUSTERED COLUMNSTORE"],
+                vec!["CsT", "CsPk", "2", "NONCLUSTERED"],
+                vec!["CsX", "CsXp", "1", "CLUSTERED"],
+                vec!["CsX", "CsN", "2", "NONCLUSTERED COLUMNSTORE"],
+                vec!["CsX", "XmP", "256000", "XML"],
+                vec!["CsX", "XmV", "256001", "XML"],
+                vec!["1", "1", "1", "0", "1"],
+                vec!["1", "2", "2", "0", "1"],
+                vec!["1", "3", "4", "0", "1"],
+                vec!["2", "1", "1", "1", "0"],
+                vec!["XmP", "NULL", "NULL"],
+                vec!["XmV", "256000", "VALUE"],
+                vec!["1", "5", "6"],
+                vec!["2", "7", "8"],
+                vec!["4"],
+                vec!["1", "35339 1 Multiple columnstore indexes are not supported."],
+                vec!["2", "35343 1 The statement failed. Column 'd' has a data type that cannot participate in a columnstore index."],
+                vec!["3", "35301 1 The statement failed because a columnstore index cannot be unique. Create the columnstore index without the UNIQUE keyword or create a unique index without the COLUMNSTORE keyword."],
+                vec!["4", "6330 201 Column 'a' on table 'CsX' is not of type XML, which is required to create an XML index on it."],
+                vec!["5", "6333 202 Could not find PRIMARY XML index named 'nope' on table 'CsX'"],
+                vec!["6", "35358 1 CREATE TRIGGER on table 'CsT' failed because you cannot create a trigger on a table with a clustered columnstore index. Consider enforcing the logic of the trigger in some other way, or if you must use a trigger, use a heap or B-tree index instead."],
+                vec!["CsXp"],
+                vec!["CsN"],
+            ],
+        },
+        Scenario {
+            name: "drop_existing_replaces_an_index",
+            setup: "CREATE TABLE DeT (id INT NOT NULL CONSTRAINT DePk PRIMARY KEY, a INT, b INT); INSERT DeT VALUES (1, 1, 1), (2, 1, 2); CREATE INDEX DeI ON DeT (a); CREATE INDEX DeJ ON DeT (b);",
+            query: "CREATE INDEX DeI ON DeT (b, a) WITH (DROP_EXISTING = ON); CREATE UNIQUE CLUSTERED INDEX DePk ON DeT (id) WITH (DROP_EXISTING = ON); SELECT i.name, i.index_id, c.column_id, c.key_ordinal FROM sys.indexes i JOIN sys.index_columns c ON c.object_id = i.object_id AND c.index_id = i.index_id WHERE i.object_id = OBJECT_ID('DeT') ORDER BY 2, 4;
+                    BEGIN TRY EXEC ('CREATE INDEX nope ON DeT (a) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE INDEX DeI ON DeT (a) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE INDEX DePk ON DeT (id) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('CREATE UNIQUE CLUSTERED INDEX DePk ON DeT (a) WITH (DROP_EXISTING = ON)') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    INSERT DeT VALUES (3, 1, 1); DROP INDEX DeI ON DeT, DeT.DeJ; SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID('DeT');",
+            expected_rows: vec![
+                vec!["DePk", "1", "1", "1"],
+                vec!["DeI", "2", "3", "1"],
+                vec!["DeI", "2", "2", "2"],
+                vec!["DeJ", "3", "3", "1"],
+                vec!["1", "7999 9 Could not find any index named 'nope' for table 'DeT'."],
+                vec!["2", "1505 1 The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name 'dbo.DeT' and the index name 'DeI'. The duplicate key value is (1)."],
+                vec!["3", "1925 2 Cannot convert a clustered index to a nonclustered index by using the DROP_EXISTING option. To change the index type from clustered to nonclustered, delete the clustered index, and then create a nonclustered index by using two separate statements."],
+                vec!["4", "1907 2 Cannot recreate index 'DePk'. The new index definition does not match the constraint being enforced by the existing index."],
+                vec!["DePk"],
+            ],
+        },
     ]
 }

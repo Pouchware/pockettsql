@@ -1013,7 +1013,8 @@ impl Session {
                                 m.object_id,
                                 "EXECUTE",
                                 self.ownership_chain_schema.as_deref(),
-                            )?;
+                            )
+                            .map_err(|error| error.in_module(Some(call.proc_name.as_str().into())))?;
                         }
                         self.run_user_procedure(&m.definition, &call.params, m.object_id, &call.proc_name, &mut outputs)
                             .map_err(|mut error| {

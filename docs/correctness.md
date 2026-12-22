@@ -162,7 +162,7 @@ their source type so fractional numbers and fractional text differ.
 | Identity allocation | Partially compatible | Explicit rollback, disconnect and competing writers covered in selected configurations. Check recovery, custom seeds, increments and bulk paths. |
 | Nullable unique keys | Partially compatible | Covered on newly created tables. Older schemas require recreation. |
 | SQL Server profiles and Azure | Implemented but unverified against live targets | Version-specific fixtures run locally. Azure requires a dedicated reference harness. |
-| Columnstore and memory-optimized storage | Known divergent | SQLite B-trees back accepted declarations. Native storage semantics are unsupported. |
+| Columnstore and memory-optimized storage | Known divergent | A columnstore index is an entry of the catalog. SQLite B-trees hold the rows. Native storage semantics are unsupported. |
 | CLR and native Windows SSPI | Unsupported | No execution support claimed. |
 | Server cursor operations | Partially compatible | See decision 10. |
 | Live storage configuration | Partially compatible | File-backed restore tests cover selected transitions. Crash-safe multi-file switching remains open. |
@@ -4278,9 +4278,9 @@ escape gives 242 instead of 241.
 
 CREATE TABLE, temporary tables, table variables, table types and functions that
 return a table accept `INDEX name (...)` among or inside the column definitions.
-Earlier versions rejected it with error 156. Known differences: COLUMNSTORE is
-not accepted, `fill_factor` is not kept, and UNIQUE constraints get other index
-ids when the table also declares indexes.
+Earlier versions rejected it with error 156. Known differences:
+`fill_factor` is not kept, and UNIQUE constraints get other index ids when the
+table also declares indexes.
 
 ### Tables of dynamic SQL
 
@@ -4663,3 +4663,58 @@ Known differences:
 - `COLUMN_SET` and `FILESTREAM` are not supported (102). `sys.columns` has no rows for table types.
 - `CHECKSUM` of `nvarchar`, `decimal`, `sql_variant` and of `varchar` in another collation than
   `SQL_Latin1_General_CP1_CI_AS` has another value than the server. Equal values have equal sums.
+
+### Partitioned tables
+
+Measured on SQL Server 2022. Partition functions and schemes, tables and indexes on a scheme,
+`$PARTITION`, `SWITCH`, `SPLIT`, `MERGE`, `TRUNCATE ... WITH (PARTITIONS (...))` and `REBUILD PARTITION`
+work, and the catalog views show each partition with its rows. The rows stay in one SQLite table, so a
+partition does not make a query or `SWITCH` faster.
+
+Known differences:
+
+- The name of a filegroup that does not exist is accepted.
+- `sys.partition_range_values.value` has the type of the boundary and not `sql_variant`.
+- `SWITCH` reads the rows to see that they fit in the target. The server wants a CHECK constraint that
+  proves it.
+- `$PARTITION` with a database name does not work, and temporary tables ignore the scheme.
+
+### Permissions on columns and modules
+
+Measured on SQL Server 2022. A statement needs the permission of every table, view, function and column
+that it reads, also in subqueries and in the `WHERE` of `UPDATE` and `DELETE`. `GRANT`, `DENY` and `REVOKE`
+take columns. Errors 229 and 230 end only their statement.
+
+Known differences: `HAS_PERMS_BY_NAME` ignores permissions on columns, `GRANT` on an object of the
+schema `sys` gives 15151, and `CREATE DATABASE` needs no permission (262).
+
+### Schema binding and indexed views
+
+Measured on SQL Server 2022. A module `WITH SCHEMABINDING` keeps the tables, columns and modules that it
+reads from being dropped, altered or renamed. A schema-bound view takes a unique clustered index and then
+other indexes, with the rules of the server for its definition. Each write checks that the keys of these
+indexes stay unique. A view with an index is still computed when a query reads it.
+
+Known differences:
+
+- When the definition does not prove that the keys are unique, each write to its tables reads the whole
+  view.
+- A module that an earlier version created binds nothing until `ALTER` stores it again.
+- The rows that a cascade of a foreign key changes are not checked.
+- `NOEXPAND` on a view without an index is ignored (8171).
+
+### Columnstore and XML indexes, DROP_EXISTING
+
+Measured on SQL Server 2022. `CREATE COLUMNSTORE INDEX`, clustered or not, and primary and secondary XML
+indexes are entries of the catalog with the rules and errors of the server. Queries give the same rows
+with and without them. `DROP_EXISTING = ON` replaces an index and keeps its id, and `DROP INDEX` takes
+several indexes and the old form `table.index`. Earlier versions gave 102 for a columnstore index and
+ignored XML indexes without a word.
+
+Known differences:
+
+- `sys.column_store_row_groups` and the other views of the storage are missing (208).
+- A cursor over a table with a clustered columnstore index works here (35370 on the server).
+- `DROP_EXISTING` cannot make a nonclustered primary key clustered (1907).
+- `tempdb.sys.indexes` does not list the indexes of local temporary tables.
+- `ORDER (...)` of a columnstore index, compression and other storage options are read and not kept.

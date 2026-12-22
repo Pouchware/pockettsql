@@ -153,7 +153,7 @@ PocketTSQL speaks TDS 7.4 and 8.0, the wire protocol used by SQL Server clients.
 | SQL Server drivers | Tested | .NET, Node.js and Go suites cover common client operations. |
 | T-SQL | Partial | Test your procedures, triggers, JSON, XML and window queries. |
 | SQL Server 2016–2025 and Azure profiles | Partial | Profiles affect SQL behavior. They do not reproduce a deployment. |
-| Columnstore and memory-optimized tables | Syntax only | Storage uses SQLite B-trees. |
+| Columnstore and memory-optimized tables | Syntax and catalog only | Storage uses SQLite B-trees. |
 | CLR assemblies and native Windows SSPI | Unsupported | Use SQL Server for these workloads. |
 
 - **T-SQL** includes stored procedures, triggers, table-valued parameters, window functions, and JSON and XML queries.

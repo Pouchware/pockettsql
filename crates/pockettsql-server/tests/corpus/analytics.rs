@@ -3,6 +3,35 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "a_batch_can_be_described_without_running_it",
+            setup: "CREATE TABLE dbo.DescT (a INT IDENTITY PRIMARY KEY, b VARCHAR(20), c DECIMAL(9,2) NOT NULL, d AS a + 1, e XML, f DATETIME2(3))",
+            query: "SELECT name, system_type_name, max_length, is_nullable, is_identity_column, is_updateable, is_computed_column FROM sys.dm_exec_describe_first_result_set(N'SELECT * FROM dbo.DescT', NULL, 0) ORDER BY column_ordinal;
+                    SELECT name, system_type_name, ordinal_in_order_by_list, order_by_is_descending FROM sys.dm_exec_describe_first_result_set(N'DECLARE @t TABLE(q INT); UPDATE dbo.DescT SET b = 1; SELECT b, c + 1 x FROM dbo.DescT ORDER BY b DESC', NULL, 0) ORDER BY column_ordinal;
+                    SELECT name, is_hidden, source_table, source_column, is_part_of_unique_key FROM sys.dm_exec_describe_first_result_set(N'SELECT b FROM dbo.DescT WHERE a = @p', N'@p INT', 1) ORDER BY column_ordinal;
+                    SELECT name, system_type_name FROM sys.dm_exec_describe_first_result_set(N'INSERT dbo.DescT(c) OUTPUT inserted.a, inserted.c VALUES (1)', NULL, 0) ORDER BY column_ordinal;
+                    SELECT column_ordinal, error_number, error_message, error_type_desc FROM sys.dm_exec_describe_first_result_set(N'SELECT nope FROM dbo.DescT', NULL, 0) ORDER BY column_ordinal;
+                    SELECT error_number, error_type_desc FROM sys.dm_exec_describe_first_result_set(N'SELECT @p x', NULL, 0);
+                    SELECT COUNT(*) FROM dbo.DescT",
+            expected_rows: vec![
+                vec!["a", "int", "4", "0", "1", "0", "0"],
+                vec!["b", "varchar(20)", "20", "1", "0", "1", "0"],
+                vec!["c", "decimal(9,2)", "5", "0", "0", "1", "0"],
+                vec!["d", "int", "4", "1", "0", "0", "1"],
+                vec!["e", "xml", "-1", "1", "0", "1", "0"],
+                vec!["f", "datetime2(3)", "7", "1", "0", "1", "0"],
+                vec!["b", "varchar(20)", "1", "1"],
+                vec!["x", "decimal(10,2)", "NULL", "NULL"],
+                vec!["b", "0", "DescT", "b", "0"],
+                vec!["a", "1", "DescT", "a", "1"],
+                vec!["a", "int"],
+                vec!["c", "decimal(9,2)"],
+                vec!["0", "207", "Invalid column name 'nope'.", "SYNTAX"],
+                vec!["1", "11501", "The batch could not be analyzed because of compile errors.", "SYNTAX"],
+                vec!["11521", "UNDECLARED_PARAMETER"],
+                vec!["0"],
+            ],
+        },
+        Scenario {
             name: "variance_and_checksum_work_over_a_window",
             setup: "CREATE TABLE dbo.VarWin (id INT, g INT, a INT, f FLOAT);
                     INSERT dbo.VarWin VALUES (1, 1, 7, 0.1), (2, 1, 0, 0.2), (3, 2, 9, 0.3), (4, 2, 4, 1000), (5, 2, NULL, 1)",

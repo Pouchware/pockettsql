@@ -4836,3 +4836,28 @@ Known differences:
   the order in which it declares them, SQL Server in the reverse order. Only `index_id` differs.
 - `tempdb.sys.indexes` does not list the indexes of local temporary tables.
 - `ORDER (...)` of a columnstore index, compression and other storage options are read and not kept.
+
+## Description of a batch without running it
+
+Measured on SQL Server 2022. `sp_describe_first_result_set` and the functions
+`sys.dm_exec_describe_first_result_set` and
+`sys.dm_exec_describe_first_result_set_for_object` share one implementation.
+It follows `IF`, `TRY`, `WHILE`, `EXEC` of a procedure or of a literal text,
+`OUTPUT` and table variables. The functions return an error as rows.
+
+Known differences:
+
+- The arguments of the functions must not name columns of another relation in
+  `APPLY` (error 4104).
+- The result set of a system procedure is refused with error 50000.
+- Messages 11509, 11513, 11521 and 11525 show the whole batch and not the one
+  statement.
+- The columns of alias types, `sysname` included, have no `user_type_*` values.
+  Columns of catalog views have no source and count as not updateable.
+
+## Text and comments without an end
+
+A text, a name in brackets or a name in quotation marks without its end gives
+error 105, and error 102 as well where a value was expected. A comment without
+its end gives error 113. A syntax error earlier in the batch is not reported
+beside them, and the errors do not carry the name of the module.

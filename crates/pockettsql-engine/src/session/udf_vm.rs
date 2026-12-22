@@ -430,7 +430,7 @@ impl SessionVarsView for ScalarUdfVm<'_> {
                 SqlType::NVarChar(Some(128)),
                 SqlValue::String("pockettsql".into()),
             )),
-            "DBTS" => Some((SqlType::Binary(8), SqlValue::Binary(vec![0, 0, 0, 0, 0, 0, 0, 1]))),
+            "DBTS" => Some((SqlType::VarBinary(Some(8)), SqlValue::Binary(vec![0, 0, 0, 0, 0, 0, 0, 1]))),
             "CURSOR_ROWS" => Some((SqlType::Int, SqlValue::Int(0))),
             "IDENTITY" => Some((SqlType::BigInt, SqlValue::Null)),
             other => builtin_static_sys_var(other),

@@ -302,6 +302,48 @@ fn lower_builtin_catalog_tvf(
     }
 }
 
+/// The arguments decide the rows, so they need their values before the query runs.
+fn describe_arguments(
+    function: &str,
+    args: &[Expr],
+    ctx: &mut BindContext<'_>,
+) -> Result<super::batch_shape::DescriptionJson, SqlError> {
+    let by_object = function.ends_with("_FOR_OBJECT");
+    let wanted = if by_object { 2 } else { 3 };
+    let name = function.to_ascii_lowercase();
+    if args.len() < wanted {
+        return Err(SqlError::new(313, 16, 3, format!(
+            "An insufficient number of arguments were supplied for the procedure or function sys.{name}.")));
+    }
+    if args.len() > wanted {
+        return Err(SqlError::new(8144, 16, 3, format!("Procedure or function sys.{name} has too many arguments specified.")));
+    }
+    let mut values = Vec::with_capacity(wanted);
+    for arg in args {
+        let first = ctx.params.len();
+        let sql = lower_expr(arg, ctx, &[])?.sql;
+        let value: Option<String> = ctx.conn
+            .prepare(&format!("SELECT CAST(({sql}) AS TEXT)"))
+            .and_then(|mut stmt| {
+                for slot in 1..=stmt.parameter_count().min(ctx.params.len()) {
+                    stmt.raw_bind_parameter(slot, crate::lower::sql_value_to_sqlite_param(&ctx.params[slot - 1]))?;
+                }
+                let mut rows = stmt.raw_query();
+                rows.next()?.map_or(Ok(None), |row| row.get(0))
+            })
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        ctx.drop_params(first);
+        values.push(value);
+    }
+    let browse = values[wanted - 1].as_deref().is_some_and(|v| v != "0");
+    let outcome = match values[0].as_deref() {
+        None => Ok(Vec::new()),
+        Some(id) if by_object => super::batch_shape::describe_module(ctx.conn, ctx.vars, id.parse().unwrap_or(0), browse),
+        Some(text) => super::batch_shape::describe_batch(ctx.conn, ctx.vars, text, values[1].as_deref(), browse),
+    };
+    Ok(super::batch_shape::description_json(outcome, &ctx.vars.current_database()))
+}
+
 fn lower_fn_listextendedproperty_inner(
     args: &[Expr],
     ctx: &mut BindContext<'_>,
@@ -1512,6 +1554,27 @@ fn lower_table_function(
                     computed_sql: None,
                 })
                 .collect();
+            Ok((sql, scope))
+        }
+        "DM_EXEC_DESCRIBE_FIRST_RESULT_SET" | "DM_EXEC_DESCRIBE_FIRST_RESULT_SET_FOR_OBJECT" => {
+            let (rows, cols) = describe_arguments(&fn_upper, args, ctx)?;
+            // The columns belong to the catalog of this moment.
+            ctx.has_volatile_sysvar = true;
+            let list = cols.iter().enumerate()
+                .map(|(i, (cname, _))| format!("value ->> {i} AS {}", sqlite_ident(cname)))
+                .collect::<Vec<_>>().join(", ");
+            let sql = format!("(SELECT {list} FROM json_each({})) AS {}", sql_text(&rows), sqlite_ident(&qual));
+            let scope = cols.into_iter().map(|(cname, sql_type)| ScopeColumn {
+                qualifier: Some(qual.clone()),
+                display_name: cname.into(),
+                physical_name: cname.into(),
+                sql_type,
+                nullable: true,
+                is_identity: false,
+                hidden: false,
+                rowguid: false,
+                computed_sql: None,
+            }).collect();
             Ok((sql, scope))
         }
         "DM_DB_INDEX_PHYSICAL_STATS" => {

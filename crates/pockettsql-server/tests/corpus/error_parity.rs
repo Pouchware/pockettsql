@@ -116,6 +116,18 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "text_and_comments_need_an_end",
+            setup: "",
+            query: "BEGIN TRY EXEC('SELECT 1 /* a /* b */') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT 1 ''abc') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT [a]]b') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["113", "Missing end comment mark '*/'."],
+                vec!["105", "Unclosed quotation mark after the character string 'abc'."],
+                vec!["102", "Incorrect syntax near 'a]b'."],
+            ],
+        },
+        Scenario {
             name: "err_parity_divide_by_zero",
             setup: "",
             query: "BEGIN TRY SELECT 1 / 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",

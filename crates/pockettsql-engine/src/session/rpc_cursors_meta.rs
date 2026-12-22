@@ -809,7 +809,7 @@ impl Session {
             ColumnMeta::new("parameter_ordinal", SqlType::Int, false, false),
             ColumnMeta::new("name", SqlType::NVarChar(Some(128)), false, false),
             ColumnMeta::new("suggested_system_type_id", SqlType::Int, false, false),
-            ColumnMeta::new("suggested_system_type_name", SqlType::NVarChar(Some(256)), false, false),
+            ColumnMeta::new("suggested_system_type_name", SqlType::NVarChar(Some(128)), true, false),
             ColumnMeta::new("suggested_max_length", SqlType::SmallInt, false, false),
             ColumnMeta::new("suggested_precision", SqlType::TinyInt, false, false),
             ColumnMeta::new("suggested_scale", SqlType::TinyInt, false, false),
@@ -841,7 +841,7 @@ impl Session {
                     SqlValue::Int((i + 1) as i32),
                     SqlValue::String(name),
                     SqlValue::Int(ty.system_type_id() as i32),
-                    SqlValue::String(ty.sql_server_name().into()),
+                    SqlValue::String(ty.declared_name()),
                     SqlValue::SmallInt(ty.max_length_bytes()),
                     SqlValue::TinyInt(prec),
                     SqlValue::TinyInt(scale),
@@ -872,37 +872,7 @@ impl Session {
 
     pub(super) fn describe_param_tds_metrics(ty: &SqlType) -> (u8, u8, i32, i32) {
         let (prec, scale) = if *ty == SqlType::Null { (0, 0) } else { ty.catalog_precision_scale() };
-        let tds_type = match ty {
-            SqlType::Bit => 104,
-            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => 38,
-            SqlType::Real | SqlType::Float => 109,
-            SqlType::Money | SqlType::SmallMoney => 110,
-            SqlType::Decimal { .. } | SqlType::Numeric { .. } => 108,
-            SqlType::Date => 40,
-            SqlType::Time(_) => 41,
-            SqlType::DateTime | SqlType::SmallDateTime => 111,
-            SqlType::DateTime2(_) => 42,
-            SqlType::DateTimeOffset(_) => 43,
-            SqlType::UniqueIdentifier => 36,
-            SqlType::Xml => 241,
-            SqlType::VarChar(_) => 167,
-            SqlType::Char(_) => 175,
-            SqlType::NVarChar(_) => 231,
-            SqlType::NChar(_) => 239,
-            SqlType::VarBinary(_) => 165,
-            SqlType::Binary(_) => 173,
-            _ => 231,
-        };
-        let tds_len = match ty {
-            SqlType::Xml => 0,
-            SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None) => 0,
-            SqlType::Decimal { .. } | SqlType::Numeric { .. } => 17,
-            SqlType::Date => 3,
-            SqlType::Time(_) => 5,
-            SqlType::DateTime2(_) => 8,
-            SqlType::DateTimeOffset(_) => 10,
-            _ => ty.max_length_bytes() as i32,
-        };
+        let (tds_type, tds_len) = wire_type(ty, true);
         (prec, scale, tds_type, tds_len)
     }
 
@@ -1226,154 +1196,14 @@ impl Session {
             .value
             .to_display_string();
 
-        let batch = parse_batch(&tsql)?;
-        let undeclared = describe_undeclared_parameters(&tsql).unwrap_or_default();
-
-        struct DescribeVars {
-            vars: HashMap<String, (SqlType, SqlValue)>,
-            fallback: EmptySessionVars,
-        }
-        impl SessionVarsView for DescribeVars {
-            fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-                self.vars.get(&name.name_key()).cloned()
-            }
-            fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-                self.fallback.get_sys_var(name)
-            }
-            fn last_identity(&self) -> Option<i64> {
-                None
-            }
-            fn last_catch_error(&self) -> Option<&SqlError> {
-                None
-            }
-        }
-
-        let mut vars_map = HashMap::new();
-        for (name, ty) in undeclared {
-            vars_map.insert(
-                name.trim_start_matches('@').name_key(),
-                (ty, SqlValue::Null),
-            );
-        }
-        let dvars = DescribeVars {
-            vars: vars_map,
-            fallback: EmptySessionVars,
-        };
-
-        let mut result_cols = Vec::new();
-        for s in &batch.statements {
-            if let Stmt::Select(sel) = s {
-                let bound = bind_select(sel, &self.conn, &dvars)?;
-                result_cols = bound.columns;
-                break;
-            }
-        }
-
-        let columns = vec![
-            ColumnMeta::new("is_hidden", SqlType::Bit, false, false),
-            ColumnMeta::new("column_ordinal", SqlType::Int, false, false),
-            ColumnMeta::new("name", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("is_nullable", SqlType::Bit, false, false),
-            ColumnMeta::new("system_type_id", SqlType::Int, false, false),
-            ColumnMeta::new("system_type_name", SqlType::NVarChar(Some(256)), true, false),
-            ColumnMeta::new("max_length", SqlType::SmallInt, false, false),
-            ColumnMeta::new("precision", SqlType::TinyInt, false, false),
-            ColumnMeta::new("scale", SqlType::TinyInt, false, false),
-            ColumnMeta::new("collation_name", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("user_type_id", SqlType::Int, true, false),
-            ColumnMeta::new("user_type_database", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("user_type_schema", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("user_type_name", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new(
-                "assembly_qualified_type_name",
-                SqlType::NVarChar(Some(4000)),
-                true,
-                false,
-            ),
-            ColumnMeta::new("xml_collection_id", SqlType::Int, true, false),
-            ColumnMeta::new("xml_collection_database", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("xml_collection_schema", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("xml_collection_name", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("is_xml_document", SqlType::Bit, false, false),
-            ColumnMeta::new("is_case_sensitive", SqlType::Bit, false, false),
-            ColumnMeta::new("is_fixed_length_clr_type", SqlType::Bit, false, false),
-            ColumnMeta::new("source_server", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("source_database", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("source_schema", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("source_table", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("source_column", SqlType::NVarChar(Some(128)), true, false),
-            ColumnMeta::new("is_identity_column", SqlType::Bit, true, false),
-            ColumnMeta::new("is_part_of_unique_key", SqlType::Bit, true, false),
-            ColumnMeta::new("is_updateable", SqlType::Bit, true, false),
-            ColumnMeta::new("is_computed_column", SqlType::Bit, true, false),
-            ColumnMeta::new("is_sparse_column_set", SqlType::Bit, true, false),
-            ColumnMeta::new("ordinal_in_order_by_list", SqlType::SmallInt, true, false),
-            ColumnMeta::new("order_by_is_descending", SqlType::Bit, true, false),
-            ColumnMeta::new("order_by_list_length", SqlType::SmallInt, true, false),
-            ColumnMeta::new("tds_type_id", SqlType::Int, true, false),
-            ColumnMeta::new("tds_length", SqlType::Int, true, false),
-            ColumnMeta::new("tds_collation_id", SqlType::Int, true, false),
-            ColumnMeta::new("tds_collation_sort_id", SqlType::TinyInt, true, false),
-        ];
-
-        let rows = result_cols
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let (prec, scale) = c.sql_type.catalog_precision_scale();
-                let collation = if c.sql_type.is_string() {
-                    SqlValue::String("SQL_Latin1_General_CP1_CI_AS".into())
-                } else {
-                    SqlValue::Null
-                };
-                vec![
-                    SqlValue::Bit(false),
-                    SqlValue::Int((i + 1) as i32),
-                    if c.name.is_empty() {
-                        SqlValue::Null
-                    } else {
-                        SqlValue::String(c.name)
-                    },
-                    SqlValue::Bit(c.nullable),
-                    SqlValue::Int(c.sql_type.system_type_id() as i32),
-                    SqlValue::String(c.sql_type.sql_server_name().into()),
-                    SqlValue::SmallInt(c.sql_type.max_length_bytes()),
-                    SqlValue::TinyInt(prec),
-                    SqlValue::TinyInt(scale),
-                    collation,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Bit(false),
-                    SqlValue::Bit(false),
-                    SqlValue::Bit(false),
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Bit(c.is_identity),
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Bit(false),
-                    SqlValue::Bit(false),
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                ]
-            })
-            .collect();
-
+        let params_decl = find_param(params, "params", 1)
+            .filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string());
+        let browse = find_param(params, "browse_information_mode", 2)
+            .is_some_and(|p| !p.value.is_null() && p.value.to_display_string() != "0");
+        let described = describe_batch(&self.conn, self, &tsql, params_decl.as_deref(), browse)
+            .map_err(DescribeFailure::into_error)?;
+        let (columns, rows) = description_rows(&described, &self.current_db());
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
         Ok(())
     }

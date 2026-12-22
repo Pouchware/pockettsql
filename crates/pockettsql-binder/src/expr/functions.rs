@@ -2493,7 +2493,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("FULLTEXTSERVICEPROPERTY", 0, false, "tsql_fulltextserviceproperty", SqlType::Int, true),
         ("CURRENT_REQUEST_ID", 0, true, "tsql_current_request_id()", SqlType::SmallInt, false),
         ("CURRENT_TRANSACTION_ID", 0, true, "tsql_current_transaction_id()", SqlType::BigInt, false),
-        ("MIN_ACTIVE_ROWVERSION", 0, true, "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)", SqlType::Binary(8), false),
+        ("MIN_ACTIVE_ROWVERSION", 0, true, "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)", SqlType::VarBinary(Some(8)), false),
         ("SESSION_CONTEXT", 0, false, "tsql_session_context", SqlType::NVarChar(None), true),
         ("CONTEXT_INFO", 0, true, "tsql_context_info()", SqlType::VarBinary(Some(128)), true),
         ("SQUARE", 0, false, "tsql_square", SqlType::Float, true),

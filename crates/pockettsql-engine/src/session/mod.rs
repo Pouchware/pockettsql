@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pockettsql_binder::{
-    BoundParamOrigin, EmptySessionVars, SessionVarsView, bind_delete, bind_insert,
+    BoundParamOrigin, SessionVarsView, bind_delete, bind_insert,
     bind_insert_with_identity, bind_select, bind_update, build_temp_table_ddl,
+    DescribeFailure, describe_batch, description_rows, wire_type,
     describe_undeclared_parameters, describe_undeclared_parameters_with_conn, execute_alter_table_in_database,
     execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
@@ -1771,7 +1772,7 @@ impl SessionVarsView for Session {
                         |r| r.get::<_, i64>(0),
                     )
                     .unwrap_or(0) as u64;
-                Some((SqlType::Binary(8), SqlValue::Binary(rv.to_be_bytes().to_vec())))
+                Some((SqlType::VarBinary(Some(8)), SqlValue::Binary(rv.to_be_bytes().to_vec())))
             }
             "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
             "LANGUAGE" => Some((

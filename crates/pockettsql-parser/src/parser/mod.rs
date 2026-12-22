@@ -1827,7 +1827,7 @@ fn is_value_word(s: &str) -> bool {
 }
 
 /// Words that name something only in brackets or quotes.
-fn is_reserved_word(s: &str) -> bool {
+pub(crate) fn is_reserved_word(s: &str) -> bool {
     RESERVED_WORDS.binary_search(&s.to_ascii_uppercase().as_str()).is_ok()
 }
 

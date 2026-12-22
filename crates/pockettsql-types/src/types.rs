@@ -465,6 +465,21 @@ impl SqlType {
         }
     }
 
+    /// The type with its length or precision, as metadata procedures show it.
+    pub fn declared_name(&self) -> String {
+        let name = self.sql_server_name();
+        match self {
+            Self::Char(n) | Self::NChar(n) | Self::Binary(n) => format!("{name}({n})"),
+            Self::VarChar(n) | Self::NVarChar(n) | Self::VarBinary(n) => match n {
+                Some(n) => format!("{name}({n})"),
+                None => format!("{name}(max)"),
+            },
+            Self::Decimal { precision, scale } | Self::Numeric { precision, scale } => format!("{name}({precision},{scale})"),
+            Self::Time(n) | Self::DateTime2(n) | Self::DateTimeOffset(n) => format!("{name}({n})"),
+            _ => name.to_owned(),
+        }
+    }
+
     /// SQL Server `sys.types.user_type_id` / `system_type_id`
     pub fn system_type_id(&self) -> u8 {
         match self {

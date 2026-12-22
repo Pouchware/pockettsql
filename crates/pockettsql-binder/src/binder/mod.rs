@@ -21,6 +21,8 @@ use crate::lower::sqlite_ident;
 use crate::subst::subst_select;
 
 
+mod batch_shape;
+pub use batch_shape::{DescribeFailure, DescribedColumn, describe_batch, describe_module, description_rows, wire_type};
 mod cursor;
 pub use cursor::{CursorShape, CursorSource, cursor_shape};
 mod describe;

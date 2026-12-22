@@ -196,7 +196,8 @@ enum RawToken {
 }
 
 /// T-SQL supports nested block comments `/* outer /* inner */ outer */`.
-fn skip_block_comment(lex: &mut logos::Lexer<RawToken>) -> logos::Skip {
+/// A comment without an end is an error that spans the rest of the text.
+fn skip_block_comment(lex: &mut logos::Lexer<RawToken>) -> logos::FilterResult<(), ()> {
     let rem = lex.remainder();
     let bytes = rem.as_bytes();
     let mut depth: usize = 1;
@@ -210,14 +211,14 @@ fn skip_block_comment(lex: &mut logos::Lexer<RawToken>) -> logos::Skip {
             i += 2;
             if depth == 0 {
                 lex.bump(i);
-                return logos::Skip;
+                return logos::FilterResult::Skip;
             }
         } else {
             i += 1;
         }
     }
     lex.bump(bytes.len());
-    logos::Skip
+    logos::FilterResult::Error(())
 }
 
 /// Scans `'...'`, `N'...'`, `[...]`, or `"..."` iteratively in O(1) stack space so
@@ -271,7 +272,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
 
 pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Token>, SqlError> {
     let line_starts = compute_line_starts(input);
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     let mut lexer = RawToken::lexer(input);
 
     while let Some(res) = lexer.next() {
@@ -377,6 +378,11 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                 RawToken::Caret => TokenKind::Caret,
                 RawToken::Tilde => TokenKind::Tilde,
             },
+            Err(()) if slice.starts_with("/*") => {
+                return Err(SqlError::syntax("Missing end comment mark '*/'.", line_for_offset(&line_starts, input.len())).with_number(113));
+            }
+            Err(()) if slice.ends_with(['\'', '"', '[']) =>
+                return Err(unclosed_text(&input[range.start..], slice, line, tokens.last().map(|t| &t.kind))),
             Err(()) => {
                 return Err(SqlError::syntax(
                     format!("Incorrect syntax near '{slice}'."),
@@ -393,6 +399,28 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
     }
 
     Ok(tokens)
+}
+
+/// The error of a text without its closing quotation mark. The parser takes
+/// the text as a value, and reports it as well where an operator or a further
+/// value could follow.
+fn unclosed_text(rest: &str, opening: &str, line: i32, before: Option<&TokenKind>) -> SqlError {
+    let text = rest.get(opening.len()..).unwrap_or_default();
+    let text = match opening.as_bytes().last() {
+        Some(b'[') => text.replace("]]", "]"),
+        Some(b'"') => text.replace("\"\"", "\""),
+        _ => text.replace("''", "'"),
+    };
+    let error = SqlError::syntax(format!("Unclosed quotation mark after the character string '{text}'."), line).with_number(105);
+    let complete = match before {
+        None | Some(TokenKind::Semicolon | TokenKind::StringLit { .. } | TokenKind::IntLit(_) | TokenKind::FloatLit(_)
+            | TokenKind::RParen | TokenKind::Var(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_)) => true,
+        Some(TokenKind::Ident(word)) => !crate::parser::is_reserved_word(word),
+        _ => false,
+    };
+    if complete { error } else {
+        error.followed_by(SqlError::syntax(format!("Incorrect syntax near '{}'.", text.chars().take(129).collect::<String>()), line))
+    }
 }
 
 fn decode_hex(hex: &str, line: i32) -> Result<Vec<u8>, SqlError> {

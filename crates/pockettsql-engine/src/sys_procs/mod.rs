@@ -1110,7 +1110,7 @@ impl Session {
                     SqlValue::Null,
                     SqlValue::Null,
                     SqlValue::Int(card as i32),
-                    SqlValue::Int(1),
+                    SqlValue::Int(i32::from(card > 0)),
                     SqlValue::Null,
                 ]);
             }
@@ -1158,7 +1158,7 @@ impl Session {
                     SqlValue::String(cname),
                     SqlValue::String(if is_desc != 0 { "D" } else { "A" }.into()),
                     SqlValue::Int(card as i32),
-                    SqlValue::Int(1),
+                    SqlValue::Int(i32::from(card > 0)),
                     filter_def.map(SqlValue::String).unwrap_or(SqlValue::Null),
                 ]);
             }

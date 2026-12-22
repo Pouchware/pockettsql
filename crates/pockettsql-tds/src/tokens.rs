@@ -371,7 +371,7 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
     }
 
     for col in cols {
-        buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
+        buf.extend_from_slice(&user_type(&col.sql_type).to_le_bytes()); // UserType
         let mut flags: u16 = 0x0008; // fUpdateable
         if col.nullable {
             flags |= 0x0001; // fNullable
@@ -514,7 +514,7 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.extend_from_slice(&len.to_le_bytes());
         }
         SqlType::RowVersion => {
-            buf.push(0xA5);
+            buf.push(0xAD);
             buf.extend_from_slice(&8_u16.to_le_bytes());
         }
         SqlType::Date => {
@@ -587,6 +587,11 @@ pub fn encode_return_value(buf: &mut Vec<u8>, name: &str, ty: &SqlType, val: &Sq
     Ok(())
 }
 
+/// Only the user type tells a row version from another binary(8).
+fn user_type(ty: &SqlType) -> u32 {
+    if *ty == SqlType::RowVersion { 80 } else { 0 }
+}
+
 pub fn encode_return_value_with_max_body(
     buf: &mut Vec<u8>,
     name: &str,
@@ -598,7 +603,7 @@ pub fn encode_return_value_with_max_body(
     buf.extend_from_slice(&0_u16.to_le_bytes()); // ParamOrdinal
     write_b_varchar(buf, name);
     buf.push(if name.is_empty() { 0x02 } else { 0x01 }); // UDF return or named output
-    buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
+    buf.extend_from_slice(&user_type(ty).to_le_bytes()); // UserType
     buf.extend_from_slice(&0x0001_u16.to_le_bytes()); // Flags (nullable)
     write_type_info(buf, ty);
     write_type_value_with_max_body(buf, ty, val, max_body)?;

@@ -186,6 +186,11 @@ impl SqlError {
         Self::new(102, 15, 1, message).with_line(line)
     }
 
+    pub fn with_number(mut self, number: i32) -> Self {
+        self.number = number;
+        self
+    }
+
     /// Report another error after this one and the errors it carries.
     pub fn followed_by(mut self, next: Self) -> Self {
         self.trailing_info = Some(Box::new(match self.trailing_info.take() {

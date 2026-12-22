@@ -4866,3 +4866,20 @@ beside them, and the errors do not carry the name of the module.
 error of a statement that fails while it runs. `@@ERROR` has the last one. A
 failed `sp_describe_first_result_set` ends the batch on the server, and here
 the next statement runs.
+
+## Tables inside functions
+
+Measured on SQL Server 2022. A function runs in one of two places: before the
+query when its arguments are constant, or inside the query for each row of
+`APPLY`. In both places its table variables apply IDENTITY, DEFAULT, computed
+columns, NOT NULL, CHECK, PRIMARY KEY, UNIQUE, IGNORE_DUP_KEY and the length of
+text, and `OUTPUT ... INTO` writes its rows. The first error ends the statement
+that calls the function.
+
+Known differences:
+
+- `MERGE` on a table variable of a function is refused with error 443.
+- When a function with constant arguments fails, its error comes without the
+  empty result set that the server sends first.
+- A named constraint in `RETURNS @r TABLE` is accepted (156 on the server).
+- The hexadecimal name of a table variable in a message has other digits.

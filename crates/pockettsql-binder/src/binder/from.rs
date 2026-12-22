@@ -594,9 +594,10 @@ fn lower_mstvf_table_factor(
     ctx: &mut BindContext<'_>,
     arg_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
-    let FunctionKind::MultiStatementTable { columns, .. } = &cf.kind else {
+    let FunctionKind::MultiStatementTable { columns, constraints, .. } = &cf.kind else {
         return Err(SqlError::invalid_object(&m.name));
     };
+    let columns = crate::ddl::declared_columns(columns, constraints, ctx.conn)?;
     let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
     let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
     let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));

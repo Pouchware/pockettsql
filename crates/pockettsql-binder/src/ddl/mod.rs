@@ -722,6 +722,32 @@ pub fn build_temp_table_ddl(
     ), types))
 }
 
+/// The columns of a table variable with the types and the nullability that
+/// aliases, keys, identities and computed expressions decide.
+pub fn declared_columns(
+    columns: &[ColumnDef], constraints: &[TableConstraint], conn: &Connection,
+) -> Result<Vec<ColumnDef>, SqlError> {
+    let mut resolved = columns.to_vec();
+    for column in resolved.iter_mut().filter(|c| c.computed_expr.is_none()) {
+        let (ty, nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &column.sql_type)?;
+        let required = column.identity.is_some() || column.is_primary_key || ty == SqlType::RowVersion
+            || constraints.iter().any(|c| matches!(c, TableConstraint::PrimaryKey { columns: keys, .. }
+                if keys.iter().any(|k| k.same_name(&column.name))));
+        column.nullable = if required { Some(false) } else { column.nullable.or(nullable).or(Some(true)) };
+        column.sql_type = ty;
+    }
+    if resolved.iter().any(|c| c.computed_expr.is_some()) {
+        let scope = DdlScope::complete(&resolved, conn, &DdlScope::definitions(&resolved))?;
+        for column in resolved.iter_mut().filter(|c| c.computed_expr.is_some()) {
+            if let Some(found) = scope.columns.iter().find(|c| c.display_name.same_name(&column.name)) {
+                column.sql_type = found.sql_type.clone();
+                column.nullable = Some(column.nullable != Some(false) && !column.is_primary_key && found.nullable);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// How ALTER TABLE fills one column of the new storage of a temporary table.
 pub enum TempSource<'a> {
     Column(&'a pockettsql_catalog::ColumnCatalogMeta),

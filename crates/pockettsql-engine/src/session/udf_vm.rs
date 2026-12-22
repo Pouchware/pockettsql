@@ -1,6 +1,7 @@
 use pockettsql_types::collation::Name;
 use super::fast_path::builtin_static_sys_var;
 use super::format_mstvf::*;
+use super::function_tables::{FunctionTable, FunctionTables, ROW_INDEX};
 use super::helpers::*;
 use super::*;
 
@@ -86,7 +87,7 @@ pub(super) fn register_scalar_udf_hook(
             )
             .map_err(|e| {
                 rusqlite::Error::UserFunctionError(
-                    format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message).into(),
+                    e.storage_function_text().into(),
                 )
             })
         },
@@ -127,7 +128,7 @@ pub(super) fn register_scalar_udf_hook(
             .map(rusqlite::types::Value::Text)
             .map_err(|e| {
                 rusqlite::Error::UserFunctionError(
-                    format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message).into(),
+                    e.storage_function_text().into(),
                 )
             })
         },
@@ -143,7 +144,7 @@ pub(super) fn bind_and_run_udf<'c>(
     raw_args: &[rusqlite::types::Value],
     return_type: SqlType,
     nestlevel: i32,
-    init_table_vars: HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    init_table_vars: FunctionTables,
     body: &[Stmt],
 ) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
     let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
@@ -287,21 +288,18 @@ pub(super) fn eval_mstvf_json_on_conn(
             "Invalid definition for MSTVF '{schema}.{fn_name}'"
         )));
     };
-    let FunctionKind::MultiStatementTable {
-        return_var,
-        columns,
-        body,
-        ..
-    } = &cf.kind
-    else {
+    let FunctionKind::MultiStatementTable { return_var, columns, constraints, body } = &cf.kind else {
         return Err(SqlError::internal(format!(
             "Function '{schema}.{fn_name}' is not a multi-statement table-valued function"
         )));
     };
 
     let ret_key = normalize_tv_name(return_var);
-    let mut init_tvs = HashMap::new();
-    init_tvs.insert(ret_key.clone(), (columns.clone(), Vec::new()));
+    let database = runtime.read().db_name.clone();
+    let owner = cf.name.schema_name().unwrap_or("dbo");
+    let result = FunctionTable::new(
+        &ret_key, columns, constraints, Some((&database, owner, cf.name.table_name())), conn)?;
+    let init_tvs = FunctionTables::from([(ret_key.clone(), result)]);
 
     let prev_proc_id = {
         let mut rt = runtime.write();
@@ -323,7 +321,7 @@ pub(super) fn eval_mstvf_json_on_conn(
     runtime.write().proc_id = prev_proc_id;
     let (_, mut vm) = run_res?;
 
-    let (_, rows) = vm.table_vars.remove(&ret_key).unwrap_or_default();
+    let rows = vm.table_vars.remove(&ret_key).map(|t| t.rows).unwrap_or_default();
     let json_rows = rows.into_iter().map(|row| {
         row.into_iter().map(sql_value_to_mstvf_json_cell)
             .collect::<Result<Vec<_>, _>>().map(serde_json::Value::Array)
@@ -368,12 +366,12 @@ fn sql_value_to_mstvf_json_cell(val: SqlValue) -> Result<serde_json::Value, SqlE
 pub(super) type UdfCursorState = Option<(Vec<Vec<SqlValue>>, isize)>;
 
 pub(super) struct ScalarUdfVm<'c> {
-    conn: &'c Connection,
+    pub(super) conn: &'c Connection,
     session_id: u64,
-    runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
+    pub(super) runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
     login_name: String,
     vars: HashMap<String, (SqlType, SqlValue)>,
-    table_vars: HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    pub(super) table_vars: FunctionTables,
     cursors: HashMap<String, (SelectStmt, UdfCursorState)>,
     fetch_status: i32,
     rowcount: i32,
@@ -504,16 +502,24 @@ pub(super) fn map_sqlite_err_simple(err: rusqlite::Error) -> SqlError {
 }
 
 impl ScalarUdfVm<'_> {
+    /// A loop runs a declaration again. The table keeps its rows.
+    fn declare_table(&mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Result<(), SqlError> {
+        let key = normalize_tv_name(name);
+        if !self.table_vars.contains_key(&key) {
+            let table = FunctionTable::new(&key, columns, constraints, None, self.conn)?;
+            self.table_vars.insert(key, table);
+        }
+        Ok(())
+    }
+
     pub(super) fn hoist_declares(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             match s {
                 Stmt::Declare(decls) => {
                     for d in decls {
                         if let Some(tt_obj) = &d.table_type {
-                            if let Some(cols) = resolve_table_type_cols(self.conn, tt_obj).ok().flatten() {
-                                self.table_vars
-                                    .entry(normalize_tv_name(&d.name))
-                                    .or_insert_with(|| (cols, Vec::new()));
+                            if let Some((cols, keys)) = resolve_table_type_cols(self.conn, tt_obj).ok().flatten() {
+                                let _ = self.declare_table(&d.name, &cols, &keys);
                             } else if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj).ok().flatten() {
                                 self.vars
                                     .entry(d.name.name_key())
@@ -677,7 +683,13 @@ impl ScalarUdfVm<'_> {
     pub(super) fn exec_stmt_list(&mut self, stmts: &[Stmt]) -> Result<FlowSignal, SqlError> {
         let mut pc = 0usize;
         while pc < stmts.len() {
-            match self.exec_stmt(&stmts[pc])? {
+            let changes_rows = matches!(stmts[pc], Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_));
+            let signal = self.exec_stmt(&stmts[pc]).map_err(|e| if changes_rows {
+                e.with_origin(pockettsql_types::error::ErrorOrigin::Dml)
+            } else {
+                e
+            })?;
+            match signal {
                 FlowSignal::None => {
                     pc += 1;
                 }
@@ -720,10 +732,8 @@ impl ScalarUdfVm<'_> {
             Stmt::Declare(decls) => {
                 for d in decls {
                     if let Some(tt_obj) = &d.table_type {
-                        if let Some(cols) = resolve_table_type_cols(self.conn, tt_obj)? {
-                            self.table_vars
-                                .entry(normalize_tv_name(&d.name))
-                                .or_insert_with(|| (cols, Vec::new()));
+                        if let Some((cols, keys)) = resolve_table_type_cols(self.conn, tt_obj)? {
+                            self.declare_table(&d.name, &cols, &keys)?;
                             continue;
                         }
                         if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj)? {
@@ -967,55 +977,32 @@ impl ScalarUdfVm<'_> {
                     "EXEC '{pname}' is not permitted inside a scalar UDF."
                 )))
             }
-            Stmt::DeclareTable { name, columns, .. } => {
-                self.table_vars
-                    .entry(normalize_tv_name(name)).or_insert_with(|| (columns.clone(), Vec::new()));
+            Stmt::DeclareTable { name, columns, constraints } => {
+                self.declare_table(name, columns, constraints)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Insert(ins) => {
                 let tv_key = normalize_tv_name(ins.table.table_name());
-                let cols_def = self
-                    .table_vars
-                    .get(&tv_key)
-                    .map(|(c, _)| c.clone())
+                let table = self.table_vars.get(&tv_key)
                     .ok_or_else(|| SqlError::invalid_object(&ins.table.display()))?;
-                let col_indices: Vec<usize> = if ins.columns.is_empty() {
-                    (0..cols_def.len()).collect()
-                } else {
-                    let mut idxs = Vec::with_capacity(ins.columns.len());
-                    for cname in &ins.columns {
-                        let pos = cols_def
-                            .iter()
-                            .position(|c| c.name.same_name(cname))
-                            .ok_or_else(|| SqlError::invalid_column(cname))?;
-                        idxs.push(pos);
-                    }
-                    idxs
-                };
-                let mut appended = Vec::new();
+                let mut positions = table.positions(&ins.columns)?;
+                let mut added = Vec::new();
                 match &ins.source {
                     pockettsql_parser::InsertSource::Values(val_rows) => {
                         for vrow in val_rows {
-                            let mut full = vec![SqlValue::Null; cols_def.len()];
-                            for (&ci, expr) in col_indices.iter().zip(vrow.iter()) {
-                                let v = self.eval_expr(expr, Some(&cols_def[ci].sql_type))?;
-                                full[ci] = v;
-                            }
-                            appended.push(full);
+                            added.push(positions.iter().zip(vrow)
+                                .map(|(&ci, expr)| self.assigned(table, ci, expr)).collect::<Result<Vec<_>, _>>()?);
                         }
                     }
                     pockettsql_parser::InsertSource::Select(sel) => {
-                        let rs = self.run_query(sel)?;
-                        for rrow in rs.rows {
-                            let mut full = vec![SqlValue::Null; cols_def.len()];
-                            for (&ci, val) in col_indices.iter().zip(rrow) {
-                                full[ci] = coerce_value(val, &cols_def[ci].sql_type)?;
-                            }
-                            appended.push(full);
+                        for row in self.run_query(sel)?.rows {
+                            added.push(positions.iter().zip(row)
+                                .map(|(&ci, value)| self.stored(table, ci, value)).collect::<Result<Vec<_>, _>>()?);
                         }
                     }
                     pockettsql_parser::InsertSource::DefaultValues => {
-                        appended.push(vec![SqlValue::Null; cols_def.len()]);
+                        positions.clear();
+                        added.push(Vec::new());
                     }
                     pockettsql_parser::InsertSource::Exec(_) => {
                         return Err(SqlError::internal(
@@ -1029,27 +1016,27 @@ impl ScalarUdfVm<'_> {
                         .as_i64()?
                         .unwrap_or(0);
                     let keep = if top.percent {
-                        ((appended.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
+                        ((added.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
                     } else {
                         n.max(0) as usize
                     };
-                    appended.truncate(keep);
+                    added.truncate(keep);
                 }
-                self.rowcount = appended.len() as i32;
-                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
-                    rows_vec.extend(appended);
-                }
+                let changes = self.insert_rows(&tv_key, &positions, added)?;
+                self.output_into(&tv_key, ins.output.as_ref(), &changes)?;
+                self.rowcount = changes.len() as i32;
                 Ok(FlowSignal::None)
             }
             Stmt::Update(upd) => {
                 let tv_key = resolve_tv_target_key(&upd.target, &upd.from);
-                let Some((cols_def, _)) = self.table_vars.get(&tv_key).cloned() else {
+                let Some(table) = self.table_vars.get(&tv_key) else {
                     return Err(SqlError::invalid_object(&upd.target.display()));
                 };
+                let cols_def = &table.columns;
                 let mut target_col_indices = Vec::with_capacity(upd.assignments.len());
                 let mut proj = vec![SelectItem::Expr {
-                    expr: Expr::Ident("__tv_idx".into()),
-                    alias: Some("__tv_idx".into()),
+                    expr: Expr::Ident(ROW_INDEX.into()),
+                    alias: Some(ROW_INDEX.into()),
                 }];
                 for (cname, rhs_expr) in &upd.assignments {
                     let pos = cols_def
@@ -1057,8 +1044,12 @@ impl ScalarUdfVm<'_> {
                         .position(|c| c.name.same_name(cname))
                         .ok_or_else(|| SqlError::invalid_column(cname))?;
                     target_col_indices.push(pos);
+                    let value = match rhs_expr {
+                        Expr::Default => cols_def[pos].default.clone().unwrap_or(Expr::Null),
+                        other => other.clone(),
+                    };
                     proj.push(SelectItem::Expr {
-                        expr: rhs_expr.clone(),
+                        expr: value,
                         alias: None,
                     });
                 }
@@ -1101,27 +1092,21 @@ impl ScalarUdfVm<'_> {
                 };
                 let rw = rewrite_select_for_tv(&sel, &self.table_vars, Some(&tv_key));
                 let rs = self.run_query_raw(&rw)?;
-                let mut updated = 0i32;
-                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
-                    for row in rs.rows {
-                        let Some(idx) = row
-                            .first()
-                            .and_then(|v| v.as_i64().ok().flatten())
-                            .and_then(|i| usize::try_from(i).ok())
-                        else {
-                            continue;
-                        };
-                        if let Some(target_row) = rows_vec.get_mut(idx) {
-                            for (&col_pos, val) in target_col_indices.iter().zip(row.iter().skip(1))
-                            {
-                                target_row[col_pos] =
-                                    coerce_value(val.clone(), &cols_def[col_pos].sql_type)?;
-                            }
-                            updated += 1;
-                        }
+                let mut seen = HashSet::new();
+                let mut changed = Vec::new();
+                for row in rs.rows {
+                    let index = row.first().and_then(|v| v.as_i64().ok().flatten()).and_then(|i| usize::try_from(i).ok());
+                    // A join can find a row more than once. The first match counts.
+                    let Some(index) = index.filter(|i| *i < table.rows.len() && seen.insert(*i)) else { continue };
+                    let mut new = table.rows[index].clone();
+                    for (&column, value) in target_col_indices.iter().zip(row.into_iter().skip(1)) {
+                        new[column] = self.stored(table, column, value)?;
                     }
+                    changed.push((index, new));
                 }
-                self.rowcount = updated;
+                let changes = self.replace_rows(&tv_key, changed)?;
+                self.output_into(&tv_key, upd.output.as_ref(), &changes)?;
+                self.rowcount = changes.len() as i32;
                 Ok(FlowSignal::None)
             }
             Stmt::Delete(del) => {
@@ -1129,10 +1114,10 @@ impl ScalarUdfVm<'_> {
                 if !self.table_vars.contains_key(&tv_key) {
                     return Err(SqlError::invalid_object(&del.target.display()));
                 }
-                if del.where_clause.is_none() && del.from.is_empty() && del.top.is_none() {
-                    if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
-                        self.rowcount = rows_vec.len() as i32;
-                        rows_vec.clear();
+                if del.where_clause.is_none() && del.from.is_empty() && del.top.is_none() && del.output.is_none() {
+                    if let Some(table) = self.table_vars.get_mut(&tv_key) {
+                        self.rowcount = table.rows.len() as i32;
+                        table.rows.clear();
                     }
                     return Ok(FlowSignal::None);
                 }
@@ -1157,8 +1142,8 @@ impl ScalarUdfVm<'_> {
                         distinct: false,
                         top: del.top.clone(),
                         projection: vec![SelectItem::Expr {
-                            expr: Expr::Ident("__tv_idx".into()),
-                            alias: Some("__tv_idx".into()),
+                            expr: Expr::Ident(ROW_INDEX.into()),
+                            alias: Some(ROW_INDEX.into()),
                         }],
                         into: None,
                         from: eff_from,
@@ -1188,19 +1173,19 @@ impl ScalarUdfVm<'_> {
                         to_del.insert(i);
                     }
                 }
-                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
-                    let mut idx = 0usize;
-                    let mut removed = 0i32;
-                    rows_vec.retain(|_| {
-                        let keep = !to_del.contains(&idx);
-                        idx += 1;
-                        if !keep {
-                            removed += 1;
+                let mut changes = Vec::new();
+                if let Some(table) = self.table_vars.get_mut(&tv_key) {
+                    let rows = std::mem::take(&mut table.rows);
+                    for (idx, row) in rows.into_iter().enumerate() {
+                        if to_del.contains(&idx) {
+                            changes.push((Some(row), None));
+                        } else {
+                            table.rows.push(row);
                         }
-                        keep
-                    });
-                    self.rowcount = removed;
+                    }
                 }
+                self.output_into(&tv_key, del.output.as_ref(), &changes)?;
+                self.rowcount = changes.len() as i32;
                 Ok(FlowSignal::None)
             }
             Stmt::DeclareCursor { name, cursor, .. } => {
@@ -1306,7 +1291,7 @@ impl ScalarUdfVm<'_> {
 pub(super) fn resolve_table_type_cols(
     conn: &Connection,
     tt_obj: &ObjectName,
-) -> Result<Option<Vec<ColumnDef>>, SqlError> {
+) -> Result<Option<(Vec<ColumnDef>, Vec<TableConstraint>)>, SqlError> {
     let schema = tt_obj.schema_name().unwrap_or("dbo");
     let tbl = tt_obj.table_name();
     let Some((_, json_str)) = find_table_type(conn, schema, tbl)?.or_else(|| {
@@ -1326,13 +1311,15 @@ pub(super) fn resolve_table_type_cols(
         .ok_or_else(|| SqlError::internal("Missing ddl in table type metadata."))?;
     let batch = parse_batch(ddl)?;
     if let Some(Stmt::CreateTable(ct)) = batch.statements.first() {
-        Ok(Some(ct.columns.clone()))
+        Ok(Some((ct.columns.clone(), ct.constraints.clone())))
     } else {
         Ok(None)
     }
 }
 
 pub(super) fn sql_value_to_expr(v: &SqlValue) -> Expr {
+    let cast = |expr: Expr, ty: &SqlType| Expr::Cast { expr: Box::new(expr), sql_type: ty.clone(), is_try: false };
+    let text = |v: &SqlValue| Expr::String { value: v.to_display_string(), is_unicode: true };
     match v {
         SqlValue::Null => Expr::Null,
         SqlValue::Bit(b) => Expr::Int(if *b { "1" } else { "0" }.into()),
@@ -1340,20 +1327,23 @@ pub(super) fn sql_value_to_expr(v: &SqlValue) -> Expr {
         SqlValue::SmallInt(n) => Expr::Int(n.to_string()),
         SqlValue::Int(n) => Expr::Int(n.to_string()),
         SqlValue::BigInt(n) => Expr::Int(n.to_string()),
-        SqlValue::Real(f) => Expr::Float(f.to_string()),
-        SqlValue::Float(f) => Expr::Float(f.to_string()),
+        SqlValue::Real(f) => Expr::Float(format!("{f:e}")),
+        SqlValue::Float(f) => Expr::Float(format!("{f:e}")),
         SqlValue::Decimal(d) => Expr::Float(d.to_string()),
         SqlValue::Binary(b) => Expr::Binary(b.clone()),
-        other => Expr::String {
-            value: other.to_display_string(),
-            is_unicode: true,
-        },
+        SqlValue::Variant { base_type, value } => cast(sql_value_to_expr(value), base_type),
+        SqlValue::String(s) => Expr::String { value: s.clone(), is_unicode: true },
+        // The newer date types read this form in every language.
+        SqlValue::Date(_) => cast(text(v), &SqlType::Date),
+        SqlValue::DateTime2(_) => cast(text(v), &SqlType::DateTime2(7)),
+        SqlValue::DateTimeOffset { .. } => cast(text(v), &SqlType::DateTimeOffset(7)),
+        SqlValue::Guid(_) => text(v),
     }
 }
 
 pub(super) fn rewrite_select_for_tv(
     sel: &SelectStmt,
-    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    tvs: &FunctionTables,
     inject_idx_for: Option<&str>,
 ) -> SelectStmt {
     let mut out = sel.clone();
@@ -1371,7 +1361,7 @@ pub(super) fn rewrite_select_for_tv(
 
 pub(super) fn rewrite_expr_for_tv(
     e: &Expr,
-    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    tvs: &FunctionTables,
 ) -> Expr {
     match e {
         Expr::Subquery(sq) => Expr::Subquery(Box::new(rewrite_select_for_tv(sq, tvs, None))),
@@ -1538,7 +1528,7 @@ pub(super) fn rewrite_expr_for_tv(
 
 pub(super) fn rewrite_set_expr_for_tv(
     se: &SetExpr,
-    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    tvs: &FunctionTables,
     inject_idx_for: Option<&str>,
 ) -> SetExpr {
     match se {
@@ -1583,7 +1573,7 @@ pub(super) fn rewrite_set_expr_for_tv(
 
 fn rewrite_table_ref_for_tv(
     tr: &TableRef,
-    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    tvs: &FunctionTables,
     inject_idx_for: Option<&str>,
 ) -> TableRef {
     TableRef {
@@ -1603,100 +1593,18 @@ fn rewrite_table_ref_for_tv(
 
 pub(super) fn rewrite_factor_for_tv(
     tf: &TableFactor,
-    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    tvs: &FunctionTables,
     inject_idx_for: Option<&str>,
 ) -> TableFactor {
     match tf {
         TableFactor::Nested(inner) => TableFactor::Nested(Box::new(rewrite_table_ref_for_tv(inner, tvs, inject_idx_for))),
         TableFactor::Table { name, alias, .. } if name.parts.len() == 1 => {
             let tv_key = normalize_tv_name(name.table_name());
-            let Some((cols_def, rows_vec)) = tvs.get(&tv_key) else {
+            let Some(table) = tvs.get(&tv_key) else {
                 return tf.clone();
             };
-            let qual = alias
-                .clone()
-                .unwrap_or_else(|| name.table_name().to_string());
-            let add_idx = inject_idx_for.is_some_and(|k| k == tv_key);
-            if rows_vec.is_empty() {
-                let mut proj = Vec::new();
-                if add_idx {
-                    proj.push(SelectItem::Expr {
-                        expr: Expr::Cast {
-                            expr: Box::new(Expr::Null),
-                            sql_type: SqlType::Int,
-                            is_try: false,
-                        },
-                        alias: Some("__tv_idx".into()),
-                    });
-                }
-                for c in cols_def {
-                    proj.push(SelectItem::Expr {
-                        expr: Expr::Cast {
-                            expr: Box::new(Expr::Null),
-                            sql_type: c.sql_type.clone(),
-                            is_try: false,
-                        },
-                        alias: Some(c.name.clone()),
-                    });
-                }
-                return TableFactor::Derived {
-                    query: Box::new(SelectStmt {
-                        ctes: Vec::new(),
-                        xml_namespaces: Vec::new(),
-                        body: SetExpr::Query(QuerySpec {
-                            distinct: false,
-                            top: None,
-                            projection: proj,
-                            into: None,
-                            from: Vec::new(),
-                            where_clause: Some(Expr::BinaryOp {
-                                op: pockettsql_parser::BinaryOp::Eq,
-                                left: Box::new(Expr::Int("1".into())),
-                                right: Box::new(Expr::Int("0".into())),
-                            }),
-                            group_by: Vec::new(),
-                            group_by_sets: None,
-                            having: None,
-                            window_defs: Vec::new(),
-                        }),
-                        order_by: Vec::new(),
-                        offset: None,
-                        fetch: None,
-                        for_json: None,
-                        for_xml: None,
-                        max_recursion: None,
-                        query_hints: Default::default(),
-                    }),
-                    alias: qual,
-                    columns: Vec::new(),
-                };
-            }
-            let mut col_names = Vec::new();
-            if add_idx {
-                col_names.push("__tv_idx".to_string());
-            }
-            for c in cols_def {
-                col_names.push(c.name.clone());
-            }
-            let val_rows: Vec<Vec<Expr>> = rows_vec
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| {
-                    let mut erow = Vec::with_capacity(col_names.len());
-                    if add_idx {
-                        erow.push(Expr::Int(idx.to_string()));
-                    }
-                    for v in r {
-                        erow.push(sql_value_to_expr(v));
-                    }
-                    erow
-                })
-                .collect();
-            TableFactor::Values {
-                rows: val_rows,
-                alias: qual,
-                columns: col_names,
-            }
+            let qual = alias.as_deref().unwrap_or_else(|| name.table_name());
+            table.relation(qual, inject_idx_for.is_some_and(|k| k == tv_key))
         }
         TableFactor::Derived {
             query,

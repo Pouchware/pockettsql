@@ -84,6 +84,7 @@ mod write_candidate;
 mod insert_flow;
 mod cursors;
 mod udf_vm;
+mod function_tables;
 
 pub(crate) use stmt_dispatch::view_columns;
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
@@ -328,6 +329,8 @@ pub struct Session {
     compiled: RefCell<Option<compile_check::Compiled>>,
     known_texts: RefCell<compile_check::KnownTexts>,
     trigger_depth: u8,
+    /// The table functions whose bodies run now.
+    function_depth: u32,
     nestlevel: i32,
     active_instead_of: Vec<i64>,
     xml_docs: HashMap<i32, String>,
@@ -876,6 +879,7 @@ impl Session {
             compiled: RefCell::new(None),
             known_texts: RefCell::default(),
             trigger_depth: 0,
+            function_depth: 0,
             nestlevel: 0,
             active_instead_of: Vec::new(),
             xml_docs: HashMap::new(),

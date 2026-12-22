@@ -168,7 +168,16 @@ impl SqlError {
         let number = fields.next()?.parse().ok()?;
         let severity = fields.next().and_then(|s| s.parse().ok()).unwrap_or(16);
         let state = fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-        Some(Self::new(number, severity, state, body.trim()))
+        let ended = fields.next() == Some("D");
+        let error = Self::new(number, severity, state, body.trim());
+        Some(if ended { error.with_origin(ErrorOrigin::Dml) } else { error })
+    }
+
+    /// The form that `from_storage_function` reads. It keeps the end of a
+    /// statement inside a function.
+    pub fn storage_function_text(&self) -> String {
+        let ended = if self.origin == ErrorOrigin::Dml { "_D" } else { "" };
+        format!("TSQL_ERR_{}_{}_{}{ended}:{}", self.number, self.severity, self.state, self.message)
     }
 
     pub fn new(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {

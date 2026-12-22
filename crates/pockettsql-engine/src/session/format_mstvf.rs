@@ -1499,12 +1499,16 @@ impl Session {
                 }
 
                 let ret_key = format!("@{}", return_var.to_ascii_lowercase());
-                self.create_temp_table(&ret_key, columns, constraints, false)?;
+                let (mut columns, mut constraints) = (columns.clone(), constraints.clone());
+                super::function_tables::name_constraints(tbl, &mut columns, &mut constraints, &self.conn);
+                self.create_temp_table(&ret_key, &columns, &constraints, false)?;
                 std::mem::swap(&mut self.vars, &mut tf_vars);
                 self.hoist_declares(body);
                 self.nestlevel += 1;
+                self.function_depth += 1;
                 let mut discard = Vec::new();
                 let body_res = self.exec_stmt_list(body, &mut discard);
+                self.function_depth -= 1;
                 self.nestlevel -= 1;
                 std::mem::swap(&mut self.vars, &mut tf_vars);
 
@@ -1532,7 +1536,10 @@ impl Session {
                         ));
                     }
                     Ok(_) => {}
-                    Err(e) => {
+                    Err(mut e) => {
+                        let owner = cf.name.schema_name().unwrap_or("dbo");
+                        super::function_tables::describe_as_result(
+                            &mut e, &ret_key, &columns, [&self.current_db(), owner, cf.name.table_name()]);
                         if let Some(rm) = ret_meta {
                             let _ = self.conn.execute_batch(&format!(
                                 "DROP TABLE IF EXISTS {}",

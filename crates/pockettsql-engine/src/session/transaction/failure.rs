@@ -127,7 +127,8 @@ impl Session {
 
     pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
         // Replay must stop before a later COMMIT can expose a failed entry's prefix.
-        self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
+        // An error in a function ends the statement that calls it.
+        self.try_depth == 0 && self.function_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
             && failure.disposition == Disposition::Continue
     }
 

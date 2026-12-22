@@ -83,20 +83,13 @@ pub(super) fn lower_table_ref(
                         && fn_upper != "FN_LISTEXTENDEDPROPERTY"
                         && fn_upper != "DM_DB_INDEX_PHYSICAL_STATS"
                     {
-                        let schema = name.schema_name().unwrap_or(ctx.default_schema);
                         let tbl = name.table_name();
-                        let tvf_opt = ctx.find_module_cached(schema, tbl, Some("IF"))?.or_else(|| {
-                            if name.schema_name().is_none() {
-                                ctx.find_module_cached("dbo", tbl, Some("IF")).ok().flatten()
-                            } else {
-                                None
-                            }
-                        });
+                        let tvf_opt = ctx.load_module(name, "IF")?;
                         if let Some(m) = tvf_opt
-                            && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-                            && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                            && let Stmt::CreateFunction(cf) = &m.definition
                             && let FunctionKind::InlineTable { query } = &cf.kind
                         {
+                            ctx.has_volatile_sysvar |= m.foreign;
                             let subst = inline_arguments(name, &cf.params, args, ctx, &combined_outer)?;
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
@@ -106,22 +99,16 @@ pub(super) fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
-                        let mstv_opt = ctx.find_module_cached(schema, tbl, Some("TF"))?.or_else(|| {
-                            if name.schema_name().is_none() {
-                                ctx.find_module_cached("dbo", tbl, Some("TF")).ok().flatten()
-                            } else {
-                                None
-                            }
-                        });
+                        let mstv_opt = ctx.load_module(name, "TF")?;
                         if let Some(m) = mstv_opt
-                            && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-                            && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                            && let Stmt::CreateFunction(cf) = &m.definition
                             && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
                         {
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
+                            m.require_local(name)?;
                             let (rsql, rscope) = lower_mstvf_table_factor(
                                 name,
-                                &m,
+                                &m.meta,
                                 cf,
                                 args,
                                 &qual,
@@ -923,17 +910,8 @@ fn lower_table_source(
         Err(orig_err) => {
             // Check user-defined VIEW in __sys_modules (following synonyms if any)
             let view_obj = ctx.resolve_synonym_target(name)?.unwrap_or_else(|| name.clone());
-            let schema = view_obj.schema_name().unwrap_or(ctx.default_schema);
             let tbl = view_obj.table_name();
-            let mod_opt = ctx.find_module_cached(schema, tbl, Some("V"))?.or_else(|| {
-                if view_obj.schema_name().is_none() {
-                    ctx.find_module_cached("dbo", tbl, Some("V"))
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                }
-            });
+            let mod_opt = ctx.load_module(&view_obj, "V")?;
             let Some(m) = mod_opt else {
                 if view_obj.schema_name().is_none()
                     && let Some((view_name, cols)) = resolve_system_view("sys", tbl)
@@ -964,10 +942,10 @@ fn lower_table_source(
                 }
                 return Err(orig_err);
             };
-            let batch = pockettsql_parser::parse_batch(&m.definition)?;
-            let Some(pockettsql_parser::Stmt::CreateView(cv)) = batch.statements.first() else {
+            let Stmt::CreateView(cv) = &m.definition else {
                 return Err(orig_err);
             };
+            ctx.has_volatile_sysvar |= m.foreign;
             let time = system_time.clone().or_else(|| ctx.view_time.clone());
             let outer = std::mem::replace(&mut ctx.view_time, time);
             let sub = lower_select_with_ctx(&cv.query, ctx);
@@ -1651,20 +1629,13 @@ fn lower_table_function(
             Ok((sql, scope))
         }
         _ => {
-            let schema = name.schema_name().unwrap_or(ctx.default_schema);
             let tbl = name.table_name();
-            let tvf_opt = ctx.find_module_cached(schema, tbl, Some("IF"))?.or_else(|| {
-                if name.schema_name().is_none() {
-                    ctx.find_module_cached("dbo", tbl, Some("IF")).ok().flatten()
-                } else {
-                    None
-                }
-            });
+            let tvf_opt = ctx.load_module(name, "IF")?;
             if let Some(m) = tvf_opt
-                && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-                && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                && let Stmt::CreateFunction(cf) = &m.definition
                 && let FunctionKind::InlineTable { query } = &cf.kind
             {
+                ctx.has_volatile_sysvar |= m.foreign;
                 let subst = inline_arguments(name, &cf.params, args, ctx, outer_scope)?;
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
@@ -1686,21 +1657,15 @@ fn lower_table_function(
                 let sql = format!("({}) AS {}", sub.sql, sqlite_ident(&qual));
                 return Ok((sql, scope));
             }
-            let mstv_opt = ctx.find_module_cached(schema, tbl, Some("TF"))?.or_else(|| {
-                if name.schema_name().is_none() {
-                    ctx.find_module_cached("dbo", tbl, Some("TF")).ok().flatten()
-                } else {
-                    None
-                }
-            });
+            let mstv_opt = ctx.load_module(name, "TF")?;
             if let Some(m) = mstv_opt
-                && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-                && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                && let Stmt::CreateFunction(cf) = &m.definition
                 && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
             {
+                m.require_local(name)?;
                 return lower_mstvf_table_factor(
                     name,
-                    &m,
+                    &m.meta,
                     cf,
                     args,
                     &qual,

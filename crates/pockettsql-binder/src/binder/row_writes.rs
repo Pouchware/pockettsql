@@ -383,7 +383,7 @@ impl Opener<'_, '_> {
 
     fn view(&self, name: &ObjectName) -> Result<Option<CreateViewStmt>, SqlError> {
         let name = self.ctx.resolve_synonym_target(name)?.unwrap_or_else(|| name.clone());
-        find_view_def(self.ctx, &name, self.ctx.default_schema)
+        find_view_def(self.ctx, &name)
     }
 
     /// Every relation with its name and its columns.

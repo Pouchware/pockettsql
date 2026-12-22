@@ -307,18 +307,16 @@ fn lower_call_body(
 
     // T-SQL scalar UDF calls require a schema. An unqualified built-in
     // must not depend on a same-named UDF in the default schema.
-    if let Some(schema) = name.schema_name() {
-        let tbl = name.table_name();
-        let udf_opt = ctx.find_module_cached(schema, tbl, Some("FN"))?;
-        if let Some(m) = udf_opt
-            && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-            && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+    if name.schema_name().is_some() {
+        if let Some(module) = ctx.load_module(name, "FN")?
+            && let Stmt::CreateFunction(cf) = &module.definition
             && let FunctionKind::Scalar { return_type, body } = &cf.kind
         {
             let given: Vec<Expr> = args.iter().map(|arg| match arg {
                 FunctionArg::Expr(e) => e.clone(),
                 FunctionArg::Star => Expr::Null,
             }).collect();
+            ctx.has_volatile_sysvar |= module.foreign;
             let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
             let first = ctx.params.len();
             let mut arguments = Vec::with_capacity(values.len());
@@ -338,6 +336,8 @@ fn lower_call_body(
                     return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
                 }
             }
+            module.require_local(name)?;
+            let m = &module.meta;
             let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
             let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
             let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));

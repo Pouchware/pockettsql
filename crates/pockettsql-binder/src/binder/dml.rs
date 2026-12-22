@@ -468,26 +468,11 @@ pub fn bind_insert_transition(
 pub(super) fn find_view_def(
     ctx: &BindContext<'_>,
     obj: &ObjectName,
-    default_schema: &str,
 ) -> Result<Option<CreateViewStmt>, SqlError> {
-    let schema = obj.schema_name().unwrap_or(default_schema);
-    let tbl = obj.table_name();
-    let mod_opt = ctx.find_module_cached(schema, tbl, Some("V"))?.or_else(|| {
-        if obj.schema_name().is_none() {
-            ctx.find_module_cached("dbo", tbl, Some("V")).ok().flatten()
-        } else {
-            None
-        }
-    });
-    let Some(m) = mod_opt else {
-        return Ok(None);
-    };
-    let batch = pockettsql_parser::parse_batch(&m.definition)?;
-    if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
-        Ok(Some(cv.clone()))
-    } else {
-        Ok(None)
-    }
+    Ok(ctx.load_module(obj, "V")?.and_then(|module| match module.definition {
+        Stmt::CreateView(view) => Some(view),
+        _ => None,
+    }))
 }
 
 /// The variable must have the type of the column in `@name = column = value`.
@@ -1104,8 +1089,7 @@ pub fn bind_output_into(
         format!("OUTPUT INTO target '{}' cannot be a view or common table expression.", obj.display()));
     let (phys, _, meta) = match ctx.resolve_table_or_view(dest) {
         Ok(resolved) => resolved,
-        Err(e) if e.number == 208 && ctx.find_module_cached(dest.schema_name().unwrap_or("dbo"),
-            dest.table_name(), Some("V"))?.is_some() => return Err(view_error()),
+        Err(e) if e.number == 208 && ctx.find_named_module(dest, Some("V"))?.is_some() => return Err(view_error()),
         Err(e) => return Err(e),
     };
     let meta = meta.ok_or_else(view_error)?;

@@ -602,17 +602,27 @@ pub fn find_module(
     name: &str,
     expected_type: Option<&str>,
 ) -> Result<Option<ModuleMeta>, SqlError> {
+    find_module_in_catalog(conn, "main", schema_name, name, expected_type)
+}
+
+pub fn find_module_in_catalog(
+    conn: &Connection,
+    alias: &str,
+    schema_name: &str,
+    name: &str,
+    expected_type: Option<&str>,
+) -> Result<Option<ModuleMeta>, SqlError> {
     let row: Option<(i64, i64, String, String, String, String)> = {
         let mut stmt = conn
-            .prepare_cached(
+            .prepare_cached(&catalog_sql(alias,
                 r#"
             SELECT m.object_id, m.schema_id, s.name, m.name, m.object_type, m.definition
-            FROM __sys_modules m
-            JOIN __sys_schemas s ON s.schema_id = m.schema_id
+            FROM main.__sys_modules m
+            JOIN main.__sys_schemas s ON s.schema_id = m.schema_id
             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
               AND m.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
             "#,
-            )
+            ))
             .map_err(|e| SqlError::internal(e.to_string()))?;
         stmt.query_row(params![schema_name, name], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
@@ -1186,16 +1196,25 @@ pub fn find_synonym(
     schema_name: &str,
     name: &str,
 ) -> Result<Option<String>, SqlError> {
+    find_synonym_in_catalog(conn, "main", schema_name, name)
+}
+
+pub fn find_synonym_in_catalog(
+    conn: &Connection,
+    alias: &str,
+    schema_name: &str,
+    name: &str,
+) -> Result<Option<String>, SqlError> {
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(&catalog_sql(alias,
             r#"
         SELECT sy.base_object_name
-        FROM __sys_synonyms sy
-        JOIN __sys_schemas s ON s.schema_id = sy.schema_id
+        FROM main.__sys_synonyms sy
+        JOIN main.__sys_schemas s ON s.schema_id = sy.schema_id
         WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
           AND sy.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
         "#,
-        )
+        ))
         .map_err(|e| SqlError::internal(e.to_string()))?;
     stmt.query_row(params![schema_name, name], |r| r.get(0))
         .optional()

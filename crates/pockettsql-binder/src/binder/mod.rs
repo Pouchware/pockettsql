@@ -32,6 +32,7 @@ pub use from::{function_arguments, is_value_rowset};
 mod group_windows;
 mod indexed_views;
 mod management_functions;
+mod module_names;
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 mod row_limit;
@@ -653,22 +654,19 @@ impl<'a> BindContext<'a> {
         let mut cur = obj.clone();
         let mut resolved_any = false;
         for _ in 0..4 {
-            let tbl = cur.table_name();
-            if cur.db_name().is_some() || tbl.starts_with('#') || tbl.starts_with('@') {
+            if cur.parts.len() > 3 || cur.table_name().starts_with(['#', '@']) {
                 break;
             }
-            let schema = cur.schema_name().unwrap_or(self.default_schema);
-            let target_str = match self.find_synonym_cached(schema, tbl)? {
-                Some(s) => Some(s),
-                None if cur.schema_name().is_none() && !schema.eq_ignore_ascii_case("dbo") => {
-                    self.find_synonym_cached("dbo", tbl)?
+            let Some(target) = self.find_named_synonym(&cur)? else { break };
+            let mut target = pockettsql_parser::parse_object_name(&target)?;
+            // The target belongs to the database of the synonym.
+            if let Some(database) = cur.db_name() && target.parts.len() < 3 {
+                if target.parts.len() == 1 {
+                    target.parts.insert(0, "dbo".into());
                 }
-                None => None,
-            };
-            let Some(ts) = target_str else {
-                break;
-            };
-            cur = pockettsql_parser::parse_object_name(&ts)?;
+                target.parts.insert(0, database.to_owned());
+            }
+            cur = target;
             resolved_any = true;
         }
         Ok(if resolved_any { Some(cur) } else { None })

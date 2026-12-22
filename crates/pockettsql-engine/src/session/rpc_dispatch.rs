@@ -1005,7 +1005,7 @@ impl Session {
                     });
                     if let Some(m) = mod_opt {
                         let db_now = self.current_db();
-                        if !self.is_current_principal_sysadmin() {
+                        if !proc_name.starts_with('#') && !self.is_current_principal_sysadmin() {
                             crate::security::check_object_permission_with_chain(
                                 &self.conn,
                                 &db_now,

@@ -338,6 +338,24 @@ impl SqlError {
         Self::new(50000, 16, 1, message)
     }
 
+    pub fn missing_ddl_target(name: &str, state: u8) -> Self {
+        Self::new(1088, 16, state, format!(
+            "Cannot find the object \"{name}\" because it does not exist or you do not have permissions."))
+    }
+
+    pub fn missing_key_column(column: &str) -> Self {
+        Self::new(1911, 16, 1, format!("Column name '{column}' does not exist in the target table or view."))
+    }
+
+    pub fn statistics_exist(table: &str, name: &str) -> Self {
+        Self::new(1927, 16, 2, format!("There are already statistics on table '{table}' named '{name}'."))
+    }
+
+    pub fn missing_statistics(table: &str, name: &str, state: u8) -> Self {
+        Self::new(3701, 11, state, format!(
+            "Cannot drop the statistics '{table}.{name}', because it does not exist or you do not have permission."))
+    }
+
     pub fn storage_lock() -> Self {
         Self::lock_timeout(false).with_origin(ErrorOrigin::StorageLock)
     }

@@ -1266,8 +1266,7 @@ pub fn execute_create_statistics(
 ) -> Result<pockettsql_catalog::TableMeta, SqlError> {
     let schema = table.schema_name().unwrap_or("dbo");
     let tbl = table.table_name();
-    let meta =
-        find_table(conn, schema, tbl)?.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
+    let meta = find_table(conn, schema, tbl)?.ok_or_else(|| SqlError::missing_ddl_target(&table.display(), 12))?;
 
     let dup: i64 = conn
         .query_row(
@@ -1277,7 +1276,10 @@ pub fn execute_create_statistics(
         )
         .unwrap_or(0);
     if dup > 0 {
-        return Err(SqlError::object_already_exists(name));
+        return Err(SqlError::statistics_exist(tbl, name));
+    }
+    if let Some(column) = columns.iter().find(|c| !meta.columns.iter().any(|m| m.name.same_name(c))) {
+        return Err(SqlError::missing_key_column(column));
     }
     determinism::check_indexed(conn, &meta, name, columns.iter().map(String::as_str))?;
 
@@ -1306,33 +1308,18 @@ pub fn execute_create_statistics(
 
 pub fn execute_drop_statistics(
     conn: &Connection,
-    targets: &[(ObjectName, String)],
+    table: &ObjectName,
+    stat_name: &str,
 ) -> Result<(), SqlError> {
-    for (table, stat_name) in targets {
-        let schema = table.schema_name().unwrap_or("dbo");
-        let tbl = table.table_name();
-        let meta = find_table(conn, schema, tbl)?
-            .ok_or_else(|| SqlError::invalid_object(&table.display()))?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM __sys_user_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![meta.object_id, stat_name],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        if deleted == 0 {
-            return Err(SqlError::new(
-                3701,
-                11,
-                5,
-                format!(
-                    "Cannot drop the statistics '{}.{}', because it does not exist or you do not have permission.",
-                    table.display(),
-                    stat_name
-                ),
-            ));
-        }
-    }
-    Ok(())
+    let missing = |state| SqlError::missing_statistics(&table.display(), stat_name, state);
+    let meta = find_table(conn, table.schema_name().unwrap_or("dbo"), table.table_name())?.ok_or_else(|| missing(6))?;
+    let deleted = conn
+        .execute(
+            "DELETE FROM __sys_user_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![meta.object_id, stat_name],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    if deleted == 0 { Err(missing(7)) } else { Ok(()) }
 }
 
 pub fn execute_drop_index(

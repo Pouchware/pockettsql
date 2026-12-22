@@ -1236,13 +1236,18 @@ impl Session {
         l1.1.clear();
     }
 
-    pub(crate) fn invalidate_db_schema(&mut self) {
+    /// Plans of this session can use a temporary table that has changed.
+    pub(crate) fn forget_plans(&mut self) {
         self.fast_stmts.clear();
         self.conn.flush_prepared_statement_cache();
         self.pdef_cache.clear();
         self.local_parse_cache.borrow_mut().1.clear();
         self.local_plan_l1.clear();
         self.local_write_l1.clear();
+    }
+
+    pub(crate) fn invalidate_db_schema(&mut self) {
+        self.forget_plans();
         if self.transaction.depth() == 0 {
             let cur_db = self.current_db_cached.clone();
             self.instance.bump_db_schema_version(&cur_db);

@@ -416,7 +416,12 @@ impl Session {
                     && ct.name.table_name().starts_with('#')
                     && !ct.name.table_name().starts_with("##")
             }
-            Stmt::DropTable { name, .. } => {
+            Stmt::DropTable { name, .. }
+            | Stmt::AlterTable(pockettsql_parser::ast::AlterTableStmt { name, .. })
+            | Stmt::CreateIndex(pockettsql_parser::ast::CreateIndexStmt { table: name, .. })
+            | Stmt::TruncateTable { name, .. }
+            | Stmt::AlterIndex { table: name, .. }
+            | Stmt::DropIndex { table: Some(name), .. } => {
                 name.parts.len() == 1
                     && name.table_name().starts_with('#')
                     && !name.table_name().starts_with("##")
@@ -468,7 +473,17 @@ impl Session {
         self.validate_catalog_scope(stmt)?;
         self.check_object_names(stmt)?;
         self.check_new_module(stmt)?;
-        if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
+        // Everybody can create and change temporary objects, also global ones.
+        let is_temporary = is_local_temp || match stmt {
+            Stmt::CreateTable(table) => is_temp_or_var_obj(&table.name),
+            Stmt::AlterTable(table) => is_temp_or_var_obj(&table.name),
+            Stmt::CreateIndex(index) => is_temp_or_var_obj(&index.table),
+            Stmt::DropIndex { table: Some(name), .. } | Stmt::AlterIndex { table: name, .. } | Stmt::TruncateTable { name, .. }
+            | Stmt::DropTable { name, .. } | Stmt::DropProcedure { name, .. } => is_temp_or_var_obj(name),
+            Stmt::CreateProcedure(procedure) => is_temp_or_var_obj(&procedure.name),
+            _ => into.is_some_and(is_temp_or_var_obj),
+        };
+        if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_temporary && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
                 Stmt::CreateTable(_) | Stmt::Select(_) => Some("CREATE TABLE"),
                 Stmt::CreateView(_) => Some("CREATE VIEW"),
@@ -543,8 +558,8 @@ impl Session {
                 error.trailing_info = Some(Box::new(SqlError::new(number, 0, 0, message)));
             }
         }
-        if executes && res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
-            self.invalidate_db_schema();
+        if executes && res.is_ok() && stmt_is_ddl_like(stmt) {
+            if is_local_temp { self.forget_plans() } else { self.invalidate_db_schema() }
         }
         if let Some(key) = acquired
             && (self.transaction.depth() == 0 || res.is_err())
@@ -621,7 +636,9 @@ impl Session {
         self.check_statement_permissions(stmt)?;
         match stmt {
             Stmt::UpdateStatistics { target } => {
-                let meta = self.resolve_user_table(target)?;
+                let meta = self.resolve_user_table(target).map_err(|e| if e.number == 208 {
+                    SqlError::new(2706, 16, 6, format!("Table '{}' does not exist.", target.table_name()))
+                } else { e })?;
                 pockettsql_planner::update_table_statistics(&self.conn, &meta)?;
                 self.rowcount = 0;
                 if !self.nocount {
@@ -635,14 +652,10 @@ impl Session {
                 columns,
                 where_clause,
             } => {
-                let meta = execute_create_statistics(
-                    &self.conn,
-                    name,
-                    table,
-                    columns,
-                    where_clause.as_ref(),
-                )?;
-                let _ = pockettsql_planner::update_table_statistics(&self.conn, &meta);
+                if !self.create_temp_statistics(name, table, columns)? {
+                    let meta = execute_create_statistics(&self.conn, name, table, columns, where_clause.as_ref())?;
+                    let _ = pockettsql_planner::update_table_statistics(&self.conn, &meta);
+                }
                 self.rowcount = 0;
                 if !self.nocount {
                     outputs.push(ExecOutput::Done);
@@ -650,7 +663,11 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::DropStatistics { targets } => {
-                execute_drop_statistics(&self.conn, targets)?;
+                for (table, name) in targets {
+                    if !self.drop_temp_statistics(table, name)? {
+                        execute_drop_statistics(&self.conn, table, name)?;
+                    }
+                }
                 self.rowcount = 0;
                 if !self.nocount {
                     outputs.push(ExecOutput::Done);

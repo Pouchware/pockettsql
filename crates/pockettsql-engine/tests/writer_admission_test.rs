@@ -93,6 +93,54 @@ fn reading_leaves_the_writer_free() {
     assert_eq!(values(&mut setup, "SELECT v FROM dbo.b ORDER BY id"), [(READS.len() + 1).to_string(), (commits + 2).to_string()]);
 }
 
+/// Temporary tables made, changed and dropped inside a transaction.
+#[test]
+fn temporary_tables_leave_the_writer_free() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("temporary");
+    let steps = [
+        ("", "CREATE TABLE #n(v int); INSERT #n VALUES (1), (2)", "2", None),
+        ("", "SELECT v INTO #n FROM dbo.a", "2", None),
+        ("", "SELECT v INTO #n FROM dbo.a; CREATE INDEX i ON #n(v); ALTER TABLE #n ADD w int; UPDATE #n SET w = v", "2", None),
+        ("", "CREATE TABLE #n(v int IDENTITY PRIMARY KEY, x int); INSERT #n(x) SELECT v FROM dbo.a; SAVE TRAN s; INSERT #n(x) VALUES (9); ROLLBACK TRAN s", "2", None),
+        ("CREATE TABLE #n(v int); INSERT #n VALUES (7)", "TRUNCATE TABLE #n; INSERT #n VALUES (1), (2)", "2", Some("1")),
+        ("CREATE TABLE #n(v int); INSERT #n VALUES (7)", "DROP TABLE #n; SELECT v INTO #n FROM dbo.a", "2", Some("1")),
+    ];
+    let mut wrong = Vec::new();
+    for (kind, engine) in [("memory", &memory), ("disk", &disk)] {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        for sql in SETUP {
+            setup.execute_batch(sql).unwrap();
+        }
+        for (before, step, inside, after) in steps {
+            let mut session = engine.open_session("master", "sa").unwrap();
+            let mut writer = engine.open_session("master", "sa").unwrap();
+            session.execute_batch(before).unwrap();
+            session.execute_batch("SET LOCK_TIMEOUT 300; BEGIN TRAN").unwrap();
+            session.execute_batch(step).unwrap_or_else(|e| panic!("{kind} {step}: {e}"));
+            let blocked = writer.execute_batch("SET LOCK_TIMEOUT 300; UPDATE dbo.b SET v = v + 1 WHERE id = 1").is_err();
+            // A savepoint needs the writer, because the transaction cannot begin again.
+            if blocked != step.contains("SAVE") {
+                wrong.push(format!("{kind} {step}: blocked={blocked}"));
+            }
+            if let Err(error) = session.execute_batch("UPDATE dbo.b SET v = v + 1 WHERE id = 2") {
+                wrong.push(format!("{kind} {step}: the write got {error}"));
+            }
+            let count = "SELECT COUNT(*) FROM #n";
+            if values(&mut session, count) != [inside] {
+                wrong.push(format!("{kind} {step}: rows inside"));
+            }
+            session.execute_batch("ROLLBACK").unwrap();
+            let left = session.execute_batch(count).ok().map(|_| values(&mut session, count));
+            if left != after.map(|n| vec![n.to_owned()]) {
+                wrong.push(format!("{kind} {step}: after the rollback {left:?}"));
+            }
+        }
+        assert_eq!(values(&mut setup, "SELECT v FROM dbo.b WHERE id = 2"), ["2"]);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Writes of an open transaction are in the way of another writer only as
 /// long as that one wants to wait.
 #[test]

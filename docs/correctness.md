@@ -5029,13 +5029,15 @@ the text names a wait for the writer of SQLite.
   whatever `SET LOCK_TIMEOUT` was. The thread that groups commits now gives such a
   write back to its session, which waits with its own limit.
 - A table variable with a computed column lost its rows on `ROLLBACK`.
+- `CREATE TABLE #t`, `SELECT ... INTO #t` and changes of a temporary table took the
+  writer, too. They no longer do.
 
 Known differences:
 
-- `CREATE TABLE #t` and `SELECT ... INTO #t` inside a transaction still take the
-  writer.
-- A transaction with a savepoint, a trigger or an uncommitted schema change cannot
-  begin again. It gets error 1222 if it read before another session committed.
+- `SAVE TRANSACTION` takes the writer if the transaction already has temporary tables,
+  because it cannot begin again after that.
+- A transaction with a trigger or an uncommitted schema change cannot begin again
+  either. It gets error 1222 if it read before another session committed.
 
 ## Sessions that write at the same time
 
@@ -5093,3 +5095,24 @@ Known differences:
 - Each new connection reads the catalog once, which takes a few milliseconds. A test
   suite that creates a database for each test needs 1.9 instead of 1.3 seconds for 8
   databases. SQL Server needs 3.8 seconds.
+
+
+## Temporary objects and their owner
+
+Measured on SQL Server 2022 with a user that has no permissions.
+
+- Such a user can create, change and drop temporary tables and procedures. `CREATE
+  INDEX`, `ALTER TABLE`, `DROP INDEX` and `TRUNCATE TABLE` on `#t`, every statement on
+  `##t` and `CREATE PROCEDURE #p` asked for permissions in the database.
+- `ALTER INDEX ... REBUILD` or `REORGANIZE` and `CREATE`, `UPDATE` and `DROP STATISTICS`
+  work on temporary tables.
+- Missing targets have the numbers of the server: 2727 for an index, 1088 for the table
+  of `ALTER INDEX` and `CREATE STATISTICS`, 2706 for `UPDATE STATISTICS`, 3701 for `DROP
+  STATISTICS`. Existing statistics give 1927. `CREATE STATISTICS` accepted a column that
+  does not exist, and now gives 1911.
+
+Known differences:
+
+- `ALTER INDEX ... DISABLE` and `SET (IGNORE_DUP_KEY = ...)` are refused for a temporary
+  table.
+- A rollback does not undo `CREATE STATISTICS` on a temporary table.

@@ -47,6 +47,11 @@ impl Session {
                 Stmt::Insert(i) => Some(&i.table),
                 Stmt::Update(u) => Some(&u.target),
                 Stmt::Delete(d) => Some(&d.target),
+                Stmt::CreateTable(create) => Some(&create.name),
+                Stmt::DropTable { name, .. } | Stmt::TruncateTable { name, .. } => Some(name),
+                Stmt::CreateIndex(create) => Some(&create.table),
+                Stmt::AlterTable(alter) => Some(&alter.name),
+                Stmt::Select(select) => select.body.into_target(),
                 _ => None,
             };
             if target.is_some_and(|name| name.parts.len() == 1

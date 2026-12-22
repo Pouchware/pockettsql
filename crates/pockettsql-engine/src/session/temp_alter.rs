@@ -14,6 +14,8 @@ pub(super) struct TempDefinition {
     pub constraints: Vec<TableConstraint>,
     /// Every index ever created. Only those that still exist are used.
     pub indexes: Vec<CreateIndexStmt>,
+    /// Names of statistics made by CREATE STATISTICS.
+    pub statistics: Vec<String>,
 }
 
 type CopyRows<'a> = &'a dyn Fn(&Session, &TableMeta) -> Result<(), SqlError>;
@@ -57,7 +59,7 @@ impl TempDefinition {
     /// Give a name to every constraint that a statement can report.
     pub(super) fn named(table: &str, object_id: i64, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Self {
         let table = catalog_name(table, object_id);
-        let mut definition = Self { columns: columns.to_vec(), constraints: constraints.to_vec(), indexes: Vec::new() };
+        let mut definition = Self { columns: columns.to_vec(), constraints: constraints.to_vec(), indexes: Vec::new(), statistics: Vec::new() };
         definition.constraints.retain(|constraint| match constraint {
             TableConstraint::Index(inline) => {
                 definition.indexes.push(inline.on(ObjectName::single(table.as_str())));
@@ -340,6 +342,65 @@ impl Edit {
 }
 
 impl Session {
+    /// The keys and indexes that ALTER INDEX and CREATE STATISTICS can name.
+    fn temp_index_names(&self, table: &TableMeta) -> Result<Vec<String>, SqlError> {
+        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Ok(Vec::new()) };
+        let columns = definition.columns.iter().flat_map(|c| [&c.pk_constraint_name, &c.uq_constraint_name]).flatten();
+        let keys = definition.constraints.iter().filter_map(|c| match c {
+            TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_ref(),
+            _ => None,
+        });
+        let indexes = self.live_temp_indexes(table, &definition.indexes)?;
+        Ok(columns.chain(keys).cloned().chain(indexes.into_iter().map(|i| i.name)).collect())
+    }
+
+    /// SQLite keeps its indexes in order, so there is nothing to rebuild.
+    pub(super) fn alter_temp_index(
+        &self, table: &TableMeta, index: Option<&str>, action: AlterIndexAction, ignore_dup_key: Option<bool>,
+    ) -> Result<(), SqlError> {
+        if let Some(name) = index
+            && !self.temp_index_names(table)?.iter().any(|known| same(known, name))
+        {
+            return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{name}'.")));
+        }
+        if action == AlterIndexAction::Disable || ignore_dup_key.is_some() {
+            return Err(SqlError::internal("This ALTER INDEX action is unsupported for a temporary table."));
+        }
+        Ok(())
+    }
+
+    /// Return false when the table is not a temporary one.
+    pub(super) fn create_temp_statistics(&mut self, name: &str, target: &ObjectName, columns: &[String]) -> Result<bool, SqlError> {
+        if !target.table_name().starts_with('#') {
+            return Ok(false);
+        }
+        let missing = || SqlError::missing_ddl_target(&target.display(), 12);
+        let table = self.temp_tables.get(&target.table_name().name_key()).cloned().ok_or_else(missing)?;
+        let indexed = self.temp_index_names(&table)?;
+        let definition = self.temp_definitions.get_mut(&table.physical_name).ok_or_else(missing)?;
+        if indexed.iter().chain(&definition.statistics).any(|known| same(known, name)) {
+            return Err(SqlError::statistics_exist(&padded_name(&table), name));
+        }
+        if let Some(column) = columns.iter().find(|c| !table.columns.iter().any(|known| same(&known.name, c))) {
+            return Err(SqlError::missing_key_column(column));
+        }
+        definition.statistics.push(name.to_owned());
+        Ok(true)
+    }
+
+    /// Return false when the table is not a temporary one.
+    pub(super) fn drop_temp_statistics(&mut self, target: &ObjectName, name: &str) -> Result<bool, SqlError> {
+        if !target.table_name().starts_with('#') {
+            return Ok(false);
+        }
+        let missing = |state| SqlError::missing_statistics(&target.display(), name, state);
+        let table = self.temp_tables.get(&target.table_name().name_key()).ok_or_else(|| missing(6))?;
+        let definition = self.temp_definitions.get_mut(&table.physical_name).ok_or_else(|| missing(6))?;
+        let place = definition.statistics.iter().position(|known| same(known, name)).ok_or_else(|| missing(7))?;
+        definition.statistics.remove(place);
+        Ok(true)
+    }
+
     pub(super) fn temp_table_by_storage(&self, physical: &str) -> Option<&TableMeta> {
         self.temp_tables.values().find(|t| t.physical_name == physical)
     }
@@ -550,6 +611,7 @@ impl Session {
         }
         if let Some(stored) = self.temp_definitions.get_mut(&new.physical_name) {
             stored.indexes.clone_from(&definition.indexes);
+            stored.statistics.clone_from(&definition.statistics);
         }
         self.refresh_temp_ignored_keys(&new)?;
         let table = sqlite_ident(&new.physical_name);

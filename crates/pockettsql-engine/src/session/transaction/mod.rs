@@ -899,6 +899,8 @@ impl Session {
         self.require_committable()?;
         let slot = self.transaction.mark_count();
         if self.transaction.storage_active() {
+            // With a savepoint it cannot begin again as the writer.
+            self.start_writing_early()?;
             self.create_storage_mark(slot)?;
         } else {
             self.tx_resources.staged_ops.push(StagedTxOp::Savepoint(slot));

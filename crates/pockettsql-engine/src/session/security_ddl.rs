@@ -1131,7 +1131,10 @@ impl Session {
         action: AlterIndexAction,
         ignore_dup_key: Option<bool>,
     ) -> Result<(), SqlError> {
-        let tm = self.resolve_user_table(table)?;
+        let tm = self.resolve_user_table(table).map_err(|e| ddl_target_error(e, table, 9))?;
+        if is_temp_or_var_obj(table) {
+            return self.alter_temp_index(&tm, index_name, action, ignore_dup_key);
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -1166,18 +1169,7 @@ impl Session {
             })
             .collect();
         if index_name.is_some() && matching.is_empty() {
-            if action == AlterIndexAction::Set {
-                return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{}'.", index_name.unwrap_or(""))));
-            }
-            return Err(SqlError::new(
-                1088,
-                16,
-                1,
-                format!(
-                    "Cannot find the index '{}' because it does not exist or you do not have permission.",
-                    index_name.unwrap_or("")
-                ),
-            ));
+            return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{}'.", index_name.unwrap_or(""))));
         }
 
         if let Some(ignore) = ignore_dup_key {
@@ -1579,4 +1571,10 @@ fn rolled_back_table_variables_stay_out_of_the_database() {
     }).unwrap();
     assert_eq!(rows[0][0].as_i64().unwrap(), Some(2));
     assert_eq!(tables(&session), before);
+}
+
+/// ALTER INDEX and the statistics statements have their own number for a
+/// table that does not exist.
+fn ddl_target_error(error: SqlError, table: &ObjectName, state: u8) -> SqlError {
+    if error.number == 208 { SqlError::missing_ddl_target(&table.display(), state) } else { error }
 }

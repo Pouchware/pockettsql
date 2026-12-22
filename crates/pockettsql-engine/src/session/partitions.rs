@@ -63,9 +63,9 @@ impl Session {
     }
 
     /// Check the partition number of ALTER INDEX ... REBUILD or REORGANIZE.
-    pub(super) fn require_index_partition(&self, table: &ObjectName, index: Option<&str>, number: &Expr) -> Result<(), SqlError> {
+    pub(super) fn require_index_partition(&self, table: &ObjectName, index: Option<&str>, reorganize: bool, number: &Expr) -> Result<(), SqlError> {
         let Ok(meta) = self.resolve_user_table(table) else { return Ok(()) };
-        partitions::require_index_partition(&self.conn, &meta, index, self.partition_number(number)?)
+        partitions::require_index_partition(&self.conn, &meta, index, reorganize, self.partition_number(number)?)
     }
 
     /// Check the partition number of ALTER TABLE ... REBUILD, if it has one.

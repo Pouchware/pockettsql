@@ -572,6 +572,34 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "partition_numbers_that_do_not_exist",
+            setup: "CREATE PARTITION FUNCTION PnF (INT) AS RANGE LEFT FOR VALUES (1, 2); CREATE PARTITION SCHEME PnS AS PARTITION PnF ALL TO ([PRIMARY]); CREATE TABLE PnT (id INT NOT NULL CONSTRAINT PnK PRIMARY KEY, a INT) ON PnS (id); CREATE INDEX PnI ON PnT (a); CREATE TABLE PnH (id INT) ON PnS (id); CREATE TABLE PnM (id INT NOT NULL CONSTRAINT PnMK PRIMARY KEY, a INT) ON PnS (id); CREATE INDEX PnMI ON PnM (a) ON [PRIMARY];",
+            query: "BEGIN TRY EXEC ('ALTER INDEX PnI ON PnT REBUILD PARTITION = 8') END TRY BEGIN CATCH SELECT 1, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX PnI ON PnT REORGANIZE PARTITION = 8') END TRY BEGIN CATCH SELECT 2, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX PnI ON PnT REBUILD PARTITION = 0') END TRY BEGIN CATCH SELECT 3, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX ALL ON PnT REBUILD PARTITION = 8') END TRY BEGIN CATCH SELECT 4, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX ALL ON PnT REORGANIZE PARTITION = 8') END TRY BEGIN CATCH SELECT 5, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER TABLE PnT REBUILD PARTITION = 8') END TRY BEGIN CATCH SELECT 6, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER TABLE PnH REBUILD PARTITION = 8') END TRY BEGIN CATCH SELECT 7, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX ALL ON PnH REBUILD PARTITION = 1') END TRY BEGIN CATCH SELECT 8, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX ALL ON PnH REORGANIZE PARTITION = 8') END TRY BEGIN CATCH SELECT 9, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('ALTER INDEX ALL ON PnM REBUILD PARTITION = 1') END TRY BEGIN CATCH SELECT 10, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY EXEC ('DROP INDEX PnT.PnI, PnI ON PnT') END TRY BEGIN CATCH SELECT 11, CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;",
+            expected_rows: vec![
+                vec!["1", "7730 1 Alter index statement failed because partition number 8 does not exist in index 'PnI'."],
+                vec!["2", "2586 1 Cannot find partition number 8 for index \"PnI\", table \"PnT\"."],
+                vec!["3", "7722 1 Invalid partition number 0 specified for index 'PnI', partition number can range from 1 to 15000."],
+                vec!["4", "7730 1 Alter index statement failed because partition number 8 does not exist in index 'PnK'."],
+                vec!["5", "2586 1 Cannot find partition number 8 for index \"PnK\", table \"PnT\"."],
+                vec!["6", "7730 1 Alter index statement failed because partition number 8 does not exist in index 'PnK'."],
+                vec!["7", "7730 1 Alter table statement failed because partition number 8 does not exist in table 'PnH'."],
+                vec!["8", "7732 1 Cannot specify partition number in Alter index statement along with keyword ALL to rebuild partitions of table 'PnH' when the table does not have any regular indexes."],
+                vec!["9", "2585 1 Cannot find partition number 8 for table \"PnH\"."],
+                vec!["10", "7733 2 'ALTER INDEX' statement failed. The index 'PnMK' is partitioned while index 'PnMI' is not partitioned."],
+                vec!["11", "10602 1 Mixing old and new syntax in CREATE/ALTER/DROP INDEX statement is not allowed."],
+            ],
+        },
+        Scenario {
             name: "column_and_module_permissions",
             setup: "CREATE TABLE PmT (id INT, secret INT, open_col INT); INSERT PmT VALUES (1, 2, 3); EXEC ('CREATE VIEW PmV AS SELECT id, secret FROM PmT'); EXEC ('CREATE PROCEDURE PmP AS SELECT secret FROM PmT'); EXEC ('CREATE FUNCTION PmF (@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END'); CREATE USER PmU WITHOUT LOGIN; GRANT SELECT ON PmT (id, open_col) TO PmU; GRANT UPDATE ON PmT (open_col) TO PmU; GRANT EXECUTE ON PmP TO PmU;",
             query: "EXECUTE AS USER = 'PmU';

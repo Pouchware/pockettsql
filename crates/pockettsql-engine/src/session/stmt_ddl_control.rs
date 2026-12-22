@@ -216,7 +216,7 @@ impl Session {
                 ignore_dup_key,
             } => {
                 if let Some(partition) = partition {
-                    self.require_index_partition(table, index_name.as_deref(), partition)?;
+                    self.require_index_partition(table, index_name.as_deref(), matches!(action, AlterIndexAction::Reorganize), partition)?;
                 }
                 let sch = table.schema_name().unwrap_or("dbo").to_string();
                 let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());

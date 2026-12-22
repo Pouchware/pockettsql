@@ -464,6 +464,7 @@ impl Session {
         let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
         let named = (!matches!(initial, InitialRows::Generated))
             .then(|| TempDefinition::named(name, i64::from(-next), columns, constraints));
+        pockettsql_binder::ddl::check_indexes(&ObjectName::single(name), columns, constraints)?;
         let (columns, constraints) = named.as_ref()
             .map_or((columns, constraints), |d| (d.columns.as_slice(), d.constraints.as_slice()));
         let (ddl, types) = build_temp_table_ddl(name, &phys, columns, constraints, &self.conn)?;
@@ -565,6 +566,9 @@ impl Session {
                         &self.conn, &meta, &format!("key_{i}"), columns, None, true,
                     )?;
                 }
+            }
+            for index in named.iter().flat_map(|definition| &definition.indexes) {
+                execute_create_index_on_meta(&self.conn, &meta, index, false)?;
             }
             Ok(())
         })?;

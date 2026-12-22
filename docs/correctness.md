@@ -4143,3 +4143,26 @@ Measured with about 300 typed cases on SQL Server 2022 and 2025.
 Known differences: 213 and 207 in a branch that does not run are no error; an
 index id that a dropped index had is used again earlier than on the server;
 generated constraint names have another form; temporary tables cause no 1945.
+
+### Indexes in a table declaration
+
+CREATE TABLE, temporary tables, table variables, table types and functions that
+return a table accept `INDEX name (...)` among or inside the column definitions.
+Earlier versions rejected it with error 156. Known differences: COLUMNSTORE is
+not accepted, `fill_factor` is not kept, and UNIQUE constraints get other index
+ids when the table also declares indexes.
+
+### Tables of dynamic SQL
+
+A dynamic batch has its own table variables, and its local temporary tables end
+with it. A DECLARE that a loop repeats keeps the rows of the table variable.
+`sp_executesql` accepts table-valued parameters. Known differences: a write to a
+READONLY parameter of `sp_executesql` changes the copy instead of failing with
+10700, and a wrong READONLY declaration does not give 346 or 352.
+
+### Rules of table types
+
+A table type keeps its DEFAULT, CHECK, computed column and COLLATE definitions.
+Earlier versions dropped them without an error, so a type that an earlier version
+created still lacks them: drop it and create it again. Known difference:
+`sys.columns` does not list the columns of table types.

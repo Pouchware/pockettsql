@@ -18,7 +18,7 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 mod alter_index;
 mod constraint_names;
 mod declaration;
-pub use declaration::{check_batch, check_statement};
+pub use declaration::{check_indexes, check_batch, check_statement};
 mod dependents;
 mod foreign_keys;
 mod keys;
@@ -29,7 +29,7 @@ pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guar
 pub use alter_index::{
     atomic_ddl, execute_alter_table, execute_alter_table_in_database, execute_create_index, execute_create_index_on_meta,
     execute_create_statistics, execute_drop_index, execute_drop_index_on_meta,
-    execute_drop_statistics, validate_table_constraints_in_conn,
+    execute_drop_statistics, index_not_allowed, validate_table_constraints_in_conn,
 };
 
 pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlError> {
@@ -228,7 +228,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     let (table_pk_cols, pk_custom_name) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
     let table_col_scope = DdlScope::definitions(&stmt.columns);
     let explicit_unique = stmt.columns.iter().filter(|c| c.uq_clustered).count()
-        + stmt.constraints.iter().filter(|c| matches!(c, TableConstraint::Unique { clustered: Some(true), .. })).count();
+        + stmt.constraints.iter().filter(|c| matches!(c, TableConstraint::Unique { clustered: Some(true), .. })).count()
+        + declaration::inline_indexes(&stmt.constraints).filter(|c| c.index.clustered).count();
     let mut pk_mode = stmt.columns.iter().find_map(|c| c.pk_clustered);
     let mut pk_desc = &[][..];
     for constraint in &stmt.constraints {
@@ -348,7 +349,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 let check_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
                 col_defs_sql.push(format!("CONSTRAINT {} CHECK ({check_sql})", sqlite_ident(&ck_name)));
             }
-            TableConstraint::Default { .. } => {}
+            TableConstraint::Default { .. } | TableConstraint::Index(_) => {}
         }
     }
 
@@ -587,6 +588,15 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             let key = pockettsql_catalog::schema::storage_rowid(stmt.columns.iter().map(|c| c.name.as_str()))?;
             pockettsql_catalog::schema::install_rowversion(conn, &phys, &col.name, key, false)?;
             seed_copied_stamps(conn, false, rows, index)?;
+        }
+    }
+
+    // The server numbers the indexes from the last to the first.
+    if declaration::inline_indexes(&stmt.constraints).next().is_some() {
+        let meta = find_table(conn, schema_name, table_name)?
+            .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+        for inline in declaration::inline_indexes(&stmt.constraints).rev() {
+            execute_create_index_on_meta(conn, &meta, &inline.on(stmt.name.clone()), true)?;
         }
     }
 

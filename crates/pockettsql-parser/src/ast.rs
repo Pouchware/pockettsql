@@ -537,6 +537,8 @@ pub enum Stmt {
     },
     CreateTypeTable {
         name: ObjectName,
+        /// The parenthesized table body as the client wrote it.
+        definition: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
     },
@@ -1291,6 +1293,24 @@ pub enum TableConstraint {
         column: String,
         expr: Expr,
     },
+    /// An index that the table declares together with its columns.
+    Index(Box<InlineIndex>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineIndex {
+    /// Its table is empty. Only the declaration around it knows the name.
+    pub index: CreateIndexStmt,
+    /// The column whose definition contains the index.
+    pub column: Option<String>,
+    /// The filter as the client wrote it.
+    pub filter: Option<String>,
+}
+
+impl InlineIndex {
+    pub fn on(&self, table: ObjectName) -> CreateIndexStmt {
+        CreateIndexStmt { table, ..self.index.clone() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -330,6 +330,8 @@ pub type ParseCache = Arc<SharedParseCache>;
 #[derive(Debug, Clone)]
 pub struct CachedVarDecl {
     pub is_output: bool,
+    /// READONLY, which only a table type accepts.
+    pub is_table: bool,
     pub orig_name: Box<str>,
     pub name_lower: Box<str>,
     pub sql_type: SqlType,

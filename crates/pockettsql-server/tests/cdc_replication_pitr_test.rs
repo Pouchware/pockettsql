@@ -701,7 +701,8 @@ fn rpc_sp_executesql_pitr_stopat_e2e() {
 
     sess.execute_batch(
         "CREATE DATABASE RpcPitrDb; GO USE RpcPitrDb;
-         CREATE TABLE dbo.Entries (Id INT PRIMARY KEY, Title NVARCHAR(50));",
+         CREATE TABLE dbo.Entries (Id INT PRIMARY KEY, Title NVARCHAR(50));
+         CREATE TYPE dbo.EntryRows AS TABLE (Seq INT IDENTITY, Id INT, Title NVARCHAR(50));",
     )
     .unwrap();
     sess.execute_batch(&format!("BACKUP DATABASE RpcPitrDb TO DISK = '{}';", bak_file.display()))
@@ -732,6 +733,25 @@ fn rpc_sp_executesql_pitr_stopat_e2e() {
                 SqlType::NVarChar(Some(50)),
                 false,
             ),
+        ],
+    })
+    .unwrap();
+
+    // A client sends no column names and no value for the identity column.
+    let mut rows = RpcParam::simple(Some("@rows".into()), SqlValue::Null, SqlType::NVarChar(None), false);
+    rows.tvp_type = Some("dbo.EntryRows".into());
+    rows.tvp_cols = vec![(String::new(), SqlType::Int), (String::new(), SqlType::Int), (String::new(), SqlType::NVarChar(Some(50)))];
+    rows.tvp_rows = Some(vec![
+        vec![SqlValue::Null, SqlValue::Int(10), SqlValue::String("It's a row".into())],
+        vec![SqlValue::Null, SqlValue::Int(11), SqlValue::Null],
+    ]);
+    sess.execute_rpc(RpcCall {
+        proc_name: "sp_executesql".into(),
+        proc_id: Some(10),
+        params: vec![
+            RpcParam::simple(None, SqlValue::String("INSERT dbo.Entries SELECT Id + Seq, Title FROM @rows;".into()), SqlType::NVarChar(None), false),
+            RpcParam::simple(None, SqlValue::String("@rows dbo.EntryRows READONLY".into()), SqlType::NVarChar(None), false),
+            rows,
         ],
     })
     .unwrap();
@@ -779,6 +799,6 @@ fn rpc_sp_executesql_pitr_stopat_e2e() {
         sess.execute_batch("SELECT Id, Title FROM dbo.Entries ORDER BY Id;")
             .unwrap(),
     );
-    assert_eq!(rows, vec![vec!["1", "KeptViaRpc"]]);
+    assert_eq!(rows, vec![vec!["1", "KeptViaRpc"], vec!["11", "It's a row"], vec!["13", "NULL"]]);
     let _ = std::fs::remove_dir_all(&base);
 }

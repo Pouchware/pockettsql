@@ -198,5 +198,84 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["3727", "0", "Could not drop constraint. See previous errors."],
             ],
         },
+        Scenario {
+            name: "tables_declare_their_indexes",
+            setup: "CREATE TABLE dbo.inl (a INT NOT NULL PRIMARY KEY NONCLUSTERED, b INT INDEX ix_b UNIQUE, c INT,
+                      INDEX ix_ca CLUSTERED (c DESC, a), INDEX ix_f (c) INCLUDE (b) WHERE c > 0);
+                    CREATE TYPE dbo.inl_type AS TABLE (a INT, INDEX ix_u UNIQUE (a));
+                    INSERT dbo.inl VALUES (1, 1, 5), (2, 2, 6);",
+            query: "SELECT i.name, i.type_desc, i.is_unique, i.has_filter, c.name, k.key_ordinal, k.is_descending_key, k.is_included_column
+                    FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id
+                    JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
+                    WHERE i.object_id = OBJECT_ID('dbo.inl') AND i.is_primary_key = 0 ORDER BY i.name, k.key_ordinal;
+                    CREATE TABLE #run (id INT IDENTITY, s NVARCHAR(200));
+                    INSERT #run (s) VALUES ('INSERT dbo.inl VALUES (3, 1, 7)'),
+                      ('CREATE TABLE #i (a INT, b INT INDEX ix UNIQUE); INSERT #i VALUES (1, 1), (2, 1)'),
+                      ('DECLARE @t TABLE (a INT, INDEX ix UNIQUE (a)); INSERT @t VALUES (4), (4)'),
+                      ('DECLARE @t dbo.inl_type; INSERT @t VALUES (5), (5)'),
+                      ('CREATE TABLE dbo.inl2 (a INT, INDEX i (a), INDEX i (a))'),
+                      ('CREATE TABLE dbo.inl2 (a INT, INDEX i CLUSTERED (a), INDEX j CLUSTERED (a))'),
+                      ('CREATE TABLE dbo.inl2 (a INT, INDEX i (a, a))');
+                    DECLARE @i INT = 1, @s NVARCHAR(200);
+                    WHILE @i <= 7 BEGIN
+                      SELECT @s = s FROM #run WHERE id = @i;
+                      BEGIN TRY EXEC (@s) END TRY
+                      BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                      SET @i += 1;
+                    END;",
+            expected_rows: vec![
+                vec!["ix_b", "NONCLUSTERED", "1", "0", "b", "1", "0", "0"],
+                vec!["ix_ca", "CLUSTERED", "0", "0", "c", "1", "1", "0"],
+                vec!["ix_ca", "CLUSTERED", "0", "0", "a", "2", "0", "0"],
+                vec!["ix_f", "NONCLUSTERED", "0", "1", "b", "0", "0", "1"],
+                vec!["ix_f", "NONCLUSTERED", "0", "1", "c", "1", "0", "0"],
+                vec!["2601", "1", "Cannot insert duplicate key row in object 'dbo.inl' with unique index 'ix_b'. The duplicate key value is (1)."],
+                vec!["2601", "1", "Cannot insert duplicate key row in object 'dbo.#i' with unique index 'ix'. The duplicate key value is (1)."],
+                vec!["2601", "1", "Cannot insert duplicate key row in object 'dbo.@t' with unique index 'ix'. The duplicate key value is (4)."],
+                vec!["2601", "1", "Cannot insert duplicate key row in object 'dbo.@t' with unique index 'ix_u'. The duplicate key value is (5)."],
+                vec!["8168", "1", "Cannot create, drop, enable, or disable more than one constraint, column, index, or trigger named 'i' in this context. Duplicate names are not allowed."],
+                vec!["8112", "0", "Cannot add more than one clustered index for constraints on table 'dbo.inl2'."],
+                vec!["1750", "0", "Could not create constraint or index. See previous errors."],
+            ],
+        },
+        Scenario {
+            name: "dynamic_batches_have_their_own_tables",
+            setup: "CREATE TYPE dbo.scope_rows AS TABLE (id INT IDENTITY, name NVARCHAR(10), n INT);",
+            query: "DECLARE @t TABLE (a INT); INSERT @t VALUES (1);
+                    EXEC ('DECLARE @t TABLE (b VARCHAR(5)); INSERT @t VALUES (''x''); SELECT * FROM @t');
+                    EXEC ('DECLARE @t TABLE (b VARCHAR(5)); SELECT COUNT(*) FROM @t');
+                    SELECT * FROM @t;
+                    EXEC ('CREATE TABLE #scope (a INT); INSERT #scope VALUES (2); SELECT * FROM #scope');
+                    EXEC ('CREATE TABLE #scope (b INT); SELECT COUNT(*) FROM #scope');
+                    SELECT ISNULL(OBJECT_ID('tempdb..#scope'), 0);
+                    DECLARE @i INT = 0;
+                    WHILE @i < 3 BEGIN DECLARE @w TABLE (a INT); INSERT @w VALUES (@i); SET @i += 1 END;
+                    SELECT COUNT(*) FROM @w;
+                    DECLARE @r dbo.scope_rows; INSERT @r (name, n) VALUES (N'x', 1), (NULL, 2);
+                    EXEC sp_executesql N'SELECT id, name, n + @k FROM @p ORDER BY id', N'@k INT, @p dbo.scope_rows READONLY', @k = 10, @p = @r;
+                    EXEC sp_executesql N'EXEC sp_executesql N''SELECT SUM(n) FROM @q'', N''@q dbo.scope_rows READONLY'', @p',
+                      N'@p dbo.scope_rows READONLY', @r;
+                    SELECT COUNT(*) FROM @r;",
+            expected_rows: vec![
+                vec!["x"], vec!["0"], vec!["1"], vec!["2"], vec!["0"], vec!["0"], vec!["3"],
+                vec!["1", "x", "11"], vec!["2", "NULL", "12"], vec!["3"], vec!["2"],
+            ],
+        },
+        Scenario {
+            name: "table_types_keep_their_rules",
+            setup: "CREATE TYPE dbo.ruled AS TABLE (a INT NOT NULL DEFAULT (4) CHECK (a > 0), b AS a * 2,
+                      c NVARCHAR(5) COLLATE Latin1_General_BIN, d INT IDENTITY(5, 5), CHECK (a < 100));",
+            query: "DECLARE @t dbo.ruled; INSERT @t (c) VALUES (N'A'); INSERT @t (a, c) VALUES (7, N'a'), (8, N'b');
+                    DELETE @t WHERE a = 7;
+                    SELECT * FROM @t ORDER BY d;
+                    SELECT COUNT(*) FROM @t WHERE c = N'a';
+                    BEGIN TRY INSERT @t (a) VALUES (-1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT @t (a) VALUES (100) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    EXEC sp_executesql N'SELECT * FROM @p ORDER BY d', N'@p dbo.ruled READONLY', @t;",
+            expected_rows: vec![
+                vec!["4", "8", "A", "5"], vec!["8", "16", "b", "15"], vec!["0"], vec!["547"], vec!["547"],
+                vec!["4", "8", "A", "5"], vec!["8", "16", "b", "15"],
+            ],
+        },
     ]
 }

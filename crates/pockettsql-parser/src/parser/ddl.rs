@@ -417,9 +417,12 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("AS")?;
             self.expect_kw("TABLE")?;
+            let start = self.pos;
             let (columns, constraints, _) = self.parse_table_body()?;
+            let definition = self.input[self.tokens[start].span.start..self.tokens[self.pos - 1].span.end].to_string();
             return Ok(Stmt::CreateTypeTable {
                 name,
+                definition,
                 columns,
                 constraints,
             });
@@ -931,10 +934,12 @@ impl<'a> Parser<'a> {
                 || self.check_kw("UNIQUE")
                 || self.check_kw("FOREIGN")
                 || self.check_kw("CHECK")
+                || self.check_kw("INDEX")
             {
                 constraints.push(self.parse_table_constraint()?);
             } else {
                 columns.push(self.parse_column_def()?);
+                constraints.append(&mut self.column_indexes);
             }
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
@@ -1222,6 +1227,9 @@ impl<'a> Parser<'a> {
                     col.is_row_end = true;
                 }
                 let _ = self.eat_kw("HIDDEN");
+            } else if self.eat_kw("INDEX") {
+                let index = self.parse_inline_index(Some(&col.name))?;
+                self.column_indexes.push(index);
             } else {
                 break;
             }
@@ -1366,6 +1374,8 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             self.skip_index_constraint_tail()?;
             Ok(TableConstraint::PrimaryKey { name, columns, clustered, descending })
+        } else if name.is_none() && self.eat_kw("INDEX") {
+            self.parse_inline_index(None)
         } else if self.eat_kw("UNIQUE") {
             let clustered = self.parse_clustering();
             self.expect_tok(&TokenKind::LParen)?;
@@ -1423,6 +1433,44 @@ impl<'a> Parser<'a> {
             let _ = self.parse_ident_or_string()?;
         }
         Ok(())
+    }
+
+    /// An index inside a table declaration, after the word INDEX. A column that
+    /// declares an index is its key, unless the index lists other columns.
+    fn parse_inline_index(&mut self, column: Option<&str>) -> Result<TableConstraint, SqlError> {
+        let name = self.parse_identifier()?;
+        let unique = self.eat_kw("UNIQUE");
+        let clustered = self.parse_clustering() == Some(true);
+        let columns = match column {
+            Some(column) if !self.check_tok(&TokenKind::LParen) =>
+                vec![OrderByExpr { expr: Expr::Ident(column.to_owned()), asc: true }],
+            _ => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let columns = self.parse_order_by_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                columns
+            }
+        };
+        let mut included_columns = Vec::new();
+        if self.eat_kw("INCLUDE") {
+            self.expect_tok(&TokenKind::LParen)?;
+            included_columns = self.parse_ident_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+        }
+        let (mut where_clause, mut filter) = (None, None);
+        if self.eat_kw("WHERE") {
+            let start = self.pos;
+            where_clause = Some(self.parse_expr()?);
+            filter = Some(self.slice_raw(start, self.pos));
+        }
+        self.skip_index_constraint_tail()?;
+        Ok(TableConstraint::Index(Box::new(InlineIndex {
+            index: CreateIndexStmt {
+                clustered, name, table: ObjectName { parts: Vec::new() }, unique, columns, included_columns, where_clause,
+            },
+            column: column.map(str::to_owned),
+            filter,
+        })))
     }
 
     fn parse_clustering(&mut self) -> Option<bool> {

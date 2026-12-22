@@ -637,11 +637,17 @@ impl Session {
             Stmt::CreateTypeTable {
                 name,
                 columns,
-                constraints,
+                definition,
+                ..
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                let ddl = table_type_to_synth_ddl(&self.conn, columns, constraints)?;
-                let json = serde_json::json!({ "ddl": ddl }).to_string();
+                for column in columns {
+                    resolve_sql_type_alias(&self.conn, &column.sql_type)?;
+                }
+                let json = serde_json::json!({
+                    "ddl": format!("CREATE TABLE __tt {definition}"),
+                    "quoted_identifier": self.quoted_identifier,
+                }).to_string();
                 create_table_type(&self.conn, schema, name.table_name(), &json)?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
@@ -795,7 +801,8 @@ impl Session {
                 } else {
                     format!("@{name}")
                 };
-                self.create_temp_table(&full_name, columns, constraints, false)?;
+                // A loop runs the declaration again. The table keeps its rows.
+                self.create_temp_table(&full_name, columns, constraints, true)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Declare(decls) => {
@@ -808,7 +815,7 @@ impl Session {
                                 SqlValue::Null
                             };
                             self.vars.insert(d.name.to_ascii_lowercase(), (base_ty, val));
-                        } else {
+                        } else if !self.temp_tables.contains_key(&format!("@{}", d.name.trim_start_matches('@').to_ascii_lowercase())) {
                             self.create_var_from_table_type(&d.name, tt_obj)?;
                         }
                     } else {

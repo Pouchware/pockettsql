@@ -388,42 +388,13 @@ impl Session {
         if !cached && !self.transaction.schema_changed() {
             self.pdef_cache.publish_signature(key, BoundSignature::Procedure(Arc::clone(&batch)));
         }
-        let at_keys: Vec<String> = self
-            .temp_tables
-            .keys()
-            .filter(|k| k.starts_with('@'))
-            .cloned()
-            .collect();
-        let mut saved_at_tables: HashMap<String, TableMeta> = HashMap::new();
-        for k in at_keys {
-            if let Some(tm) = self.temp_tables.remove(&k) {
-                saved_at_tables.insert(k, tm);
+        let tables = self.enter_table_scope();
+        for (name, table_type, argument) in tvp_payloads {
+            if let Err(error) = self.bind_table_parameter(&name, &table_type, argument) {
+                self.leave_table_scope(tables);
+                return Err(error);
             }
         }
-
-        for (pname, tt_obj, provided_opt) in tvp_payloads {
-            let meta = self.create_var_from_table_type(&pname, &tt_obj)?;
-            if let Some(rp) = provided_opt
-                && let Some(rows) = &rp.tvp_rows
-                && !rows.is_empty()
-            {
-                let col_names: Vec<String> = if rp.tvp_cols.len() == meta.columns.len()
-                    && rp.tvp_cols.iter().all(|(n, _)| !n.is_empty())
-                {
-                    rp.tvp_cols.iter().map(|(n, _)| n.clone()).collect()
-                } else {
-                    meta.columns.iter().map(|c| c.name.clone()).collect()
-                };
-                self.insert_rows_into_physical(&meta.physical_name, &col_names, rows)?;
-            }
-        }
-
-        let pre_proc_local_temps: HashSet<String> = self
-            .temp_tables
-            .keys()
-            .filter(|k| k.starts_with('#') && !k.starts_with("##"))
-            .cloned()
-            .collect();
 
         let saved_local_cursors = std::mem::take(&mut self.cursors);
         let saved_cursor_vars = std::mem::replace(&mut self.cursor_vars, proc_cursor_vars);
@@ -450,19 +421,7 @@ impl Session {
         self.cursors = saved_local_cursors;
         let proc_out_cursor_vars = std::mem::replace(&mut self.cursor_vars, saved_cursor_vars);
         self.sync_cursor_status();
-        self.cleanup_table_vars();
-        let proc_local_temps: Vec<String> = self
-            .temp_tables
-            .keys()
-            .filter(|k| k.starts_with('#') && !k.starts_with("##") && !pre_proc_local_temps.contains(*k))
-            .cloned()
-            .collect();
-        for k in proc_local_temps {
-            let _ = self.drop_temp_table(&k, true);
-        }
-        for (k, tm) in saved_at_tables {
-            self.temp_tables.insert(k, tm);
-        }
+        self.leave_table_scope(tables);
         std::mem::swap(&mut self.vars, &mut proc_vars);
         self.scope_identity = prev_scope_id;
 

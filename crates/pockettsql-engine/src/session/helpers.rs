@@ -187,56 +187,6 @@ pub(super) fn params_to_catalog_meta(
     out
 }
 
-pub(super) fn table_type_to_synth_ddl(
-    conn: &Connection,
-    columns: &[ColumnDef],
-    constraints: &[TableConstraint],
-) -> Result<String, SqlError> {
-    let mut parts = Vec::with_capacity(columns.len() + constraints.len());
-    for c in columns {
-        let (eff_ty, alias_null) = resolve_sql_type_alias(conn, &c.sql_type)?;
-        let eff_nullable = c.nullable.or(alias_null);
-        let mut s = format!("[{}] {}", c.name, eff_ty.serialize_spec());
-        if let Some((seed, inc)) = c.identity {
-            s.push_str(&format!(" IDENTITY({seed},{inc})"));
-        }
-        match eff_nullable {
-            Some(false) => s.push_str(" NOT NULL"),
-            Some(true) => s.push_str(" NULL"),
-            None => {}
-        }
-        if c.is_primary_key {
-            s.push_str(" PRIMARY KEY");
-            if let Some(clustered) = c.pk_clustered { s.push_str(if clustered { " CLUSTERED" } else { " NONCLUSTERED" }); }
-        }
-        if c.is_unique {
-            s.push_str(" UNIQUE");
-            if c.uq_clustered { s.push_str(" CLUSTERED"); }
-        }
-        parts.push(s);
-    }
-    for con in constraints {
-        match con {
-            TableConstraint::PrimaryKey { name, columns, clustered, descending }
-            | TableConstraint::Unique { name, columns, clustered, descending } => {
-                let prefix = name.as_ref().map(|n| format!("CONSTRAINT [{n}] ")).unwrap_or_default();
-                let kind = if matches!(con, TableConstraint::PrimaryKey { .. }) { "PRIMARY KEY" } else { "UNIQUE" };
-                let mode = match clustered {
-                    Some(true) => " CLUSTERED",
-                    Some(false) => " NONCLUSTERED",
-                    None => "",
-                };
-                let keys = columns.iter().zip(descending).map(|(n, desc)| {
-                    format!("[{n}]{}", if *desc { " DESC" } else { "" })
-                }).collect::<Vec<_>>();
-                parts.push(format!("{prefix}{kind}{mode} ({})", keys.join(", ")));
-            }
-            _ => {}
-        }
-    }
-    Ok(format!("CREATE TABLE __tt ({})", parts.join(", ")))
-}
-
 pub(super) fn parse_waitfor_delay_ms(s: &str) -> u64 {
     let t = s.trim();
     let parts: Vec<&str> = t.split(':').collect();

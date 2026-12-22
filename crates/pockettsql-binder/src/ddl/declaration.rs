@@ -1,7 +1,7 @@
 //! Errors that a declaration contains on its own. The server finds them when
 //! it compiles the batch, so no statement of the batch runs.
 use super::*;
-use pockettsql_parser::{InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList};
+use pockettsql_parser::{InlineIndex, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList};
 
 /// Tells whether a table exists. The server compiles a statement on a missing
 /// table only when it runs.
@@ -36,6 +36,7 @@ pub fn check_batch(statements: &StmtList, exists: Exists<'_>) -> Result<(), SqlE
 pub fn check_statement(stmt: &Stmt, exists: Exists<'_>) -> Result<(), SqlError> {
     match stmt {
         Stmt::CreateTable(table) => check_table(table),
+        Stmt::DeclareTable { name, columns, constraints } => check_indexes(&ObjectName::single(name.as_str()), columns, constraints),
         Stmt::CreateIndex(index) => check_index(index),
         Stmt::Insert(insert) => check_insert(insert, exists),
         Stmt::Merge(merge) => merge.when_clauses.iter().try_for_each(|clause| match clause {
@@ -109,18 +110,71 @@ fn check_insert(insert: &InsertStmt, exists: Exists<'_>) -> Result<(), SqlError>
     }
 }
 
-fn check_index(index: &CreateIndexStmt) -> Result<(), SqlError> {
-    let keys = index.columns.iter().filter_map(|key| match &key.expr {
+fn key_names(index: &CreateIndexStmt) -> impl Iterator<Item = &String> {
+    index.columns.iter().filter_map(|key| match &key.expr {
         Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name),
         Expr::CompoundIdent(parts) => parts.last(),
         _ => None,
-    });
+    })
+}
+
+fn check_index(index: &CreateIndexStmt) -> Result<(), SqlError> {
     let mut seen = std::collections::HashSet::new();
-    for (name, state) in keys.map(|name| (name, 1)).chain(index.included_columns.iter().map(|name| (name, 2))) {
+    for (name, state) in key_names(index).map(|name| (name, 1)).chain(index.included_columns.iter().map(|name| (name, 2))) {
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(SqlError::new(1909, 16, state, format!(
                 "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
         }
+    }
+    Ok(())
+}
+
+/// The type of a computed column is not known before its expression is bound.
+fn declared_type(column: &ColumnDef) -> SqlType {
+    if column.computed_expr.is_some() { SqlType::Int } else { column.sql_type.clone() }
+}
+
+pub(super) fn inline_indexes(constraints: &[TableConstraint]) -> impl DoubleEndedIterator<Item = &InlineIndex> {
+    constraints.iter().filter_map(|c| match c {
+        TableConstraint::Index(index) => Some(index.as_ref()),
+        _ => None,
+    })
+}
+
+/// Check the indexes that a table declares together with its columns.
+pub fn check_indexes(
+    table: &ObjectName, columns: &[ColumnDef], constraints: &[TableConstraint],
+) -> Result<(), SqlError> {
+    let clustered = columns.iter().filter(|c| c.uq_clustered || c.pk_clustered == Some(true)).count()
+        + constraints.iter().filter(|c| match c {
+            TableConstraint::Unique { clustered, .. } | TableConstraint::PrimaryKey { clustered, .. } => *clustered == Some(true),
+            TableConstraint::Index(inline) => inline.index.clustered,
+            _ => false,
+        }).count();
+    if clustered > 1 {
+        return Err(SqlError::new(8112, 16, 0, format!(
+            "Cannot add more than one clustered index for constraints on table '{}'.", table.display())));
+    }
+    let find = |name: &str| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name));
+    let mut names = std::collections::HashSet::new();
+    for InlineIndex { index, column, .. } in inline_indexes(constraints) {
+        if column.as_deref().and_then(find).is_some_and(|c| c.is_unique || c.is_primary_key) {
+            return Err(SqlError::new(10793, 16, 0, format!(
+                "Both an index and a PRIMARY KEY constraint have been defined inline, with the definition of column '{}', table '{}'. Defining both an index and a PRIMARY KEY constraint inline with the column definition is not allowed.",
+                column.as_deref().unwrap_or_default(), table.display())));
+        }
+        if !names.insert(index.name.to_ascii_lowercase()) {
+            return Err(SqlError::new(8168, 16, 1, format!(
+                "Cannot create, drop, enable, or disable more than one constraint, column, index, or trigger named '{}' in this context. Duplicate names are not allowed.",
+                index.name)));
+        }
+        let keys = key_names(index).cloned().collect::<Vec<_>>();
+        keys::check_key_columns(table.table_name(), &keys, false, |name| find(name).map(|c| (declared_type(c), false)))?;
+        if let Some(name) = index.included_columns.iter().find(|name| find(name).is_none()) {
+            return Err(SqlError::constraint_creation(1911, 1, format!(
+                "Column name '{name}' does not exist in the target table or view.")));
+        }
+        check_index(index)?;
     }
     Ok(())
 }
@@ -137,14 +191,7 @@ pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {
     }
     validate_identity_count(table, stmt.columns.iter().filter(|c| c.identity.is_some()).count())?;
     let (key, _) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
-    let clustered = stmt.columns.iter().filter(|c| c.uq_clustered || c.pk_clustered == Some(true)).count()
-        + stmt.constraints.iter().filter(|c| matches!(c,
-            TableConstraint::Unique { clustered: Some(true), .. } | TableConstraint::PrimaryKey { clustered: Some(true), .. }))
-            .count();
-    if clustered > 1 {
-        return Err(SqlError::new(8112, 16, 0, format!(
-            "Cannot add more than one clustered index for constraints on table '{}'.", stmt.name.display())));
-    }
+    check_indexes(&stmt.name, &stmt.columns, &stmt.constraints)?;
     let inline = stmt.columns.iter().filter_map(|c| Some((std::slice::from_ref(&c.name), c.references.as_ref()?)));
     for (columns, target) in inline.chain(stmt.constraints.iter().filter_map(|c| match c {
         TableConstraint::ForeignKey { columns, references, .. } => Some((columns.as_slice(), references)),
@@ -153,7 +200,7 @@ pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {
         foreign_keys::check_column_count(&foreign_keys::Declaration { name: "", table: &stmt.name, columns, target })?;
     }
     let find = |name: &str| stmt.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
-        .map(|c| (c.sql_type.clone(), c.nullable == Some(true) && c.computed_expr.is_none()));
+        .map(|c| (declared_type(c), c.nullable == Some(true) && c.computed_expr.is_none()));
     keys::check_key_columns(table, &key, true, find)?;
     for constraint in &stmt.constraints {
         if let TableConstraint::Unique { columns, .. } = constraint {

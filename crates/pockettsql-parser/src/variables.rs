@@ -115,11 +115,18 @@ impl Variables {
     /// The compile errors of the batch as one chain. `parameters` are
     /// declared outside the text.
     pub fn check<'a>(&self, parameters: impl IntoIterator<Item = &'a str>) -> Result<(), SqlError> {
+        self.check_with_tables(parameters.into_iter().map(|name| (name, false)))
+    }
+
+    /// Like `check`. The flag tells that a parameter is a table.
+    pub fn check_with_tables<'a>(&self, parameters: impl IntoIterator<Item = (&'a str, bool)>) -> Result<(), SqlError> {
         if self.uses.is_empty() {
             return Ok(());
         }
         let mut declared: HashMap<String, Kind> = parameters.into_iter()
-            .map(|name| (name.trim_start_matches('@').to_ascii_lowercase(), Kind::Scalar)).collect();
+            .map(|(name, table)| {
+                (name.trim_start_matches('@').to_ascii_lowercase(), if table { Kind::Other } else { Kind::Scalar })
+            }).collect();
         let mut errors: Vec<SqlError> = Vec::new();
         let mut mismatch = None;
         let mut failed_segment = None;

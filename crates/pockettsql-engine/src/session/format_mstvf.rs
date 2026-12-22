@@ -976,11 +976,8 @@ impl Session {
         }
     }
 
-    pub(super) fn create_var_from_table_type(
-        &mut self,
-        var_name: &str,
-        tt_obj: &ObjectName,
-    ) -> Result<TableMeta, SqlError> {
+    /// The CREATE TABLE statement that describes a table type.
+    pub(super) fn table_type_declaration(&self, tt_obj: &ObjectName) -> Result<CreateTableStmt, SqlError> {
         let schema = tt_obj.schema_name().unwrap_or("dbo");
         let tbl = tt_obj.table_name();
         let (_, json_str) = find_table_type(&self.conn, schema, tbl)?
@@ -1008,10 +1005,20 @@ impl Session {
             .get("ddl")
             .and_then(|v| v.as_str())
             .ok_or_else(|| SqlError::internal("Missing ddl in table type metadata."))?;
-        let batch = parse_batch(ddl)?;
-        let Some(Stmt::CreateTable(ct)) = batch.statements.first() else {
-            return Err(SqlError::internal("Corrupt table type DDL."));
-        };
+        let quoted = val.get("quoted_identifier").and_then(|v| v.as_bool()).unwrap_or(true);
+        let batches = pockettsql_parser::parser::parse_batches_with_options(ddl, quoted)?;
+        match batches.first().and_then(|batch| batch.statements.first()) {
+            Some(Stmt::CreateTable(ct)) => Ok(ct.clone()),
+            _ => Err(SqlError::internal("Corrupt table type DDL.")),
+        }
+    }
+
+    pub(super) fn create_var_from_table_type(
+        &mut self,
+        var_name: &str,
+        tt_obj: &ObjectName,
+    ) -> Result<TableMeta, SqlError> {
+        let ct = self.table_type_declaration(tt_obj)?;
         let full_name = if var_name.starts_with('@') {
             var_name.to_string()
         } else {

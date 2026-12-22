@@ -66,6 +66,8 @@ impl Declarations {
             | TableConstraint::ForeignKey { name, .. }
             | TableConstraint::Check { name, .. }
             | TableConstraint::Default { name, .. } => name,
+            // An index is no object of the schema.
+            TableConstraint::Index(_) => return Ok(()),
         };
         if let Some(name) = name {
             self.add(name)?;

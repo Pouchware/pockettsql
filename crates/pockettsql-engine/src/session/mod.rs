@@ -59,6 +59,7 @@ mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
+mod table_scope;
 mod temp_alter;
 mod update_rows;
 mod replay;
@@ -1177,11 +1178,11 @@ impl Session {
     /// Parse a text whose parameters come from a separate signature. An
     /// undeclared variable comes before the syntax error that follows it.
     pub(super) fn parse_dynamic_text<'a>(
-        &self, sql: &str, parameters: impl IntoIterator<Item = &'a str>,
+        &self, sql: &str, parameters: impl IntoIterator<Item = (&'a str, bool)>,
     ) -> Result<ParsedBatchEntry, SqlError> {
         self.parse_cached(sql).map_err(|error| {
             let (variables, hidden) = pockettsql_parser::variables_before_error(sql, self.quoted_identifier);
-            match variables.check(parameters) {
+            match variables.check_with_tables(parameters) {
                 Ok(()) => error,
                 Err(undeclared) if hidden => undeclared,
                 Err(undeclared) if error.number == 111 && undeclared.shown_line() >= error.shown_line() =>

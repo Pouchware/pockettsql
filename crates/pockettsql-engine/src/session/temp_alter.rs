@@ -61,6 +61,13 @@ impl TempDefinition {
     pub(super) fn named(table: &str, object_id: i64, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Self {
         let table = catalog_name(table, object_id);
         let mut definition = Self { columns: columns.to_vec(), constraints: constraints.to_vec(), indexes: Vec::new() };
+        definition.constraints.retain(|constraint| match constraint {
+            TableConstraint::Index(inline) => {
+                definition.indexes.push(inline.on(ObjectName::single(table.as_str())));
+                false
+            }
+            _ => true,
+        });
         for (i, c) in definition.columns.iter_mut().enumerate() {
             if c.check_expr.is_some() && c.check_constraint_name.is_none() {
                 c.check_constraint_name = Some(generated_column_name("CK", &table, &c.name, object_id, i));
@@ -221,6 +228,7 @@ impl Edit {
 
     fn add_constraint(&mut self, constraint: &TableConstraint, check: bool, table: &TableMeta) -> Result<(), SqlError> {
         match constraint {
+            TableConstraint::Index(_) => return Err(pockettsql_binder::ddl::index_not_allowed()),
             TableConstraint::PrimaryKey { columns, .. } => {
                 self.require_no_primary_key(table)?;
                 for name in columns {
@@ -259,6 +267,7 @@ impl Edit {
             TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. }
             | TableConstraint::ForeignKey { name, .. } | TableConstraint::Check { name, .. }
             | TableConstraint::Default { name, .. } => !named(name),
+            TableConstraint::Index(_) => true,
         });
         if self.definition.constraints.len() != before {
             return true;

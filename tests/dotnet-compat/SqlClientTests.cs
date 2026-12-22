@@ -307,6 +307,43 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
     }
 
     [Fact]
+    public async Task Tvp_In_Parameterized_Text_Command()
+    {
+        await using var conn = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false));
+        await conn.OpenAsync();
+        await using (var setup = new SqlCommand("""
+            DROP TYPE IF EXISTS dbo.TvpTextItem;
+            CREATE TYPE dbo.TvpTextItem AS TABLE (Id INT NOT NULL, Name NVARCHAR(20) NULL);
+            """, conn))
+        {
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        var rows = new DataTable();
+        rows.Columns.Add("Id", typeof(int));
+        rows.Columns.Add("Name", typeof(string));
+        rows.Rows.Add(1, "one");
+        rows.Rows.Add(2, DBNull.Value);
+
+        for (var run = 0; run < 2; run++)
+        {
+            await using var query = new SqlCommand("SELECT Id + @add, Name FROM @rows ORDER BY Id", conn);
+            query.Parameters.AddWithValue("@add", 10);
+            var p = query.Parameters.AddWithValue("@rows", rows);
+            p.SqlDbType = SqlDbType.Structured;
+            p.TypeName = "dbo.TvpTextItem";
+            await using var rdr = await query.ExecuteReaderAsync();
+            Assert.True(await rdr.ReadAsync());
+            Assert.Equal(11, rdr.GetInt32(0));
+            Assert.Equal("one", rdr.GetString(1));
+            Assert.True(await rdr.ReadAsync());
+            Assert.Equal(12, rdr.GetInt32(0));
+            Assert.True(rdr.IsDBNull(1));
+            Assert.False(await rdr.ReadAsync());
+        }
+    }
+
+    [Fact]
     public async Task Mars_MultipleActiveResultSets_ConcurrentReaders_Work()
     {
         var cs = $"{fx.ConnectionString(encrypt: false, pooling: false)}MultipleActiveResultSets=True;";

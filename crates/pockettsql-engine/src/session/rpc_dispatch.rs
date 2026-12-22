@@ -1358,10 +1358,10 @@ impl Session {
         let signature = params.get(1).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string());
         let declared = signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .map(|s| self.parse_pdef_shared(s)).transpose()?;
-        let names = || declared.iter().flat_map(|list| list.iter().map(|d| d.orig_name.as_ref()));
+        let names = || declared.iter().flat_map(|list| list.iter().map(|d| (d.orig_name.as_ref(), d.is_table)));
         let parsed = self.parse_dynamic_text(&stmt_sql, names())?;
         if let [batch] = parsed.batches.as_slice() {
-            batch.variables.check(names())?;
+            batch.variables.check_with_tables(names())?;
             self.check_batch(batch)?;
         }
         if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
@@ -1377,6 +1377,17 @@ impl Session {
             return result?;
         }
         self.run_parsed_rpc(params, outputs, stmt_sql, &parsed)
+    }
+
+    /// The name of a table type that a parameter declares, if it is one.
+    fn table_type_name(&self, declared: &SqlType) -> Result<Option<ObjectName>, SqlError> {
+        let SqlType::UserDefined(name) = declared else { return Ok(None) };
+        let name = pockettsql_parser::parse_object_name(name)?;
+        if self.resolve_alias_obj(&name)?.is_some() {
+            return Ok(None);
+        }
+        let found = find_table_type(&self.conn, name.schema_name().unwrap_or("dbo"), name.table_name())?.is_some();
+        Ok(found.then_some(name))
     }
 
     fn run_parsed_rpc(&mut self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>, stmt_sql: String, parsed: &ParsedBatchEntry) -> Result<(), SqlError> {
@@ -1404,6 +1415,7 @@ impl Session {
         let needs_wal_sql = self.replay_request(parsed);
         let mut child_vars = HashMap::new();
         let mut decl_inits: Vec<String> = Vec::new();
+        let mut table_params: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
 
         let pdef_str = params.get(1).filter(|p| !p.value.is_null())
@@ -1425,6 +1437,14 @@ impl Session {
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {
                 bindings.check_direction(i, arguments, &d.orig_name, d.is_output)?;
+                if let Some(table_type) = self.table_type_name(&d.sql_type)? {
+                    let provided = bindings.position(i).map(|pos| &arguments[pos]);
+                    if needs_wal_sql {
+                        decl_inits.push(self.table_parameter_sql(&d.orig_name, &table_type, provided)?);
+                    }
+                    table_params.push((d.orig_name.to_string(), table_type, provided));
+                    continue;
+                }
                 let (target, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
                 let provided = bindings.position(i).map(|pos| &arguments[pos]);
                 let (var_type, val) = match provided {
@@ -1497,7 +1517,11 @@ impl Session {
         let mut progress = 0;
         let parent_batch = self.in_execute_batch;
         self.in_execute_batch |= needs_wal_sql;
+        let tables = self.enter_table_scope();
         let last_res = self.with_module_options(|session| {
+            for (name, table_type, argument) in table_params {
+                session.bind_table_parameter(&name, &table_type, argument)?;
+            }
             let mut last_res = Ok(FlowSignal::None);
             for b in batches.iter() {
                 session.scope_identity = None;
@@ -1509,6 +1533,7 @@ impl Session {
             }
             last_res
         });
+        self.leave_table_scope(tables);
         self.in_execute_batch = parent_batch;
         self.ownership_chain_schema = saved_chain;
         self.scope_identity = saved_scope_id;

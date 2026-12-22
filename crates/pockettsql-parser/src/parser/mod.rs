@@ -146,6 +146,8 @@ struct Parser<'a> {
     errors: Option<SqlError>,
     /// The module whose definition is being parsed.
     module: Option<Arc<str>>,
+    /// Indexes of the last column definition.
+    column_indexes: Vec<TableConstraint>,
 }
 
 impl<'a> Parser<'a> {
@@ -160,6 +162,7 @@ impl<'a> Parser<'a> {
             batch_list: false,
             errors: None,
             module: None,
+            column_indexes: Vec::new(),
         }
     }
 

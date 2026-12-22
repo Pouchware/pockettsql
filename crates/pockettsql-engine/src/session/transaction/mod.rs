@@ -1378,11 +1378,15 @@ impl Session {
                 self.sync_cursor_status();
                 saved
             });
+            let tables = prev_in_batch.then(|| self.enter_table_scope());
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
             let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress, sources.as_deref());
-            self.cleanup_table_vars();
+            match tables {
+                Some(tables) => self.leave_table_scope(tables),
+                None => self.cleanup_table_vars(),
+            }
             self.vars = batch_vars;
             if outer.is_some() || !self.cursors.is_empty() || !self.cursor_vars.is_empty() {
                 if self.cursors.values().chain(self.cursor_vars.values().flatten()).any(|c| c.is_open) {

@@ -529,6 +529,7 @@ impl<'a> Parser<'a> {
                     || self.check_kw("FOREIGN")
                     || self.check_kw("CHECK")
                     || self.check_kw("DEFAULT")
+                    || self.check_kw("INDEX")
                 {
                     let c = self.parse_table_constraint()?;
                     // SQL Server accepts WITH VALUES on an existing column
@@ -553,6 +554,7 @@ impl<'a> Parser<'a> {
                         default.with_values = true;
                     }
                     actions.push(AlterTableAction::AddColumn(column));
+                    actions.extend(self.column_indexes.drain(..).map(AlterTableAction::AddConstraint));
                 }
                 if !self.eat_tok(&TokenKind::Comma) {
                     break;

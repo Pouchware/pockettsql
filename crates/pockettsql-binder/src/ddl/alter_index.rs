@@ -701,6 +701,12 @@ fn drop_default(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), S
     Ok(())
 }
 
+/// Only memory-optimized tables accept an index in ALTER TABLE.
+pub fn index_not_allowed() -> SqlError {
+    SqlError::constraint_creation(10785, 1,
+        "The operation 'ALTER TABLE ADD INDEX' is supported only with memory optimized tables.")
+}
+
 fn execute_add_constraint(
     conn: &Connection,
     database: &str,
@@ -712,6 +718,7 @@ fn execute_add_constraint(
 ) -> Result<(), SqlError> {
     let table = written.table_name();
     match constraint {
+        TableConstraint::Index(_) => return Err(index_not_allowed()),
         TableConstraint::Unique { name, columns, clustered, descending }
         | TableConstraint::PrimaryKey { name, columns, clustered, descending } => {
             let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });

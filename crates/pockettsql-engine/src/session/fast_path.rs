@@ -44,6 +44,7 @@ impl Session {
                 sql_type,
                 default_init: vd.default,
                 is_output: vd.is_output,
+                is_table: vd.is_readonly,
             });
         }
         let arc: Arc<[CachedVarDecl]> = Arc::from(vec_decls);

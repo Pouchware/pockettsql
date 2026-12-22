@@ -970,7 +970,7 @@ impl ScalarUdfVm<'_> {
             }
             Stmt::DeclareTable { name, columns, .. } => {
                 self.table_vars
-                    .insert(normalize_tv_name(name), (columns.clone(), Vec::new()));
+                    .entry(normalize_tv_name(name)).or_insert_with(|| (columns.clone(), Vec::new()));
                 Ok(FlowSignal::None)
             }
             Stmt::Insert(ins) => {

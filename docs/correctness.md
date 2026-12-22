@@ -4305,6 +4305,28 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### Text that becomes a date
+
+Measured on SQL Server 2022: 39 text forms for six types and 40 style numbers for seven numeric
+dates, each under `mdy` and `dmy`.
+
+- `CONVERT(date, '05.01.2024', 103)` is 5 January with every separator. Earlier versions read the
+  style only with its own separator and returned 1 May. A style that does not fit the text, such as
+  103 with `2024-01-05` for `date`, is error 241.
+- `datetime` and `smalldatetime` take three digits of a second at most, and an offset only as the
+  `Z` of the ISO form. After a `T` the seconds are required, for every type. Earlier versions
+  accepted `2024-01-05T10:00:00.1234567` for a `datetime`. The errors are 241 and, for
+  `smalldatetime`, 295. This applies to `INSERT`, comparisons, variables, parameters, `ISDATE`,
+  `OPENJSON` and the date functions.
+- Second 60 is refused. `10 PM` and `13:00PM` are times. `SWITCHOFFSET` and `TODATETIMEOFFSET` keep
+  seven digits.
+
+An archive replays SQL text. A statement that an earlier version accepted can now fail there, so
+take a full backup after the upgrade.
+
+Known differences: the Hijri styles 130 and 131 are refused for text. `2024-01-05 T10:00:00` is
+refused for `datetime2`.
+
 ### PIVOT and string function types
 
 Measured on SQL Server 2022. `PIVOT` uses the result type of its aggregate: `SUM` of `smallint` is

@@ -33,7 +33,7 @@ pub use json_vector::base64_encode_bytes;
 mod string_convert;
 mod system;
 
-pub use datetime::{parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
+pub use datetime::{date_text_order, parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
 
 /// Statement-local NEW values. Kept outside SQLite so an ABORT cannot erase
 /// the failing candidate before the session translates the storage error.

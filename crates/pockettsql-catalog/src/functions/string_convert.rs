@@ -1126,7 +1126,7 @@ fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Result<pocket
 }
 
 /// Conversion whose error or rounding depends on the declared source type.
-fn typed_convert(
+pub(super) fn typed_convert(
     target: &str, val: ValueRef<'_>, spec: &str, style: i64, dateformat: &str, round_abort: bool,
 ) -> Result<Value, pockettsql_types::SqlError> {
     use pockettsql_types::{SqlError, SqlValue, convert};
@@ -1182,6 +1182,17 @@ fn typed_convert(
             other => Value::Integer(other.as_i64()?.ok_or_else(invalid)?),
         });
     }
+    let legacy = matches!(to, SqlType::DateTime | SqlType::SmallDateTime);
+    let unreadable = || if to == SqlType::SmallDateTime {
+        SqlError::new(295, 16, 3, "Conversion failed when converting character string to smalldatetime data type.")
+    } else {
+        SqlError::new(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
+    };
+    let (mut style, mut order) = (style, dateformat);
+    if source.is_string() && to.is_datetime() && matches!(val, ValueRef::Text(_)) {
+        order = date_text_order(&value_ref_to_string(val), legacy, style, dateformat).ok_or_else(unreadable)?;
+        style = 0;
+    }
     let instant = if source == SqlType::DateTime && !matches!(to, SqlType::DateTime | SqlType::SmallDateTime | SqlType::Date) {
         let (dt, ..) = parse_datetime_val(val).ok_or_else(invalid)?;
         Some(pockettsql_types::temporal::format_timestamp(convert::datetime_instant(dt)))
@@ -1189,12 +1200,15 @@ fn typed_convert(
         None
     };
     let input = instant.as_ref().map_or(val, |s| ValueRef::Text(s.as_bytes()));
-    convert_value_with_style_fmt(target, input, style, dateformat, round_abort, "").map_err(|text| {
+    convert_value_with_style_fmt(target, input, style, order, round_abort, "").map_err(|text| {
         let Some(mut e) = SqlError::from_storage_function(&text) else { return SqlError::internal(text) };
-        let legacy = matches!(to, SqlType::DateTime | SqlType::SmallDateTime);
-        if legacy && e.number == 241 && source.is_string() && convert::looks_like_date(&value_ref_to_string(val)) {
-            e = SqlError::new(242, 16, 3, format!(
-                "The conversion of a varchar data type to a {} data type resulted in an out-of-range value.", to.sql_server_name()));
+        if legacy && e.number == 241 && source.is_string() {
+            e = if convert::looks_like_date(&value_ref_to_string(val)) {
+                SqlError::new(242, 16, 3, format!(
+                    "The conversion of a varchar data type to a {} data type resulted in an out-of-range value.", to.sql_server_name()))
+            } else {
+                unreadable()
+            };
         }
         if e.number == 242 {
             e.message = e.message.replacen("a varchar data type", &format!("a {} data type", convert::source_name(&source)), 1);

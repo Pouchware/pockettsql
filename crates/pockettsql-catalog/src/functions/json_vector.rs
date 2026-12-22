@@ -203,6 +203,10 @@ pub(super) fn register_json_format_udfs(
             (guard.dateformat.clone(), guard.numeric_roundabort)
         };
         let vr = ValueRef::Text(scalar_str.as_bytes());
+        if SqlType::deserialize_spec(&target_spec).is_some_and(|ty| ty.is_datetime()) {
+            return typed_convert(&target_spec, vr, "NVARCHAR(MAX)", 0, &dfmt, num_ra)
+                .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message));
+        }
         convert_value_with_style_fmt(&target_spec, vr, 0, &dfmt, num_ra, "")
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;

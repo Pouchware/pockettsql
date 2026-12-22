@@ -271,6 +271,10 @@ fn lower_call_body(
             ctx,
             scope,
         )?;
+        if b_date.sql_type.is_string() {
+            return Err(SqlError::new(8116, 16, 1, format!(
+                "Argument data type {} is invalid for argument 3 of Date_Bucket function.", b_date.sql_type.sql_server_name())));
+        }
         let mut db_args = vec![format!("?{p_idx}"), b_num.sql, b_date.sql];
         let mut ty = b_date.sql_type;
         if let Some(FunctionArg::Expr(orig_e)) = args.get(3) {
@@ -553,6 +557,11 @@ fn lower_call_body(
         return lower_percentile_fn(&fn_upper, &arg_sqls, within_group, over, ctx, scope);
     }
 
+    if matches!(fn_upper.as_str(), "YEAR" | "MONTH" | "DAY" | "EOMONTH" | "SWITCHOFFSET" | "TODATETIMEOFFSET")
+        && let (Some(sql), Some(ty)) = (arg_sqls.first_mut(), arg_types.first())
+    {
+        *sql = date_text(std::mem::take(sql), ty, false);
+    }
     let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
         let constructed = fn_upper.ends_with("FROMPARTS");
         BoundExpr { nullable: if constructed { nullable_argument } else { simple.nullable }, ..simple }
@@ -1688,50 +1697,6 @@ fn lower_call_body(
                 nullable: nullable_argument,
             }
         }
-        "DATE_BUCKET" => {
-            if ctx.vars.compat_level() < 160 {
-                return Err(SqlError::new(
-                    195,
-                    15,
-                    10,
-                    "'DATE_BUCKET' is not a recognized built-in function name.",
-                ));
-            }
-            if args.len() < 3 {
-                return Err(SqlError::invalid_syntax("DATE_BUCKET requires at least 3 arguments."));
-            }
-            let part_str = match &args[0] {
-                FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
-                FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
-                _ => return Err(SqlError::invalid_syntax("Invalid datepart argument.")),
-            };
-            let p_idx = ctx.push_param(SqlValue::String(part_str));
-            let b_num = lower_expr(match &args[1] {
-                FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
-            }, ctx, scope)?;
-            let b_date = lower_expr(match &args[2] {
-                FunctionArg::Expr(e) => e,
-                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid DATE_BUCKET argument.")),
-            }, ctx, scope)?;
-            let mut db_args = vec![format!("?{p_idx}"), b_num.sql, b_date.sql];
-            let mut ty = b_date.sql_type;
-            if let Some(FunctionArg::Expr(orig_e)) = args.get(3) {
-                let b_orig = lower_expr(orig_e, ctx, scope)?;
-                if matches!(b_orig.sql_type, SqlType::DateTime2(_) | SqlType::DateTime) {
-                    ty = b_orig.sql_type;
-                }
-                db_args.push(b_orig.sql);
-            }
-            if !matches!(ty, SqlType::Date | SqlType::DateTime | SqlType::DateTime2(_)) {
-                ty = SqlType::DateTime2(3);
-            }
-            BoundExpr {
-                sql: format!("tsql_date_bucket({})", db_args.join(", ")),
-                sql_type: ty,
-                nullable: true,
-            }
-        }
         "OBJECTPROPERTY" => {
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
@@ -2345,7 +2310,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("DATEFROMPARTS", 0, false, "tsql_datefromparts", SqlType::Date, true),
         ("DATETIMEFROMPARTS", 0, false, "tsql_datetimefromparts", SqlType::DateTime, true),
         ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::SmallDateTime, true),
-        ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, false),
+        ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, true),
         ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, false),
         ("JSON_VALUE", 0, false, "tsql_json_value", SqlType::NVarChar(Some(4000)), true),
         ("JSON_QUERY", 0, false, "tsql_json_query", SqlType::NVarChar(None), true),
@@ -2470,6 +2435,12 @@ fn check_datepart(function: &str, part: Option<&str>, ty: &SqlType) -> Result<()
         function.to_ascii_lowercase(), ty.sql_server_name())))
 }
 
+/// The argument of a date function. It reads text by the rule of `datetime`
+/// (`legacy`) or of `datetimeoffset`.
+fn date_text(sql: String, ty: &SqlType, legacy: bool) -> String {
+    if ty.is_string() { format!("tsql_date_text({sql}, {})", i32::from(legacy)) } else { sql }
+}
+
 fn lower_datepart_fn(
     fn_upper: &str,
     args: &[FunctionArg],
@@ -2494,7 +2465,13 @@ fn lower_datepart_fn(
                 let exact = b.sql_type == SqlType::DateTime
                     && matches!(fn_upper, "DATEPART" | "DATENAME" | "DATEDIFF" | "DATEDIFF_BIG")
                     && matches!(part, Some("millisecond" | "microsecond" | "nanosecond"));
-                lowered_args.push(if exact { format!("tsql_datetime_instant({})", b.sql) } else { b.sql });
+                lowered_args.push(if exact {
+                    format!("tsql_datetime_instant({})", b.sql)
+                } else if fn_upper == "DATEADD" && arg_types.len() == 1 {
+                    b.sql
+                } else {
+                    date_text(b.sql, &b.sql_type, fn_upper == "DATEADD")
+                });
             }
             FunctionArg::Star => lowered_args.push("*".into()),
         }
@@ -2535,7 +2512,7 @@ fn lower_datepart_fn(
                 | SqlType::DateTime2(_)
                 | SqlType::DateTimeOffset(_)),
             ) => dt_ty.clone(),
-            _ => SqlType::DateTime2(3),
+            _ => SqlType::DateTime2(7),
         },
         "DATEADD" => {
             let ty = arg_types.last().filter(|ty| ty.is_datetime()).cloned().unwrap_or(SqlType::DateTime);

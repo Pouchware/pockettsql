@@ -517,7 +517,22 @@ pub(super) fn register_datetime_udfs(
         }
         let s = value_ref_to_string(ctx.get_raw(0));
         let dfmt = rt_isdate.read().dateformat.clone();
-        Ok(Value::Integer(if parse_datetime_with_dateformat(&s, &dfmt).is_some() { 1 } else { 0 }))
+        let valid = date_text_order(&s, true, 0, &dfmt)
+            .and_then(|order| parse_datetime_with_dateformat(&s, order))
+            .is_some_and(|dt| dt.year() >= 1753);
+        Ok(Value::Integer(i64::from(valid)))
+    })?;
+    // Pass on the text that a date function reads, if SQL Server accepts it.
+    let rt_text = Arc::clone(&runtime);
+    reg_det(conn, "tsql_date_text", 2, move |ctx| {
+        if let ValueRef::Text(_) = ctx.get_raw(0) {
+            let text = value_ref_to_string(ctx.get_raw(0));
+            let dateformat = rt_text.read().dateformat.clone();
+            if date_text_order(&text, ctx.get::<bool>(1)?, 0, &dateformat).is_none() {
+                return Err(tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
+            }
+        }
+        ctx.get::<Value>(0)
     })?;
     reg_det(conn, "tsql_isnumeric", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -644,7 +659,11 @@ pub(super) fn parse_tsql_time_flex(raw: &str) -> Option<NaiveTime> {
             }
         }
     }
-    let (hh_str, rest) = s.split_once(':')?;
+    let (hh_str, rest) = match s.split_once(':') {
+        Some(parts) => parts,
+        None if is_pm.is_some() => (s, "00"),
+        None => return None,
+    };
     if hh_str.is_empty() || hh_str.len() > 2 || !hh_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -719,11 +738,11 @@ pub(super) fn parse_tsql_time_flex(raw: &str) -> Option<NaiveTime> {
     }
     let hh = match is_pm {
         Some(pm) => {
-            if !(1..=12).contains(&hh_raw) {
+            if hh_raw > if pm { 23 } else { 12 } || (hh_raw == 0 && pm) {
                 return None;
             }
             if pm {
-                if hh_raw == 12 { 12 } else { hh_raw + 12 }
+                if hh_raw >= 12 { hh_raw } else { hh_raw + 12 }
             } else if hh_raw == 12 {
                 0
             } else {
@@ -766,12 +785,13 @@ fn parse_tsql_monthname_date(raw: &str) -> Option<NaiveDateTime> {
     // Peel optional trailing time substring (must contain `:` and parse via parse_tsql_time_flex).
     let mut date_part = s;
     let mut time_val = NaiveTime::from_hms_opt(0, 0, 0)?;
-    if s.contains(':') {
+    let meridiem = s.get(s.len().saturating_sub(2)..).is_some_and(|m| m.eq_ignore_ascii_case("AM") || m.eq_ignore_ascii_case("PM"));
+    if s.contains(':') || meridiem {
         let mut found_split = None;
         for (idx, b) in s.bytes().enumerate() {
             if b.is_ascii_whitespace() || b == b',' {
                 let tail = s[idx + 1..].trim();
-                if tail.contains(':') && let Some(tm) = parse_tsql_time_flex(tail) {
+                if let Some(tm) = parse_tsql_time_flex(tail) {
                     found_split = Some((s[..idx].trim_end_matches([',', ' ', '\t']), tm));
                     break;
                 }
@@ -892,7 +912,7 @@ fn parse_tsql_datetime_flex(raw: &str, dateformat: &str) -> Option<NaiveDateTime
         && !t[end0..].trim_start().starts_with(['-', '/', '.'])
     {
         let rem = t[end0..].trim_start();
-        if rem.is_empty() || rem.contains(':') {
+        if rem.is_empty() || rem.contains(':') || parse_tsql_time_flex(rem).is_some() {
             let tm = if rem.is_empty() {
                 NaiveTime::from_hms_opt(0, 0, 0)?
             } else {
@@ -994,6 +1014,105 @@ fn parse_tsql_datetime_flex(raw: &str, dateformat: &str) -> Option<NaiveDateTime
     Some(NaiveDateTime::new(date, tm))
 }
 
+/// The order of year, month and day in this text, or `None` if SQL Server
+/// refuses it. `legacy` is the rule of `datetime` and `smalldatetime`: three
+/// digits of a second at most and no offset. Style 0 means no style.
+pub fn date_text_order<'a>(raw: &str, legacy: bool, style: i64, dateformat: &'a str) -> Option<&'a str> {
+    let text = raw.trim_end_matches(' ');
+    let start = text.trim_start_matches(' ');
+    if start.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    if start.is_empty() {
+        return Some(dateformat);
+    }
+    // The Hijri calendar. An error is better than a date of the wrong calendar.
+    if matches!(style, 130 | 131) {
+        return None;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let offset = crate::tz::split_trailing_tz_offset(start);
+    let zoned = start.ends_with(['Z', 'z']) || offset.is_some();
+    let numeric = start.find(|c: char| !c.is_ascii_digit() && !matches!(c, '-' | '/' | '.')).unwrap_or(start.len());
+    let (date, rest) = start.split_at(numeric);
+
+    // 2024-01-05T10:00:00 takes every digit of the time.
+    if !date.is_empty() && rest.starts_with(['T', 't']) {
+        let parts: Vec<&str> = date.split('-').collect();
+        let [year, month, day] = parts[..] else { return None };
+        let short = |s: &str| digits(s) && (s.len() == 2 || (s.len() == 1 && !legacy));
+        if !(digits(year) && year.len() == 4 && short(month) && short(day))
+            || rest.starts_with('t')
+            || (!legacy && start.len() != text.len())
+            || (legacy && !matches!(style, 0 | 126 | 127))
+        {
+            return None;
+        }
+        let time = &rest[1..];
+        let clock = time.get(..8)?.as_bytes();
+        if !clock.iter().enumerate().all(|(i, b)| if matches!(i, 2 | 5) { *b == b':' } else { b.is_ascii_digit() }) {
+            return None;
+        }
+        let mut tail = &time[8..];
+        if let Some(fraction) = tail.strip_prefix('.') {
+            let end = fraction.find(|c: char| !c.is_ascii_digit()).unwrap_or(fraction.len());
+            if end == 0 || (legacy && end > 3) {
+                return None;
+            }
+            tail = &fraction[end..];
+        }
+        let accepted = match tail {
+            "" => true,
+            "Z" => !legacy || style != 126,
+            _ if legacy => tail.eq_ignore_ascii_case("AM") || tail.eq_ignore_ascii_case("PM"),
+            _ => tail.starts_with(['+', '-']),
+        };
+        return accepted.then_some("ymd");
+    }
+
+    let clock = start.find(':');
+    let dated = clock.is_none_or(|at| !start[..at].bytes().all(|b| b.is_ascii_digit()));
+    if legacy {
+        let fraction = start.rsplit(':').next().filter(|_| clock.is_some()).and_then(|s| s.split_once('.'));
+        if fraction.is_some_and(|(_, f)| f.bytes().take_while(u8::is_ascii_digit).count() > 3)
+            || (zoned && dated && clock.is_some())
+        {
+            return None;
+        }
+    } else if start.ends_with('z') || offset.is_some_and(|(local, _)| !local.contains(':')) {
+        return None;
+    }
+
+    // Only a numeric date with separators depends on the style.
+    let parts: Vec<&str> = date.split(['-', '/', '.']).collect();
+    let [first, second, third] = parts[..] else { return Some(dateformat) };
+    if ![first, second, third].iter().all(|p| digits(p)) || !(rest.is_empty() || rest.starts_with(' ')) {
+        return Some(dateformat);
+    }
+    let long = first.len() == 4 || second.len() == 4 || third.len() == 4;
+    if !long {
+        return match style {
+            0 => Some(dateformat),
+            1 | 10 => Some("mdy"),
+            22 if !legacy => Some("mdy"),
+            2 | 11 => Some("ymd"),
+            3..=5 => Some("dmy"),
+            _ => None,
+        };
+    }
+    if !legacy && first.len() == 4 {
+        return matches!(style, 0 | 20 | 21 | 23 | 25 | 102 | 111 | 120 | 121 | 126 | 127).then_some("ymd");
+    }
+    match style {
+        0 => Some(dateformat),
+        101 | 110 => Some("mdy"),
+        103..=105 => Some("dmy"),
+        20 | 21 | 102 | 111 | 120 | 121 if legacy => Some("mdy"),
+        126 | 127 if legacy && rest.is_empty() && date.as_bytes()[4] == b'-' => Some("mdy"),
+        _ => None,
+    }
+}
+
 pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
     let t = s.trim();
     if let Some(dt) = parse_datetime_plain(t) {
@@ -1011,7 +1130,8 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
 pub fn parse_datetime_with_dateformat(s: &str, dateformat: &str) -> Option<NaiveDateTime> {
     let t = s.trim();
     if let Some(dt) = parse_datetime_plain_with_df(t, dateformat) {
-        return Some(dt);
+        // chrono reads second 60 as a leap second.
+        return (dt.nanosecond() < 1_000_000_000).then_some(dt);
     }
     if let Some(prefix) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
         return parse_datetime_plain_with_df(prefix.trim(), dateformat);
@@ -1415,3 +1535,41 @@ pub(super) fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+#[cfg(test)]
+mod date_text_tests {
+    use super::date_text_order;
+
+    #[test]
+    fn a_style_sets_the_order_and_refuses_other_forms() {
+        let modern = |text, style| date_text_order(text, false, style, "mdy");
+        let legacy = |text, style| date_text_order(text, true, style, "mdy");
+        assert_eq!(modern("05.01.2024", 103), Some("dmy"));
+        assert_eq!(modern("2024-01-05", 103), None);
+        assert_eq!(legacy("2024-01-05", 103), Some("dmy"));
+        assert_eq!(modern("05/01/24", 103), None);
+        assert_eq!(modern("05/01/24", 3), Some("dmy"));
+        assert_eq!(modern("5 Jan 2024", 103), Some("mdy"));
+        assert_eq!(modern("20240105", 103), Some("mdy"));
+        assert_eq!(modern("20240105", 130), None);
+    }
+
+    #[test]
+    fn datetime_takes_three_digits_and_no_offset() {
+        for (text, legacy, modern) in [
+            ("2024-01-05T10:00:00.123", true, true),
+            ("2024-01-05T10:00:00.1234", false, true),
+            ("2024-01-05 10:00:00.1234", false, true),
+            ("2024-01-05T10:00", false, false),
+            ("2024-01-05T10:00:00+02:00", false, true),
+            ("2024-01-05T10:00:00Z", true, true),
+            ("2024-01-05 10:00:00Z", false, true),
+            ("2024-1-5T10:00:00", false, true),
+            (" 2024-01-05T10:00:00", true, false),
+            ("2024-01-05T10:00:00é", false, false),
+            ("2024-01-05Té", false, false),
+        ] {
+            assert_eq!(date_text_order(text, true, 0, "mdy").is_some(), legacy, "{text}");
+            assert_eq!(date_text_order(text, false, 0, "mdy").is_some(), modern, "{text}");
+        }
+    }
+}

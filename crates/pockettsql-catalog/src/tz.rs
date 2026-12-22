@@ -458,7 +458,7 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
             };
             let utc_dt = local_dt - Duration::minutes(src_off as i64);
             let new_local = utc_dt + Duration::minutes(new_off as i64);
-            Ok(Value::Text(format_datetimeoffset(new_local, new_off)))
+            Ok(Value::Text(format_datetimeoffset_with_scale(new_local, new_off, 7)))
         },
     )?;
 
@@ -482,7 +482,7 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
                     rusqlite::Error::UserFunctionError("Invalid timezone offset in TODATETIMEOFFSET".into())
                 })?,
             };
-            Ok(Value::Text(format_datetimeoffset(dt, off)))
+            Ok(Value::Text(format_datetimeoffset_with_scale(dt, off, 7)))
         },
     )?;
 

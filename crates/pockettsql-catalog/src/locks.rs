@@ -49,6 +49,16 @@ pub enum LockMode {
 }
 
 impl LockMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Shared | Self::ReadProbe => "S",
+            Self::Update => "U",
+            Self::Exclusive => "X",
+            Self::SchemaModification(_) => "Sch-M",
+            Self::SchemaProbe => "Sch-S",
+        }
+    }
+
     fn compatible(a: Self, b: Self) -> bool {
         let held = |mode| if mode == Self::ReadProbe { Self::Shared } else { mode };
         matches!(
@@ -102,6 +112,38 @@ impl LockKey {
     }
 }
 
+struct Waiter {
+    blockers: HashSet<u64>,
+    key: LockKey,
+    mode: LockMode,
+    since: Instant,
+}
+
+/// A lock that a session has or waits for.
+#[derive(Debug, Clone)]
+pub struct LockRequest {
+    pub session: u64,
+    pub database: String,
+    /// Unknown for the name of an object that does not exist yet.
+    pub object: Option<i64>,
+    pub row: Option<String>,
+    pub mode: &'static str,
+    /// How long it has waited, or `None` for a lock that is held.
+    pub waited: Option<Duration>,
+    pub blocker: u64,
+    pub blocker_mode: &'static str,
+}
+
+impl LockRequest {
+    /// SQL Server shows a hash of the key in this form.
+    pub fn description(&self) -> String {
+        let Some(row) = &self.row else { return String::new() };
+        let hash = row.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte|
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+        format!("({:012x})", hash >> 16)
+    }
+}
+
 #[derive(Default)]
 struct LockState {
     holders: HashMap<LockKey, HashMap<u64, LockMode>>,
@@ -109,12 +151,22 @@ struct LockState {
     // row requests never scan the full set of held row locks.
     schema_objects: HashMap<LockKey, i64>,
     read_gates: HashMap<LockKey, Vec<std::sync::Weak<RwLock<()>>>>,
-    wait_for: HashMap<u64, HashSet<u64>>,
+    wait_for: HashMap<u64, Waiter>,
     priorities: HashMap<u64, i8>,
     victims: HashSet<u64>,
 }
 
 impl LockState {
+    fn describe(&self, session: u64, key: &LockKey, mode: LockMode) -> LockRequest {
+        // The key of a name has the lowest number and the name as its row.
+        let (object, row) = if key.table_oid == i64::MIN {
+            (self.schema_objects.get(key).copied(), None)
+        } else {
+            (Some(key.table_oid), key.row_key.clone())
+        };
+        LockRequest { session, database: key.db.clone(), object, row, mode: mode.name(), waited: None, blocker: 0, blocker_mode: "" }
+    }
+
     fn prune_schema_objects(&mut self) {
         self.schema_objects.retain(|key, _| self.holders.contains_key(key));
     }
@@ -178,7 +230,7 @@ impl LockState {
         }
         while let Some(cur) = queue.pop_front() {
             if let Some(nexts) = self.wait_for.get(&cur) {
-                for &nxt in nexts {
+                for &nxt in &nexts.blockers {
                     if nxt == requester {
                         let mut cycle = vec![requester];
                         let mut trace = cur;
@@ -444,7 +496,13 @@ impl LockManager {
                 self.cv.notify_all();
             }
 
-            st.wait_for.insert(tx_id, blockers.into_iter().collect());
+            let blockers = blockers.into_iter().collect();
+            match st.wait_for.get_mut(&tx_id) {
+                Some(waiter) => waiter.blockers = blockers,
+                None => {
+                    st.wait_for.insert(tx_id, Waiter { blockers, key: key.clone(), mode, since: Instant::now() });
+                }
+            }
 
             if wait.expired() {
                 st.wait_for.remove(&tx_id);
@@ -489,8 +547,8 @@ impl LockManager {
         });
         st.prune_schema_objects();
         self.occupied.store(!st.holders.is_empty(), Ordering::Release);
-        for edge_set in st.wait_for.values_mut() {
-            if edge_set.remove(&tx_id) {
+        for waiter in st.wait_for.values_mut() {
+            if waiter.blockers.remove(&tx_id) {
                 changed = true;
             }
         }
@@ -499,24 +557,56 @@ impl LockManager {
         }
     }
 
+    /// The locks that are held. A lock on a row has an intent lock on its table.
+    pub fn held(&self) -> Vec<LockRequest> {
+        let state = self.state.lock();
+        let mut found = Vec::new();
+        let mut intents: BTreeMap<(u64, String, i64), &'static str> = BTreeMap::new();
+        for (key, holders) in &state.holders {
+            for (&session, &mode) in holders {
+                let lock = state.describe(session, key, mode);
+                if lock.row.is_some() && let Some(object) = lock.object {
+                    let intent = intents.entry((session, lock.database.clone(), object)).or_insert("IS");
+                    if lock.mode != "S" {
+                        *intent = "IX";
+                    }
+                }
+                found.push(lock);
+            }
+        }
+        found.extend(intents.into_iter().map(|((session, database, object), mode)| LockRequest {
+            session, database, object: Some(object), row: None, mode, waited: None, blocker: 0, blocker_mode: "",
+        }));
+        found.sort_by_key(|lock| (lock.session, lock.object, lock.row.is_some()));
+        found
+    }
+
+    /// The locks that sessions wait for.
+    pub fn waiting(&self) -> Vec<LockRequest> {
+        let state = self.state.lock();
+        state.wait_for.iter().filter_map(|(&session, waiter)| {
+            let mut lock = state.describe(session, &waiter.key, waiter.mode);
+            lock.waited = Some(waiter.since.elapsed());
+            lock.blocker = waiter.blockers.iter().copied().min()?;
+            let holds = |key: &LockKey| state.holders.get(key).and_then(|bucket| bucket.get(&lock.blocker));
+            lock.blocker_mode = holds(&waiter.key)
+                .or_else(|| holds(&LockKey::table(&waiter.key.db, waiter.key.table_oid)))
+                .map_or("X", |mode| mode.name());
+            Some(lock)
+        }).collect()
+    }
+
     pub fn active_locks_snapshot(&self) -> Vec<(u64, String, i64, Option<String>, &'static str)> {
         let st = self.state.lock();
         let mut out = Vec::new();
         for (key, holders) in &st.holders {
             for (&tx_id, &mode) in holders {
-                let mstr = match mode {
-                    LockMode::Shared | LockMode::ReadProbe => "S",
-                    LockMode::Update => "U",
-                    LockMode::Exclusive => "X",
-                    LockMode::SchemaModification(_) => "Sch-M",
-                    LockMode::SchemaProbe => "Sch-S",
-                };
                 out.push((
                     tx_id,
                     key.db.clone(),
                     key.table_oid,
                     key.row_key.clone(),
-                    mstr,
+                    mode.name(),
                 ));
             }
         }

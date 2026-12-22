@@ -206,25 +206,6 @@ pub fn sync_server_role_members_cache(
     Ok(())
 }
 
-pub fn sync_dm_tran_locks_cache(
-    conn: &Connection,
-    db_id: i64,
-    locks: &[(u64, String, i64, Option<String>, &'static str)],
-) -> Result<(), SqlError> {
-    conn.execute("DELETE FROM __sys_dm_tran_locks_cache", [])
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    for (sess_id, _db_name, oid, row_key, mode) in locks {
-        let rtype = if row_key.is_some() { "KEY" } else { "OBJECT" };
-        let rdesc = row_key.as_deref().unwrap_or("");
-        conn.execute(
-            "INSERT INTO __sys_dm_tran_locks_cache (resource_type, resource_database_id, resource_associated_entity_id, resource_description, request_mode, request_type, request_status, request_session_id) VALUES (?1, ?2, ?3, ?4, ?5, 'LOCK', 'GRANT', ?6)",
-            params![rtype, db_id, oid, rdesc, mode, *sess_id as i64],
-        )
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    }
-    Ok(())
-}
-
 pub fn sync_dm_hadr_replica_states_cache(
     conn: &Connection,
     db_ids: &[i64],

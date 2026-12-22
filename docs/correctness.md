@@ -2949,11 +2949,9 @@ Local tests cover cancellation during reader drain and indefinite waits.
 Pending areas include inline admission races, bulk copy, queued commit,
 cancellation after SQLite begins writing and disconnect cleanup.
 
-The test sees the write wait for the lock on SQL Server, but only waits 150 ms
-on PocketTSQL. On a busy machine the attention can arrive before the lock, and
-then 3621 is missing. Measured with `MarsCancelBlockedWriteAllocations`: the
-difference appears with a delay of 0 ms and not with 3, 10 or 150 ms. The test
-stays strict until PocketTSQL shows lock waits in `sys.dm_exec_requests`.
+An attention that arrives before the write reaches the lock ends it without
+3621. The test therefore reads `sys.dm_exec_requests` on both servers and
+cancels only when the write waits.
 
 ### Request-scoped attention and durable outcomes
 
@@ -4937,3 +4935,36 @@ Known differences:
 - `CREATE TABLE database.schema.name` inside `EXEC('...')` is refused (50000).
 - `tempdb.INFORMATION_SCHEMA.COLUMNS` does not list local temporary tables, and
   their `create_date` is the time of the query.
+
+## Sessions, requests and waits
+
+Measured on SQL Server 2022 with an owner of a lock, two sessions that wait for
+it and a fourth that looks at them. `sys.dm_exec_requests`,
+`sys.dm_exec_sessions`, `sys.dm_exec_connections`, `sys.sysprocesses`,
+`sys.dm_os_waiting_tasks`, `sys.dm_tran_locks`, `sp_who` and `sp_who2` show every
+session of the server. A waiting request has the status `suspended`, the type
+and resource of its wait, and the session that blocks it.
+`sys.dm_exec_sql_text` and `sys.dm_exec_input_buffer` show the text of other
+sessions. A login outside sysadmin sees only its own session.
+
+Reading `sys.dm_tran_locks` after `ALTER TABLE` in the same transaction waited
+for that transaction until the client gave up. The view no longer reads storage.
+
+Known differences:
+
+- With `--memory`, another session of the same database waits while a schema
+  change is uncommitted, also for `SELECT 1`. The limit comes from SQLite. A
+  session in another database is not affected, and neither is `--data-dir`.
+- `VIEW SERVER STATE` is not checked. Only sysadmin shows the other sessions.
+- Waits on the single writer of SQLite are not shown as lock waits.
+- The server queues requests, so a third session can be blocked by the second.
+  Here every waiting session names an owner of the lock.
+- Lock modes are S, U, X, Sch-S and Sch-M, with IS or IX on the table. There are
+  no page, metadata and database locks, and no key range modes.
+- The text of a simple statement is what the client sent, not the parameterized
+  form. Statement offsets are 0 and -1.
+- `open_transaction_count` does not count the transaction of an autocommit
+  statement.
+- A request that runs in the compiled fast path without waiting does not change
+  `last_request_start_time`.
+- System sessions are not listed.

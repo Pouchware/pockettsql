@@ -140,8 +140,8 @@ public sealed partial class TypedOracleTests
                     work = cmd.ExecuteNonQueryAsync();
                     // A pending client task may still be compiling or queued on
                     // the server. An attention there need not terminate a DML
-                    // statement. Verify that the reference reached our lock.
-                    if (reference && !delay)
+                    // statement. Verify that the write reached our lock.
+                    if (!delay)
                     {
                         await using var probe = new SqlCommand("""
                             SELECT COUNT(*) FROM sys.dm_exec_requests AS r
@@ -154,8 +154,8 @@ public sealed partial class TypedOracleTests
                         var wait = System.Diagnostics.Stopwatch.StartNew();
                         while ((int)(await probe.ExecuteScalarAsync())! == 0)
                         {
-                            Assert.False(work.IsCompleted, "reference completed before reaching the lock");
-                            Assert.True(wait.ElapsedMilliseconds < 3500, "reference lock wait was not observed");
+                            Assert.False(work.IsCompleted, "the write completed before reaching the lock");
+                            Assert.True(wait.ElapsedMilliseconds < 3500, "the lock wait was not observed");
                             await Task.Delay(10);
                         }
                     }

@@ -15,6 +15,7 @@ use crate::rpc::RpcParam;
 use crate::session::{Session, find_param, split_two_part_name};
 
 
+mod who;
 mod catalog_admin;
 mod columns;
 mod p2_procs;
@@ -629,78 +630,6 @@ impl Session {
                     SqlValue::String(format!("{kb} KB")),
                     SqlValue::String("0 KB".into()),
                     SqlValue::String("0 KB".into()),
-                ]],
-            }));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_who(
-        &self,
-        _params: &[RpcParam],
-        v2: bool,
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let rt = self.runtime.read();
-        let login = rt.login_name.clone();
-        let db = rt.db_name.clone();
-        let spid = self.session_id as i16;
-        if v2 {
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("SPID", SqlType::SmallInt, false),
-                    col("Status", SqlType::VarChar(Some(30)), false),
-                    col("Login", SqlType::NVarChar(Some(128)), false),
-                    col("HostName", SqlType::NVarChar(Some(128)), false),
-                    col("BlkBy", SqlType::VarChar(Some(10)), false),
-                    col("DBName", SqlType::NVarChar(Some(128)), false),
-                    col("Command", SqlType::VarChar(Some(32)), false),
-                    col("CPUTime", SqlType::Int, false),
-                    col("DiskIO", SqlType::Int, false),
-                    col("LastBatch", SqlType::VarChar(Some(20)), false),
-                    col("ProgramName", SqlType::NVarChar(Some(128)), false),
-                    col("SPID2", SqlType::SmallInt, false),
-                    col("REQUESTID", SqlType::Int, false),
-                ],
-                rows: vec![vec![
-                    SqlValue::SmallInt(spid),
-                    SqlValue::String("RUNNABLE".into()),
-                    SqlValue::String(login),
-                    SqlValue::String("localhost".into()),
-                    SqlValue::String("  .".into()),
-                    SqlValue::String(db),
-                    SqlValue::String("SELECT".into()),
-                    SqlValue::Int(0),
-                    SqlValue::Int(0),
-                    SqlValue::String("01/01 00:00:00".into()),
-                    SqlValue::String("pockettsql".into()),
-                    SqlValue::SmallInt(spid),
-                    SqlValue::Int(0),
-                ]],
-            }));
-        } else {
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("spid", SqlType::SmallInt, false),
-                    col("ecid", SqlType::SmallInt, false),
-                    col("status", SqlType::NVarChar(Some(30)), false),
-                    col("loginame", SqlType::NVarChar(Some(128)), false),
-                    col("hostname", SqlType::NVarChar(Some(128)), false),
-                    col("blk", SqlType::VarChar(Some(5)), false),
-                    col("dbname", SqlType::NVarChar(Some(128)), false),
-                    col("cmd", SqlType::NVarChar(Some(16)), false),
-                    col("request_id", SqlType::Int, false),
-                ],
-                rows: vec![vec![
-                    SqlValue::SmallInt(spid),
-                    SqlValue::SmallInt(0),
-                    SqlValue::String("runnable".into()),
-                    SqlValue::String(login),
-                    SqlValue::String("localhost".into()),
-                    SqlValue::String("0".into()),
-                    SqlValue::String(db),
-                    SqlValue::String("SELECT".into()),
-                    SqlValue::Int(0),
                 ]],
             }));
         }

@@ -14,6 +14,29 @@ fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
     name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
 }
 
+/// The command that the management views show, or `None` for a statement
+/// that only holds others.
+fn command_name(stmt: &Stmt) -> Option<&'static str> {
+    Some(match stmt {
+        Stmt::Select(_) | Stmt::SelectAssign(_) => "SELECT",
+        Stmt::Insert(_) => "INSERT",
+        Stmt::Update(_) => "UPDATE",
+        Stmt::Delete(_) => "DELETE",
+        Stmt::Merge(_) => "MERGE",
+        Stmt::CreateTable(_) => "CREATE TABLE",
+        Stmt::AlterTable(_) => "ALTER TABLE",
+        Stmt::DropTable { .. } | Stmt::DropTables { .. } => "DROP TABLE",
+        Stmt::TruncateTable { .. } => "TRUNCATE TABLE",
+        Stmt::CreateIndex(_) => "CREATE INDEX",
+        Stmt::AlterIndex { .. } => "ALTER INDEX",
+        Stmt::DropIndex { .. } => "DROP INDEX",
+        Stmt::BulkInsert { .. } | Stmt::InsertBulk { .. } => "BULK INSERT",
+        Stmt::WaitForDelay(_) | Stmt::WaitForTime(_) => "WAITFOR",
+        Stmt::Exec(_) => "EXECUTE",
+        _ => return None,
+    })
+}
+
 impl Session {
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
     /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
@@ -273,6 +296,9 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         let start = outputs.len();
+        if let Some(name) = command_name(stmt) {
+            self.activity.set_command(name);
+        }
         let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
         match self.exec_stmt_once(stmt, outputs) {

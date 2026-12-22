@@ -363,7 +363,8 @@ pub struct Instance {
     pub broker: BrokerRegistry,
     pub write_coordinator: Arc<WriteCoordinator>,
     next_session_id: AtomicU64,
-    pub lock_manager: LockManager,
+    pub lock_manager: Arc<LockManager>,
+    pub activity: Arc<crate::activity::ServerActivity>,
     pub snapshot_manager: SnapshotManager,
     wal_archiver: RwLock<Arc<WalArchiver>>,
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
@@ -398,6 +399,7 @@ impl Instance {
     pub fn in_memory() -> Result<Arc<Self>, SqlError> {
         init_sqlite_global_perf_config();
         let tag = Uuid::new_v4().simple().to_string();
+        let lock_manager = Arc::new(LockManager::new());
         let inst = Arc::new(Self {
             mode: StorageMode::Memory { instance_tag: tag },
             mem_anchors: Mutex::new(HashMap::new()),
@@ -420,7 +422,8 @@ impl Instance {
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
             next_session_id: AtomicU64::new(51),
-            lock_manager: LockManager::new(),
+            activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
+            lock_manager,
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
@@ -443,6 +446,7 @@ impl Instance {
         let path = dir.as_ref().to_path_buf();
         fs::create_dir_all(&path)
             .map_err(|e| SqlError::internal(format!("Cannot create data directory: {e}")))?;
+        let lock_manager = Arc::new(LockManager::new());
         let inst = Arc::new(Self {
             mode: StorageMode::Directory(path),
             mem_anchors: Mutex::new(HashMap::new()),
@@ -465,7 +469,8 @@ impl Instance {
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
             next_session_id: AtomicU64::new(51),
-            lock_manager: LockManager::new(),
+            activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
+            lock_manager,
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),

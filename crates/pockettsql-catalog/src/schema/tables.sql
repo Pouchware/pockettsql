@@ -158,16 +158,7 @@ CREATE TABLE IF NOT EXISTS __sys_server_role_members_cache (
     PRIMARY KEY (role_principal_id, member_principal_id)
 );
 
-CREATE TABLE IF NOT EXISTS __sys_dm_tran_locks_cache (
-    resource_type TEXT NOT NULL,
-    resource_database_id INTEGER NOT NULL,
-    resource_associated_entity_id INTEGER NOT NULL,
-    resource_description TEXT NOT NULL DEFAULT '',
-    request_mode TEXT NOT NULL,
-    request_type TEXT NOT NULL DEFAULT 'LOCK',
-    request_status TEXT NOT NULL DEFAULT 'GRANT',
-    request_session_id INTEGER NOT NULL
-);
+DROP TABLE IF EXISTS __sys_dm_tran_locks_cache;
 
 CREATE TABLE IF NOT EXISTS __sys_dm_hadr_replica_states_cache (
     database_id INTEGER PRIMARY KEY,

@@ -61,6 +61,7 @@ impl Session {
             || call.proc_name.eq_ignore_ascii_case("dbo.sp_prepexec");
         // A terminal error does not invalidate rows already sent by the RPC.
         // Embedded Result callers deliberately keep their all-or-error contract.
+        self.record_input(&requested_text(&call));
         let (mut outputs, result) = self.execute_rpc_core(call);
         if let Err(err) = result {
             outputs.push(ExecOutput::Error(err));
@@ -639,10 +640,10 @@ impl Session {
                     self.run_sp_spaceused(&call.params, &mut outputs)?;
                 }
                 "SP_WHO" | "DBO.SP_WHO" | "SYS.SP_WHO" => {
-                    self.run_sp_who(&call.params, false, &mut outputs)?;
+                    self.run_sp_who(&call.params, &mut outputs)?;
                 }
                 "SP_WHO2" | "DBO.SP_WHO2" | "SYS.SP_WHO2" => {
-                    self.run_sp_who(&call.params, true, &mut outputs)?;
+                    self.run_sp_who2(&call.params, &mut outputs)?;
                 }
                 "SP_ADDEXTENDEDPROPERTY" | "DBO.SP_ADDEXTENDEDPROPERTY" | "SYS.SP_ADDEXTENDEDPROPERTY" => {
                     self.run_sp_extendedproperty(&call.params, "ADD")?;

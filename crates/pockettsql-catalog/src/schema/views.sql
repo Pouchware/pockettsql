@@ -1394,46 +1394,53 @@ FROM __sys_servers_cache;
 
 DROP VIEW IF EXISTS __view_sys_sysprocesses;
 CREATE VIEW __view_sys_sysprocesses AS
-SELECT tsql_spid() AS spid, 0 AS blocked,
-       COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS dbid,
-       tsql_original_login() AS loginame,
-       tsql_original_login() AS loginname,
-       'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name,
-       tsql_host_name() AS hostname, tsql_app_name() AS program_name,
-       '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address,
-       'TCP/IP' AS net_library, 0 AS ecid, 0 AS kpid,
-       tsql_host_id() AS hostprocess,
-       CAST(X'0000' AS BLOB) AS waittype, 0 AS waittime, '' AS lastwaittype,
-       '' AS waitresource, 1 AS uid, 0 AS cpu, 0 AS physical_io, 0 AS memusage,
-       CURRENT_TIMESTAMP AS login_time, CURRENT_TIMESTAMP AS last_batch,
-       0 AS open_tran, CAST(X'01' AS BLOB) AS sid,
-       CAST(X'00' AS BLOB) AS context_info, CAST(X'00' AS BLOB) AS sql_handle,
-       0 AS stmt_start, 0 AS stmt_end, 0 AS request_id;
+SELECT s.value ->> 'id' AS spid, 0 AS kpid, COALESCE(s.value ->> '$.wait.blocker', 0) AS blocked, CAST(X'0000' AS BLOB) AS waittype,
+       COALESCE(s.value ->> '$.wait.ms', 0) AS waittime,
+       COALESCE(s.value ->> '$.wait.type', CASE s.value ->> 'running' WHEN 1 THEN 'SOS_SCHEDULER_YIELD' ELSE 'MISCELLANEOUS' END) AS lastwaittype,
+       CASE WHEN s.value ->> '$.wait.row' = 1 THEN 'KEY: ' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) || ':' || (4000000 + (s.value ->> '$.wait.object') * 10 + EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = s.value ->> '$.wait.object' AND i.index_id = 1)) || ' ' || (s.value ->> '$.wait.description')
+            WHEN s.value -> '$.wait' <> 'null' THEN 'OBJECT: ' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) || ':' || COALESCE(s.value ->> '$.wait.object', 0) || ':0 '
+            ELSE '' END AS waitresource,
+       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> 'db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS dbid,
+       1 AS uid, 0 AS cpu, 0 AS physical_io, 0 AS memusage, s.value ->> 'login_time' AS login_time, s.value ->> 'started' AS last_batch,
+       0 AS ecid, s.value ->> 'open_tran' AS open_tran,
+       CASE s.value ->> 'status' WHEN 'running' THEN 'runnable' ELSE s.value ->> 'status' END AS status, CAST(X'01' AS BLOB) AS sid,
+       s.value ->> 'host' AS hostname, s.value ->> 'program' AS program_name, s.value ->> 'host_id' AS hostprocess, s.value ->> 'command' AS cmd,
+       '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address, 'TCP/IP' AS net_library, s.value ->> 'login' AS loginame,
+       COALESCE(unhex(s.value ->> 'context'), CAST(X'00' AS BLOB)) AS context_info, CAST(X'00' AS BLOB) AS sql_handle,
+       0 AS stmt_start, 0 AS stmt_end, 0 AS request_id, NULL AS page_resource
+FROM json_each(tsql_sessions()) s;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_sessions;
 CREATE VIEW __view_sys_dm_exec_sessions AS
-SELECT tsql_spid() AS session_id, tsql_original_login() AS login_name, tsql_host_name() AS host_name,
-       tsql_app_name() AS program_name, 'running' AS status, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
-       tsql_session_prop('language') AS language, 4 AS client_version, 'Core Microsoft SqlClient Data Provider' AS client_interface_name,
-       tsql_session_prop('date_format') AS date_format, tsql_session_prop('date_first') AS date_first,
-       tsql_session_prop('text_size') AS text_size, tsql_session_prop('quoted_identifier') AS quoted_identifier,
-       tsql_session_prop('arithabort') AS arithabort, tsql_session_prop('ansi_null_dflt_on') AS ansi_null_dflt_on,
-       tsql_session_prop('ansi_defaults') AS ansi_defaults, tsql_session_prop('ansi_warnings') AS ansi_warnings,
-       tsql_session_prop('ansi_padding') AS ansi_padding, tsql_session_prop('ansi_nulls') AS ansi_nulls,
-       tsql_session_prop('concat_null_yields_null') AS concat_null_yields_null,
-       tsql_session_prop('transaction_isolation_level') AS transaction_isolation_level,
-       tsql_session_prop('lock_timeout') AS lock_timeout, tsql_session_prop('deadlock_priority') AS deadlock_priority,
-       tsql_session_prop('row_count') AS row_count, tsql_session_prop('prev_error') AS prev_error,
-       tsql_original_login() AS original_login_name, '' AS nt_domain, '' AS nt_user_name,
-       CURRENT_TIMESTAMP AS login_time, CAST(tsql_host_id() AS INTEGER) AS host_process_id,
-       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() LIMIT 1), 1) AS database_id,
-       1 AS is_user_process,
-       CAST(X'01' AS BLOB) AS security_id, CAST(NULL AS BLOB) AS context_info,
-       0 AS cpu_time, 1 AS memory_usage, 0 AS total_scheduled_time, 0 AS total_elapsed_time,
-       4 AS endpoint_id, CURRENT_TIMESTAMP AS last_request_start_time, CURRENT_TIMESTAMP AS last_request_end_time,
-       0 AS reads, 0 AS writes, 0 AS logical_reads, CAST(X'01' AS BLOB) AS original_security_id,
-       CURRENT_TIMESTAMP AS last_successful_logon, CAST(NULL AS TEXT) AS last_unsuccessful_logon,
-       0 AS unsuccessful_logons, 2 AS group_id, 1 AS authenticating_database_id, 0 AS open_transaction_count;
+SELECT s.value ->> 'id' AS session_id, s.value ->> 'login_time' AS login_time, s.value ->> 'host' AS host_name, s.value ->> 'program' AS program_name,
+       CAST(s.value ->> 'host_id' AS INTEGER) AS host_process_id, 4 AS client_version,
+       'Core Microsoft SqlClient Data Provider' AS client_interface_name, CAST(X'01' AS BLOB) AS security_id,
+       s.value ->> 'login' AS login_name, '' AS nt_domain, '' AS nt_user_name,
+       CASE s.value ->> 'running' WHEN 1 THEN 'running' ELSE 'sleeping' END AS status, unhex(s.value ->> 'context') AS context_info,
+       0 AS cpu_time, 1 AS memory_usage, 0 AS total_scheduled_time, 0 AS total_elapsed_time, 4 AS endpoint_id,
+       s.value ->> 'started' AS last_request_start_time, s.value ->> 'finished' AS last_request_end_time,
+       0 AS reads, 0 AS writes, 0 AS logical_reads, 1 AS is_user_process,
+       s.value ->> 'text_size' AS text_size,
+       s.value ->> 'language' AS language,
+       s.value ->> 'date_format' AS date_format,
+       s.value ->> 'date_first' AS date_first,
+       s.value ->> 'quoted_identifier' AS quoted_identifier,
+       s.value ->> 'arithabort' AS arithabort,
+       s.value ->> 'ansi_null_dflt_on' AS ansi_null_dflt_on,
+       s.value ->> 'ansi_defaults' AS ansi_defaults,
+       s.value ->> 'ansi_warnings' AS ansi_warnings,
+       s.value ->> 'ansi_padding' AS ansi_padding,
+       s.value ->> 'ansi_nulls' AS ansi_nulls,
+       s.value ->> 'concat_null_yields_null' AS concat_null_yields_null,
+       s.value ->> 'isolation' AS transaction_isolation_level, s.value ->> 'lock_timeout' AS lock_timeout,
+       s.value ->> 'deadlock_priority' AS deadlock_priority, s.value ->> 'row_count' AS row_count, s.value ->> 'prev_error' AS prev_error,
+       CAST(X'01' AS BLOB) AS original_security_id, s.value ->> 'login' AS original_login_name,
+       CAST(NULL AS TEXT) AS last_successful_logon, CAST(NULL AS TEXT) AS last_unsuccessful_logon,
+       CAST(NULL AS INTEGER) AS unsuccessful_logons, 2 AS group_id,
+       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> 'db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       1 AS authenticating_database_id, s.value ->> 'open_tran' AS open_transaction_count, 0 AS page_server_reads,
+       CAST(NULL AS BLOB) AS contained_availability_group_id
+FROM json_each(tsql_sessions()) s;
 
 DROP VIEW IF EXISTS __view_sys_sysdatabases;
 CREATE VIEW __view_sys_sysdatabases AS
@@ -1444,42 +1451,52 @@ FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_connections;
 CREATE VIEW __view_sys_dm_exec_connections AS
-SELECT tsql_spid() AS session_id, tsql_spid() AS most_recent_session_id, CURRENT_TIMESTAMP AS connect_time,
+SELECT s.value ->> 'id' AS session_id, s.value ->> 'id' AS most_recent_session_id, s.value ->> 'login_time' AS connect_time,
        'TCP' AS net_transport, 'TSQL' AS protocol_type, 1946157060 AS protocol_version, 4 AS endpoint_id,
        'FALSE' AS encrypt_option, 'SQL' AS auth_scheme, 0 AS node_affinity, 0 AS num_reads, 0 AS num_writes,
-       CURRENT_TIMESTAMP AS last_read, CURRENT_TIMESTAMP AS last_write, 4096 AS net_packet_size,
+       s.value ->> 'started' AS last_read, s.value ->> 'finished' AS last_write, 4096 AS net_packet_size,
        '127.0.0.1' AS client_net_address, 0 AS client_tcp_port, '127.0.0.1' AS local_net_address,
-       1434 AS local_tcp_port, printf('00000000-0000-0000-0000-%012X', tsql_spid()) AS connection_id,
-       NULL AS parent_connection_id, tsql_sql_handle() AS most_recent_sql_handle;
+       1434 AS local_tcp_port, printf('00000000-0000-0000-0000-%012X', s.value ->> 'id') AS connection_id,
+       NULL AS parent_connection_id,
+       unhex(s.value ->> 'handle') AS most_recent_sql_handle
+FROM json_each(tsql_sessions()) s;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_requests;
 CREATE VIEW __view_sys_dm_exec_requests AS
-SELECT tsql_spid() AS session_id, 0 AS request_id, CURRENT_TIMESTAMP AS start_time, 'running' AS status,
-       'SELECT' AS command, tsql_sql_handle() AS sql_handle, 0 AS statement_start_offset,
-       -1 AS statement_end_offset, NULL AS plan_handle,
-       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
-       1 AS user_id, NULL AS connection_id, 0 AS blocking_session_id, NULL AS wait_type, 0 AS wait_time,
-       'SOS_SCHEDULER_YIELD' AS last_wait_type, '' AS wait_resource,
-       tsql_session_prop('open_transaction_count') AS open_transaction_count, 1 AS open_resultset_count,
-       tsql_current_transaction_id() AS transaction_id, tsql_context_info() AS context_info,
-       0 AS percent_complete, 0 AS estimated_completion_time, 0 AS cpu_time, 0 AS total_elapsed_time,
+SELECT s.value ->> 'id' AS session_id, 0 AS request_id, s.value ->> 'started' AS start_time, s.value ->> 'status' AS status,
+       s.value ->> 'command' AS command, unhex(s.value ->> 'handle') AS sql_handle,
+       0 AS statement_start_offset, -1 AS statement_end_offset, NULL AS plan_handle,
+       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> 'db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       1 AS user_id, NULL AS connection_id, COALESCE(s.value ->> '$.wait.blocker', 0) AS blocking_session_id,
+       s.value ->> '$.wait.type' AS wait_type, COALESCE(s.value ->> '$.wait.ms', 0) AS wait_time,
+       COALESCE(s.value ->> '$.wait.type', 'SOS_SCHEDULER_YIELD') AS last_wait_type,
+       CASE WHEN s.value ->> '$.wait.row' = 1 THEN 'KEY: ' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) || ':' || (4000000 + (s.value ->> '$.wait.object') * 10 + EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = s.value ->> '$.wait.object' AND i.index_id = 1)) || ' ' || (s.value ->> '$.wait.description')
+            WHEN s.value -> '$.wait' <> 'null' THEN 'OBJECT: ' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) || ':' || COALESCE(s.value ->> '$.wait.object', 0) || ':0 '
+            ELSE '' END AS wait_resource,
+       s.value ->> 'open_tran' AS open_transaction_count, 1 AS open_resultset_count,
+       s.value ->> 'transaction' AS transaction_id,
+       unhex(s.value ->> 'context') AS context_info,
+       0 AS percent_complete, 0 AS estimated_completion_time, 0 AS cpu_time, s.value ->> 'elapsed' AS total_elapsed_time,
        0 AS scheduler_id, NULL AS task_address, 0 AS reads, 0 AS writes, 0 AS logical_reads,
-       tsql_session_prop('text_size') AS text_size, tsql_session_prop('language') AS language,
-       tsql_session_prop('date_format') AS date_format, tsql_session_prop('date_first') AS date_first,
-       tsql_session_prop('quoted_identifier') AS quoted_identifier,
-       tsql_session_prop('arithabort') AS arithabort,
-       tsql_session_prop('ansi_null_dflt_on') AS ansi_null_dflt_on,
-       tsql_session_prop('ansi_defaults') AS ansi_defaults, tsql_session_prop('ansi_warnings') AS ansi_warnings,
-       tsql_session_prop('ansi_padding') AS ansi_padding, tsql_session_prop('ansi_nulls') AS ansi_nulls,
-       tsql_session_prop('concat_null_yields_null') AS concat_null_yields_null,
-       tsql_session_prop('transaction_isolation_level') AS transaction_isolation_level,
-       tsql_session_prop('lock_timeout') AS lock_timeout,
-       tsql_session_prop('deadlock_priority') AS deadlock_priority, tsql_session_prop('row_count') AS row_count,
-       tsql_session_prop('prev_error') AS prev_error, 0 AS nest_level, 0 AS granted_query_memory,
+       s.value ->> 'text_size' AS text_size,
+       s.value ->> 'language' AS language,
+       s.value ->> 'date_format' AS date_format,
+       s.value ->> 'date_first' AS date_first,
+       s.value ->> 'quoted_identifier' AS quoted_identifier,
+       s.value ->> 'arithabort' AS arithabort,
+       s.value ->> 'ansi_null_dflt_on' AS ansi_null_dflt_on,
+       s.value ->> 'ansi_defaults' AS ansi_defaults,
+       s.value ->> 'ansi_warnings' AS ansi_warnings,
+       s.value ->> 'ansi_padding' AS ansi_padding,
+       s.value ->> 'ansi_nulls' AS ansi_nulls,
+       s.value ->> 'concat_null_yields_null' AS concat_null_yields_null,
+       s.value ->> 'isolation' AS transaction_isolation_level, s.value ->> 'lock_timeout' AS lock_timeout,
+       s.value ->> 'deadlock_priority' AS deadlock_priority, s.value ->> 'row_count' AS row_count, s.value ->> 'prev_error' AS prev_error, 0 AS nest_level, 0 AS granted_query_memory,
        0 AS executing_managed_code, 2 AS group_id, NULL AS query_hash, NULL AS query_plan_hash,
        NULL AS statement_sql_handle, NULL AS statement_context_id, 0 AS dop, NULL AS parallel_worker_count,
        NULL AS external_script_request_id, 0 AS is_resumable, NULL AS page_resource, 0 AS page_server_reads,
-       NULL AS dist_statement_id, NULL AS label;
+       NULL AS dist_statement_id, NULL AS label
+FROM json_each(tsql_sessions()) s WHERE s.value ->> 'running' = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_db_index_usage_stats;
 CREATE VIEW __view_sys_dm_db_index_usage_stats AS
@@ -1828,9 +1845,17 @@ SELECT 1 AS xml_collection_id, 4 AS schema_id, 1 AS principal_id, 'sys' AS name,
 
 DROP VIEW IF EXISTS __view_sys_dm_tran_locks;
 CREATE VIEW __view_sys_dm_tran_locks AS
-SELECT resource_type, resource_database_id, resource_associated_entity_id,
-       resource_description, request_mode, request_type, request_status, request_session_id
-FROM __sys_dm_tran_locks_cache;
+SELECT CASE l.value ->> 1 WHEN 1 THEN 'KEY' ELSE 'OBJECT' END AS resource_type, '' AS resource_subtype,
+       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = l.value ->> 2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS resource_database_id, l.value ->> 4 AS resource_description,
+       CASE l.value ->> 1 WHEN 1 THEN (4000000 + (l.value ->> 3) * 10 + EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = l.value ->> 3 AND i.index_id = 1)) ELSE l.value ->> 3 END AS resource_associated_entity_id,
+       0 AS resource_lock_partition, l.value ->> 5 AS request_mode, 'LOCK' AS request_type, l.value ->> 6 AS request_status,
+       1 AS request_reference_count, 0 AS request_lifetime, l.value ->> 0 AS request_session_id, 0 AS request_exec_context_id,
+       0 AS request_request_id, 'TRANSACTION' AS request_owner_type,
+       (SELECT s.value ->> 'transaction' FROM json_each(tsql_sessions()) s WHERE s.value ->> 'id' = l.value ->> 0) AS request_owner_id,
+       '00000000-0000-0000-0000-000000000000' AS request_owner_guid,
+       '0x' || printf('%016X', l.value ->> 0) || ':1:1' AS request_owner_lockspace_id,
+       CAST(printf('%08d', l.key) AS BLOB) AS lock_owner_address
+FROM json_each(tsql_locks()) l;
 
 DROP VIEW IF EXISTS __view_sys_dm_os_sys_info;
 CREATE VIEW __view_sys_dm_os_sys_info AS
@@ -2592,7 +2617,14 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_os_waiting_tasks;
 CREATE VIEW __view_sys_dm_os_waiting_tasks AS
-SELECT X'00' AS waiting_task_address, NULL AS session_id, NULL AS exec_context_id, NULL AS wait_duration_ms,
-       NULL AS wait_type, NULL AS resource_address, NULL AS blocking_task_address, NULL AS blocking_session_id,
-       NULL AS blocking_exec_context_id, NULL AS resource_description
-WHERE 0 = 1;
+SELECT CAST(printf('%08d', s.value ->> 'id') AS BLOB) AS waiting_task_address, s.value ->> 'id' AS session_id, 0 AS exec_context_id,
+       s.value ->> '$.wait.ms' AS wait_duration_ms, s.value ->> '$.wait.type' AS wait_type, NULL AS resource_address,
+       NULL AS blocking_task_address, s.value ->> '$.wait.blocker' AS blocking_session_id,
+       NULL AS blocking_exec_context_id,
+       CASE WHEN s.value ->> '$.wait.row' = 1
+            THEN 'keylock hobtid=' || (4000000 + (s.value ->> '$.wait.object') * 10 + EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = s.value ->> '$.wait.object' AND i.index_id = 1)) || ' dbid=' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) || ' id=lock' || printf('%x', s.value ->> 'id')
+                 || ' mode=' || (s.value ->> '$.wait.held') || ' associatedObjectId=' || (4000000 + (s.value ->> '$.wait.object') * 10 + EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = s.value ->> '$.wait.object' AND i.index_id = 1))
+            ELSE 'objectlock lockPartition=0 objid=' || COALESCE(s.value ->> '$.wait.object', 0) || ' subresource=FULL dbid=' || (SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = s.value ->> '$.wait.db' COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)
+                 || ' id=lock' || printf('%x', s.value ->> 'id') || ' mode=' || (s.value ->> '$.wait.held')
+                 || ' associatedObjectId=' || COALESCE(s.value ->> '$.wait.object', 0) END AS resource_description
+FROM json_each(tsql_sessions()) s WHERE s.value -> '$.wait' <> 'null';

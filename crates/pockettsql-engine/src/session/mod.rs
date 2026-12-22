@@ -26,7 +26,7 @@ use pockettsql_catalog::{
     find_ddl_triggers, find_fulltext_index, find_module, find_synonym, find_table,
     find_table_type, find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias,
     set_trigger_disabled, sync_configs_cache, sync_dm_hadr_replica_states_cache,
-    sync_dm_tran_locks_cache, sync_messages_cache, sync_server_role_members_cache,
+    sync_messages_cache, sync_server_role_members_cache,
     sync_syslogins_cache, upsert_module, upsert_module_parameters, upsert_trigger_with_scope,
 };
 use pockettsql_parser::{
@@ -292,6 +292,7 @@ pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
     pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    pub(crate) activity: Arc<pockettsql_catalog::activity::SessionActivity>,
     fast_stmts: FastStmtCache,
     pub(crate) conn: SessionConn,
     db_pin: Option<Arc<()>>,
@@ -783,6 +784,7 @@ impl Session {
         rt_info.spid = session_id;
         rt_info.principals = instance.shared_principals();
         rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
+        rt_info.server = Some(Arc::clone(&instance.activity));
         let runtime = Arc::new(RwLock::new(rt_info));
         let login_lower: Arc<str> = Arc::from(login_trimmed.to_ascii_lowercase());
         let inst_ptr = Arc::as_ptr(&instance);
@@ -842,9 +844,11 @@ impl Session {
         let current_db_cached = canonical.clone();
         let current_db_lower = canonical.to_ascii_lowercase();
         let synced_db_catalog_ver = instance.db_catalog_version();
+        let activity = instance.activity.register(session_id, &runtime);
         let sess = Self {
             session_id,
             instance,
+            activity,
             runtime,
             fast_stmts,
             conn,
@@ -1005,6 +1009,7 @@ impl Session {
             self.read_snap_active = p.read_snapshot_active;
             self.read_snap_epoch = p.read_snapshot_epoch;
             self.runtime = p.runtime;
+            self.activity.set_runtime(&self.runtime);
             self.synced_db_catalog_ver = p.synced_db_catalog_ver;
             self.pooled_db_keys = Some((p.canonical_db, p.db_lower));
             return Ok(());

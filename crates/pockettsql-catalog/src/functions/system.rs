@@ -87,22 +87,23 @@ pub(super) fn register_system_udfs(
                 Ok(Value::Text(serde_json::json!([id, null]).to_string()))
             }
             Some(2) if handle.len() == HANDLE_LENGTH => {
-                let runtime = rt_text.read();
-                Ok(if batch_handle(&runtime.input) == handle {
-                    Value::Text(serde_json::json!([null, runtime.input]).to_string())
-                } else {
-                    Value::Null
-                })
+                Ok(crate::activity::input_with(&rt_text, |input| batch_handle(input) == handle)
+                    .map_or(Value::Null, |input| Value::Text(serde_json::json!([null, input]).to_string())))
             }
             _ => Err(tsql_udf_err(569, 16, 4, "The handle that was passed to dm_exec_sql_text was invalid.")),
         }
     })?;
     let rt_input = Arc::clone(&runtime);
     reg_fn(conn, "tsql_input_buffer", 1, move |ctx| {
-        let runtime = rt_input.read();
-        let own = matches!(ctx.get_raw(0), ValueRef::Integer(id) if id == runtime.spid.cast_signed());
-        Ok(own.then(|| runtime.input.clone()))
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Integer(id) => u64::try_from(id).ok().and_then(|id| crate::activity::input_of(&rt_input, id)),
+            _ => None,
+        })
     })?;
+    let rt_sessions = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_sessions", 0, move |_| Ok(crate::activity::sessions_json(&rt_sessions)))?;
+    let rt_locks = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_locks", 0, move |_| Ok(crate::activity::locks_json(&rt_locks)))?;
     reg_det(conn, "tsql_module_dependencies", 1, |ctx| {
         let found = pockettsql_parser::dependencies::module_dependencies(&value_ref_to_string(ctx.get_raw(0)));
         Ok(serde_json::Value::from_iter(found.iter().map(dependency_row)).to_string())
@@ -1189,7 +1190,7 @@ fn batch_handle(text: &str) -> Vec<u8> {
     handle
 }
 
-fn sql_handle(runtime: &SessionRuntimeInfo) -> Vec<u8> {
+pub(crate) fn sql_handle(runtime: &SessionRuntimeInfo) -> Vec<u8> {
     match i32::try_from(runtime.proc_id) {
         Ok(0) | Err(_) => batch_handle(&runtime.input),
         Ok(id) => {

@@ -227,6 +227,7 @@ impl Session {
         self.ddl_trigger_rolled_back = false;
         self.instance.lock_manager.clear_session(self.session_id);
         self.record_input("");
+        self.activity.end();
         self.runtime.write().trigger_stack.clear();
         self.sync_runtime_set_options();
 
@@ -275,7 +276,15 @@ impl Session {
 
     /// Clear only at the outer request boundary. Nested SQL must not
     /// consume an attention that still applies to its calling request.
+    /// The end of a request.
     pub(super) fn finish_attention(&self) {
+        if !self.in_execute_batch {
+            self.activity.end();
+            let open = self.transaction.depth();
+            if self.runtime.read().open_transactions != open {
+                self.runtime.write().open_transactions = open;
+            }
+        }
         if !self.in_execute_batch && self.cancel_flag.load(Ordering::Acquire) {
             self.cancel_flag.store(false, Ordering::Release);
         }
@@ -1284,6 +1293,7 @@ impl Session {
     }
 
     pub(super) fn record_input(&self, text: &str) {
+        self.activity.begin();
         let mut runtime = self.runtime.write();
         runtime.input.clear();
         runtime.input.push_str(text);
@@ -1547,7 +1557,6 @@ pub(super) struct DynSysViewFlags {
     cfgs: bool,
     logins: bool,
     srv_mem: bool,
-    locks: bool,
     hadr: bool,
 }
 
@@ -1701,7 +1710,6 @@ impl Session {
                         "SYSCONFIGURES" | "SYSCURCONFIGS" => flags.cfgs = true,
                         "SYSLOGINS" => flags.logins = true,
                         "SERVER_ROLE_MEMBERS" => flags.srv_mem = true,
-                        "DM_TRAN_LOCKS" => flags.locks = true,
                         "DM_HADR_DATABASE_REPLICA_STATES" => flags.hadr = true,
                         _ => {}
                     }
@@ -1773,27 +1781,11 @@ impl Session {
                 &self.instance.list_server_role_members_detailed(),
             )?;
         }
-        if flags.locks {
-            let db_id: i64 = self
-                .instance
-                .list_databases()?
-                .into_iter()
-                .find(|(_, n, ..)| n.same_name(&self.current_db_cached))
-                .map(|(id, ..)| id)
-                .unwrap_or(1);
-            sync_dm_tran_locks_cache(
-                &self.conn,
-                db_id,
-                &self.instance.lock_manager.active_locks_snapshot(),
-            )?;
-        }
         if flags.hadr {
-            let ids: Vec<i64> = self
-                .instance
-                .list_databases()?
-                .into_iter()
-                .map(|(id, ..)| id)
-                .collect();
+            // Another connection could wait for a schema change of this transaction.
+            let ids = self.conn.prepare_cached("SELECT database_id FROM __sys_databases_cache ORDER BY 1")
+                .and_then(|mut rows| rows.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>())
+                .map_err(|e| self.map_sqlite_err(e))?;
             let is_pri = self.instance.replication_hook().is_none_or(|h| h.is_leader());
             sync_dm_hadr_replica_states_cache(&self.conn, &ids, is_pri)?;
         }

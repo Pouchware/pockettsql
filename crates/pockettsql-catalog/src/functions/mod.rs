@@ -35,6 +35,7 @@ mod json_vector;
 pub use json_vector::base64_encode_bytes;
 mod string_convert;
 mod system;
+pub(crate) use system::sql_handle;
 
 pub use datetime::{date_text_order, parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
 
@@ -94,6 +95,7 @@ pub struct SessionRuntimeInfo {
     pub quoted_identifier: bool,
     pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
     pub app_locks: Option<Arc<crate::AppLockRegistry>>,
+    pub server: Option<Arc<crate::activity::ServerActivity>>,
     pub eventdata_xml: Option<String>,
     pub open_symmetric_keys: HashMap<[u8; 16], [u8; 32]>,
     pub current_user_name: String,
@@ -184,6 +186,7 @@ impl Default for SessionRuntimeInfo {
             quoted_identifier: true,
             principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
             app_locks: None,
+            server: None,
             eventdata_xml: None,
             open_symmetric_keys: HashMap::new(),
             current_user_name: "dbo".into(),

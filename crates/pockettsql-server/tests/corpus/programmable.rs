@@ -3,6 +3,19 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "locks_are_visible_after_a_schema_change",
+            setup: "CREATE TABLE dbo.LvT (id INT PRIMARY KEY, n INT);",
+            query: "BEGIN TRAN; INSERT dbo.LvT VALUES (1, 1); ALTER TABLE dbo.LvT ADD e INT NULL;
+                    SELECT DISTINCT resource_type, request_mode, request_type, request_status, request_owner_type FROM sys.dm_tran_locks WHERE request_session_id = @@SPID AND resource_associated_entity_id = OBJECT_ID('dbo.LvT') AND request_mode = 'Sch-M';
+                    SELECT s.status, s.is_user_process, s.open_transaction_count, r.status, r.blocking_session_id, r.wait_type FROM sys.dm_exec_sessions s JOIN sys.dm_exec_requests r ON r.session_id = s.session_id WHERE s.session_id = @@SPID;
+                    SELECT RTRIM(status), RTRIM(cmd), blocked, open_tran FROM sys.sysprocesses WHERE spid = @@SPID;
+                    ROLLBACK; SELECT COUNT(*) FROM sys.dm_os_waiting_tasks WHERE session_id = @@SPID;",
+            expected_rows: vec![
+                vec!["OBJECT", "Sch-M", "LOCK", "GRANT", "TRANSACTION"], vec!["running", "1", "1", "running", "0", "NULL"],
+                vec!["runnable", "SELECT", "0", "1"], vec!["0"],
+            ],
+        },
+        Scenario {
             name: "object_id_knows_every_kind_of_object",
             setup: "CREATE TABLE dbo.OkP (id INT CONSTRAINT PK_OkP PRIMARY KEY, u INT CONSTRAINT UQ_OkP UNIQUE, n INT CONSTRAINT DF_OkP DEFAULT 5, CONSTRAINT CK_OkP CHECK (n > 0)); CREATE TABLE dbo.OkC (id INT, p INT CONSTRAINT FK_OkC REFERENCES dbo.OkP (id) ON DELETE CASCADE); CREATE SEQUENCE dbo.OkSq; CREATE SYNONYM dbo.OkSy FOR dbo.OkP;",
             query: "SELECT n, k, OBJECT_NAME(OBJECT_ID(n, k)), OBJECT_SCHEMA_NAME(OBJECT_ID('dbo.' + n)), OBJECTPROPERTY(OBJECT_ID(n), 'IsConstraint'), OBJECTPROPERTY(OBJECT_ID(n), 'CnstIsColumn'), OBJECT_ID(n, 'V')

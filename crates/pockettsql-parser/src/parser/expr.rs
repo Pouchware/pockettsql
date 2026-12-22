@@ -306,7 +306,7 @@ impl<'a> Parser<'a> {
                     args,
                 };
             } else if self.eat_tok(&TokenKind::Dot) {
-                let method = self.parse_identifier()?;
+                let method = self.parse_name_part()?;
                 if self.check_tok(&TokenKind::LParen) {
                     let args = self.parse_paren_expr_list()?;
                     expr = Expr::MethodCall {
@@ -627,7 +627,12 @@ impl<'a> Parser<'a> {
                     | TokenKind::GlobalTempTable(s),
                 ..
             }) if !is_reserved_expr_kw(&s) => {
-                let obj = self.parse_object_name()?;
+                let obj = if is_value_word(&s) {
+                    let first = self.parse_identifier()?;
+                    self.parse_name_after(first)?
+                } else {
+                    self.parse_callable_name()?
+                };
                 if self.eat_tok(&TokenKind::LParen) {
                     let fn_up = obj.table_name().to_ascii_uppercase();
                     if obj.parts.len() == 1 && fn_up == "JSON_OBJECT" {

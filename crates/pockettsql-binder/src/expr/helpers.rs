@@ -1166,9 +1166,10 @@ pub(super) fn lower_ident_expr(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
         }),
+        Err(_) if name.eq_ignore_ascii_case("CURRENT_TIME") => Err(reserved_word(name)),
         Err(_) if name.eq_ignore_ascii_case("CURRENT_DATE") => {
             if ctx.vars.compat_level() < 170 {
-                return Err(SqlError::invalid_column("CURRENT_DATE"));
+                return Err(reserved_word(name));
             }
             Ok(BoundExpr {
                 sql: "tsql_current_date()".into(),
@@ -1183,4 +1184,8 @@ pub(super) fn lower_ident_expr(
         }),
         Err(e) => Err(e),
     }
+}
+
+fn reserved_word(name: &str) -> SqlError {
+    SqlError::new(156, 15, 1, format!("Incorrect syntax near the keyword '{name}'."))
 }

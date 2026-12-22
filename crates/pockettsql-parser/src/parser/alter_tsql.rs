@@ -575,7 +575,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_kw("ALTER") {
             self.expect_kw("COLUMN")?;
-            let col_name = self.parse_identifier()?;
+            let col_name = self.parse_new_name()?;
             let hidden = self.check_kw("ADD");
             if (hidden || self.check_kw("DROP")) && self.check_kw_at(1, "HIDDEN") {
                 self.pos += 2;
@@ -626,7 +626,7 @@ impl<'a> Parser<'a> {
                         column = false;
                     }
                     let if_exists = self.parse_if_exists()?;
-                    let name = self.parse_identifier()?;
+                    let name = self.parse_new_name()?;
                     actions.push(if column {
                         AlterTableAction::DropColumn { name, if_exists }
                     } else {
@@ -754,7 +754,7 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok((v, false, true));
         }
-        let name = self.parse_identifier()?;
+        let name = self.parse_new_name()?;
         Ok((name, is_global, false))
     }
 
@@ -803,7 +803,7 @@ impl<'a> Parser<'a> {
             || self.check_kw_at(1, "INSENSITIVE")
             || self.check_kw_at(1, "SCROLL"))
         {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let mut pre_scroll = false;
             while !self.is_eof() && !self.check_kw("CURSOR") {
                 let kw = self.parse_identifier()?;

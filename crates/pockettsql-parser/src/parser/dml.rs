@@ -5,7 +5,12 @@ impl<'a> Parser<'a> {
         self.expect_kw("INSERT")?;
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
-        let table = self.parse_object_name_or_var()?;
+        // A list of columns can follow the name, which is no function.
+        let table = if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
+            self.parse_object_name_or_var()?
+        } else {
+            self.parse_object_name()?
+        };
         self.skip_table_hints()?;
 
         let columns = if self.check_tok(&TokenKind::LParen)
@@ -73,7 +78,7 @@ impl<'a> Parser<'a> {
         if self.eat_tok(&TokenKind::LParen) {
             if !self.check_tok(&TokenKind::RParen) {
                 loop {
-                    let col_name = self.parse_identifier()?;
+                    let col_name = self.parse_new_name()?;
                     let sql_type = self.parse_sql_type_or_alias()?;
                 let _ = self.eat_kw("VARYING");
                 if self.eat_kw("NOT") {
@@ -198,9 +203,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
-            let mut col = self.parse_identifier()?;
+            let mut col = self.parse_new_name()?;
             if self.eat_tok(&TokenKind::Dot) {
-                let next = self.parse_identifier()?;
+                let next = self.parse_name_part()?;
                 if next.eq_ignore_ascii_case("modify") && self.check_tok(&TokenKind::LParen) {
                     self.expect_tok(&TokenKind::LParen)?;
                     let dml = self.parse_ident_or_string()?;
@@ -438,9 +443,9 @@ impl<'a> Parser<'a> {
         self.expect_kw("SET")?;
         let mut sets = Vec::new();
         loop {
-            let mut col = self.parse_identifier()?;
+            let mut col = self.parse_new_name()?;
             if self.eat_tok(&TokenKind::Dot) {
-                col = self.parse_identifier()?;
+                col = self.parse_name_part()?;
             }
             // The source can have a column with the same name.
             let current = Expr::CompoundIdent(vec![target.to_owned(), col.clone()]);

@@ -576,7 +576,7 @@ impl<'a> Parser<'a> {
         }
         if self.check_kw("USE") {
             self.advance();
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::UseDatabase { name });
         }
         if self.check_kw("DECLARE") {
@@ -1237,7 +1237,15 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// The name of a new column or an alias.
+    /// The part of a name after a dot. `t.IDENTITYCOL` and `t.ROWGUIDCOL` read a column.
+    fn parse_name_part(&mut self) -> Result<String, SqlError> {
+        if self.check_kw("IDENTITYCOL") || self.check_kw("ROWGUIDCOL") {
+            return self.parse_identifier();
+        }
+        self.parse_new_name()
+    }
+
+    /// The name of an object, a column or an alias.
     fn parse_new_name(&mut self) -> Result<String, SqlError> {
         if matches!(self.peek(), Some(Token { kind: TokenKind::Ident(s), .. }) if is_reserved_word(s)) {
             return Err(self.unexpected());
@@ -1258,20 +1266,33 @@ impl<'a> Parser<'a> {
             }
             return Ok(ObjectName::single(format!("@{v}")));
         }
-        self.parse_object_name()
+        self.parse_callable_name()
     }
 
     fn parse_object_name(&mut self) -> Result<ObjectName, SqlError> {
         while self.eat_tok(&TokenKind::Dot) {}
-        let mut parts = vec![self.parse_identifier()?];
+        let first = self.parse_new_name()?;
+        self.parse_name_after(first)
+    }
+
+    /// The name of an object or of a function like `LEFT(...)`.
+    fn parse_callable_name(&mut self) -> Result<ObjectName, SqlError> {
+        if self.check_tok_at(1, &TokenKind::LParen) {
+            return Ok(ObjectName::single(self.parse_identifier()?));
+        }
+        self.parse_object_name()
+    }
+
+    fn parse_name_after(&mut self, first: String) -> Result<ObjectName, SqlError> {
+        let mut parts = vec![first];
         while self.eat_tok(&TokenKind::Dot) {
             if self.check_tok(&TokenKind::Dot) {
                 // `db..Table` omits schema -> treat missing middle part as "dbo"
                 parts.push("dbo".to_string());
                 self.advance();
-                parts.push(self.parse_identifier()?);
+                parts.push(self.parse_name_part()?);
             } else {
-                parts.push(self.parse_identifier()?);
+                parts.push(self.parse_name_part()?);
             }
         }
         Ok(ObjectName { parts })
@@ -1756,13 +1777,46 @@ const RESERVED_WORDS: &[&str] = &[
     "PROC", "PROCEDURE", "PUBLIC", "RAISERROR", "READ", "READTEXT", "RECONFIGURE", "REFERENCES",
     "REPLICATION", "RESTORE", "RESTRICT", "RETURN", "REVERT", "REVOKE", "RIGHT", "ROLLBACK",
     "ROWCOUNT", "ROWGUIDCOL", "RULE", "SAVE", "SCHEMA", "SELECT", "SEMANTICKEYPHRASETABLE",
+    "SEMANTICSIMILARITYDETAILSTABLE", "SEMANTICSIMILARITYTABLE",
     "SESSION_USER", "SET", "SETUSER", "SHUTDOWN", "SOME", "STATISTICS", "SYSTEM_USER", "TABLE",
     "TABLESAMPLE", "TEXTSIZE", "THEN", "TO", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE",
     "TRY_CONVERT", "TSEQUAL", "UNION", "UNIQUE", "UNPIVOT", "UPDATE", "UPDATETEXT", "USE", "USER",
     "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "WRITETEXT",
 ];
 
+/// Reserved words that are a value without an argument list.
+fn is_value_word(s: &str) -> bool {
+    ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "IDENTITYCOL", "ROWGUIDCOL",
+        "SESSION_USER", "SYSTEM_USER", "USER"].iter().any(|word| s.eq_ignore_ascii_case(word))
+}
+
 /// Words that name something only in brackets or quotes.
 fn is_reserved_word(s: &str) -> bool {
     RESERVED_WORDS.binary_search(&s.to_ascii_uppercase().as_str()).is_ok()
+}
+
+#[cfg(test)]
+mod reserved_word_tests {
+    use crate::parse_batch;
+
+    // Every error is the one of SQL Server 2022 and 2025.
+    #[test]
+    fn a_reserved_word_is_a_name_only_in_brackets() {
+        for sql in [
+            "SELECT t.Order FROM dbo.t", "SELECT * FROM dbo.User", "SELECT * FROM Plan", "EXEC dbo.Fetch",
+            "INSERT INTO Rule(a) VALUES (1)", "INSERT t(Key) VALUES (1)", "UPDATE t SET Percent = 1",
+            "UPDATE t SET t.Percent = 1", "CREATE TABLE Plan (a int)", "CREATE INDEX i ON t(Key)",
+            "ALTER TABLE t DROP COLUMN Read", "WITH Open AS (SELECT 1 AS a) SELECT 1 AS b",
+            "SELECT * FROM (VALUES (1)) v(File)", "CREATE TABLE t(a int, CONSTRAINT Check CHECK (a > 0))",
+        ] {
+            assert_eq!(parse_batch(sql).err().map(|e| e.number), Some(156), "{sql}");
+        }
+        for sql in [
+            "SELECT t.[Order], \"Key\" FROM dbo.[User] t", "SELECT USER, CURRENT_TIMESTAMP, SYSTEM_USER AS s",
+            "SELECT LEFT('a', 1), COALESCE(1, 2), RIGHT('b', 1)", "INSERT [Rule]([Key]) VALUES (1)",
+            "SELECT t.IDENTITYCOL FROM t", "SELECT Value, Type, Name, State, Status FROM t",
+        ] {
+            assert!(parse_batch(sql).is_ok(), "{sql}");
+        }
+    }
 }

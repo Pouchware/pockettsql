@@ -39,7 +39,7 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(Stmt::NoOp);
             }
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let mut collation = None;
             loop {
                 if self.eat_kw("CONTAINMENT") {
@@ -130,7 +130,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateSchema { name, elements });
         }
         if !or_alter && self.eat_kw("LOGIN") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let mut password = String::new();
             if self.eat_kw("FROM") {
                 if self.eat_kw("WINDOWS") {
@@ -219,7 +219,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateMasterKey { password });
         }
         if !or_alter && self.eat_kw("CERTIFICATE") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let mut subject = String::new();
             if self.eat_kw("WITH") {
                 self.expect_kw("SUBJECT")?;
@@ -230,7 +230,7 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("SYMMETRIC") {
             self.expect_kw("KEY")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             if self.eat_kw("AUTHORIZATION") {
                 let _ = self.parse_identifier()?;
             }
@@ -283,7 +283,7 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("ASYMMETRIC") {
             self.expect_kw("KEY")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             if self.eat_kw("AUTHORIZATION") {
                 let _ = self.parse_identifier()?;
             }
@@ -327,7 +327,7 @@ impl<'a> Parser<'a> {
         if !or_alter && self.eat_kw("COLUMN") {
             if self.eat_kw("MASTER") {
                 self.expect_kw("KEY")?;
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 self.expect_kw("WITH")?;
                 self.expect_tok(&TokenKind::LParen)?;
                 let mut provider = String::new();
@@ -353,7 +353,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("ENCRYPTION")?;
             self.expect_kw("KEY")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             self.expect_kw("WITH")?;
             self.expect_kw("VALUES")?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -430,7 +430,7 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("PARTITION") {
             if self.eat_kw("FUNCTION") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 self.expect_tok(&TokenKind::LParen)?;
                 let input_type = self.parse_sql_type_or_alias()?;
                 self.expect_tok(&TokenKind::RParen)?;
@@ -463,7 +463,7 @@ impl<'a> Parser<'a> {
                 });
             }
             if self.eat_kw("SCHEME") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 self.expect_kw("AS")?;
                 self.expect_kw("PARTITION")?;
                 let function_name = self.parse_identifier()?;
@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
 
         if !or_alter && self.eat_kw("SPATIAL") {
             self.expect_kw("INDEX")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             self.expect_kw("ON")?;
             let table = self.parse_object_name()?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -654,7 +654,7 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("FULLTEXT") {
             if self.eat_kw("CATALOG") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 let mut is_default = false;
                 if self.eat_kw("AS") {
                     self.expect_kw("DEFAULT")?;
@@ -716,7 +716,7 @@ impl<'a> Parser<'a> {
         }
 
         if !or_alter && self.eat_kw("USER") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let mut login = None;
             if self.eat_kw("FOR") {
                 self.expect_kw("LOGIN")?;
@@ -733,7 +733,7 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("APPLICATION") {
             self.expect_kw("ROLE")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             self.expect_kw("WITH")?;
             let mut password = String::new();
             let mut default_schema = None;
@@ -758,14 +758,14 @@ impl<'a> Parser<'a> {
             });
         }
         if !or_alter && self.eat_kw("ROLE") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             if self.eat_kw("AUTHORIZATION") {
                 let _ = self.parse_identifier()?;
             }
             return Ok(Stmt::CreateRole { name });
         }
         if !or_alter && self.eat_kw("SERVER") && self.eat_kw("ROLE") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let authorization = if self.eat_kw("AUTHORIZATION") {
                 Some(self.parse_identifier()?)
             } else {
@@ -816,7 +816,7 @@ impl<'a> Parser<'a> {
         let unique = self.eat_kw("UNIQUE");
         let clustered = self.parse_clustering().unwrap_or(false);
         if self.eat_kw("STATISTICS") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             self.expect_kw("ON")?;
             let table = self.parse_object_name()?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -840,7 +840,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("INDEX") {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             self.expect_kw("ON")?;
             let table = self.parse_object_name()?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -850,7 +850,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("INCLUDE") {
                 self.expect_tok(&TokenKind::LParen)?;
                 while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
-                    included_columns.push(self.parse_identifier()?);
+                    included_columns.push(self.parse_new_name()?);
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }
@@ -1107,7 +1107,7 @@ impl<'a> Parser<'a> {
             } else if self.check_kw("CONSTRAINT") {
                 let saved = self.pos;
                 self.advance(); // CONSTRAINT
-                let cname = self.parse_identifier()?;
+                let cname = self.parse_new_name()?;
                 if self.eat_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
                     let clustered = self.parse_clustering();
@@ -1279,7 +1279,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_table_constraint(&mut self) -> Result<TableConstraint, SqlError> {
         let name = if self.eat_kw("CONSTRAINT") {
-            Some(self.parse_identifier()?)
+            Some(self.parse_new_name()?)
         } else {
             None
         };
@@ -1377,7 +1377,7 @@ impl<'a> Parser<'a> {
     /// An index inside a table declaration, after the word INDEX. A column that
     /// declares an index is its key, unless the index lists other columns.
     fn parse_inline_index(&mut self, column: Option<&str>) -> Result<TableConstraint, SqlError> {
-        let name = self.parse_identifier()?;
+        let name = self.parse_new_name()?;
         let unique = self.eat_kw("UNIQUE");
         let clustered = self.parse_clustering() == Some(true);
         let columns = match column {
@@ -1423,7 +1423,7 @@ impl<'a> Parser<'a> {
         let mut cols = Vec::new();
         let mut descending = Vec::new();
         loop {
-            cols.push(self.parse_identifier()?);
+            cols.push(self.parse_new_name()?);
             descending.push(!self.eat_kw("ASC") && self.eat_kw("DESC"));
             if !self.eat_tok(&TokenKind::Comma) { break; }
         }
@@ -1433,7 +1433,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, SqlError> {
         let mut cols = Vec::new();
         loop {
-            cols.push(self.parse_identifier()?);
+            cols.push(self.parse_new_name()?);
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
@@ -1460,7 +1460,7 @@ impl<'a> Parser<'a> {
                 return Ok(Stmt::NoOp);
             }
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropDatabase { name, if_exists });
         }
         if self.eat_kw("MASTER") || self.eat_kw("CERTIFICATE") || self.eat_kw("CREDENTIAL") || self.eat_kw("XML") {
@@ -1477,22 +1477,22 @@ impl<'a> Parser<'a> {
         if self.eat_kw("COLUMN") {
             if self.eat_kw("MASTER") {
                 self.expect_kw("KEY")?;
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 return Ok(Stmt::DropColumnMasterKey { name });
             }
             self.expect_kw("ENCRYPTION")?;
             self.expect_kw("KEY")?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropColumnEncryptionKey { name });
         }
         if self.eat_kw("SCHEMA") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropSchema { name, if_exists });
         }
         if self.eat_kw("LOGIN") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropLogin { name, if_exists });
         }
         if self.eat_kw("TABLE") {
@@ -1621,11 +1621,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("PARTITION") {
             if self.eat_kw("FUNCTION") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 return Ok(Stmt::DropPartitionFunction { name });
             }
             if self.eat_kw("SCHEME") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 return Ok(Stmt::DropPartitionScheme { name });
             }
             return Err(self.unexpected());
@@ -1658,37 +1658,37 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("USER") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropUser { name, if_exists });
         }
         if self.eat_kw("SYMMETRIC") {
             self.expect_kw("KEY")?;
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let _ = self.eat_kw("REMOVE") && self.eat_kw("PROVIDER") && self.eat_kw("KEY");
             return Ok(Stmt::DropSymmetricKey { name, if_exists });
         }
         if self.eat_kw("ASYMMETRIC") {
             self.expect_kw("KEY")?;
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let _ = self.eat_kw("REMOVE") && self.eat_kw("PROVIDER") && self.eat_kw("KEY");
             return Ok(Stmt::DropAsymmetricKey { name, if_exists });
         }
         if self.eat_kw("APPLICATION") {
             self.expect_kw("ROLE")?;
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropApplicationRole { name, if_exists });
         }
         if self.eat_kw("ROLE") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropRole { name, if_exists });
         }
         if self.eat_kw("SERVER") && self.eat_kw("ROLE") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             return Ok(Stmt::DropServerRole { name, if_exists });
         }
         if self.eat_kw("SECURITY") {
@@ -1699,7 +1699,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("FULLTEXT") {
             if self.eat_kw("CATALOG") {
-                let name = self.parse_identifier()?;
+                let name = self.parse_new_name()?;
                 return Ok(Stmt::DropFullTextCatalog { name });
             }
             if self.eat_kw("INDEX") {
@@ -1729,7 +1729,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("INDEX") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let table = if self.eat_kw("ON") {
                 Some(self.parse_object_name()?)
             } else {

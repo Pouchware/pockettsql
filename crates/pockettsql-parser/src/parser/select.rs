@@ -453,7 +453,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_cte_list(&mut self) -> Result<Vec<Cte>, SqlError> {
         let mut ctes = Vec::new();
         loop {
-            let name = self.parse_identifier()?;
+            let name = self.parse_new_name()?;
             let columns = if self.eat_tok(&TokenKind::LParen) {
                 let cols = self.parse_ident_list()?;
                 self.expect_tok(&TokenKind::RParen)?;
@@ -914,7 +914,7 @@ impl<'a> Parser<'a> {
                     return Ok(SelectItem::QualifiedWildcard(ObjectName { parts }));
                 }
                 self.advance(); // .
-                if let Ok(seg) = self.parse_identifier() {
+                if let Ok(seg) = self.parse_name_part() {
                     parts.push(seg);
                 } else {
                     break;
@@ -1193,9 +1193,9 @@ impl<'a> Parser<'a> {
             } else {
                 self.expect_kw("UNPIVOT")?;
                 self.expect_tok(&TokenKind::LParen)?;
-                let val_col = self.parse_identifier()?;
+                let val_col = self.parse_new_name()?;
                 self.expect_kw("FOR")?;
-                let for_col = self.parse_identifier()?;
+                let for_col = self.parse_new_name()?;
                 self.expect_kw("IN")?;
                 self.expect_tok(&TokenKind::LParen)?;
                 let in_cols = self.parse_ident_list()?;
@@ -1318,7 +1318,7 @@ impl<'a> Parser<'a> {
                     .parse_optional_alias(false)?
                     .ok_or_else(|| self.syntax_err("XML .nodes() requires a table alias."))?;
                 let col_alias = if self.eat_tok(&TokenKind::LParen) {
-                    let c = self.parse_identifier()?;
+                    let c = self.parse_new_name()?;
                     self.expect_tok(&TokenKind::RParen)?;
                     c
                 } else {
@@ -1424,7 +1424,7 @@ impl<'a> Parser<'a> {
                     .parse_optional_alias(false)?
                     .ok_or_else(|| self.syntax_err("XML .nodes() requires a table alias."))?;
                 let col_alias = if self.eat_tok(&TokenKind::LParen) {
-                    let c = self.parse_identifier()?;
+                    let c = self.parse_new_name()?;
                     self.expect_tok(&TokenKind::RParen)?;
                     c
                 } else {
@@ -1448,7 +1448,7 @@ impl<'a> Parser<'a> {
                 let mut cols = Vec::new();
                 if !self.check_tok(&TokenKind::RParen) {
                     loop {
-                        let col_name = self.parse_identifier()?;
+                        let col_name = self.parse_new_name()?;
                         let sql_type = self.parse_sql_type_or_alias()?;
                 let _ = self.eat_kw("VARYING");
                 if self.eat_kw("NOT") {

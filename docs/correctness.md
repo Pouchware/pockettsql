@@ -490,6 +490,20 @@ the longer char. `COALESCE` of an nchar and a longer char does not pad yet.
 `HOST_NAME()`, `APP_NAME()` and `PROGRAM_NAME()` show the names that the client has sent. Earlier
 versions returned a constant.
 
+### Reserved words as names
+
+Measured on SQL Server 2022 and 2025 with 185 words in 25 positions. A reserved word is a name only in
+brackets or quotes, also after a dot: `t.Order`, `dbo.User` and `CREATE TABLE Plan (...)` give error 156.
+Earlier versions accepted them, so a query could pass here and fail on the server. `t.IDENTITYCOL` and
+`t.ROWGUIDCOL` are columns. `CURRENT_DATE` is a value at compatibility level 170 and gives 156 below it.
+
+Differences that remain: the server reports more errors after the first one, `HOLDLOCK` and `INDEX`
+give 1018 there, and a function word without its argument list (`WHERE LEFT = 1`) gives 102 there.
+
+`STRING_AGG(COALESCE(CAST(c AS nvarchar(max)), N''), ...) WITHIN GROUP (ORDER BY id DESC)` beside a
+`CAST(COUNT(...) AS bigint)` ignores the ORDER BY on SQL Server 2022 CU28, not on 2025. PocketTSQL
+keeps the order at every level.
+
 ### TOP and identity scope
 
 The complete serial workspace at 6d029c3 passed 249 tests. Subsequent

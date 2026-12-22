@@ -635,7 +635,8 @@ pub struct CompiledWritePlan {
     pub sqlite_sql: Box<str>,
     pub shard_sql: Arc<str>,
     pub slots: Box<[CompiledParamSlot]>,
-    pub track_identity: bool,
+    /// The target when its rows get identity values.
+    pub identity_table: Option<Arc<pockettsql_catalog::TableMeta>>,
     pub filegroup: Arc<str>,
     pub shard_path: Option<std::path::PathBuf>,
     pub shard_handle: std::sync::OnceLock<pockettsql_catalog::ShardWriterHandle>,

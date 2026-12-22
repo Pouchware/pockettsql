@@ -439,6 +439,20 @@ failed inserts, rollback races, crashes, native rowid range and reseed
 semantics on empty tables, TOP, temporary objects and bulk paths. Recheck
 the cost of writer acquisition and catalog triggers under contention.
 
+### Identity values of failed inserts
+
+Measured on SQL Server 2022 and 2025. A row that fails has used its identity value, like the rows
+before it in the same statement: NULL (515), CHECK and foreign key (547), a repeated key (2601,
+2627), truncation (2628) and conversion errors. Earlier versions kept the value only for a repeated
+key. The compiled write path gives a failed insert to the general path, which keeps the counter.
+
+Differences that remain:
+
+- `INSERT ... SELECT` whose select list fails, and a failed multi-row insert into a table without a
+  unique index, use one value and not one for every row up to the failure.
+- A failed insert in `MERGE` uses no value.
+- An explicit value of a failed insert with `IDENTITY_INSERT` does not move the counter.
+
 ### TOP and identity scope
 
 The complete serial workspace at 6d029c3 passed 249 tests. Subsequent
@@ -4503,6 +4517,19 @@ Differences that remain:
 - `nvarchar` values with two collations are joined; the server gives 451. `CONCAT` gives 468.
 - `UPPER` and `LOWER` of a UTF-8 value keep the declared length; the server makes it longer.
 - `CHECKSUM` and `BINARY_CHECKSUM` have other values than on the server.
+
+### FOR JSON AUTO and FOR XML AUTO
+
+Measured on SQL Server 2022 and 2025. The tables of a join nest in the order of their first column,
+also with `SELECT *` and columns without a qualifier. Consecutive rows with the same values share an
+object. An expression belongs to the column before it. A table without an alias has the name that
+FROM gives it, so `dbo.Orders` stays `dbo.Orders`. `OPENJSON` and `STRING_SPLIT` are no tables.
+Earlier versions gave flat rows for JSON.
+
+### PIVOT and UNPIVOT over a join
+
+`a JOIN b ON ... PIVOT (...)` pivots the whole join (156 in earlier versions). `UNPIVOT` has the
+value before the name in `SELECT *`.
 
 ### Databases with another collation
 

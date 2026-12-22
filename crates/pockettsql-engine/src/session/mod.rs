@@ -191,7 +191,7 @@ pub enum CompiledDmlOutcome {
         op: pockettsql_catalog::PendingWriteOp,
         single_input: Option<Arc<pockettsql_binder::binder::SingleInsertInput>>,
         cur_cmd: u16,
-        track_identity: bool,
+        identity_table: Option<Arc<TableMeta>>,
         qs_entry: Option<Arc<pockettsql_catalog::QueryStoreEntry>>,
         started: Option<std::time::Instant>,
     },

@@ -774,7 +774,9 @@ fn custom_identity_checks_only_allocated_rows_in_every_source() {
         let sql = format!("INSERT NarrowId(v) {source}");
         assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8115, "{sql}");
     }
-    s.execute_batch("INSERT NarrowId(v) SELECT v FROM TwoRows").unwrap();
+    // The failed rows have used the values up to the limit.
+    assert_eq!(s.execute_batch("INSERT NarrowId(v) SELECT v FROM TwoRows").unwrap_err().number, 8115);
+    s.execute_batch("IF IDENT_CURRENT('NarrowId') <> 255 THROW 50000, 'unexpected', 1;").unwrap();
     assert_eq!(s.execute_batch("INSERT NarrowId DEFAULT VALUES").unwrap_err().number, 8115);
 }
 

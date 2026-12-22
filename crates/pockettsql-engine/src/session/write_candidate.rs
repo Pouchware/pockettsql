@@ -73,6 +73,44 @@ impl Session {
         allocate: bool,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        let mut attempts = Some(0);
+        let result = self.observed_insert(ins, target, allocate, &mut attempts, outputs);
+        let Err(error) = result else { return Ok(()) };
+        let table = match target {
+            Some(table) if ins.table.db_name().is_none() => Some(table.clone()),
+            Some(_) => None,
+            None => self.temp_tables.get(&ins.table.table_name().name_key()).cloned(),
+        };
+        if let (Some(table), Some(attempts)) = (table, attempts)
+            && fails_on_a_row(&error)
+            && !ins.columns.iter().any(|name| table.columns.iter().any(|c| c.is_identity && c.name.same_name(name)))
+        {
+            let exhausted = error.number == 8115 && error.message.contains("converting IDENTITY");
+            self.retain_failed_identity(&table, if exhausted { i64::MAX } else { attempts.max(1) })?;
+        }
+        Err(error)
+    }
+
+    /// A row that fails has used its identity value, like the rows before it.
+    pub(super) fn retain_failed_identity(&mut self, table: &TableMeta, attempts: i64) -> Result<(), SqlError> {
+        if self.identity_insert_table.is_some() || !table.columns.iter().any(|c| c.is_identity)
+            || table.object_id > 0 && self.triggers_for_table_cached(table.object_id)?.iter().any(|t| t.is_instead_of)
+        {
+            return Ok(());
+        }
+        self.with_write_scope(true, &mut Vec::new(), |s, _| s.retain_identity_prefix(table, attempts).map(drop))
+    }
+
+    /// `counted` is the number of rows up to the one that failed, or zero when
+    /// nothing has counted them. Without a value their identities are kept.
+    fn observed_insert(
+        &mut self,
+        ins: &InsertStmt,
+        target: Option<&TableMeta>,
+        allocate: bool,
+        counted: &mut Option<i64>,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
         if target.is_none() && !pockettsql_binder::binder::simple_insert_operands(ins)
             && let Some(table) = self.temp_tables.get(&ins.table.table_name().name_key()).cloned()
@@ -80,7 +118,7 @@ impl Session {
         {
             // Observe the rows, so that the error can name the duplicate value.
             return self.with_constraint_guard(None, true, outputs, |s, out| {
-                s.with_write_candidate(&table, None, &mut 0, out, |s, out| s.exec_insert_with_triggers(ins, out))
+                s.with_write_candidate(&table, None, counted.insert(0), out, |s, out| s.exec_insert_with_triggers(ins, out))
             });
         }
         if let Some(source) = local
@@ -92,7 +130,7 @@ impl Session {
                 self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
             && self.triggers_for_table_cached(source.object_id)?.is_empty()
         {
-            return self.guarded_output_insert(ins, source, &dest, names, outputs);
+            return self.guarded_output_insert(ins, source, &dest, names, counted, outputs);
         }
         let mut capture = local;
         let retain = if let Some(table) = local
@@ -139,7 +177,9 @@ impl Session {
                 }
             };
             let Some(table) = retain else {
-                return insert(s, out, &mut attempts);
+                let result = insert(s, out, &mut attempts);
+                *counted = Some(attempts);
+                return result;
             };
             s.with_write_scope(true, out, |s, out| {
                 let result = insert(s, out, &mut attempts);
@@ -149,11 +189,14 @@ impl Session {
                         conflict = Some(e);
                         Ok(())
                     }
-                    other => other,
+                    other => {
+                        *counted = Some(attempts);
+                        other
+                    }
                 }
             })
         })?;
-        conflict.map_or(Ok(()), Err)
+        conflict.map_or(Ok(()), |error| { *counted = None; Err(error) })
     }
 
     // Both tables must roll back before retaining either counter. The outer
@@ -164,6 +207,7 @@ impl Session {
         source: &TableMeta,
         dest: &TableMeta,
         dest_names: &[String],
+        counted: &mut Option<i64>,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let mut conflict = None;
@@ -201,7 +245,7 @@ impl Session {
                 other => other,
             }
         })?;
-        conflict.map_or(Ok(()), Err)
+        conflict.map_or(Ok(()), |error| { *counted = None; Err(error) })
     }
 
     // Both the dispatcher and the compiled RPC admission check use this
@@ -307,10 +351,11 @@ impl Session {
         let s = self;
         if let Some(id) = table.custom_identity() {
             let range = s.identity_range(table.object_id, id)?;
-            let last = range.at(attempts - 1)?;
+            let Some(last) = range.after(attempts) else { return Ok(range.base) };
             s.conn
                 .execute(
-                    "UPDATE main.__sys_identity_state SET last_value=?1 WHERE object_id=?2",
+                    &format!("UPDATE {} SET last_value=?1 WHERE object_id=?2",
+                        pockettsql_catalog::schema::identity_state_table(table.object_id)),
                     params![last, table.object_id],
                 )
                 .map_err(|e| s.map_sqlite_err(e))?;
@@ -354,6 +399,12 @@ impl Session {
             Some((row.values.get(index)?.clone(), row.columns[index].1.clone()))
         }).collect()
     }
+}
+
+/// Errors that a value or a constraint of one row gives.
+pub(super) fn fails_on_a_row(error: &SqlError) -> bool {
+    matches!(error.number, 220 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 295 | 296 | 515 | 517 | 547
+        | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
 }
 
 /// The stored value and the type of every column of a key.

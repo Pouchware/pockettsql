@@ -264,6 +264,20 @@ pub struct IdentityRange {
 }
 
 impl IdentityRange {
+    /// The value that `rows` rows leave in the counter. Rows past the limit of
+    /// the type have none, so the last value of the type stays.
+    pub fn after(&self, rows: i64) -> Option<i64> {
+        let (mut valid, mut invalid) = (0, rows);
+        if let Ok(last) = self.at(rows - 1) {
+            return Some(last);
+        }
+        while invalid - valid > 1 {
+            let middle = valid + (invalid - valid) / 2;
+            if self.at(middle - 1).is_ok() { valid = middle } else { invalid = middle }
+        }
+        self.at(valid - 1).ok()
+    }
+
     pub fn at(&self, offset: i64) -> Result<i64, SqlError> {
         if offset < 0 {
             return Err(SqlError::internal("Negative identity row offset."));

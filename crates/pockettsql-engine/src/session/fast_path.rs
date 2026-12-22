@@ -955,7 +955,7 @@ impl Session {
                         sqlite_sql: Box::from(bound.sql.as_str()),
                         shard_sql,
                         slots: slots.into_boxed_slice(),
-                        track_identity: bound.track_identity,
+                        identity_table: bound.track_identity.then(|| Arc::new(tm.clone())),
                         filegroup: Arc::from(filegroup.as_str()),
                         shard_path,
                         shard_handle: std::sync::OnceLock::new(),
@@ -1100,7 +1100,7 @@ impl Session {
                 op,
                 single_input: plan.single_input.clone(),
                 cur_cmd: plan.tds_cur_cmd,
-                track_identity: plan.track_identity,
+                identity_table: plan.identity_table.clone(),
                 qs_entry: plan.qs_entry.clone(),
                 started,
             }));
@@ -1168,7 +1168,8 @@ impl Session {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
             // The general path knows the target and names the foreign key.
-            if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error) {
+            // It also keeps the identity value of the row that failed.
+            if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error) || plan.identity_table.is_some() {
                 return Ok(None);
             }
             let mut values = Vec::new();
@@ -1192,7 +1193,7 @@ impl Session {
             return Err(self.statement_failure(&error, true).diagnostic(error));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
-        let track_identity = plan.track_identity;
+        let track_identity = plan.identity_table.is_some();
         let cur_cmd = plan.tds_cur_cmd;
         drop(guard);
 
@@ -1248,11 +1249,12 @@ impl Session {
         &mut self,
         outcome: CompiledDmlOutcome,
     ) -> Result<(u64, u16), SqlError> {
-        let (mut op, single_input, cur_cmd, track_identity, qs_entry, started) = match outcome {
+        let (mut op, single_input, cur_cmd, identity_table, qs_entry, started) = match outcome {
             CompiledDmlOutcome::Done { row_count, cur_cmd } => return Ok((row_count, cur_cmd)),
-            CompiledDmlOutcome::Pending { op, single_input, cur_cmd, track_identity, qs_entry, started } =>
-                (op, single_input, cur_cmd, track_identity, qs_entry, started),
+            CompiledDmlOutcome::Pending { op, single_input, cur_cmd, identity_table, qs_entry, started } =>
+                (op, single_input, cur_cmd, identity_table, qs_entry, started),
         };
+        let track_identity = identity_table.is_some();
         let res = (&mut op).await;
         // `WriteCoordinator` already updates `batches_committed`, `ops_committed`, and
         // `db_write_epoch` once per committed WAL batch (avoiding 64x cache-line RMWs here).
@@ -1299,6 +1301,9 @@ impl Session {
                 let verb = std::mem::replace(&mut self.current_dml_verb, dml_verb(cur_cmd));
                 let error = self.map_sqlite_err_inner(sqlite_err, row);
                 self.current_dml_verb = verb;
+                if let Some(table) = identity_table && super::write_candidate::fails_on_a_row(&error) {
+                    self.retain_failed_identity(&table, 1)?;
+                }
                 Err(self.statement_failure(&error, true).diagnostic(error))
             }
             Err(sql_err) => Err(sql_err),

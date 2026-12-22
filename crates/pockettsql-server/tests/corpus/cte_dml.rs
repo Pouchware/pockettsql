@@ -3,6 +3,32 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "a_failed_insert_uses_its_identity_values",
+            setup: "CREATE TABLE FailId (id INT IDENTITY PRIMARY KEY, a INT NOT NULL, b INT CHECK (b > 0), c INT UNIQUE, d VARCHAR(2)); CREATE TABLE FailPlain (id INT IDENTITY(100, -10), a INT NOT NULL);",
+            query: "INSERT FailId (a, c) VALUES (1, 1);
+                    BEGIN TRY INSERT FailId (a) VALUES (NULL) END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    BEGIN TRY INSERT FailId (a, b) VALUES (1, 0) END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    BEGIN TRY INSERT FailId (a, d) VALUES (1, 'abc') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    BEGIN TRY INSERT FailId (a, c) VALUES (1, 1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    BEGIN TRY INSERT FailId (a, c) VALUES (1, 5), (NULL, 6), (1, 7) END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    BEGIN TRY EXEC sp_executesql N'INSERT INTO FailId (a) VALUES (@a)', N'@a INT', NULL END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, IDENT_CURRENT('FailId') AS i END CATCH;
+                    INSERT FailId (a, c) VALUES (2, 8); SELECT id, a FROM FailId ORDER BY id;
+                    BEGIN TRY INSERT FailPlain VALUES (NULL) END TRY BEGIN CATCH END CATCH; INSERT FailPlain VALUES (1); SELECT id FROM FailPlain;
+                    CREATE TABLE #f (id INT IDENTITY, a INT NOT NULL); BEGIN TRY INSERT #f VALUES (NULL) END TRY BEGIN CATCH END CATCH; INSERT #f VALUES (1); SELECT id FROM #f;",
+            expected_rows: vec![
+                vec!["515", "2"],
+                vec!["547", "3"],
+                vec!["2628", "4"],
+                vec!["2627", "5"],
+                vec!["515", "7"],
+                vec!["515", "8"],
+                vec!["1", "1"],
+                vec!["9", "2"],
+                vec!["90"],
+                vec!["2"],
+            ],
+        },
+        Scenario {
             name: "cte_chained_with_column_aliases",
             setup: "",
             query: "WITH a(x) AS (SELECT 10 UNION ALL SELECT 20), b(x, y) AS (SELECT x, x * 2 FROM a) SELECT x, y FROM b ORDER BY x;",

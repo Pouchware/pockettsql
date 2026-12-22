@@ -133,10 +133,17 @@ impl Parser<'_> {
         let line = self.current_line();
         let if_exists = self.parse_if_exists()?;
         let mut drops = Vec::new();
+        let mut old_form = None;
         loop {
             let mut written = self.parse_object_name()?;
             let name = written.parts.pop().unwrap_or_default();
-            let table = if written.parts.is_empty() {
+            let old = !written.parts.is_empty();
+            if old_form.is_some_and(|first| first != old) {
+                return Err(SqlError::new(10602, 16, 1,
+                    "Mixing old and new syntax in CREATE/ALTER/DROP INDEX statement is not allowed.").with_line(line));
+            }
+            old_form = Some(old);
+            let table = if !old {
                 if !self.eat_kw("ON") {
                     return Err(SqlError::new(159, 15, 1,
                         "Must specify the table name and index name for the DROP INDEX statement.").with_line(line));

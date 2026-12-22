@@ -536,7 +536,11 @@ pub fn require_index_partition(conn: &Connection, table: &TableMeta, index: Opti
         Some(name) => match indexes.iter().find(|(found, _)| found.same_name(name)) {
             None => Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{name}'."))),
             Some((_, None)) => Err(not_partitioned(name)),
-            Some((_, Some(_))) => place.map_or(Ok(()), |place| require_number(&place, "index", name, number)),
+            Some((_, Some(_))) => match place {
+                Some(place) if !(1..=place.fanout).contains(&number) => Err(SqlError::new(7730, 16, 1, format!(
+                    "Alter index statement failed because partition number {number} does not exist in index '{name}'."))),
+                _ => Ok(()),
+            },
         },
         None => match indexes.iter().find(|(_, scheme)| scheme.is_none()) {
             Some((name, _)) => Err(SqlError::new(7735, 16, 1, format!(

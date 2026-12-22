@@ -2949,6 +2949,12 @@ Local tests cover cancellation during reader drain and indefinite waits.
 Pending areas include inline admission races, bulk copy, queued commit,
 cancellation after SQLite begins writing and disconnect cleanup.
 
+The test sees the write wait for the lock on SQL Server, but only waits 150 ms
+on PocketTSQL. On a busy machine the attention can arrive before the lock, and
+then 3621 is missing. Measured with `MarsCancelBlockedWriteAllocations`: the
+difference appears with a delay of 0 ms and not with 3, 10 or 150 ms. The test
+stays strict until PocketTSQL shows lock waits in `sys.dm_exec_requests`.
+
 ### Request-scoped attention and durable outcomes
 
 Clearing attention on worker entry lost pending requests. Removing that

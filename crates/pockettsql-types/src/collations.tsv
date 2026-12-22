@@ -1,0 +1,178 @@
+Albanian	1250	1052	0	80	Albanian
+Albanian_100	1250	1052	2	100	Albanian-100
+Arabic	1256	1025	0	80	Arabic
+Arabic_100	1256	1025	2	100	Arabic-100
+Assamese_100	0	1101	2	100	Assamese-100
+Azeri_Cyrillic_100	1251	2092	2	100	Azeri-Cyrillic-100
+Azeri_Latin_100	1254	1068	2	100	Azeri-Latin-100
+Bashkir_100	1251	1133	2	100	Bashkir-100
+Bengali_100	0	1093	2	100	Bengali-100
+Bosnian_Cyrillic_100	1251	8218	2	100	Bosnian-Cyrillic-100
+Bosnian_Latin_100	1250	5146	2	100	Bosnian-Latin-100
+Breton_100	1252	1150	2	100	Breton-100
+Chinese_Hong_Kong_Stroke_90	950	3076	1	100	Chinese-Hong-Kong-Stroke-90
+Chinese_PRC	936	2052	0	80	Chinese-PRC
+Chinese_PRC_90	936	2052	1	100	Chinese-PRC-90
+Chinese_PRC_Stroke	936	133124	0	80	Chinese-PRC-Stroke
+Chinese_PRC_Stroke_90	936	133124	1	100	Chinese-PRC-Stroke-90
+Chinese_Simplified_Pinyin_100	936	2052	2	100	Chinese-Simplified-Pinyin-100
+Chinese_Simplified_Pinyin_160	0	2052	4	160	Chinese-Simplified-Pinyin-160
+Chinese_Simplified_Stroke_Order_100	936	133124	2	100	Chinese-Simplified-Stroke-Order-100
+Chinese_Simplified_Stroke_Order_160	0	133124	4	160	Chinese-Simplified-Stroke-Order-160
+Chinese_Taiwan_Bopomofo	950	197636	0	80	Chinese-Taiwan-Bopomofo
+Chinese_Taiwan_Bopomofo_90	950	197636	1	100	Chinese-Taiwan-Bopomofo-90
+Chinese_Taiwan_Stroke	950	1028	0	80	Chinese-Taiwan-Stroke
+Chinese_Taiwan_Stroke_90	950	1028	1	100	Chinese-Taiwan-Stroke-90
+Chinese_Traditional_Bopomofo_100	950	197636	2	100	Chinese-Traditional-Bopomofo-100
+Chinese_Traditional_Pinyin_100	950	5124	2	100	Chinese-Traditional-Pinyin-100
+Chinese_Traditional_Stroke_Count_100	950	1028	2	100	Chinese-Traditional-Stroke-Count-100
+Chinese_Traditional_Stroke_Order_100	950	136196	2	100	Chinese-Traditional-Stroke-Order-100
+Corsican_100	1252	1155	2	100	Corsican-100
+Croatian	1250	1050	0	80	Croatian
+Croatian_100	1250	1050	2	100	Croatian-100
+Cyrillic_General	1251	1049	0	80	Cyrillic-General
+Cyrillic_General_100	1251	1049	2	100	Cyrillic-General-100
+Czech	1250	1029	0	80	Czech
+Czech_100	1250	1029	2	100	Czech-100
+Danish_Greenlandic_100	1252	1030	2	100	Danish-Greenlandic-100
+Danish_Norwegian	1252	1030	0	80	Danish-Norwegian
+Dari_100	1256	1164	2	100	Dari-100
+Divehi_100	0	1125	2	100	Divehi-100
+Divehi_90	0	1125	1	100	Divehi-90
+Estonian	1257	1061	0	80	Estonian
+Estonian_100	1257	1061	2	100	Estonian-100
+Finnish_Swedish	1252	1035	0	80	Finnish-Swedish
+Finnish_Swedish_100	1252	1035	2	100	Finnish-Swedish-100
+French	1252	1036	0	80	French
+French_100	1252	1036	2	100	French-100
+Frisian_100	1252	1122	2	100	Frisian-100
+Georgian_Modern_Sort	1252	66615	0	80	Georgian-Modern-Sort
+Georgian_Modern_Sort_100	1252	66615	2	100	Georgian-Modern-Sort-100
+German_PhoneBook	1252	66567	0	80	German-PhoneBook
+German_PhoneBook_100	1252	66567	2	100	German-PhoneBook-100
+Greek	1253	1032	0	80	Greek
+Greek_100	1253	1032	2	100	Greek-100
+Hebrew	1255	1037	0	80	Hebrew
+Hebrew_100	1255	1037	2	100	Hebrew-100
+Hungarian	1250	1038	0	80	Hungarian
+Hungarian_100	1250	1038	2	100	Hungarian-100
+Hungarian_Technical	1250	66574	0	80	Hungarian-Technical
+Hungarian_Technical_100	1250	66574	2	100	Hungarian-Technical-100
+Icelandic	1252	1039	0	80	Icelandic
+Icelandic_100	1252	1039	2	100	Icelandic-100
+Indic_General_100	0	1081	2	100	Indic-General-100
+Indic_General_90	0	1081	1	100	Indic-General-90
+Japanese	932	1041	0	80	Japanese
+Japanese_90	932	1041	1	100	Japanese-90
+Japanese_Bushu_Kakusu_100	932	263185	2	100	Japanese-Bushu-Kakusu-100
+Japanese_Bushu_Kakusu_140	932	263185	3	140	Japanese-Bushu-Kakusu-140
+Japanese_Unicode	932	66577	0	80	Japanese-Unicode
+Japanese_XJIS_100	932	1041	2	100	Japanese-XJIS-100
+Japanese_XJIS_140	932	1041	3	140	Japanese-XJIS-140
+Kazakh_100	1251	1087	2	100	Kazakh-100
+Kazakh_90	1251	1087	1	100	Kazakh-90
+Khmer_100	0	1107	2	100	Khmer-100
+Korean_100	949	1042	2	100	Korean-100
+Korean_90	949	1042	1	100	Korean-90
+Korean_Wansung	949	1042	0	80	Korean-Wansung
+Lao_100	0	1108	2	100	Lao-100
+Latin1_General	1252	1033	0	80	Latin1-General
+Latin1_General_100	1252	1033	2	100	Latin1-General-100
+Latvian	1257	1062	0	80	Latvian
+Latvian_100	1257	1062	2	100	Latvian-100
+Lithuanian	1257	1063	0	80	Lithuanian
+Lithuanian_100	1257	1063	2	100	Lithuanian-100
+Macedonian_FYROM_100	1251	1071	2	100	Macedonian-FYROM-100
+Macedonian_FYROM_90	1251	1071	1	100	Macedonian-FYROM-90
+Maltese_100	0	1082	2	100	Maltese-100
+Maori_100	0	1153	2	100	Maori-100
+Mapudungan_100	1252	1146	2	100	Mapudungan-100
+Modern_Spanish	1252	3082	0	80	Modern-Spanish
+Modern_Spanish_100	1252	3082	2	100	Modern-Spanish-100
+Mohawk_100	1252	1148	2	100	Mohawk-100
+Nepali_100	0	1121	2	100	Nepali-100
+Norwegian_100	1252	1044	2	100	Norwegian-100
+Pashto_100	0	1123	2	100	Pashto-100
+Persian_100	1256	1065	2	100	Persian-100
+Polish	1250	1045	0	80	Polish
+Polish_100	1250	1045	2	100	Polish-100
+Romanian	1250	1048	0	80	Romanian
+Romanian_100	1250	1048	2	100	Romanian-100
+Romansh_100	1252	1047	2	100	Romansh-100
+SQL_1xCompat_CP850	850	1033	0	CI_AS=49	Latin1-General
+SQL_AltDiction2_CP1253	1253	1033	0	CS_AS=122	Latin1-General
+SQL_AltDiction_CP850	850	1033	0	CI_AI=57 CI_AS=61 CS_AS=55	Latin1-General
+SQL_AltDiction_Pref_CP850	850	1033	0	CI_AS=56	Latin1-General
+SQL_Croatian_CP1250	1250	1050	0	CI_AS=92 CS_AS=91	Croatian
+SQL_Czech_CP1250	1250	1029	0	CI_AS=84 CS_AS=83	Czech
+SQL_Danish_Pref_CP1	1252	1030	0	CI_AS=183	Danish-Norwegian
+SQL_EBCDIC037_CP1	1252	1033	0	CS_AS=210	Latin1-General
+SQL_EBCDIC1141_CP1	1252	66567	0	CS_AS=219	German-PhoneBook
+SQL_EBCDIC273_CP1	1252	66567	0	CS_AS=211	German-PhoneBook
+SQL_EBCDIC277_2_CP1	1252	1030	0	CS_AS=218	Danish-Norwegian
+SQL_EBCDIC277_CP1	1252	1030	0	CS_AS=212	Danish-Norwegian
+SQL_EBCDIC278_CP1	1252	1035	0	CS_AS=213	Finnish-Swedish
+SQL_EBCDIC280_CP1	1252	1033	0	CS_AS=214	Latin1-General
+SQL_EBCDIC284_CP1	1252	3082	0	CS_AS=215	Modern-Spanish
+SQL_EBCDIC285_CP1	1252	1033	0	CS_AS=216	Latin1-General
+SQL_EBCDIC297_CP1	1252	1036	0	CS_AS=217	French
+SQL_Estonian_CP1257	1257	1061	0	CI_AS=156 CS_AS=155	Estonian
+SQL_Hungarian_CP1250	1250	1038	0	CI_AS=86 CS_AS=85	Hungarian
+SQL_Icelandic_Pref_CP1	1252	1039	0	CI_AS=186	Icelandic
+SQL_Latin1_General_CP1	1252	1033	0	CI_AI=54 CI_AS=52 CS_AS=51	Latin1-General
+SQL_Latin1_General_CP1250	1250	1033	0	CI_AS=82 CS_AS=81	Latin1-General
+SQL_Latin1_General_CP1251	1251	1033	0	CI_AS=106 CS_AS=105	Latin1-General
+SQL_Latin1_General_CP1253	1253	1033	0	CI_AI=124 CI_AS=114 CS_AS=113	Latin1-General
+SQL_Latin1_General_CP1254	1254	1055	0	CI_AS=130 CS_AS=129	Turkish
+SQL_Latin1_General_CP1255	1255	1033	0	CI_AS=138 CS_AS=137	Latin1-General
+SQL_Latin1_General_CP1256	1256	1033	0	CI_AS=146 CS_AS=145	Latin1-General
+SQL_Latin1_General_CP1257	1257	1033	0	CI_AS=154 CS_AS=153	Latin1-General
+SQL_Latin1_General_CP437	437	1033	0	BIN=30 BIN2=30 CI_AI=34 CI_AS=32 CS_AS=31	Latin1-General
+SQL_Latin1_General_CP850	850	1033	0	BIN=40 BIN2=40 CI_AI=44 CI_AS=42 CS_AS=41	Latin1-General
+SQL_Latin1_General_Pref_CP1	1252	1033	0	CI_AS=53	Latin1-General
+SQL_Latin1_General_Pref_CP437	437	1033	0	CI_AS=33	Latin1-General
+SQL_Latin1_General_Pref_CP850	850	1033	0	CI_AS=43	Latin1-General
+SQL_Latvian_CP1257	1257	1062	0	CI_AS=158 CS_AS=157	Latvian
+SQL_Lithuanian_CP1257	1257	1063	0	CI_AS=160 CS_AS=159	Lithuanian
+SQL_MixDiction_CP1253	1253	1033	0	CS_AS=120	Latin1-General
+SQL_Polish_CP1250	1250	1045	0	CI_AS=88 CS_AS=87	Polish
+SQL_Romanian_CP1250	1250	1048	0	CI_AS=90 CS_AS=89	Romanian
+SQL_Scandinavian_CP850	850	1035	0	CI_AS=60 CS_AS=59	Finnish-Swedish
+SQL_Scandinavian_Pref_CP850	850	1035	0	CI_AS=58	Finnish-Swedish
+SQL_Slovak_CP1250	1250	1051	0	CI_AS=94 CS_AS=93	Slovak
+SQL_Slovenian_CP1250	1250	1060	0	CI_AS=96 CS_AS=95	Slovenian
+SQL_SwedishPhone_Pref_CP1	1252	1035	0	CI_AS=184	Finnish-Swedish
+SQL_SwedishStd_Pref_CP1	1252	1035	0	CI_AS=185	Finnish-Swedish
+SQL_Ukrainian_CP1251	1251	1058	0	CI_AS=108 CS_AS=107	Ukrainian
+Sami_Norway_100	1252	1083	2	100	Sami-Norway-100
+Sami_Sweden_Finland_100	1252	2107	2	100	Sami-Sweden-Finland-100
+Serbian_Cyrillic_100	1251	3098	2	100	Serbian-Cyrillic-100
+Serbian_Latin_100	1250	2074	2	100	Serbian-Latin-100
+Slovak	1250	1051	0	80	Slovak
+Slovak_100	1250	1051	2	100	Slovak-100
+Slovenian	1250	1060	0	80	Slovenian
+Slovenian_100	1250	1060	2	100	Slovenian-100
+Syriac_100	0	1114	2	100	Syriac-100
+Syriac_90	0	1114	1	100	Syriac-90
+Tamazight_100	1252	2143	2	100	Tamazight-100
+Tatar_100	1251	1092	2	100	Tatar-100
+Tatar_90	1251	1092	1	100	Tatar-90
+Thai	874	1054	0	80	Thai
+Thai_100	874	1054	2	100	Thai-100
+Tibetan_100	0	1105	2	100	Tibetan-100
+Traditional_Spanish	1252	1034	0	80	Traditional-Spanish
+Traditional_Spanish_100	1252	1034	2	100	Traditional-Spanish-100
+Turkish	1254	1055	0	80	Turkish
+Turkish_100	1254	1055	2	100	Turkish-100
+Turkmen_100	1250	1090	2	100	Turkmen-100
+Uighur_100	1256	1152	2	100	Uighur-100
+Ukrainian	1251	1058	0	80	Ukrainian
+Ukrainian_100	1251	1058	2	100	Ukrainian-100
+Upper_Sorbian_100	1252	1070	2	100	Upper-Sorbian-100
+Urdu_100	1256	1056	2	100	Urdu-100
+Uzbek_Latin_100	1254	1091	2	100	Uzbek-Latin-100
+Uzbek_Latin_90	1254	1091	1	100	Uzbek-Latin-90
+Vietnamese	1258	1066	0	80	Vietnamese
+Vietnamese_100	1258	1066	2	100	Vietnamese-100
+Welsh_100	1252	1106	2	100	Welsh-100
+Yakut_100	1251	1157	2	100	Yakut-100

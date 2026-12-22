@@ -640,7 +640,7 @@ fn create_table_inner(
 
 /// The type of a column, which a computed expression decides, and its catalog
 /// default.
-pub type TempColumn = (SqlType, Option<String>);
+pub type TempColumn = (SqlType, Option<String>, Option<&'static str>);
 
 pub fn build_temp_table_ddl(
     table: &str,
@@ -664,7 +664,7 @@ pub fn build_temp_table_ddl(
             .any(|p| p.eq_ignore_ascii_case(&col.name));
         let bound = build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &scope, None)?;
         parts.push(bound.sql);
-        types.push((bound.ty, catalog_default(col.default.as_ref(), conn)?));
+        types.push((bound.ty, catalog_default(col.default.as_ref(), conn)?, bound.collation));
     }
     let key_column = |name: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).map(|i| {
         (types[i].0.clone(), columns[i].nullable == Some(true) && columns[i].computed_expr.is_none())
@@ -728,12 +728,12 @@ pub fn temp_copy_sql(
                     sql: sqlite_ident(&from.name), sql_type: from.sql_type.clone(), nullable: from.nullable,
                 };
                 crate::binder::checked_assignment(
-                    input, &target.sql_type, &new.schema_name, &new.table_name, &target.name, &mut ctx)?
+                    input, &target.sql_type, target.code_page(), &new.schema_name, &new.table_name, &target.name, &mut ctx)?
             }
             TempSource::Default => {
                 let default = target.default_expr.as_deref()
                     .ok_or_else(|| SqlError::internal("Missing column default."))?;
-                crate::binder::bind_default_assignment(default, &target.name, &target.sql_type, new, &mut ctx)?
+                crate::binder::bind_default_assignment(default, &target.name, &target.sql_type, target.code_page(), new, &mut ctx)?
             }
             TempSource::Null => "NULL".to_owned(),
             TempSource::Identity { seed, increment } =>
@@ -990,7 +990,7 @@ fn build_column_sql_with_scope_named(
         && eff_ty.is_string()
     {
         let canon = canonical_collation_name(col_raw).ok_or_else(|| {
-            SqlError::new(448, 16, 1, format!("Invalid collation '{col_raw}'."))
+            SqlError::new(448, 16, 2, format!("Invalid collation '{col_raw}'."))
         })?;
         parts.push(format!("TEXT COLLATE {canon}"));
     } else if is_single_pk && col.identity.is_none() && eff_ty.is_integer() {

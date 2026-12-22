@@ -276,29 +276,12 @@ fn lower_builtin_catalog_tvf(
             lower_fn_listextendedproperty_inner(args, ctx, outer_scope).map(Some)
         }
         "FN_HELPCOLLATIONS" => {
-            let rows = [
-                ("SQL_Latin1_General_CP1_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"),
-                ("SQL_Latin1_General_CP1_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 51 on Code Page 1252 for non-Unicode Data"),
-                ("SQL_Latin1_General_CP1_CI_AI", "Latin1-General, case-insensitive, accent-insensitive, kanatype-insensitive, width-insensitive for Unicode Data"),
-                ("Latin1_General_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
-                ("Latin1_General_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
-                ("Latin1_General_BIN", "Latin1-General, binary sort"),
-                ("Latin1_General_BIN2", "Latin1-General, binary code point comparison sort"),
-                ("Latin1_General_100_CI_AS_SC_UTF8", "Latin1-General-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF8"),
-                ("Turkish_CI_AS", "Turkish, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
-                ("Turkish_CS_AS", "Turkish, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
-            ];
-            let mut union_parts = Vec::with_capacity(rows.len());
-            for (cname, cdesc) in rows {
-                let i1 = ctx.push_param(SqlValue::String(cname.into()));
-                let i2 = ctx.push_param(SqlValue::String(cdesc.into()));
-                union_parts.push(format!("SELECT ?{i1} AS \"name\", ?{i2} AS \"description\""));
-            }
+            let sql = "SELECT value ->> 0 AS \"name\", value ->> 1 AS \"description\" FROM json_each(tsql_collations())".to_owned();
             let cols = vec![
                 ("name".into(), SqlType::NVarChar(Some(128)), false),
                 ("description".into(), SqlType::NVarChar(Some(1000)), false),
             ];
-            Ok(Some((union_parts.join(" UNION ALL "), cols)))
+            Ok(Some((sql, cols)))
         }
         "FN_MAPPED_SYSTEM_ERROR_LIST" => {
             let rows = [

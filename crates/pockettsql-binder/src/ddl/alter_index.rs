@@ -220,8 +220,10 @@ fn alter_table_inner(
                 if let Some(def) = &default_str
                     && (resolved_nullable == Some(false) || col.default_metadata.as_ref().is_some_and(|d| d.with_values))
                 {
+                    let page = col.collation.as_deref().and_then(pockettsql_types::CollationInfo::find)
+                        .map_or(1252, |info| info.code_page);
                     let mut ctx = BindContext::new(conn, &EmptySessionVars);
-                    let expression = crate::binder::bind_default_assignment(def, &col.name, &resolved_ty, &meta, &mut ctx)?;
+                    let expression = crate::binder::bind_default_assignment(def, &col.name, &resolved_ty, page, &meta, &mut ctx)?;
                     let copy = DefaultBackfill { name: &col.name, table_name: table, expression, params: ctx.params };
                     let literal_integer = resolved_ty.is_integer() && matches!(col.default, Some(Expr::Int(_)));
                     copy.apply(conn, &meta, col_sql, literal_integer)
@@ -1471,7 +1473,12 @@ impl ColumnRewrite<'_> {
         if self.conversion != ColumnConversion::Text {
             return Err(SqlError::internal("Unexpected storage class during column conversion."));
         }
-        let text = value.to_display_string();
+        let mut text = value.to_display_string();
+        if self.target.is_ansi()
+            && let Some(page) = self.collation.and_then(pockettsql_types::CollationInfo::find).and_then(|info| info.page())
+        {
+            text = page.fit(&text).into_owned();
+        }
         let (width, fixed) = match self.target {
             SqlType::Char(n) | SqlType::NChar(n) => (*n, true),
             SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => (*n, false),

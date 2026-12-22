@@ -962,7 +962,8 @@ pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
             if sql_type.is_string() => Some(expr.as_ref()),
         Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
             && ["LEFT", "RIGHT", "SUBSTRING", "STUFF", "LTRIM", "RTRIM", "REVERSE",
-                "UPPER", "LOWER", "REPLACE", "REPLICATE", "MIN", "MAX"].iter()
+                "UPPER", "LOWER", "REPLACE", "REPLICATE", "TRIM", "TRANSLATE", "NULLIF", "MIN", "MAX",
+                "STRING_AGG", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE"].iter()
                 .any(|f| name.table_name().eq_ignore_ascii_case(f))
             && let Some(FunctionArg::Expr(first)) = args.first() => Some(first),
         _ => None,
@@ -976,14 +977,61 @@ pub fn text_source(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// `char` and `varchar` values with different implicit collations have no
+/// common code page.
+pub(super) fn check_common_collation<'a>(
+    parts: impl IntoIterator<Item = &'a Expr>, ty: &SqlType, operator: &str, ctx: &BindContext<'_>,
+) -> Result<(), SqlError> {
+    if !ty.is_ansi() {
+        return Ok(());
+    }
+    let mut all: crate::binder::ProjectionSemantics = Default::default();
+    let mut conflict = None;
+    for part in parts {
+        let info = text_semantics(part, ctx);
+        match all.combine(info, operator) {
+            Ok(both) => all = both,
+            Err(_) => conflict = all.collation.zip(info.collation),
+        }
+        all.explicit_collation |= info.explicit_collation;
+    }
+    match conflict {
+        Some((left, right)) if !all.explicit_collation => Err(unresolved_collation(left, right, ty, operator)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn unresolved_collation(left: &str, right: &str, ty: &SqlType, operator: &str) -> SqlError {
+    let name = ty.sql_server_name();
+    SqlError::new(457, 16, 1, format!(
+        "Implicit conversion of {name} value to {name} cannot be performed because the collation of the value is unresolved due to a collation conflict between \"{right}\" and \"{left}\" in {operator} operator."
+    ))
+}
+
+fn preferred_semantics<'a>(
+    parts: impl IntoIterator<Item = &'a Expr>, ctx: &BindContext<'_>,
+) -> crate::binder::ProjectionSemantics {
+    parts.into_iter().map(|part| text_semantics(part, ctx))
+        .max_by_key(|info| (info.explicit_collation, info.collation.is_some())).unwrap_or_default()
+}
+
 pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binder::ProjectionSemantics {
     match text_source(expr) {
         Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
-            && ["CONCAT", "CONCAT_WS"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
-            args.iter().filter_map(|a| match a {
-                FunctionArg::Expr(e) => Some(text_semantics(e, ctx)), _ => None,
-            }).max_by_key(|info| (info.explicit_collation, info.collation.is_some())).unwrap_or_default()
+            && ["CONCAT", "CONCAT_WS", "COALESCE", "ISNULL", "GREATEST", "LEAST"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
+            preferred_semantics(args.iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e), _ => None,
+            }), ctx)
         }
+        Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
+            && ["IIF", "CHOOSE"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) => {
+            preferred_semantics(args.iter().skip(1).filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e), _ => None,
+            }), ctx)
+        }
+        Expr::BinaryOp { op: BinaryOp::Add, left, right } => preferred_semantics([left.as_ref(), right.as_ref()], ctx),
+        Expr::Case { when_clauses, else_clause, .. } =>
+            preferred_semantics(when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref()), ctx),
         Expr::Collate { collation, .. } => crate::binder::ProjectionSemantics {
             collation: pockettsql_types::canonical_collation_name(collation),
             explicit_collation: true,
@@ -997,21 +1045,27 @@ pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binde
     }
 }
 
+/// The code page of the text of an expression.
+pub(crate) fn code_page(expr: &Expr, ctx: &BindContext<'_>) -> u16 {
+    projected_collation(expr, ctx).and_then(pockettsql_types::CollationInfo::find).map_or(1252, |info| info.code_page)
+}
+
 pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
     text_semantics(expr, ctx).collation
 }
 
 pub(super) fn membership_collation(
-    expr: &Expr, sub: &crate::binder::BoundQuery, ctx: &BindContext<'_>,
+    expr: &Expr, sub: &crate::binder::BoundQuery, operation: &str, ctx: &BindContext<'_>,
 ) -> Result<Option<String>, SqlError> {
     let outer = text_semantics(expr, ctx);
     let inner = sub.projection_semantics.first().copied().unwrap_or_default();
-    Ok(outer.combine(inner)?.collation.map(str::to_owned))
+    Ok(outer.combine(inner, operation)?.collation.map(str::to_owned))
 }
 
-pub(crate) fn collation_conflict(a: &str, b: &str) -> SqlError {
+/// The server names the right operand first.
+pub(crate) fn collation_conflict(left: &str, right: &str, operation: &str) -> SqlError {
     SqlError::new(468, 16, 9, format!(
-        "Cannot resolve the collation conflict between '{a}' and '{b}' in the comparison operation."
+        "Cannot resolve the collation conflict between \"{right}\" and \"{left}\" in the {operation} operation."
     ))
 }
 
@@ -1019,6 +1073,7 @@ pub(crate) fn collation_conflict(a: &str, b: &str) -> SqlError {
 /// literals. Inspect all explicit operands first so list order cannot decide.
 pub(super) fn comparison_collation<'a>(
     operands: impl IntoIterator<Item = &'a Expr> + Clone,
+    operation: &str,
     ctx: &BindContext<'_>,
 ) -> Result<String, SqlError> {
     for explicit in [true, false] {
@@ -1030,7 +1085,7 @@ pub(super) fn comparison_collation<'a>(
             }
             let Some(name) = info.collation else { continue };
             if let Some(previous) = chosen && previous != name {
-                return Err(collation_conflict(previous, name));
+                return Err(collation_conflict(previous, name, operation));
             }
             chosen = Some(name);
         }

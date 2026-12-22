@@ -45,11 +45,11 @@ fn eval_trivial_bool(expr: &Expr) -> Option<bool> {
                 return Some(a == b);
             }
             if let (
-                Expr::String { value: a, .. },
-                Expr::String { value: b, .. },
+                Expr::String { value: a, is_unicode: false },
+                Expr::String { value: b, is_unicode: false },
             ) = (left.as_ref(), right.as_ref())
             {
-                return Some(a.eq_ignore_ascii_case(b));
+                return Some(same_text(a, b));
             }
             None
         }
@@ -751,4 +751,10 @@ pub fn simplify_expr_with_nullability(expr: &Expr, is_non_nullable: &dyn Fn(&Exp
         },
         other => other.clone(),
     }
+}
+
+/// Equality of two `varchar` constants in the default collation.
+fn same_text(a: &str, b: &str) -> bool {
+    let page = pockettsql_types::CodePage::latin1();
+    pockettsql_types::compare_ci_as(&page.fit(a), &page.fit(b)).is_eq()
 }

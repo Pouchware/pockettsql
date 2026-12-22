@@ -105,8 +105,8 @@ GO
     assert_eq!(rs_fn.rows[0][7], SqlValue::String("hello world".into()));
     assert_eq!(rs_fn.rows[0][8], SqlValue::Null);
     assert_eq!(rs_fn.rows[0][9], SqlValue::Null);
-    assert_eq!(rs_fn.rows[0][10], SqlValue::Int(1252));
-    assert_eq!(rs_fn.rows[0][11], SqlValue::Int(1033));
+    assert_eq!(rs_fn.rows[0][10], SqlValue::Variant { base_type: Box::new(pockettsql_types::SqlType::Int), value: Box::new(SqlValue::Int(1252)) });
+    assert_eq!(rs_fn.rows[0][11], SqlValue::Variant { base_type: Box::new(pockettsql_types::SqlType::Int), value: Box::new(SqlValue::Int(1033)) });
     assert_eq!(rs_fn.rows[0][12], SqlValue::Int(38));
     assert_eq!(rs_fn.rows[0][13], SqlValue::Int(0));
     assert_eq!(rs_fn.rows[0][14], SqlValue::Null);

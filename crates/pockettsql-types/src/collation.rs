@@ -1,4 +1,8 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
+
+use crate::code_page::CodePage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Collation {
@@ -12,36 +16,48 @@ pub enum Collation {
     Latin1General100CiAsUtf8,
     Latin1GeneralBin2,
     TurkishCiAs,
+    TurkishCiAsUtf8,
     TurkishCsAs,
 }
 
 impl Collation {
-    /// Width of text in the supported single-byte and UTF-8 VARCHAR domains.
+    /// Width of `varchar` text in bytes.
     pub fn varchar_bytes(self, text: &str) -> usize {
-        if self == Self::Latin1General100CiAsUtf8 || text.is_ascii() {
+        if matches!(self, Self::Latin1General100CiAsUtf8 | Self::TurkishCiAsUtf8) || text.is_ascii() {
             text.len()
         } else {
             text.encode_utf16().count()
         }
     }
 
+    /// The comparison rules of a collation. Languages without their own rules
+    /// here compare like Latin1.
     pub fn from_name(raw: &str) -> Option<Self> {
-        Some(match canonical_collation_name(raw)? {
-            "SQL_Latin1_General_CP1_CI_AS" => Self::SqlLatin1GeneralCp1CiAs,
-            "SQL_Latin1_General_CP1_CI_AI" => Self::SqlLatin1GeneralCp1CiAi,
-            "SQL_Latin1_General_CP1_CS_AS" | "Latin1_General_CS_AS" => Self::SqlLatin1GeneralCp1CsAs,
-            "Latin1_General_100_CI_AS" => Self::Latin1General100CiAs,
-            "Latin1_General_100_CI_AS_SC" => Self::Latin1General100CiAsSc,
-            "Latin1_General_100_CI_AS_SC_UTF8" => Self::Latin1General100CiAsUtf8,
-            "Latin1_General_BIN2" | "Latin1_General_100_BIN2" => Self::Latin1GeneralBin2,
-            "Turkish_CI_AS" => Self::TurkishCiAs,
-            "Turkish_CS_AS" => Self::TurkishCsAs,
-            _ => return None,
+        let info = CollationInfo::find(raw)?;
+        let name = info.name;
+        let has = |part: &str| name.contains(part);
+        let turkish = ["Turkish", "Azeri_Latin"].iter().any(|p| name.starts_with(p)) || has("_CP1254_");
+        Some(if has("_BIN") {
+            Self::Latin1GeneralBin2
+        } else if has("_CS_") {
+            if turkish { Self::TurkishCsAs } else { Self::SqlLatin1GeneralCp1CsAs }
+        } else if has("_CI_AI") {
+            Self::SqlLatin1GeneralCp1CiAi
+        } else if turkish {
+            if info.utf8 { Self::TurkishCiAsUtf8 } else { Self::TurkishCiAs }
+        } else if info.utf8 {
+            Self::Latin1General100CiAsUtf8
+        } else if has("_SC") || has("_140_") || has("_160_") {
+            Self::Latin1General100CiAsSc
+        } else if name == DEFAULT_COLLATION {
+            Self::SqlLatin1GeneralCp1CiAs
+        } else {
+            Self::Latin1General100CiAs
         })
     }
 
     pub fn supplementary_characters(self) -> bool {
-        matches!(self, Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8)
+        matches!(self, Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 | Self::TurkishCiAsUtf8)
     }
 
     pub fn text_len(self, input: &str) -> usize {
@@ -54,7 +70,7 @@ impl Collation {
     }
 
     pub fn uses_turkish_casing(self) -> bool {
-        matches!(self, Self::TurkishCiAs | Self::TurkishCsAs)
+        matches!(self, Self::TurkishCiAs | Self::TurkishCiAsUtf8 | Self::TurkishCsAs)
     }
 
     /// Case conversion preserves spaces and applies even for case-sensitive
@@ -87,7 +103,7 @@ impl Collation {
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
                 s.chars().flat_map(char::to_lowercase).collect(),
             Self::SqlLatin1GeneralCp1CiAi => accent_insensitive_chars(s).collect(),
-            Self::TurkishCiAs => s.chars().map(turkish_lower).collect(),
+            Self::TurkishCiAs | Self::TurkishCiAsUtf8 => s.chars().map(turkish_lower).collect(),
             _ => s.to_owned(),
         }
     }
@@ -96,7 +112,7 @@ impl Collation {
     // handling and bracket syntax must be parsed before case folding.
     pub(crate) fn pattern_char(self, c: char) -> char {
         match self {
-            Self::TurkishCiAs => turkish_lower(c),
+            Self::TurkishCiAs | Self::TurkishCiAsUtf8 => turkish_lower(c),
             Self::SqlLatin1GeneralCp1CiAi => fold_ci_ai_char(c),
             Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
@@ -124,6 +140,7 @@ impl Collation {
             Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_SC_UTF8",
             Collation::Latin1GeneralBin2 => "Latin1_General_BIN2",
             Collation::TurkishCiAs => "Turkish_CI_AS",
+            Collation::TurkishCiAsUtf8 => "Turkish_100_CI_AS_SC_UTF8",
             Collation::TurkishCsAs => "Turkish_CS_AS",
         }
     }
@@ -189,99 +206,244 @@ pub fn compare_unicode_word(a: &str, b: &str) -> Ordering {
     word_weights(a).cmp(word_weights(b))
 }
 
-/// Maps any supported SQL Server collation name to its registered SQLite collation name.
-pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
-    let clean = raw
-        .trim()
-        .trim_matches(|c| c == '[' || c == ']' || c == '"')
-        .to_ascii_uppercase();
-    match clean.as_str() {
-        "SQL_LATIN1_GENERAL_CP1_CI_AS"
-        | "LATIN1_GENERAL_CI_AS"
-        | "DATABASE_DEFAULT"
-        | "DEFAULT" => Some("SQL_Latin1_General_CP1_CI_AS"),
-        "SQL_LATIN1_GENERAL_CP1_CI_AI"
-        | "LATIN1_GENERAL_CI_AI"
-        | "LATIN1_GENERAL_100_CI_AI"
-        | "LATIN1_GENERAL_100_CI_AI_UTF8" => Some("SQL_Latin1_General_CP1_CI_AI"),
-        "LATIN1_GENERAL_100_CI_AS" => Some("Latin1_General_100_CI_AS"),
-        "LATIN1_GENERAL_100_CI_AS_SC" => Some("Latin1_General_100_CI_AS_SC"),
-        // The shorter UTF8 alias is present in existing physical schemas.
-        "LATIN1_GENERAL_100_CI_AS_UTF8" | "LATIN1_GENERAL_100_CI_AS_SC_UTF8" => {
-            Some("Latin1_General_100_CI_AS_SC_UTF8")
-        }
-        "SQL_LATIN1_GENERAL_CP1_CS_AS" => Some("SQL_Latin1_General_CP1_CS_AS"),
-        "LATIN1_GENERAL_CS_AS" | "LATIN1_GENERAL_100_CS_AS" => Some("Latin1_General_CS_AS"),
-        "LATIN1_GENERAL_BIN2" => Some("Latin1_General_BIN2"),
-        "LATIN1_GENERAL_BIN"
-        | "SQL_LATIN1_GENERAL_CP1_BIN"
-        | "LATIN1_GENERAL_100_BIN"
-        | "TURKISH_BIN"
-        | "TURKISH_BIN2"
-        | "TURKISH_100_BIN"
-        | "TURKISH_100_BIN2"
-        | "C"
-        | "POSIX" => Some("Latin1_General_BIN2"),
-        "LATIN1_GENERAL_100_BIN2" | "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN" | "BIN2" => {
-            Some("Latin1_General_100_BIN2")
-        }
-        "TURKISH_CI_AS" | "TURKISH_100_CI_AS" | "SQL_LATIN1_GENERAL_CP1254_CI_AS" => {
-            Some("Turkish_CI_AS")
-        }
-        "TURKISH_CS_AS" | "TURKISH_100_CS_AS" | "SQL_LATIN1_GENERAL_CP1254_CS_AS" => {
-            Some("Turkish_CS_AS")
-        }
-        other => canonical_windows_or_sql_collation(other),
+pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
+
+/// The properties of a collation of SQL Server.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CollationInfo {
+    /// The name as the server writes it.
+    pub name: &'static str,
+    pub code_page: u16,
+    pub utf8: bool,
+    pub lcid: u32,
+    pub version: u8,
+    language: &'static str,
+    sort_order: u8,
+}
+
+/// Each line has the name without its options, the code page, the LCID, the
+/// version, the options and the language in descriptions. The options are a
+/// generation of Windows collations, or the sort order for each option of an
+/// SQL collation.
+static FAMILIES: LazyLock<Vec<[&'static str; 6]>> = LazyLock::new(|| {
+    include_str!("collations.tsv").lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        Some([fields.next()?, fields.next()?, fields.next()?, fields.next()?, fields.next()?, fields.next()?])
+    }).collect()
+});
+static KNOWN: LazyLock<RwLock<HashMap<String, &'static CollationInfo>>> = LazyLock::new(RwLock::default);
+pub const DEFAULT_WIRE: [u8; 5] = [0x09, 0x04, 0xd0, 0x00, 0x34];
+static DEFAULT_INFO: LazyLock<Option<&'static CollationInfo>> = LazyLock::new(|| CollationInfo::read(DEFAULT_COLLATION));
+
+/// The options of Windows collations: binary, or case, accent, kana and width,
+/// then the ones that `generation` added.
+fn windows_options(family: &str, options: &str, generation: &str) -> bool {
+    if matches!(options, "BIN" | "BIN2") {
+        return generation != "160";
+    }
+    if options == "BIN2_UTF8" {
+        return family == "Latin1_General_100";
+    }
+    let Some(rest) = ["CI_AI", "CI_AS", "CS_AI", "CS_AS"].iter().find_map(|p| options.strip_prefix(p)) else {
+        return false;
+    };
+    let rest = rest.strip_prefix("_KS").unwrap_or(rest);
+    let rest = rest.strip_prefix("_WS").unwrap_or(rest);
+    match generation {
+        "100" => matches!(rest, "" | "_SC" | "_SC_UTF8"),
+        "140" => matches!(rest, "" | "_VSS" | "_UTF8" | "_VSS_UTF8"),
+        "160" => rest == "_SC_UTF8",
+        _ => rest.is_empty(),
     }
 }
 
-fn canonical_windows_or_sql_collation(upper: &str) -> Option<&'static str> {
-    if upper.is_empty()
-        || !upper
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
+impl CollationInfo {
+    pub fn find(raw: &str) -> Option<&'static Self> {
+        if raw == DEFAULT_COLLATION {
+            return *DEFAULT_INFO;
+        }
+        let key = raw.trim().trim_matches(|c| matches!(c, '[' | ']' | '"')).to_ascii_uppercase();
+        let key = match key.as_str() {
+            "DATABASE_DEFAULT" | "DEFAULT" => return *DEFAULT_INFO,
+            // Names in schemas of earlier versions and of other servers.
+            "LATIN1_GENERAL_100_CI_AS_UTF8" => "LATIN1_GENERAL_100_CI_AS_SC_UTF8".to_owned(),
+            "LATIN1_GENERAL_100_CI_AI_UTF8" => "LATIN1_GENERAL_100_CI_AI_SC_UTF8".to_owned(),
+            "SQL_LATIN1_GENERAL_CP1_BIN" | "C" | "POSIX" => "LATIN1_GENERAL_BIN2".to_owned(),
+            "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN" | "BIN2" => "LATIN1_GENERAL_100_BIN2".to_owned(),
+            _ => key,
+        };
+        if let Some(info) = KNOWN.read().ok()?.get(&key) {
+            return Some(info);
+        }
+        let info = Self::read(&key)?;
+        KNOWN.write().ok()?.insert(key, info);
+        Some(info)
     }
-    let is_turkish = upper.contains("TURKISH") || upper.contains("_CP1254_");
-    let mut base = upper;
-    loop {
-        let mut changed = false;
-        for suffix in ["_UTF8", "_SC", "_KS", "_WS", "_KI", "_WI"] {
-            if let Some(stripped) = base.strip_suffix(suffix) {
-                base = stripped;
-                changed = true;
+
+    fn read(name: &str) -> Option<&'static Self> {
+        FAMILIES.iter().find_map(|[family, code_page, lcid, version, kind, language]| {
+            let start = name.get(..family.len())?;
+            let options = name[family.len()..].strip_prefix('_')?.to_ascii_uppercase();
+            if !start.eq_ignore_ascii_case(family) {
+                return None;
+            }
+            let sort_order = if family.starts_with("SQL_") {
+                kind.split(' ').find_map(|pair| pair.strip_prefix(options.as_str())?.strip_prefix('='))?.parse().ok()?
+            } else if windows_options(family, &options, kind) {
+                0
+            } else {
+                return None;
+            };
+            let utf8 = options.ends_with("UTF8");
+            let info = Self {
+                name: Box::leak(format!("{family}_{options}").into_boxed_str()),
+                code_page: if utf8 { 65001 } else { code_page.parse().ok()? },
+                utf8,
+                lcid: lcid.parse().ok()?,
+                version: version.parse().ok()?,
+                language,
+                sort_order,
+            };
+            Some(&*Box::leak(Box::new(info)))
+        })
+    }
+
+    fn has(&self, option: &str) -> bool {
+        self.name.split('_').any(|part| part == option)
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.has("BIN") || self.has("BIN2")
+    }
+
+    /// Two sort orders share the number of another one for clients.
+    pub fn sort_id(&self) -> u8 {
+        match self.sort_order {
+            219 => 211,
+            218 if self.name.starts_with("SQL_EBCDIC277_2") => 212,
+            order => order,
+        }
+    }
+
+    /// Every collation of the server, in its order.
+    pub fn all(version: crate::SqlServerVersion) -> Vec<&'static Self> {
+        let sets = |family: &str, kind: &str| -> Vec<String> {
+            let mut sets: Vec<String> = ["BIN", "BIN2", "BIN2_UTF8"].map(String::from).into();
+            for base in ["CI_AI", "CI_AS", "CS_AI", "CS_AS"] {
+                for width in ["", "_KS", "_WS", "_KS_WS"] {
+                    for last in ["", "_SC", "_SC_UTF8", "_VSS", "_UTF8", "_VSS_UTF8"] {
+                        sets.push(format!("{base}{width}{last}"));
+                    }
+                }
+            }
+            sets.retain(|set| windows_options(family, set, kind));
+            sets
+        };
+        let mut names = Vec::new();
+        for [family, .., kind, _] in FAMILIES.iter() {
+            if *kind == "160" && !matches!(version, crate::SqlServerVersion::Sql2025 | crate::SqlServerVersion::AzureSql) {
+                continue;
+            }
+            if family.starts_with("SQL_") {
+                names.extend(kind.split(' ').filter_map(|pair| Some(format!("{family}_{}", pair.split_once('=')?.0))));
+            } else {
+                names.extend(sets(family, kind).into_iter().map(|set| format!("{family}_{set}")));
             }
         }
-        if !changed {
-            break;
+        names.sort_by_key(|name| name.to_ascii_uppercase().replace('_', " "));
+        names.iter().filter_map(|name| Self::find(name)).collect()
+    }
+
+    /// The text of `sys.fn_helpcollations`.
+    pub fn description(&self) -> String {
+        let mut text = format!("{}, ", self.language);
+        if self.has("BIN2") {
+            text.push_str("binary code point comparison sort");
+        } else if self.has("BIN") {
+            text.push_str("binary sort");
+        } else {
+            let sensitive = |on: bool| if on { "sensitive" } else { "insensitive" };
+            text.push_str(&format!("case-{}, accent-{}, kanatype-{}, width-{}",
+                sensitive(!self.has("CI")), sensitive(!self.has("AI")), sensitive(self.has("KS")), sensitive(self.has("WS"))));
+            if self.has("SC") || self.version == 3 {
+                text.push_str(", supplementary characters");
+            }
+            if self.version == 3 {
+                text.push_str(&format!(", variation selector {}", sensitive(self.has("VSS"))));
+            }
+        }
+        if self.utf8 {
+            text.push_str(", UTF8");
+        }
+        if self.name.starts_with("SQL_") {
+            text.push_str(&format!(" for Unicode Data, SQL Server Sort Order {} on Code Page {} for non-Unicode Data",
+                self.sort_order, self.code_page));
+        }
+        text
+    }
+
+    /// COLLATIONPROPERTY with `ComparisonStyle`.
+    pub fn comparison_style(&self) -> i32 {
+        if self.is_binary() {
+            return 0;
+        }
+        i32::from(self.has("CI")) | i32::from(self.has("AI")) << 1
+            | i32::from(!self.has("KS")) << 16 | i32::from(!self.has("WS")) << 17
+    }
+
+    /// The five bytes of a TDS type description.
+    pub fn wire(&self) -> [u8; 5] {
+        let flag = |on: bool, bit: u32| u32::from(on) << bit;
+        let text = !self.is_binary();
+        let value = self.lcid & 0xf_ffff
+            | flag(self.has("CI"), 20) | flag(self.has("AI"), 21)
+            | flag(text && !self.has("KS"), 22) | flag(text && !self.has("WS"), 23)
+            | flag(self.has("BIN"), 24) | flag(self.has("BIN2"), 25)
+            | flag(self.utf8, 26) | u32::from(self.version) << 28;
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, self.sort_id()]
+    }
+
+    /// The code page of text from a client, `None` for UTF-8.
+    pub fn sent_page(bytes: &[u8]) -> Option<&'static CodePage> {
+        let &[a, b, c, d, sort_id] = bytes else { return Some(CodePage::latin1()) };
+        if d & 4 != 0 {
+            return None;
+        }
+        let lcid = u32::from_le_bytes([a, b, c, 0]) & 0xf_ffff;
+        if lcid == 1033 && matches!(sort_id, 0 | 52) {
+            return Some(CodePage::latin1());
+        }
+        let sort = format!("={sort_id}");
+        let page = FAMILIES.iter().find_map(|[family, code_page, id, _, kind, _]| {
+            let same = if sort_id == 0 {
+                !family.starts_with("SQL_")
+            } else {
+                kind.split(' ').any(|pair| pair.ends_with(&sort))
+            };
+            (same && id.parse() == Ok(lcid)).then(|| code_page.parse().ok()).flatten()
+        });
+        Some(page.and_then(CodePage::find).unwrap_or_else(CodePage::latin1))
+    }
+
+    /// The collation and the code page of text for a client. Double-byte pages
+    /// have no table here, so their text goes out in the default code page.
+    pub fn transport(&self) -> ([u8; 5], Option<&'static CodePage>) {
+        match self.page() {
+            None if !self.utf8 => (DEFAULT_WIRE, Some(CodePage::latin1())),
+            page => (self.wire(), page),
         }
     }
-    if base.ends_with("_BIN2") {
-        Some("Latin1_General_100_BIN2")
-    } else if base.ends_with("_BIN") {
-        Some("Latin1_General_BIN2")
-    } else if base.ends_with("_CI_AI") {
-        Some("SQL_Latin1_General_CP1_CI_AI")
-    } else if base.ends_with("_CI_AS") {
-        if is_turkish {
-            Some("Turkish_CI_AS")
-        } else if upper.contains("_UTF8") {
-            Some("Latin1_General_100_CI_AS_SC_UTF8")
-        } else {
-            Some("SQL_Latin1_General_CP1_CI_AS")
-        }
-    } else if base.ends_with("_CS_AS") || base.ends_with("_CS_AI") {
-        if is_turkish {
-            Some("Turkish_CS_AS")
-        } else if upper.starts_with("SQL_") {
-            Some("SQL_Latin1_General_CP1_CS_AS")
-        } else {
-            Some("Latin1_General_CS_AS")
-        }
-    } else {
-        None
+
+    /// `None` for UTF-8 and double-byte pages, which keep every character.
+    pub fn page(&self) -> Option<&'static CodePage> {
+        CodePage::find(self.code_page)
     }
+}
+
+/// The server's spelling of a collation name.
+pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
+    CollationInfo::find(raw).map(|info| info.name)
 }
 
 /// ANSI / SQL Server string comparison trims trailing ASCII spaces (`'abc' == 'abc   '`).
@@ -427,6 +589,19 @@ mod tests {
         assert_eq!(compare_ci_as("ÜBER", "über  "), Ordering::Equal);
         assert_eq!(compare_ci_as("abc", "abd"), Ordering::Less);
         assert_eq!(compare_ci_as("  abc", "abc  "), Ordering::Less);
+    }
+
+    #[test]
+    fn collations_have_the_names_and_wire_form_of_the_server() {
+        let wire = |name: &str| CollationInfo::find(name).map(|info| (info.name, info.code_page, info.wire()));
+        assert_eq!(wire("sql_latin1_general_cp1_ci_as"), Some((DEFAULT_COLLATION, 1252, [0x09, 0x04, 0xd0, 0x00, 0x34])));
+        assert_eq!(wire("TURKISH_CI_AS"), Some(("Turkish_CI_AS", 1254, [0x1f, 0x04, 0xd0, 0x00, 0x00])));
+        assert_eq!(wire("Turkish_100_CI_AS_SC_UTF8"), Some(("Turkish_100_CI_AS_SC_UTF8", 65001, [0x1f, 0x04, 0xd0, 0x24, 0x00])));
+        assert_eq!(wire("German_PhoneBook_CI_AI"), Some(("German_PhoneBook_CI_AI", 1252, [0x07, 0x04, 0xf1, 0x00, 0x00])));
+        assert_eq!(wire("Latin1_General_100_BIN2_UTF8"), Some(("Latin1_General_100_BIN2_UTF8", 65001, [0x09, 0x04, 0x00, 0x26, 0x00])));
+        for name in ["Turkish", "Turkish_CI", "Turkish_CI_AS_SC", "Klingon_CI_AS", "", "Latin1_General_CI_AS_WS_KS"] {
+            assert_eq!(canonical_collation_name(name), None, "{name}");
+        }
     }
 
     #[test]

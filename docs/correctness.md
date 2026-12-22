@@ -4479,3 +4479,28 @@ variable that is 0 or negative gives 10744, but after the constant `OFFSET 0` it
 rules of `TOP`. Differences: the server reports a wrong constant before the first statement
 of the batch runs, and also in `CREATE PROCEDURE`; and it does not check a variable when the
 query has a constant false condition such as `WHERE 1 = 0`.
+
+### Code pages and collation names
+
+Measured on SQL Server 2022 and 2025. The engine knows the 5508 collations of 2022 and the
+5540 of 2025 with their code page, LCID, version, description and TDS bytes. `char`, `varchar`
+and `text` values keep only the characters of their code page. Another character becomes a
+similar one where the server does so (`ş` is `s` in 1252) and `?` otherwise. A literal without
+`N`, a variable and a parameter use code page 1252, a column uses its own, and a result column
+goes to the client in the code page of its value. `ASCII`, `CHAR`, `HASHBYTES`, `COMPRESS` and
+conversions to `varbinary` read the same bytes. Earlier versions kept every character in the
+database, sent all text as 1252, and hashed `varchar` text as UTF-8. Rows that they wrote keep
+those characters until the next update.
+
+Two implicit collations in one operation give 468, or 457 where `varchar` values are joined.
+
+Differences that remain:
+
+- Comparison and order follow the case, accent and binary options and the Turkish letters. Other
+  rules of a language, kana, width and variation selectors do not count.
+- The pages 932, 936, 949 and 950 count two bytes for a character, but clients receive `?`, and
+  a conversion to `varbinary` gives UTF-8.
+- `nvarchar` values with two collations are joined; the server gives 451. `CONCAT` gives 468.
+- `UPPER` and `LOWER` of a UTF-8 value keep the declared length; the server makes it longer.
+- `CHECKSUM` and `BINARY_CHECKSUM` have other values than on the server.
+- `CREATE DATABASE ... COLLATE` has no effect.

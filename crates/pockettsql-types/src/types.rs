@@ -124,6 +124,32 @@ impl SqlType {
         Ok(std::borrow::Cow::Borrowed(prefix))
     }
 
+    /// Text in a variable or parameter of this type. The types without N hold
+    /// only the characters of the database code page.
+    pub fn held_text<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.is_ansi() { crate::CodePage::latin1().fit(s) } else { std::borrow::Cow::Borrowed(s) }
+    }
+
+    /// `char`, `varchar` and `text`.
+    pub fn is_ansi(&self) -> bool {
+        matches!(self, Self::Char(_) | Self::VarChar(_) | Self::Text)
+    }
+
+    /// Like `checked_text_width`, for a column in UTF-8 or a double-byte page.
+    pub fn checked_byte_width(s: &str, limit: u16, fixed: bool, page: u16) -> Result<std::borrow::Cow<'_, str>, &str> {
+        let width = usize::from(limit);
+        let prefix = crate::CodePage::prefix(page, s, width);
+        if !s[prefix.len()..].trim_matches(' ').is_empty() {
+            return Err(prefix);
+        }
+        let used = crate::CodePage::stored_bytes(page, prefix);
+        Ok(if fixed && used < width {
+            std::borrow::Cow::Owned(format!("{prefix}{}", " ".repeat(width - used)))
+        } else {
+            std::borrow::Cow::Borrowed(prefix)
+        })
+    }
+
     pub fn variable_binary_prefix<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
         match self {
             Self::VarBinary(None) => Some(bytes),

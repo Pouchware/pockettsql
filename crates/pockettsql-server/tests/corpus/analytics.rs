@@ -425,6 +425,59 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "varchar_keeps_the_characters_of_its_code_page",
+            setup: "",
+            query: "CREATE TABLE #cp (Id INT, L VARCHAR(20), T VARCHAR(20) COLLATE Turkish_CI_AS, G VARCHAR(20) COLLATE Greek_CI_AS, U VARCHAR(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8);
+                    INSERT #cp VALUES (1, N'ışĞİ é', N'ışĞİ é', N'Ωmega ş', N'ışΩ日'), (2, 'ış', 'ış', 'ış', 'ış');
+                    SELECT Id, L, T, G, U, DATALENGTH(U) AS N FROM #cp ORDER BY Id;
+                    SELECT CONVERT(VARCHAR(40), CAST(T AS VARBINARY(20)), 2) AS a, CONVERT(VARCHAR(40), CAST(U AS VARBINARY(20)), 2) AS b, ASCII(T) AS c, CONVERT(VARCHAR(40), HASHBYTES('MD5', T), 2) AS d FROM #cp ORDER BY Id;
+                    SELECT 'ş' AS a, N'ş' AS b, CAST(N'ş€日' AS VARCHAR(5)) AS c, ASCII('€') AS d, CHAR(128) AS e, CONVERT(VARCHAR(40), HASHBYTES('MD5', 'é'), 2) AS f;
+                    DECLARE @v VARCHAR(10) = N'ışĞ'; UPDATE #cp SET L = T, T = N'ğ' + @v WHERE Id = 1; SELECT L, T, T + 'x' AS X, (SELECT MAX(T) FROM #cp WHERE Id = 1) AS M FROM #cp WHERE Id = 1;",
+            expected_rows: vec![
+                vec!["1", "isGI é", "ışĞİ é", "Ωmega s", "ışΩ日", "9"],
+                vec!["2", "is", "is", "is", "is", "2"],
+                vec!["FDFED0DD20E9", "C4B1C59FCEA9E697A5", "253", "2992DFF1C242C24B5861145FFD31AD1F"],
+                vec!["6973", "6973", "105", "A2A551A6458A8DE22446CC76D639A9E9"],
+                vec!["s", "ş", "s€?", "128", "€", "3406877694691DDD1DFB0ACA54681407"],
+                vec!["isGI é", "ğisG", "ğisGx", "ğisG"],
+            ],
+        },
+        Scenario {
+            name: "collations_have_the_names_and_properties_of_the_server",
+            setup: "",
+            query: "SELECT CAST(COLLATIONPROPERTY(c, 'CodePage') AS INT) AS a, CAST(COLLATIONPROPERTY(c, 'LCID') AS INT) AS b, CAST(COLLATIONPROPERTY(c, 'ComparisonStyle') AS INT) AS s, CAST(COLLATIONPROPERTY(c, 'Version') AS INT) AS v, CONVERT(VARCHAR(20), CAST(COLLATIONPROPERTY(c, 'TDSCollation') AS VARBINARY(5)), 2) AS t FROM (VALUES (1, 'Turkish_100_CI_AS_SC_UTF8'), (2, 'german_phonebook_cs_ai_ks'), (3, 'SQL_Latin1_General_CP850_BIN2'), (4, 'Turkish_CI')) q(i, c) ORDER BY i;
+                    SELECT COUNT(*) AS n FROM sys.fn_helpcollations() WHERE name LIKE 'Turkish%';
+                    SELECT description AS d FROM sys.fn_helpcollations() WHERE name IN ('Turkish_CI_AS', 'SQL_Latin1_General_CP1_CI_AS', 'Japanese_XJIS_140_CS_AS_KS_WS_VSS') ORDER BY name;",
+            expected_rows: vec![
+                vec!["65001", "1055", "196609", "2", "1F04D02400"],
+                vec!["1252", "66567", "131074", "0", "0704A10000"],
+                vec!["850", "1033", "0", "0", "0904000228"],
+                vec!["NULL", "NULL", "NULL", "NULL", "NULL"],
+                vec!["68"],
+                vec!["Japanese-XJIS-140, case-sensitive, accent-sensitive, kanatype-sensitive, width-sensitive, supplementary characters, variation selector sensitive"],
+                vec!["Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"],
+                vec!["Turkish, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"],
+            ],
+        },
+        Scenario {
+            name: "text_with_two_collations_has_no_common_one",
+            setup: "",
+            query: "CREATE TABLE #cc (T VARCHAR(9) COLLATE Turkish_CI_AS, G VARCHAR(9) COLLATE Greek_CI_AS);
+                    DECLARE @q TABLE (Id INT IDENTITY, Q NVARCHAR(400)); INSERT @q (Q) VALUES (N'SELECT * FROM #cc WHERE T = G'), (N'SELECT * FROM #cc WHERE T LIKE G'), (N'SELECT T + G FROM #cc'), (N'SELECT T FROM #cc UNION SELECT G FROM #cc'), (N'SELECT T FROM #cc UNION ALL SELECT G FROM #cc'), (N'SELECT COALESCE(T, G) FROM #cc'), (N'SELECT T COLLATE Klingon_CI_AS FROM #cc');
+                    DECLARE @i INT = 1, @s NVARCHAR(400); DECLARE @r TABLE (Id INT, N INT, V INT, T INT, M NVARCHAR(300));
+                    WHILE @i <= (SELECT MAX(Id) FROM @q) BEGIN SELECT @s = Q FROM @q WHERE Id = @i; BEGIN TRY EXEC (@s) END TRY BEGIN CATCH INSERT @r VALUES (@i, ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE()) END CATCH; SET @i += 1 END;
+                    SELECT * FROM @r ORDER BY Id;",
+            expected_rows: vec![
+                vec!["1", "468", "16", "9", "Cannot resolve the collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in the equal to operation."],
+                vec!["2", "468", "16", "9", "Cannot resolve the collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in the like operation."],
+                vec!["3", "457", "16", "1", "Implicit conversion of varchar value to varchar cannot be performed because the collation of the value is unresolved due to a collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in add operator."],
+                vec!["4", "468", "16", "9", "Cannot resolve the collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in the UNION operation."],
+                vec!["5", "457", "16", "1", "Implicit conversion of varchar value to varchar cannot be performed because the collation of the value is unresolved due to a collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in UNION ALL operator."],
+                vec!["6", "457", "16", "1", "Implicit conversion of varchar value to varchar cannot be performed because the collation of the value is unresolved due to a collation conflict between \"Greek_CI_AS\" and \"Turkish_CI_AS\" in CASE operator."],
+                vec!["7", "448", "16", "1", "Invalid collation 'Klingon_CI_AS'."],
+            ],
+        },
+        Scenario {
             name: "a_fetch_count_must_be_positive",
             setup: "",
             query: "DECLARE @q TABLE (Id INT IDENTITY, Q NVARCHAR(400)); INSERT @q (Q) VALUES (N'DECLARE @o INT = 0, @n INT = 0; SELECT 1 AS a ORDER BY a OFFSET @o ROWS FETCH NEXT @n ROWS ONLY'), (N'DECLARE @n INT = -1; SELECT 1 AS a ORDER BY a OFFSET 0 ROWS FETCH NEXT @n ROWS ONLY'), (N'DECLARE @n INT = 0; SELECT 1 AS a ORDER BY a OFFSET 1 ROWS FETCH NEXT @n ROWS ONLY');

@@ -1,6 +1,7 @@
 pub mod temporal;
 mod numeric;
 pub use numeric::{IdentityRange, arithmetic_returns_null, integer_div_rem};
+pub mod code_page;
 pub mod collation;
 mod binary;
 pub mod convert;
@@ -18,8 +19,9 @@ pub mod variant;
 pub mod version;
 pub mod xml_text;
 
+pub use code_page::CodePage;
 pub use collation::{
-    Collation, canonical_collation_name, compare_bin2, compare_ci_ai, compare_ci_as, compare_cs_as,
+    Collation, CollationInfo, DEFAULT_COLLATION, canonical_collation_name, compare_bin2, compare_ci_ai, compare_ci_as, compare_cs_as,
     compare_turkish_ci_as, compare_turkish_cs_as, trim_trailing_spaces,
 };
 pub use decimal::SqlDecimal;

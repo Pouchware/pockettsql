@@ -13,7 +13,7 @@ fn implicit_text(input: ValueRef<'_>, binary: bool) -> rusqlite::Result<std::bor
         ValueRef::Text(bytes) => Cow::Borrowed(std::str::from_utf8(bytes)
             .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid text."))?),
         ValueRef::Blob(b) if binary => Cow::Owned(b.iter().copied()
-            .map(pockettsql_types::util::cp1252_byte_to_char).collect()),
+            .map(|byte| pockettsql_types::CodePage::latin1().character(byte)).collect()),
         _ => Cow::Owned(value_ref_to_string(input)),
     })
 }
@@ -158,9 +158,9 @@ pub(super) fn register_string_and_convert_udfs(
                     let s = std::str::from_utf8(t)
                         .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid DATALENGTH input."))?;
                     if arity == 2 {
-                        ctx.get_raw(1).as_str().ok().and_then(pockettsql_types::Collation::from_name)
-                            .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid DATALENGTH collation."))?
-                            .varchar_bytes(s)
+                        let info = ctx.get_raw(1).as_str().ok().and_then(pockettsql_types::CollationInfo::find)
+                            .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid DATALENGTH collation."))?;
+                        pockettsql_types::CodePage::stored_bytes(info.code_page, s)
                     } else if name == "tsql_datalength_ansi" {
                         // Legacy persisted expressions used the SQLite byte count.
                         t.len()
@@ -379,6 +379,16 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(parts.iter().rev().nth(idx as usize - 1)
             .filter(|part| !part.is_empty()).map_or(Value::Null, |part| Value::Text(part.clone())))
     })?;
+    reg_det(conn, "tsql_ascii", 2, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let text = value_ref_to_string(ctx.get_raw(0));
+        let first = text.chars().next().map(String::from).unwrap_or_default();
+        let bytes = pockettsql_types::CodePage::find(ctx.get(1)?)
+            .map_or_else(|| first.as_bytes().to_vec(), |page| page.encode(&first).into_owned());
+        Ok(bytes.first().map_or(Value::Null, |byte| Value::Integer(i64::from(*byte))))
+    })?;
     reg_det(conn, "tsql_ascii", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
@@ -406,10 +416,9 @@ pub(super) fn register_string_and_convert_udfs(
         let Some(code) = value_ref_to_codepoint(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
-        if !(0..=255).contains(&code) {
-            return Ok(Value::Null);
-        }
-        Ok(Value::Text(((code as u8) as char).to_string()))
+        Ok(u8::try_from(code).map_or(Value::Null, |byte| {
+            Value::Text(pockettsql_types::CodePage::latin1().character(byte).to_string())
+        }))
     })?;
     reg_det(conn, "tsql_nchar", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -1076,6 +1085,19 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(ord))
     })?;
 
+    // Text in the code page of a `varchar` value.
+    reg_fn(conn, "tsql_fit", 2, |ctx| {
+        let ValueRef::Text(text) = ctx.get_raw(0) else { return Ok(ScalarResult::Arg(0)) };
+        if text.is_ascii() {
+            return Ok(ScalarResult::Arg(0));
+        }
+        let text = std::str::from_utf8(text).map_err(|_| tsql_udf_err(245, 16, 1, "Invalid UTF-8 in text."))?;
+        Ok(match pockettsql_types::CodePage::find(ctx.get(1)?).map(|page| page.fit(text)) {
+            Some(std::borrow::Cow::Owned(text)) => ScalarResult::Owned(Value::Text(text)),
+            _ => ScalarResult::Arg(0),
+        })
+    })?;
+
     // Variables that an UPDATE assigns keep their value from row to row.
     let running = Arc::clone(&runtime);
     reg_fn(conn, "tsql_running", 2, move |ctx| {
@@ -1099,7 +1121,7 @@ pub(super) fn register_string_and_convert_udfs(
     // Arg(0) asks SQLite to return the original value. Do not build owned
     // strings or fetch the database name just to prove that a value fits.
     let rt_width = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_check_str_len", 7, move |ctx| {
+    reg_fn(conn, "tsql_check_str_len", 8, move |ctx| {
         let raw = ctx.get_raw(0);
         if matches!(raw, ValueRef::Null) {
             return Ok(Arg(0));
@@ -1112,16 +1134,30 @@ pub(super) fn register_string_and_convert_udfs(
         let limit = ctx.get::<u16>(1)?;
         let unicode = ctx.get::<bool>(5)?;
         let fixed = ctx.get::<bool>(6)?;
-        let assigned = match SqlType::checked_text_width(&s, limit, unicode, fixed) {
+        // The code page of the target, or zero for Unicode text.
+        let page = ctx.get::<u16>(7)?;
+        let held = pockettsql_types::CodePage::find(page).map_or(std::borrow::Cow::Borrowed(&*s), |page| page.fit(&s));
+        let wide = matches!(page, 65001 | 932 | 936 | 949 | 950);
+        let checked = if wide {
+            SqlType::checked_byte_width(&held, limit, fixed, page)
+        } else {
+            SqlType::checked_text_width(&held, limit, unicode, fixed)
+        };
+        let assigned = match checked {
             Ok(text) => text,
             Err(trunc) => {
                 let table = target_name(&rt_width.read(), &value_ref_to_string(ctx.get_raw(2)));
                 let col = value_ref_to_string(ctx.get_raw(3));
-                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(4)?, &table, &col, trunc);
+                let compat = ctx.get::<i32>(4)?;
+                let e = if wide && compat < 170 {
+                    pockettsql_types::SqlError::new(8152, 16, 31, "String or binary data would be truncated.")
+                } else {
+                    pockettsql_types::SqlError::truncation(compat, &table, &col, trunc)
+                };
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
         };
-        if fixed || assigned.len() != s.len() {
+        if fixed || *assigned != *s {
             return Ok(Owned(Value::Text(assigned.into_owned())));
         }
         Ok(Arg(0))
@@ -1374,7 +1410,7 @@ pub(super) fn convert_value_with_style_fmt(
                     .map_err(|_| "TSQL_ERR_40510_16_1:Cannot represent an isolated UTF-16 surrogate.".to_owned())?
             }
             0 => bytes.iter().take(width.unwrap_or(usize::MAX)).copied()
-                .map(pockettsql_types::util::cp1252_byte_to_char).collect(),
+                .map(|byte| pockettsql_types::CodePage::latin1().character(byte)).collect(),
             1 | 2 => {
                 let pairs = width.unwrap_or(usize::MAX) / 2;
                 let prefix = style == 1 && pairs != 0;
@@ -1975,8 +2011,13 @@ pub(super) fn convert_value_with_style_fmt(
                     }
                     decode_hex_bytes(hex).ok_or_else(invalid)?
                 }
-                ValueRef::Text(t) if source == "ansi" => pockettsql_types::util::encode_cp1252(
-                    std::str::from_utf8(t).map_err(|_| "TSQL_ERR_245_16_1:Invalid VARCHAR input.")?).into_owned(),
+                // `ansi` is the default code page. Another one has its number.
+                ValueRef::Text(t) if source == "ansi" || source.starts_with("cp") => {
+                    let page = source.strip_prefix("cp").and_then(|n| n.parse().ok()).unwrap_or(1252);
+                    let text = std::str::from_utf8(t).map_err(|_| "TSQL_ERR_245_16_1:Invalid VARCHAR input.")?;
+                    pockettsql_types::CodePage::find(page)
+                        .map_or_else(|| t.to_vec(), |page| page.encode(text).into_owned())
+                }
                 ValueRef::Text(t) if source == "unicode" => std::str::from_utf8(t)
                     .map_err(|_| "TSQL_ERR_245_16_1:Invalid NVARCHAR input.")?
                     .encode_utf16().flat_map(u16::to_le_bytes).collect(),
@@ -2144,7 +2185,8 @@ pub(super) fn eval_greatest_or_least(
     }
     let mode = ctx.get_raw(0).as_str()?;
     let invalid = || tsql_udf_err(245, 16, 1, "Incompatible storage for GREATEST or LEAST.");
-    let collation = KEY_COLLATIONS.iter().find(|(name, _)| *name == mode).map(|(_, cmp)| cmp);
+    let collation = KEY_COLLATIONS.iter().find(|(name, _)| *name == mode).map(|(_, cmp)| *cmp)
+        .or_else(|| super::named_comparison(mode));
     let mut winner = None;
     for i in 1..ctx.len() {
         let cell = ctx.get_raw(i);

@@ -92,6 +92,9 @@ impl TransitionOutput {
             }
             ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
         }
+        for qualifier in ["inserted", "deleted"] {
+            ctx.record_columns(qualifier, target);
+        }
         let fixed = ctx.params.len();
         let mut projections = Vec::new();
         let mut columns = Vec::new();
@@ -106,7 +109,8 @@ impl TransitionOutput {
                         _ => String::new(),
                     });
                     projections.push(bound.sql);
-                    columns.push(ColumnMeta::new(name, bound.sql_type, bound.nullable, names_identity(expr, &scope)));
+                    columns.push(ColumnMeta::new(name, bound.sql_type, bound.nullable, names_identity(expr, &scope))
+                        .with_collation(ctx.text_collation(expr)));
                 }
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                     let alias = match item {
@@ -127,7 +131,7 @@ impl TransitionOutput {
                             c.sql_type.clone(),
                             c.nullable,
                             c.is_identity,
-                        ));
+                        ).with_collation(ctx.column_collation(alias, &c.display_name)));
                     }
                     if before == columns.len() {
                         return Err(SqlError::new(

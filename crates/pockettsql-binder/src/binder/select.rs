@@ -305,11 +305,14 @@ fn lower_select(
     ctx.order_by_consumed = false;
     let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
         && matches!(stmt.body, SetExpr::Query(_));
-    let (body_sql, columns, top_spec_opt, mut scope_for_order, projection_semantics) =
+    let (body_sql, mut columns, top_spec_opt, mut scope_for_order, projection_semantics) =
         match &stmt.body {
             SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
             _ => lower_set_expr(&stmt.body, ctx, &stmt.order_by)?,
         };
+    for (column, info) in columns.iter_mut().zip(&projection_semantics) {
+        *column = std::mem::replace(column, ColumnMeta::new("", SqlType::Null, true, false)).with_collation(info.collation);
+    }
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
 
@@ -754,10 +757,20 @@ fn lower_set_expr(
                     lc.nullable |= rc.nullable;
                 }
             }
+            let operation = match op {
+                SetOp::Union if *all => "UNION ALL",
+                SetOp::Union => "UNION",
+                SetOp::Intersect => "INTERSECT",
+                SetOp::Except => "EXCEPT",
+            };
             let output_info = left_info.iter().zip(&right_info).zip(&lcols)
                 .map(|((&l, &r), col)| {
                     if col.sql_type.is_string() {
-                        l.combine(r)
+                        l.combine(r, operation).map_err(|error| match (l.collation, r.collation) {
+                            (Some(a), Some(b)) if operation == "UNION ALL" && col.sql_type.is_ansi() =>
+                                crate::expr::unresolved_collation(a, b, &col.sql_type, operation),
+                            _ => error,
+                        })
                     } else {
                         Ok(ProjectionSemantics::default())
                     }
@@ -1449,6 +1462,7 @@ fn lower_group_branch(
                         is_identity: col.is_identity,
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
+                        collation: None,
                     });
                 }
             }
@@ -1487,11 +1501,13 @@ fn lower_group_branch(
                         is_identity: col.is_identity,
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
+                        collation: None,
                     });
                 }
             }
             SelectItem::Expr { expr, alias } => {
                 ctx.last_subquery_is_raw_json = false;
+                ctx.last_subquery = ProjectionSemantics::default();
                 let (value, is_identity) = crate::expr::lower_projection(expr, ctx, &expr_scope)?;
                 let mut be = value.with_key_collation();
                 // Without a declared collation SQLite compares literal projections
@@ -1501,7 +1517,7 @@ fn lower_group_branch(
                 }
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
                 let info = if be.sql_type.is_string() {
-                    crate::expr::text_semantics(expr, ctx)
+                    if matches!(expr, Expr::Subquery(_)) { ctx.last_subquery } else { crate::expr::text_semantics(expr, ctx) }
                 } else {
                     ProjectionSemantics::default()
                 };
@@ -1565,6 +1581,7 @@ fn lower_group_branch(
                     is_identity,
                     hidden: named_columns(expr, &expr_scope).any(|c| c.hidden),
                     crypto_meta: cm.map(Box::new),
+                    collation: None,
                 });
             }
         }

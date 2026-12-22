@@ -28,7 +28,8 @@ pub(super) fn expand_select_items(
                         let expr = Expr::CompoundIdent(vec![r.alias_lower.clone(), col_low]);
                         items.push((
                             expr,
-                            ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
+                            ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity)
+                                .with_collation(c.collation_name.as_deref()),
                         ));
                     }
                 }
@@ -51,17 +52,24 @@ pub(super) fn expand_select_items(
                     let expr = Expr::CompoundIdent(vec![r.alias_lower.clone(), col_low]);
                     items.push((
                         expr,
-                        ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
+                        ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity)
+                                .with_collation(c.collation_name.as_deref()),
                     ));
                 }
             }
             SelectItem::Expr { expr, alias } => {
                 let can_expr = resolve_and_canonicalize_expr(expr, rels, referenced_cols)?;
-                let (ty, nullable, identity) = match projection_origin(&can_expr, rels) {
-                    Some((r, c)) => (c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
+                let (ty, nullable, identity, collation) = match projection_origin(&can_expr, rels) {
+                    Some((r, c)) => (c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity, c.collation_name.as_deref()),
                     None => {
                         let (ty, nullable) = infer_expr_type(&can_expr, rels);
-                        (ty, nullable, false)
+                        // The binder finds the collation of computed text.
+                        let known = |c: &pockettsql_catalog::schema::ColumnCatalogMeta| c.collation_name.as_deref()
+                            .is_none_or(|name| name == pockettsql_types::DEFAULT_COLLATION);
+                        if ty.is_string() && !rels.iter().all(|r| r.table_meta.columns.iter().all(known)) {
+                            return None;
+                        }
+                        (ty, nullable, false, None)
                     }
                 };
                 let out_name = alias.clone().unwrap_or_else(|| match expr {
@@ -74,7 +82,7 @@ pub(super) fn expand_select_items(
                 } else {
                     can_expr
                 };
-                items.push((eval_expr, ColumnMeta::new(out_name, ty, nullable, identity)));
+                items.push((eval_expr, ColumnMeta::new(out_name, ty, nullable, identity).with_collation(collation)));
             }
         }
     }

@@ -197,7 +197,7 @@ enum WireColKind {
 
 #[derive(Debug, Clone)]
 struct WireCol {
-    utf8: bool,
+    page: crate::ansi::Page,
     meta: ColumnMeta,
     type_id: u8,
     kind: WireColKind,
@@ -617,7 +617,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
         let nullable = (flags & 0x0001) != 0;
         let is_identity = (flags & 0x0010) != 0;
         let type_id = read_u8(buf, pos)?;
-        let mut utf8 = false;
+        let mut page = None;
         let (sql_type, kind) = match type_id {
             0x30 => (SqlType::TinyInt, WireColKind::Fixed(1)),
             0x32 => (SqlType::Bit, WireColKind::Fixed(1)),
@@ -678,7 +678,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0xA7 | 0xAF => {
                 let mlen = read_u16(buf, pos)?;
-                utf8 = crate::ansi::is_utf8(read_slice(buf, pos, 5)?);
+                page = pockettsql_types::CollationInfo::sent_page(read_slice(buf, pos, 5)?);
                 if mlen == 0xFFFF {
                     (SqlType::VarChar(None), WireColKind::Plp)
                 } else if type_id == 0xAF {
@@ -699,7 +699,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0x23 | 0x63 => {
                 let _mlen = read_u32(buf, pos)?;
-                utf8 = crate::ansi::is_utf8(read_slice(buf, pos, 5)?);
+                page = pockettsql_types::CollationInfo::sent_page(read_slice(buf, pos, 5)?);
                 let num_parts = read_u8(buf, pos)?;
                 for _ in 0..num_parts {
                     let _ = read_us_varchar(buf, pos)?;
@@ -748,7 +748,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
         };
         let col_name = read_b_varchar(buf, pos)?;
         cols.push(WireCol {
-            utf8,
+            page,
             meta: ColumnMeta::new(col_name, sql_type, nullable, is_identity),
             type_id,
             kind,
@@ -802,7 +802,7 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 if is_unicode {
                     return Ok(SqlValue::String(decode_utf16le(slice)));
                 }
-                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, slice);
+                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.page, slice);
             }
         }
         WireColKind::Plp => {
@@ -819,19 +819,19 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 let slice = read_slice(buf, pos, chunk_len)?;
                 acc.extend_from_slice(slice);
             }
-            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, &acc);
+            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.page, &acc);
         }
     };
     match raw {
         None => Ok(SqlValue::Null),
-        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, bytes),
+        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.page, bytes),
     }
 }
 
 fn decode_typed_bytes(
     ty: &SqlType,
     type_id: u8,
-    utf8: bool,
+    page: crate::ansi::Page,
     bytes: &[u8],
 ) -> Result<SqlValue, SqlError> {
     if matches!(type_id, 0x3C | 0x7A | 0x6E) {
@@ -850,7 +850,7 @@ fn decode_typed_bytes(
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {
                 Ok(SqlValue::String(decode_utf16le(bytes)))
             } else {
-                Ok(SqlValue::String(crate::ansi::decode(bytes, utf8)?))
+                Ok(SqlValue::String(crate::ansi::decode(bytes, page)?))
             }
         }
         SqlType::Image | SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),

@@ -163,6 +163,12 @@ pub enum PeriodEnd {
 }
 
 impl ColumnCatalogMeta {
+    /// The code page of the text in this column.
+    pub fn code_page(&self) -> u16 {
+        self.collation_name.as_deref().and_then(pockettsql_types::CollationInfo::find)
+            .map_or(1252, |info| info.code_page)
+    }
+
     fn writable(&self) -> Result<(), SqlError> {
         if self.is_computed {
             return Err(SqlError::new(271, 16, 1, format!(

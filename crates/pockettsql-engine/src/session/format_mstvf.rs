@@ -483,6 +483,9 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
     let mut val = val;
     match &mut val {
         SqlValue::String(s) => {
+            if let std::borrow::Cow::Owned(held) = target.held_text(s) {
+                *s = held;
+            }
             if let Some(prefix) = target.variable_text_prefix(s) {
                 s.truncate(prefix.len());
                 return Ok(val);

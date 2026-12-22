@@ -537,11 +537,7 @@ impl Session {
                 let is_pk = col.is_primary_key || pk_cols.contains(&col.name.to_ascii_lowercase());
                 let col_collation = if eff_ty.is_string() {
                     Some(
-                        col.collation
-                            .as_deref()
-                            .and_then(pockettsql_types::canonical_collation_name)
-                            .unwrap_or("SQL_Latin1_General_CP1_CI_AS")
-                            .to_string(),
+                        types[i].2.unwrap_or(pockettsql_types::DEFAULT_COLLATION).to_string(),
                     )
                 } else {
                     None

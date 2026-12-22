@@ -54,6 +54,14 @@ fn replacement_nullable(arg: &FunctionArg, target: &SqlType, nullable: bool) -> 
     value.coerce_numeric(target).is_err()
 }
 
+/// How a function reads the bytes of text: 1 for UTF-16, or a code page.
+fn text_form(arg: Option<&FunctionArg>, ty: &SqlType, ctx: &BindContext<'_>) -> u16 {
+    match arg {
+        Some(FunctionArg::Expr(expr)) if ty.is_ansi() => helpers::code_page(expr, ctx),
+        _ => 1,
+    }
+}
+
 fn nullif_metadata(args: &[FunctionArg], ty: &SqlType, coll: &str) -> (SqlType, bool) {
     let [FunctionArg::Expr(first), FunctionArg::Expr(second)] = args else {
         return (ty.clone(), true);
@@ -565,6 +573,16 @@ fn lower_call_body(
                 nullable: true,
             }
         }
+        "ASCII" => {
+            let [FunctionArg::Expr(input)] = args else {
+                return Err(SqlError::new(174, 15, 1, "ASCII requires 1 argument."));
+            };
+            BoundExpr {
+                sql: format!("tsql_ascii({}, {})", arg_sqls[0], helpers::code_page(input, ctx)),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "CHARINDEX" => {
             if !(2..=3).contains(&args.len()) {
                 return Err(SqlError::new(174, 15, 1, "CHARINDEX requires 2 or 3 arguments."));
@@ -573,7 +591,7 @@ fn lower_call_body(
                 FunctionArg::Expr(e) => Some(e),
                 FunctionArg::Star => None,
             });
-            let coll = helpers::comparison_collation(operands, ctx)?;
+            let coll = helpers::comparison_collation(operands, "charindex", ctx)?;
             let start = arg_sqls.get(2).map(String::as_str).unwrap_or("1");
             BoundExpr {
                 sql: format!("tsql_charindex({}, {}, {start}, '{coll}')", arg_sqls[0], arg_sqls[1]),
@@ -951,9 +969,14 @@ fn lower_call_body(
                     "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
             }
             super::convert_binary_branches(&mut arg_sqls, &mut arg_types)?;
-            conditional_result(
+            let result = conditional_result(
                 ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
-            )
+            );
+            let values = args.iter().filter_map(|a| match a {
+                FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None,
+            });
+            helpers::check_common_collation(values, &result.sql_type, "CASE", ctx)?;
+            result
         }
         "IIF" if arg_sqls.len() >= 3 => {
             if args[1..3].iter().all(|a| matches!(a, FunctionArg::Expr(Expr::Null))) {
@@ -1062,7 +1085,7 @@ fn lower_call_body(
             let operands = args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), _ => None,
             });
-            let coll = comparison_collation(operands, ctx)?;
+            let coll = comparison_collation(operands, "concat", ctx)?;
             let sql_type = SqlType::concat_result(&arg_types, separated);
             let binary: String = arg_types.iter().map(|t| if t.is_binary() { '1' } else { '0' }).collect();
             BoundExpr {
@@ -1316,8 +1339,8 @@ fn lower_call_body(
             nullable: true,
         },
         "COLLATIONPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_collationproperty({}, {})", arg_sqls[0], arg_sqls[1]),
-            sql_type: SqlType::Int,
+            sql: format!("tsql_collation_variant({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql_type: SqlType::SqlVariant,
             nullable: true,
         },
         "TYPEPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
@@ -2015,23 +2038,17 @@ fn lower_call_body(
             nullable: true,
         },
         "HASHBYTES" if arg_sqls.len() >= 2 => {
-            let is_uni = i32::from(matches!(
-                arg_types.get(1),
-                Some(SqlType::NVarChar(_) | SqlType::NChar(_))
-            ));
+            let form = text_form(args.get(1), &arg_types[1], ctx);
             BoundExpr {
-                sql: format!("tsql_hashbytes({}, {}, {is_uni})", arg_sqls[0], arg_sqls[1]),
+                sql: format!("tsql_hashbytes({}, {}, {form})", arg_sqls[0], arg_sqls[1]),
                 sql_type: SqlType::VarBinary(Some(8000)),
                 nullable: true,
             }
         }
         "COMPRESS" if !arg_sqls.is_empty() => {
-            let is_uni = i32::from(matches!(
-                arg_types.first(),
-                Some(SqlType::NVarChar(_) | SqlType::NChar(_))
-            ));
+            let form = text_form(args.first(), &arg_types[0], ctx);
             BoundExpr {
-                sql: format!("tsql_compress({}, {is_uni})", arg_sqls[0]),
+                sql: format!("tsql_compress({}, {form})", arg_sqls[0]),
                 sql_type: SqlType::VarBinary(None),
                 nullable: true,
             }
@@ -2373,7 +2390,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("PWDCOMPARE", 0, false, "tsql_pwdcompare", SqlType::Int, false),
         ("QUOTENAME", 0, false, "tsql_quotename", SqlType::NVarChar(Some(258)), true),
         ("PARSENAME", 0, false, "tsql_parsename", SqlType::NVarChar(Some(128)), true),
-        ("ASCII", 0, false, "tsql_ascii", SqlType::Int, true),
         ("UNICODE", 0, false, "tsql_unicode", SqlType::Int, true),
         ("CHAR", 0, false, "tsql_char", SqlType::Char(1), true),
         ("NCHAR", 0, false, "tsql_nchar", SqlType::NChar(1), true),

@@ -17,7 +17,7 @@ mod helpers;
 use functions::*;
 pub(crate) use functions::{canonical_datepart, known_int, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
-pub(crate) use helpers::{collation_conflict, text_semantics, projected_collation, text_input};
+pub(crate) use helpers::{collation_conflict, unresolved_collation, text_semantics, projected_collation, text_input};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
@@ -662,7 +662,7 @@ fn lower_value(
         }
         Expr::String { value, is_unicode } => {
             let ty = SqlType::inferred_text(value, *is_unicode);
-            let idx = ctx.push_param(SqlValue::String(value.clone()));
+            let idx = ctx.push_param(SqlValue::String(ty.held_text(value).into_owned()));
             Ok(BoundExpr {
                 sql: format!("?{idx}"),
                 sql_type: ty,
@@ -932,7 +932,9 @@ fn lower_value(
                         } else {
                             format!("(({}) || ({}))", l.sql, r.sql)
                         };
-                        Ok(string_sum(sql, &l.sql_type, &r.sql_type, nullable))
+                        let sum = string_sum(sql, &l.sql_type, &r.sql_type, nullable);
+                        helpers::check_common_collation([left.as_ref(), right.as_ref()], &sum.sql_type, "add", ctx)?;
+                        Ok(sum)
                     } else if let (SqlType::Binary(_) | SqlType::VarBinary(_), SqlType::Binary(_) | SqlType::VarBinary(_))
                         = (&l.sql_type, &r.sql_type)
                     {
@@ -1131,7 +1133,7 @@ fn lower_value(
                             format!("(tsql_bin_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
                         }
                     } else if has_explicit_collate {
-                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], operator_name(op), ctx)?;
                         let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
@@ -1143,7 +1145,7 @@ fn lower_value(
                         let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0{})", r.sql, conversion_source(&r.sql_type, &l.sql_type));
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
-                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], operator_name(op), ctx)?;
                         let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else {
@@ -1203,7 +1205,7 @@ fn lower_value(
                     )
                 }
             } else if l.sql_type.is_string() || r.sql_type.is_string() {
-                let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], "is not distinct from", ctx)?;
                 let op = if *negated { "IS" } else { "IS NOT" };
                 format!("((({}) COLLATE {coll}) {op} (({}) COLLATE {coll}))", l.sql, r.sql)
             } else {
@@ -1328,7 +1330,7 @@ fn lower_value(
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
             compare_ciphertext(ctx, operands.clone(), &mut keys)?;
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "equal to", ctx)?), ctx)?;
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {
                 sql: format!("(({}) {kw} ({}))", keys[0].sql, items.join(", ")),
@@ -1353,7 +1355,7 @@ fn lower_value(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?, ctx)?;
+            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, "equal to", ctx)?, ctx)?;
             let [lhs, rhs] = keys;
             let query = if rhs.sql == "__item" {
                 sub.sql
@@ -1386,7 +1388,7 @@ fn lower_value(
             }
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "greater than or equal to", ctx)?), ctx)?;
             let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             let nullable = v.nullable || lo.nullable || hi.nullable;
@@ -1414,7 +1416,7 @@ fn lower_value(
                 return Err(invalid_argument(&pat.sql_type, 1, "like"));
             }
             let eq_val = if *negated { "0" } else { "1" };
-            let collation = helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?;
+            let collation = helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], "like", ctx)?;
             let esc_sql = if let Some(e) = escape {
                 lower_expr(e, ctx, scope)?.sql
             } else {
@@ -1459,7 +1461,7 @@ fn lower_value(
             };
             check_comparable(&lhs.sql_type, &rhs.sql_type, operator_name(op))?;
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?, ctx)?;
+            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, operator_name(op), ctx)?, ctx)?;
             let [a, b] = keys;
             let (lhs, rhs) = (a.into_order_sql(), b.into_order_sql());
             // FALSE < UNKNOWN < TRUE. Reduce once, retaining empty-set identities
@@ -1518,6 +1520,7 @@ fn lower_value(
                     "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
                 ));
             };
+            ctx.last_subquery = sub.projection_semantics.first().copied().unwrap_or_default();
             ctx.last_subquery_is_raw_json = sub.projection_semantics.first().is_some_and(|info| info.raw_json);
             // SQLite scalar subqueries silently discard every row after the first.
             // Inspect at most two rows of the completed relation in one pass.
@@ -1558,7 +1561,7 @@ fn lower_value(
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
                 }
                 let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
-                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
+                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "equal to", ctx)?), ctx)?;
                 parts.push(keys[0].sql.clone());
             }
             for (idx, (w, t)) in when_clauses.iter().enumerate() {
@@ -1587,7 +1590,10 @@ fn lower_value(
                 parts.push(format!("ELSE {value}"));
             }
             parts.push("END".into());
-            Ok(conditional_result(ctx, parts.join(" "), &branch_types, nullable))
+            let result = conditional_result(ctx, parts.join(" "), &branch_types, nullable);
+            let values = when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref());
+            helpers::check_common_collation(values, &result.sql_type, "CASE", ctx)?;
+            Ok(result)
         }
         // Explicit conversion is nullable in SQL Server result metadata.
         // Eliding an identity or widening conversion must retain this flag.
@@ -1623,6 +1629,9 @@ fn lower_value(
             } else {
                 inner.sql
             };
+            let page = helpers::code_page(input, ctx);
+            let wide = inner.sql_type.is_string() && !inner.sql_type.is_ansi();
+            let inner_sql = if sql_type.is_ansi() && wide { format!("tsql_fit({inner_sql}, {page})") } else { inner_sql };
             let style_sql = match style {
                 Some(s) => {
                     let bound = lower_expr(s, ctx, scope)?;
@@ -1638,10 +1647,8 @@ fn lower_value(
             };
             let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
             let try_flag = if *is_try { 1 } else { 0 };
-            let source = if inner.sql_type.is_string() && sql_type.is_binary()
-                && projected_collation(input, ctx) == Some("Latin1_General_100_CI_AS_SC_UTF8")
-                && matches!(inner.sql_type, SqlType::Char(_) | SqlType::VarChar(_)) {
-                ", 'utf8'".into()
+            let source = if sql_type.is_binary() && inner.sql_type.is_ansi() && page != 1252 {
+                format!(", 'cp{page}'")
             } else if variant_bytes {
                 format!(", '~{}'", inner.sql_type.serialize_spec())
             } else {
@@ -1713,8 +1720,14 @@ fn lower_value(
             let canon = pockettsql_types::canonical_collation_name(collation).ok_or_else(|| {
                 SqlError::new(448, 16, 1, format!("Invalid collation '{collation}'."))
             })?;
+            let page = pockettsql_types::CollationInfo::find(canon).map_or(1252, |info| info.code_page);
+            let sql = if be.sql_type.is_ansi() && page != helpers::code_page(expr, ctx) {
+                format!("tsql_fit({}, {page})", be.sql)
+            } else {
+                be.sql
+            };
             Ok(BoundExpr {
-                sql: format!("({} COLLATE {canon})", be.sql),
+                sql: format!("({sql} COLLATE {canon})"),
                 sql_type: be.sql_type,
                 nullable: be.nullable,
             })

@@ -212,11 +212,11 @@ pub fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindC
         return Ok(Some(crate::ddl::period_default(end, &col.sql_type)));
     }
     let Some(def) = &col.default_expr else { return Ok(None) };
-    bind_default_assignment(def, &col.name, &col.sql_type, meta, ctx).map(Some)
+    bind_default_assignment(def, &col.name, &col.sql_type, col.code_page(), meta, ctx).map(Some)
 }
 
 pub(crate) fn bind_default_assignment(
-    def: &str, name: &str, ty: &SqlType, meta: &TableMeta, ctx: &mut BindContext<'_>,
+    def: &str, name: &str, ty: &SqlType, page: u16, meta: &TableMeta, ctx: &mut BindContext<'_>,
 ) -> Result<String, SqlError> {
     let (sql_type, sql) = if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
         let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
@@ -237,7 +237,7 @@ pub(crate) fn bind_default_assignment(
         (SqlType::Null, sql.ok_or_else(|| SqlError::internal("Cannot recover legacy column default."))?)
     };
     let input = crate::expr::BoundExpr { sql, sql_type, nullable: true };
-    checked_assignment(input, ty, &meta.schema_name, &meta.table_name, name, ctx)
+    checked_assignment(input, ty, page, &meta.schema_name, &meta.table_name, name, ctx)
 }
 
 // Build the relation before choosing physical storage or INSTEAD OF
@@ -340,7 +340,7 @@ fn lower_insert_source(
                             be.sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
                             be.sql_type = ty.clone();
                             vals.push(checked_assignment(
-                                be, &col.sql_type,
+                                be, &col.sql_type, col.code_page(),
                                 stmt.table.schema_name().unwrap_or("dbo"),
                                 stmt.table.table_name(), &col.name, ctx,
                             )?);
@@ -395,7 +395,7 @@ fn lower_insert_source(
                     nullable: src.nullable,
                 };
                 proj.push(checked_assignment(
-                    value, &tgt.sql_type, stmt.table.schema_name().unwrap_or("dbo"),
+                    value, &tgt.sql_type, tgt.code_page(), stmt.table.schema_name().unwrap_or("dbo"),
                     stmt.table.table_name(), &tgt.name, ctx,
                 )?);
             }
@@ -568,7 +568,7 @@ impl SetList {
                 return Ok(lower_expr(expr, ctx, scope)?.sql);
             }
             let value = normalize_literal_for_column(expr, &meta.sql_type, ctx, scope)?;
-            checked_assignment(value, &meta.sql_type, into.schema, into.name, &meta.name, ctx)
+            checked_assignment(value, &meta.sql_type, meta.code_page(), into.schema, into.name, &meta.name, ctx)
         };
         if running {
             let mut slots = HashMap::new();
@@ -647,7 +647,7 @@ impl SetList {
 /// A variable in an UPDATE rejects a value that is too long. SET truncates it.
 fn variable_value(value: crate::expr::BoundExpr, ty: &SqlType, ctx: &mut BindContext<'_>) -> Result<String, SqlError> {
     let state = if matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_)) { 11 } else { 14 };
-    assignment_sql(value, ty, "", "", -state, ctx)
+    assignment_sql(value, ty, 1252, "", "", -state, ctx)
 }
 
 /// Bind an UPDATE of one table without a FROM clause. Every other UPDATE
@@ -930,6 +930,10 @@ fn lower_output_clause(
         }
     }
 
+    for qualifier in ["inserted", "deleted"] {
+        ctx.record_columns(qualifier, table_cols);
+    }
+
     for item in &out.items {
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
@@ -946,7 +950,7 @@ fn lower_output_clause(
                         c.sql_type.clone(),
                         c.nullable,
                         c.is_identity,
-                    ));
+                    ).with_collation(ctx.column_semantics(None, &c.name).collation));
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -964,7 +968,8 @@ fn lower_output_clause(
                 } else {
                     ret_parts.push(format!("{} AS {}", be.sql, sqlite_ident(&cname)));
                 }
-                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, names_identity(expr, &scope)));
+                let collation = crate::expr::text_semantics(expr, ctx).collation;
+                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, names_identity(expr, &scope)).with_collation(collation));
             }
         }
     }
@@ -977,17 +982,18 @@ fn lower_output_clause(
 pub fn checked_assignment(
     input: crate::expr::BoundExpr,
     col_type: &SqlType,
+    page: u16,
     schema_name: &str,
     table_name: &str,
     col_name: &str,
     ctx: &mut BindContext<'_>,
 ) -> Result<String, SqlError> {
     let level = ctx.vars.compat_level();
-    assignment_sql(input, col_type, &format!("{schema_name}.{table_name}"), col_name, level, ctx)
+    assignment_sql(input, col_type, page, &format!("{schema_name}.{table_name}"), col_name, level, ctx)
 }
 
 fn assignment_sql(
-    input: crate::expr::BoundExpr, col_type: &SqlType, table: &str, col_name: &str, compat: i32, ctx: &mut BindContext<'_>,
+    input: crate::expr::BoundExpr, col_type: &SqlType, page: u16, table: &str, col_name: &str, compat: i32, ctx: &mut BindContext<'_>,
 ) -> Result<String, SqlError> {
     if *col_type == SqlType::SqlVariant {
         return crate::expr::pack_variant(ctx, &input.sql_type, &input.sql, false);
@@ -1033,13 +1039,14 @@ fn assignment_sql(
         _ => (None, None),
     };
     let Some(limit) = max_len else {
-        return Ok(expr_sql);
+        return Ok(if col_type.is_ansi() { format!("tsql_fit({expr_sql}, {page})") } else { expr_sql });
     };
+    let page = if col_type.is_ansi() { page } else { 0 };
     let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
     let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_)));
     let fixed = i32::from(fixed_char_len.is_some());
-    Ok(format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})"))
+    Ok(format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed}, {page})"))
 }
 
 pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
@@ -1160,7 +1167,7 @@ fn bind_row_assignment(
             sql_type: src.sql_type.clone(),
             nullable: src.nullable,
         };
-        let assigned = checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
+        let assigned = checked_assignment(expr, &col.sql_type, col.code_page(), obj.schema_name().unwrap_or("dbo"),
             obj.table_name(), &col.name, &mut ctx)?;
         if matches!(origin, RowSource::Bulk { keep_nulls: false })
             && let Some(default) = column_default(col, meta, &mut ctx)?
@@ -1190,7 +1197,7 @@ fn bind_row_assignment(
         let value = crate::expr::BoundExpr {
             sql: format!("?{}", ctx.params.len() + 1), sql_type: SqlType::BigInt, nullable: false,
         };
-        values.push(checked_assignment(value, &id.sql_type, &meta.schema_name, &meta.table_name, &id.name, &mut ctx)?);
+        values.push(checked_assignment(value, &id.sql_type, 0, &meta.schema_name, &meta.table_name, &id.name, &mut ctx)?);
     }
     let sql = if let Some(phys) = physical {
         if fields.is_empty() {

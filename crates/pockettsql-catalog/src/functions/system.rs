@@ -722,67 +722,46 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
+    let version = runtime.read().server_version;
+    reg_det(conn, "tsql_collations", 0, move |_| {
+        let rows: Vec<[String; 2]> = pockettsql_types::CollationInfo::all(version).iter()
+            .map(|info| [info.name.to_owned(), info.description()]).collect();
+        serde_json::to_string(&rows).map(Value::Text).map_err(|e| tsql_udf_err(50000, 16, 1, e.to_string()))
+    })?;
+    reg_det(conn, "tsql_collation_variant", 2, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let name = value_ref_to_string(ctx.get_raw(0));
+        let known = pockettsql_types::CollationInfo::find(&name).filter(|info| info.name.eq_ignore_ascii_case(name.trim_end()));
+        let Some(info) = known else { return Ok(Value::Null) };
+        let (ty, value) = match value_ref_to_string(ctx.get_raw(1)).trim_end().to_ascii_uppercase().as_str() {
+            "CODEPAGE" => (SqlType::Int, SqlValue::Int(info.code_page.into())),
+            "LCID" => (SqlType::Int, SqlValue::Int(info.lcid.cast_signed())),
+            "COMPARISONSTYLE" => (SqlType::Int, SqlValue::Int(info.comparison_style())),
+            "VERSION" => (SqlType::TinyInt, SqlValue::TinyInt(info.version)),
+            "SORTID" => (SqlType::TinyInt, SqlValue::TinyInt(info.wire()[4])),
+            "TDSCOLLATION" => (SqlType::Binary(5), SqlValue::Binary(info.wire().to_vec())),
+            "NAME" => (SqlType::NVarChar(Some(128)), SqlValue::String(info.name.to_owned())),
+            _ => return Ok(Value::Null),
+        };
+        Ok(Value::Text(SqlValue::encode_variant_json(&ty, &value)))
+    })?;
     reg_det(conn, "tsql_collationproperty", 2, |ctx| {
             let c_raw = ctx.get_raw(0);
             let p_raw = ctx.get_raw(1);
             if matches!(c_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
                 return Ok(Value::Null);
             }
-            let coll = value_ref_to_string(c_raw).trim().to_ascii_uppercase();
+            let name = value_ref_to_string(c_raw);
+            let Some(info) = pockettsql_types::CollationInfo::find(&name) else { return Ok(Value::Null) };
             let prop = value_ref_to_string(p_raw).trim().to_ascii_uppercase();
-            let (cp, lcid) = if coll.contains("UTF8") {
-                (65001i64, 1033i64)
-            } else if coll.contains("TURKISH") {
-                (1254i64, 1055i64)
-            } else if coll.contains("CYRILLIC") {
-                (1251i64, 1049i64)
-            } else if coll.contains("JAPANESE") {
-                (932i64, 1041i64)
-            } else if coll.contains("LATIN1")
-                || coll.contains("CP1")
-                || pockettsql_types::collation::canonical_collation_name(&coll).is_some()
-            {
-                (1252i64, 1033i64)
-            } else {
-                return Ok(Value::Null);
-            };
-            let comp_style = if coll.contains("_BIN") {
-                0i64
-            } else if coll.contains("_CS_") {
-                if coll.contains("_AI") { 196610 } else { 196608 }
-            } else if coll.contains("_AI") {
-                196611
-            } else {
-                196609
-            };
             let out = match prop.as_str() {
-                "CODEPAGE" => Value::Integer(cp),
-                "LCID" => Value::Integer(lcid),
-                "COMPARISONSTYLE" => Value::Integer(comp_style),
-                "VERSION" => Value::Integer(if coll.contains("_100_") || coll.contains("_140_") { 2 } else { 0 }),
-                "TDSCOLLATION" => {
-                    if coll == "SQL_LATIN1_GENERAL_CP1_CI_AS" {
-                        Value::Blob(vec![0x09, 0x04, 0xD0, 0x00, 0x34])
-                    } else {
-                        let lcid_u16 = lcid as u16;
-                        let ver = if coll.contains("_100_") || coll.contains("_140_") { 2u8 } else { 0u8 };
-                        let f_case: u8 = if coll.contains("_CI_") { 0x10 } else { 0x00 };
-                        let f_accent: u8 = if coll.contains("_AI") { 0x20 } else { 0x00 };
-                        let f_bin: u8 = if coll.contains("_BIN2") {
-                            0x02
-                        } else if coll.contains("_BIN") {
-                            0x01
-                        } else {
-                            0x00
-                        };
-                        let b0 = (lcid_u16 & 0xFF) as u8;
-                        let b1 = ((lcid_u16 >> 8) & 0x0F) as u8;
-                        let b2 = f_case | f_accent | f_bin | 0xC0;
-                        let b3 = ver << 4;
-                        let b4 = if coll.starts_with("SQL_") && coll.contains("CI_AS") { 0x34 } else { 0x00 };
-                        Value::Blob(vec![b0, b1, b2, b3, b4])
-                    }
-                }
+                "CODEPAGE" => Value::Integer(info.code_page.into()),
+                "LCID" => Value::Integer(info.lcid.into()),
+                "COMPARISONSTYLE" => Value::Integer(info.comparison_style().into()),
+                "VERSION" => Value::Integer(info.version.into()),
+                "TDSCOLLATION" => Value::Blob(info.wire().to_vec()),
                 _ => Value::Null,
             };
             Ok(out)

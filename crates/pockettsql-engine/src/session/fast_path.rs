@@ -1555,7 +1555,9 @@ pub(super) fn bind_fast_rpc_param_raw(
             return Ok(unsafe { rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, i) });
         }
         FastRpcVal::Str(s) | FastRpcVal::VarChar(s) => {
-            if let Some(prefix) = sql_type.variable_text_prefix(s) {
+            if let std::borrow::Cow::Borrowed(s) = sql_type.held_text(s)
+                && let Some(prefix) = sql_type.variable_text_prefix(s)
+            {
                 return Ok(bind_raw_text(stmt, bind_idx, prefix, false));
             }
         }

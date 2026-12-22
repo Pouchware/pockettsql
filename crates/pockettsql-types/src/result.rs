@@ -25,6 +25,8 @@ pub struct ColumnMeta {
     /// A star over the query leaves out this column.
     pub hidden: bool,
     pub crypto_meta: Option<Box<ColumnCryptoMeta>>,
+    /// `None` for the default collation.
+    pub collation: Option<&'static crate::CollationInfo>,
 }
 
 impl ColumnMeta {
@@ -41,7 +43,14 @@ impl ColumnMeta {
             is_identity,
             hidden: false,
             crypto_meta: None,
+            collation: None,
         }
+    }
+
+    pub fn with_collation(mut self, name: Option<&str>) -> Self {
+        self.collation = name.filter(|_| self.sql_type.is_string())
+            .filter(|name| *name != crate::DEFAULT_COLLATION).and_then(crate::CollationInfo::find);
+        self
     }
 }
 

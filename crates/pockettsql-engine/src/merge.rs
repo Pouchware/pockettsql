@@ -676,7 +676,7 @@ fn evaluate_merge_update(
             continue;
         }
         let be = lower_in(Clause::Set, expr, &mut ctx, &scope)?;
-        eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
+        eval_proj.push(checked_assignment(be, &col.sql_type, col.code_page(), &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
         target_col_indices.push(cidx);
     }
@@ -806,7 +806,7 @@ fn evaluate_merge_insert(
             continue;
         }
         let be = lower_in(Clause::Values, v, &mut ctx, &source.columns)?;
-        eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
+        eval_proj.push(checked_assignment(be, &col.sql_type, col.code_page(), &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
     }
 

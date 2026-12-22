@@ -6,9 +6,11 @@ use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue, guid_to_bytes_le,
 };
 
+use pockettsql_types::collation::DEFAULT_WIRE as DEFAULT_COLLATION;
+
+use crate::ansi::Page;
 use crate::login7::encode_utf16le;
 
-const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 const BIN2_COLLATION: [u8; 5] = [0x09, 0x04, 0x00, 0x20, 0x00];
 
 #[inline]
@@ -402,7 +404,8 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
             } else if let Some(id) = fixed_result_type(col) {
                 buf.push(id);
             } else {
-                write_type_info(buf, &col.sql_type);
+                let collation = col.collation.map_or(DEFAULT_COLLATION, |info| info.transport().0);
+                write_type_info_with_collation(buf, &col.sql_type, collation);
             }
         }
         write_b_varchar(buf, &col.name);
@@ -560,7 +563,8 @@ pub fn encode_row_with_max_body(
         if col.crypto_meta.is_some() {
             write_type_value_with_max_body(buf, &SqlType::VarBinary(Some(8000)), val, max_body)?;
         } else {
-            write_cell(buf, &col.sql_type, val, max_body, fixed_result_type(col).is_some())?;
+            let page = col.collation.map_or_else(latin1, |info| info.transport().1);
+            write_cell(buf, &col.sql_type, val, max_body, fixed_result_type(col).is_some(), page)?;
         }
     }
     Ok(())
@@ -594,11 +598,15 @@ pub fn encode_return_value_with_max_body(
     Ok(())
 }
 
-fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize) {
+fn latin1() -> Page {
+    Some(pockettsql_types::CodePage::latin1())
+}
+
+fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize, page: Page) {
     match ty {
-        SqlType::VarChar(None) => write_plp_bytes_aligned(buf, &crate::ansi::encode(text), max_body),
+        SqlType::VarChar(None) => write_plp_bytes_aligned(buf, &crate::ansi::encode(text, page), max_body),
         SqlType::Char(_) | SqlType::VarChar(Some(_)) => {
-            let encoded = crate::ansi::encode(text);
+            let encoded = crate::ansi::encode(text, page);
             let len = encoded.len().min(8000);
             buf.extend_from_slice(&(len as u16).to_le_bytes());
             buf.extend_from_slice(&encoded[..len]);
@@ -678,11 +686,11 @@ pub fn write_type_value_with_max_body(
     val: &SqlValue,
     max_body: usize,
 ) -> Result<(), SqlError> {
-    write_cell(buf, ty, val, max_body, false)
+    write_cell(buf, ty, val, max_body, false, latin1())
 }
 
 fn write_cell(
-    buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue, max_body: usize, fixed: bool,
+    buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue, max_body: usize, fixed: bool, page: Page,
 ) -> Result<(), SqlError> {
     if fixed && matches!(val, SqlValue::Null) {
         return Err(SqlError::internal("NULL in a fixed-width TDS result column."));
@@ -734,7 +742,7 @@ fn write_cell(
             let offset = buf.len();
             buf.extend_from_slice(&[0; 4]);
             match (ty, val) {
-                (SqlType::Text, SqlValue::String(s)) => buf.extend_from_slice(&crate::ansi::encode(s)),
+                (SqlType::Text, SqlValue::String(s)) => buf.extend_from_slice(&crate::ansi::encode(s, page)),
                 (SqlType::NText, SqlValue::String(s)) => buf.extend(s.encode_utf16().flat_map(u16::to_le_bytes)),
                 (SqlType::Image, SqlValue::Binary(b)) => buf.extend_from_slice(b),
                 _ => return Err(SqlError::internal("Invalid legacy LOB value.")),
@@ -759,10 +767,10 @@ fn write_cell(
         }
         SqlType::Char(_) | SqlType::VarChar(Some(_)) | SqlType::NChar(_) | SqlType::NVarChar(Some(_)) => {
             if let SqlValue::String(s) = val {
-                write_text(buf, ty, s, max_body);
+                write_text(buf, ty, s, max_body, page);
             } else {
                 let s = val.to_display_string();
-                write_text(buf, ty, &s, max_body);
+                write_text(buf, ty, &s, max_body, page);
             }
         }
         SqlType::VarChar(None)
@@ -775,10 +783,10 @@ fn write_cell(
         | SqlType::Vector(_)
         | SqlType::UserDefined(_) => {
             if let SqlValue::String(s) = val {
-                write_text(buf, ty, s, max_body);
+                write_text(buf, ty, s, max_body, page);
             } else {
                 let s = val.to_display_string();
-                write_text(buf, ty, &s, max_body);
+                write_text(buf, ty, &s, max_body, page);
             }
         }
         SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => {
@@ -924,7 +932,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             props.extend_from_slice(&DEFAULT_COLLATION);
             props.extend_from_slice(&base_ty.max_length_bytes().to_le_bytes());
             if matches!(base_ty, SqlType::Char(_) | SqlType::VarChar(_)) {
-                data.extend_from_slice(&crate::ansi::encode(s));
+                data.extend_from_slice(&crate::ansi::encode(s, latin1()));
             } else {
                 data = encode_utf16le(s);
             }
@@ -985,18 +993,19 @@ pub fn encode_fast_cell_with_max_body(
     cell: FastCellRef<'_>,
     max_body: usize,
 ) -> Result<(), SqlError> {
-    encode_fast_cell(buf, ty, cell, max_body, false)
+    encode_fast_cell(buf, ty, cell, max_body, false, latin1())
 }
 
 pub fn encode_fast_column_with_max_body(
     buf: &mut Vec<u8>, col: &ColumnMeta, cell: FastCellRef<'_>, max_body: usize,
 ) -> Result<(), SqlError> {
     let ty = if col.crypto_meta.is_some() { &SqlType::VarBinary(Some(8000)) } else { &col.sql_type };
-    encode_fast_cell(buf, ty, cell, max_body, fixed_result_type(col).is_some())
+    let page = col.collation.map_or_else(latin1, |info| info.transport().1);
+    encode_fast_cell(buf, ty, cell, max_body, fixed_result_type(col).is_some(), page)
 }
 
 fn encode_fast_cell(
-    buf: &mut Vec<u8>, ty: &SqlType, cell: FastCellRef<'_>, max_body: usize, fixed: bool,
+    buf: &mut Vec<u8>, ty: &SqlType, cell: FastCellRef<'_>, max_body: usize, fixed: bool, page: Page,
 ) -> Result<(), SqlError> {
     let value = match cell {
         FastCellRef::Null => SqlValue::Null,
@@ -1017,7 +1026,7 @@ fn encode_fast_cell(
             SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
             | SqlType::Xml | SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography
             | SqlType::Json | SqlType::Vector(_) | SqlType::UserDefined(_) => {
-                write_text(buf, ty, s, max_body);
+                write_text(buf, ty, s, max_body, page);
                 return Ok(());
             }
             SqlType::SqlVariant => match SqlValue::decode_variant_json(s) {
@@ -1035,7 +1044,7 @@ fn encode_fast_cell(
             _ => SqlValue::Binary(b.to_vec()),
         },
     };
-    write_cell(buf, ty, &value, max_body, fixed)
+    write_cell(buf, ty, &value, max_body, fixed, page)
 }
 
 /// MS-TDS `TABNAME` (`0xA4`) token used in BROWSE mode / keyset cursors.

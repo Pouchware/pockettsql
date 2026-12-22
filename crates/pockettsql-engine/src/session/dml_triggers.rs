@@ -112,6 +112,7 @@ impl Session {
             col_defs.push(ColumnDef {
                 nullable: Some(identity.is_none() && c.nullable),
                 identity,
+                collation: c.collation.map(|info| info.name.to_owned()),
                 ..ColumnDef::new(cname, c.sql_type.clone())
             });
         }
@@ -530,7 +531,7 @@ impl Session {
                                 is_primary_key: false,
                                 is_computed: false,
                                 default_expr: None,
-                                collation_name: None,
+                                collation_name: c.collation.map(|info| info.name.to_owned()),
                                 masking_function: None,
                                 period: None,
                                 hidden: false,

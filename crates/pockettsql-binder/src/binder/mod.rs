@@ -244,12 +244,12 @@ pub struct ProjectionSemantics {
 impl ProjectionSemantics {
     /// A literal has no preferred collation. An explicit COLLATE outranks
     /// a column reference, including across derived projections.
-    pub(crate) fn combine(self, other: Self) -> Result<Self, SqlError> {
+    pub(crate) fn combine(self, other: Self, operation: &str) -> Result<Self, SqlError> {
         let collation = match (self.collation, other.collation) {
             (Some(a), Some(b)) if a != b => match (self.explicit_collation, other.explicit_collation) {
                 (true, false) => Some(a),
                 (false, true) => Some(b),
-                _ => return Err(crate::expr::collation_conflict(a, b)),
+                _ => return Err(crate::expr::collation_conflict(a, b, operation)),
             },
             (a, b) => a.or(b),
         };
@@ -327,6 +327,8 @@ pub struct BindContext<'a> {
     pub relation_semantics: RelationSemantics,
     pub outer_semantics: Vec<RelationSemantics>,
     pub last_subquery_is_raw_json: bool,
+    /// The column of the scalar subquery that was lowered last.
+    pub last_subquery: ProjectionSemantics,
     /// Slots of the variables that an UPDATE assigns row by row. A subquery
     /// reads the values from before the statement.
     pub(crate) running: Option<HashMap<String, usize>>,
@@ -374,10 +376,29 @@ impl<'a> BindContext<'a> {
             relation_semantics: HashMap::new(),
             outer_semantics: Vec::new(),
             last_subquery_is_raw_json: false,
+            last_subquery: ProjectionSemantics::default(),
             running: None,
             clause: Clause::Select,
             in_projection: false,
         }
+    }
+
+    pub fn text_collation(&self, expr: &Expr) -> Option<&'static str> {
+        crate::expr::projected_collation(expr, self)
+    }
+
+    pub fn column_collation(&self, qual: &str, name: &str) -> Option<&'static str> {
+        self.column_semantics(Some(qual), name).collation
+    }
+
+    /// Name resolution of the rows that an OUTPUT clause reads.
+    pub fn record_columns(&mut self, qual: &str, columns: &[ColumnCatalogMeta]) {
+        let columns = columns.iter().filter(|c| c.sql_type.is_string()).map(|c| {
+            let collation = c.collation_name.as_deref().and_then(pockettsql_types::canonical_collation_name)
+                .unwrap_or(pockettsql_types::DEFAULT_COLLATION);
+            (c.name.to_ascii_lowercase(), ProjectionSemantics { collation: Some(collation), ..Default::default() })
+        }).collect();
+        self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
     }
 
     fn record_projection(&mut self, qual: &str, names: &[String], values: &[ProjectionSemantics]) {

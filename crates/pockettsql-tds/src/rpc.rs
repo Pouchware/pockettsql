@@ -185,7 +185,8 @@ fn parse_tvp_param(
 
 #[derive(Debug, Clone)]
 pub struct TdsWireType {
-    pub utf8: bool,
+    /// The code page of its text, `None` for UTF-8 and other types.
+    pub page: Option<&'static pockettsql_types::CodePage>,
     pub type_id: u8,
     pub max_len: u32,
     pub precision: u8,
@@ -205,7 +206,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
         0x26 | 0x68 | 0x6D | 0x24 => {
             let max_len = read_u8(buf, pos)?;
             let sql_type = scalar_type(type_id, max_len)?;
-            Ok(TdsWireType { utf8: false, type_id, max_len: max_len.into(), precision: 0, scale: 0, is_plp: false, sql_type })
+            Ok(TdsWireType { page: None, type_id, max_len: max_len.into(), precision: 0, scale: 0, is_plp: false, sql_type })
         }
         0x6A | 0x6C => {
             let max_len = read_u8(buf, pos)? as u32;
@@ -213,7 +214,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let scale = read_u8(buf, pos)?;
             check_decimal_info(precision, scale, max_len)?;
             Ok(TdsWireType {
-                utf8: false,
+                page: None,
                 type_id,
                 max_len,
                 precision,
@@ -235,7 +236,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 SqlType::NVarChar(Some((max_len / 2).max(1)))
             };
             Ok(TdsWireType {
-                utf8: false,
+                page: None,
                 type_id,
                 max_len: max_len as u32,
                 precision: 0,
@@ -256,7 +257,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 SqlType::VarChar(Some(max_len.max(1)))
             };
             Ok(TdsWireType {
-                utf8: crate::ansi::is_utf8(collation),
+                page: pockettsql_types::CollationInfo::sent_page(collation),
                 type_id,
                 max_len: max_len as u32,
                 precision: 0,
@@ -276,7 +277,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 SqlType::VarBinary(Some(max_len.max(1)))
             };
             Ok(TdsWireType {
-                utf8: false,
+                page: None,
                 type_id,
                 max_len: max_len as u32,
                 precision: 0,
@@ -285,13 +286,13 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 sql_type,
             })
         }
-        0x30 => Ok(TdsWireType { utf8: false, type_id, max_len: 1, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::TinyInt }),
-        0x32 => Ok(TdsWireType { utf8: false, type_id, max_len: 1, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Bit }),
-        0x34 => Ok(TdsWireType { utf8: false, type_id, max_len: 2, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SmallInt }),
-        0x38 => Ok(TdsWireType { utf8: false, type_id, max_len: 4, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Int }),
-        0x7F => Ok(TdsWireType { utf8: false, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::BigInt }),
-        0x3B => Ok(TdsWireType { utf8: false, type_id, max_len: 4, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Real }),
-        0x3E => Ok(TdsWireType { utf8: false, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Float }),
+        0x30 => Ok(TdsWireType { page: None, type_id, max_len: 1, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::TinyInt }),
+        0x32 => Ok(TdsWireType { page: None, type_id, max_len: 1, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Bit }),
+        0x34 => Ok(TdsWireType { page: None, type_id, max_len: 2, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SmallInt }),
+        0x38 => Ok(TdsWireType { page: None, type_id, max_len: 4, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Int }),
+        0x7F => Ok(TdsWireType { page: None, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::BigInt }),
+        0x3B => Ok(TdsWireType { page: None, type_id, max_len: 4, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Real }),
+        0x3E => Ok(TdsWireType { page: None, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Float }),
         0x6E | 0x3C | 0x7A => {
             let max_len = match type_id {
                 0x3C => 8,
@@ -300,9 +301,9 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             };
             let sql_type = money_type(max_len)?;
             let precision = if max_len == 4 { 10 } else { 19 };
-            Ok(TdsWireType { utf8: false, type_id, max_len: max_len.into(), precision, scale: 4, is_plp: false, sql_type })
+            Ok(TdsWireType { page: None, type_id, max_len: max_len.into(), precision, scale: 4, is_plp: false, sql_type })
         }
-        0x28 => Ok(TdsWireType { utf8: false, type_id, max_len: 3, precision: 10, scale: 0, is_plp: false, sql_type: SqlType::Date }),
+        0x28 => Ok(TdsWireType { page: None, type_id, max_len: 3, precision: 10, scale: 0, is_plp: false, sql_type: SqlType::Date }),
         0x29..=0x2B => {
             let scale = read_u8(buf, pos)?;
             let (sql_type, suffix, precision) = match type_id {
@@ -311,7 +312,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 _ => (SqlType::DateTimeOffset(scale), 5, 34),
             };
             let max_len = u32::from(crate::temporal::width(scale)? + suffix);
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision, scale, is_plp: false, sql_type })
+            Ok(TdsWireType { page: None, type_id, max_len, precision, scale, is_plp: false, sql_type })
         }
         0x3A | 0x3D | 0x6F => {
             let width = match type_id {
@@ -321,7 +322,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             };
             let sql_type = crate::temporal::legacy_type(width)?;
             let (precision, scale) = if width == 4 { (16, 0) } else { (23, 3) };
-            Ok(TdsWireType { utf8: false, type_id, max_len: width.into(), precision, scale, is_plp: false, sql_type })
+            Ok(TdsWireType { page: None, type_id, max_len: width.into(), precision, scale, is_plp: false, sql_type })
         }
         0xF1 => {
             let schema_present = read_u8(buf, pos)?;
@@ -331,17 +332,17 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 let cch = read_u16(buf, pos)? as usize;
                 let _ = read_slice(buf, pos, cch * 2)?;
             }
-            Ok(TdsWireType { utf8: false, type_id, max_len: 0xFFFF, precision: 0, scale: 0, is_plp: true, sql_type: SqlType::Xml })
+            Ok(TdsWireType { page: None, type_id, max_len: 0xFFFF, precision: 0, scale: 0, is_plp: true, sql_type: SqlType::Xml })
         }
         0x62 => {
             let max_len = read_u32(buf, pos)?;
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SqlVariant })
+            Ok(TdsWireType { page: None, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SqlVariant })
         }
         0x63 => {
             let max_len = read_u32(buf, pos)?;
             let collation = read_slice(buf, pos, 5)?;
             Ok(TdsWireType {
-                utf8: crate::ansi::is_utf8(collation),
+                page: pockettsql_types::CollationInfo::sent_page(collation),
                 type_id,
                 max_len,
                 precision: 0,
@@ -354,7 +355,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let max_len = read_u32(buf, pos)?;
             let collation = read_slice(buf, pos, 5)?;
             Ok(TdsWireType {
-                utf8: crate::ansi::is_utf8(collation),
+                page: pockettsql_types::CollationInfo::sent_page(collation),
                 type_id,
                 max_len,
                 precision: 0,
@@ -366,7 +367,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
         0x22 => {
             let max_len = read_u32(buf, pos)?;
             Ok(TdsWireType {
-                utf8: false,
+                page: None,
                 type_id,
                 max_len,
                 precision: 0,
@@ -416,7 +417,7 @@ pub fn read_tds_type_value(
             if wire.is_plp {
                 match read_plp(buf, pos)? {
                     None => Ok(SqlValue::Null),
-                    Some(b) => Ok(SqlValue::String(crate::ansi::decode(&b, wire.utf8)?)),
+                    Some(b) => Ok(SqlValue::String(crate::ansi::decode(&b, wire.page)?)),
                 }
             } else {
                 let len = read_u16(buf, pos)?;
@@ -424,7 +425,7 @@ pub fn read_tds_type_value(
                     Ok(SqlValue::Null)
                 } else {
                     let b = read_slice(buf, pos, len as usize)?;
-                    Ok(SqlValue::String(crate::ansi::decode(b, wire.utf8)?))
+                    Ok(SqlValue::String(crate::ansi::decode(b, wire.page)?))
                 }
             }
         }
@@ -498,7 +499,7 @@ pub fn read_tds_type_value(
                 Ok(SqlValue::Null)
             } else {
                 let b = read_slice(buf, pos, len as usize)?;
-                Ok(SqlValue::String(crate::ansi::decode(b, wire.utf8)?))
+                Ok(SqlValue::String(crate::ansi::decode(b, wire.page)?))
             }
         }
         0x22 => {
@@ -827,7 +828,7 @@ fn parse_fast_scalar_param(
                 read_slice(buf, pos, len as usize).ok()?
             };
             let start = str_arena.len();
-            crate::ansi::append(str_arena, slice, wire.utf8).ok()?;
+            crate::ansi::append(str_arena, slice, wire.page).ok()?;
             Some(FastRpcSlot::AnsiRange(start, str_arena.len() - start))
         }
         0xA5 | 0xAD => {

@@ -660,16 +660,11 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             return Ok(Value::Null);
         }
         let algo = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_uppercase();
-        let is_uni = ctx.len() >= 3 && ctx.get::<i64>(2).unwrap_or(0) != 0;
+        let form = if ctx.len() >= 3 { ctx.get::<u16>(2)? } else { 0 };
         let bytes: Vec<u8> = match ctx.get_raw(1) {
             ValueRef::Blob(b) => b.to_vec(),
             other => {
-                let s = value_ref_to_string(other);
-                if is_uni {
-                    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-                } else {
-                    s.into_bytes()
-                }
+                text_bytes(value_ref_to_string(other), form)
             }
         };
         let digest: Vec<u8> = match algo.as_str() {
@@ -693,16 +688,11 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let is_uni = ctx.len() >= 2 && ctx.get::<i64>(1).unwrap_or(0) != 0;
+        let form = if ctx.len() >= 2 { ctx.get::<u16>(1)? } else { 0 };
         let bytes: Vec<u8> = match ctx.get_raw(0) {
             ValueRef::Blob(b) => b.to_vec(),
             other => {
-                let s = value_ref_to_string(other);
-                if is_uni {
-                    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-                } else {
-                    s.into_bytes()
-                }
+                text_bytes(value_ref_to_string(other), form)
             }
         };
         Ok(Value::Blob(gzip_compress_stored(&bytes)))
@@ -920,4 +910,16 @@ pub(super) fn compare_binary(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
         &s[..end]
     }
     trim_zero(a).cmp(trim_zero(b))
+}
+
+/// The bytes that SQL Server stores for text: 1 is UTF-16, and another number
+/// is a code page. Zero, in expressions of earlier versions, is UTF-8.
+fn text_bytes(text: String, form: u16) -> Vec<u8> {
+    if form == 1 {
+        return text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    }
+    match pockettsql_types::CodePage::find(form) {
+        Some(page) => page.encode(&text).into_owned(),
+        None => text.into_bytes(),
+    }
 }

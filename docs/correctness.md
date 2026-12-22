@@ -4861,3 +4861,8 @@ A text, a name in brackets or a name in quotation marks without its end gives
 error 105, and error 102 as well where a value was expected. A comment without
 its end gives error 113. A syntax error earlier in the batch is not reported
 beside them, and the errors do not carry the name of the module.
+
+`CATCH` sees the first error of a batch that does not compile, and the last
+error of a statement that fails while it runs. `@@ERROR` has the last one. A
+failed `sp_describe_first_result_set` ends the batch on the server, and here
+the next statement runs.

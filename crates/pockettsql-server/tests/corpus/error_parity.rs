@@ -120,11 +120,13 @@ pub fn scenarios() -> Vec<Scenario> {
             setup: "",
             query: "BEGIN TRY EXEC('SELECT 1 /* a /* b */') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
                     BEGIN TRY EXEC('SELECT 1 ''abc') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
-                    BEGIN TRY EXEC('SELECT [a]]b') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+                    BEGIN TRY EXEC('SELECT [a]]b') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('SELECT nope FROM sys.objects; SELECT nope2 FROM sys.objects') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
             expected_rows: vec![
                 vec!["113", "Missing end comment mark '*/'."],
                 vec!["105", "Unclosed quotation mark after the character string 'abc'."],
-                vec!["102", "Incorrect syntax near 'a]b'."],
+                vec!["105", "Unclosed quotation mark after the character string 'a]b'."],
+                vec!["207", "Invalid column name 'nope'."],
             ],
         },
         Scenario {

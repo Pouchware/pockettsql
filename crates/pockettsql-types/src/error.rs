@@ -105,10 +105,24 @@ impl SqlError {
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)
     }
 
-    /// CATCH sees the last error of a statement that reports several.
-    pub fn caught(self) -> Self {
+    /// The number that @@ERROR has after the error and those that follow it.
+    pub fn last_number(&self) -> i32 {
+        let mut last = self;
+        while let Some(next) = last.trailing_info.as_deref().filter(|next| next.severity > 10) {
+            last = next;
+        }
+        last.number
+    }
+
+    /// CATCH sees the last error of a statement that reports several, and the
+    /// first one of a batch that does not compile.
+    pub fn caught(mut self) -> Self {
         if let Some(summary) = self.constraint_summary() {
             return summary;
+        }
+        if self.severity == 15 || matches!(self.number, 207 | 209 | 4104) {
+            self.trailing_info = None;
+            return self;
         }
         let mut last = self;
         while last.trailing_info.as_ref().is_some_and(|next| next.severity > 10) {

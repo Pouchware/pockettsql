@@ -77,7 +77,7 @@ impl Session {
     // projection sent a prefix. Binding failures preserve the previous count.
     // Batch continuation is a separate decision (e.g. column count errors).
     pub(super) fn record_statement_error(&mut self, error: &SqlError) {
-        self.last_error = error.number;
+        self.last_error = error.last_number();
         if failed_at_run_time(error) {
             self.rowcount = 0;
         }

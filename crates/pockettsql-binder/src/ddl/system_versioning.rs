@@ -283,6 +283,8 @@ fn create_history(conn: &Connection, meta: &TableMeta, name: &ObjectName, start:
         included_columns: Vec::new(),
         where_clause: None,
         ignore_dup_key: false,
+        kind: IndexKind::Rows,
+        drop_existing: false,
     };
     let created = find_table(conn, name.schema_name().unwrap_or("dbo"), name.table_name())?
         .ok_or_else(|| SqlError::invalid_object(&name.display()))?;

@@ -5,7 +5,7 @@ use super::*;
 
 use super::security_ddl::DuplicateKey;
 use pockettsql_binder::{TempSource, temp_copy_sql, temp_expression_sql};
-use pockettsql_parser::{AlterTableAction, AlterTableStmt, CreateIndexStmt};
+use pockettsql_parser::{AlterTableAction, AlterTableStmt, CreateIndexStmt, IndexKind};
 
 /// The declaration that produced the storage of a temporary table.
 #[derive(Clone, Default)]
@@ -533,7 +533,7 @@ impl Session {
             let exists: bool = self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='index' AND name=?1)", [physical], |r| r.get(0),
             ).map_err(|e| self.map_sqlite_err(e))?;
-            if exists && !live.iter().any(|i| same(&i.name, &index.name)) {
+            if (exists || index.kind != IndexKind::Rows) && !live.iter().any(|i| same(&i.name, &index.name)) {
                 live.push(index.clone());
             }
         }

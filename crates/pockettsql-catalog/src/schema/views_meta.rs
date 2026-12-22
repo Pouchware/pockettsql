@@ -1000,9 +1000,14 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "XML_INDEXES") => Some(view("__view_sys_xml_indexes", &[
             ("object_id", INT, false), ("name", NV128, true), ("index_id", INT, false),
-            ("type", TINYINT, false), ("type_desc", NV60, true), ("is_unique", BIT, false),
-            ("data_space_id", INT, false), ("is_disabled", BIT, false), ("secondary_type", CH1, true),
-            ("secondary_type_desc", NV60, true),
+            ("type", TINYINT, false), ("type_desc", NV60, true), ("is_unique", BIT, true),
+            ("data_space_id", INT, false), ("ignore_dup_key", BIT, true), ("is_primary_key", BIT, true),
+            ("is_unique_constraint", BIT, true), ("fill_factor", TINYINT, false), ("is_padded", BIT, true),
+            ("is_disabled", BIT, true), ("is_hypothetical", BIT, true), ("is_ignored_in_optimization", BIT, true),
+            ("allow_row_locks", BIT, true), ("allow_page_locks", BIT, true), ("using_xml_index_id", INT, true),
+            ("secondary_type", CH1, true), ("secondary_type_desc", NV60, true), ("has_filter", BIT, false),
+            ("filter_definition", SqlType::NVarChar(None), true), ("xml_index_type", TINYINT, true),
+            ("xml_index_type_description", NV60, true), ("path_id", INT, true), ("auto_created", BIT, true),
         ])),
         ("SYS", "SYSCOLUMNS") | ("DBO", "SYSCOLUMNS") => Some(view("__view_sys_syscolumns", &[
             ("name", NV128, false), ("id", INT, false), ("xtype", TINYINT, false),

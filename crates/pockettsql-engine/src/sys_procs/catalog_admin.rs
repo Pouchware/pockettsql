@@ -479,10 +479,11 @@ impl Session {
             .prepare(
                 r#"
                 SELECT i.index_id, i.name,
-                       CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
+                       CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END
+                           || CASE WHEN i.kind IS NULL THEN '' ELSE ', COLUMNSTORE' END AS type_desc,
                        i.is_unique + 2 * i.ignore_dup_key, i.is_primary_key + 2 * i.is_unique_constraint
                 FROM __sys_indexes i
-                WHERE i.object_id = ?1
+                WHERE i.object_id = ?1 AND i.kind IS NOT 3
                 ORDER BY i.name
                 "#,
             )
@@ -536,7 +537,7 @@ impl Session {
             rows.push(vec![
                 SqlValue::String(iname),
                 SqlValue::String(format!("{} located on PRIMARY", desc_parts.join(", "))),
-                SqlValue::String(keys.join(", ")),
+                if keys.is_empty() { SqlValue::Null } else { SqlValue::String(keys.join(", ")) },
             ]);
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {

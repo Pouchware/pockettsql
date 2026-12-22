@@ -276,8 +276,10 @@ FROM __sys_table_types tt;
 DROP VIEW IF EXISTS __view_sys_indexes;
 CREATE VIEW __view_sys_indexes AS
 SELECT object_id, name, index_id,
-       CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END AS type,
-       CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
+       COALESCE(kind, CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END) AS type,
+       CASE WHEN kind = 3 THEN 'XML' ELSE
+           CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END
+           || CASE WHEN kind IS NULL THEN '' ELSE ' COLUMNSTORE' END END AS type_desc,
        is_unique,
        COALESCE(partition_scheme + 65600, 1) AS data_space_id,
        ignore_dup_key,
@@ -308,7 +310,7 @@ SELECT object_id, name, index_id AS stats_id,
        has_filter, COALESCE(tsql_filter, filter_definition) AS filter_definition,
        0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
        0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
-FROM __sys_indexes
+FROM __sys_indexes WHERE kind IS NOT 3
 UNION ALL
 SELECT object_id, name, stats_id,
        0 AS auto_created, 1 AS user_created, 0 AS no_recompute,
@@ -556,12 +558,18 @@ SELECT object_id, index_id, index_column_id, column_id, key_ordinal,
        is_descending_key, is_included_column
 FROM __sys_index_columns c
 UNION ALL
+-- A clustered columnstore holds every column of its table.
+SELECT i.object_id, i.index_id, ROW_NUMBER() OVER (PARTITION BY i.object_id ORDER BY c.column_id), c.column_id, 0,
+       COALESCE(i.partition_column = c.column_id, 0), 0, 1
+FROM __sys_indexes i JOIN __sys_columns c ON c.object_id = i.object_id AND c.is_computed = 0
+WHERE i.kind = 5
+UNION ALL
 -- A partitioned index also holds the column of its partitions.
 SELECT i.object_id, i.index_id,
        1 + (SELECT COUNT(*) FROM __sys_index_columns c WHERE c.object_id = i.object_id AND c.index_id = i.index_id),
        i.partition_column, 0, 1, 0, 0
 FROM __sys_indexes i
-WHERE i.partition_column IS NOT NULL AND NOT EXISTS (
+WHERE i.partition_column IS NOT NULL AND i.kind IS NOT 5 AND NOT EXISTS (
     SELECT 1 FROM __sys_index_columns c
     WHERE c.object_id = i.object_id AND c.index_id = i.index_id AND c.column_id = i.partition_column
 )
@@ -1245,20 +1253,21 @@ FROM __sys_extended_properties;
 DROP VIEW IF EXISTS __view_sys_partitions;
 CREATE VIEW __view_sys_partitions AS
 WITH places AS (
-    SELECT t.object_id, 0 AS index_id, NULL AS filter_definition, t.partition_scheme, t.partition_column
+    SELECT t.object_id, 0 AS index_id, NULL AS filter_definition, t.partition_scheme, t.partition_column, 0 AS columnstore
     FROM __sys_tables t
     WHERE NOT EXISTS (
         SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
     )
     UNION ALL
-    SELECT object_id, index_id, filter_definition, partition_scheme, partition_column FROM __sys_indexes
+    SELECT object_id, index_id, filter_definition, partition_scheme, partition_column, kind IS NOT NULL
+    FROM __sys_indexes WHERE kind IS NOT 3
 ),
 numbered AS (
-    SELECT object_id, index_id, 1 AS partition_number, tsql_table_rows(object_id, filter_definition) AS rows
+    SELECT object_id, index_id, 1 AS partition_number, tsql_table_rows(object_id, filter_definition) AS rows, columnstore
     FROM places WHERE partition_scheme IS NULL
     UNION ALL
     SELECT p.object_id, p.index_id, n.partition_number,
-           tsql_partition_rows(p.object_id, p.filter_definition, c.name, f.expression, n.partition_number) AS rows
+           tsql_partition_rows(p.object_id, p.filter_definition, c.name, f.expression, n.partition_number) AS rows, p.columnstore
     FROM places p
     JOIN __sys_partition_schemes s ON s.data_space_id = p.partition_scheme
     JOIN __sys_partition_functions f ON f.function_id = s.function_id
@@ -1274,8 +1283,8 @@ SELECT
     (4000000 + object_id * 10 + index_id + (partition_number - 1) * 1000000000000) AS hobt_id,
     rows,
     0 AS filestream_filegroup_id,
-    0 AS data_compression,
-    'NONE' AS data_compression_desc,
+    3 * columnstore AS data_compression,
+    CASE WHEN columnstore THEN 'COLUMNSTORE' ELSE 'NONE' END AS data_compression_desc,
     0 AS xml_compression,
     'OFF' AS xml_compression_desc
 FROM numbered;
@@ -1968,9 +1977,16 @@ WHERE UPPER(COALESCE(filter_definition, '')) = 'SPATIAL' OR LOWER(name) LIKE 'sp
 DROP VIEW IF EXISTS __view_sys_xml_indexes;
 CREATE VIEW __view_sys_xml_indexes AS
 SELECT object_id, name, index_id, 3 AS type, 'XML' AS type_desc,
-       is_unique, 1 AS data_space_id, is_disabled,
-       CAST(NULL AS TEXT) AS secondary_type, CAST(NULL AS TEXT) AS secondary_type_desc
-FROM __sys_indexes WHERE 0 = 1;
+       is_unique, 1 AS data_space_id, 0 AS ignore_dup_key, 0 AS is_primary_key, 0 AS is_unique_constraint,
+       0 AS fill_factor, 0 AS is_padded, is_disabled, 0 AS is_hypothetical, 0 AS is_ignored_in_optimization,
+       1 AS allow_row_locks, 1 AS allow_page_locks, using_xml_index AS using_xml_index_id,
+       xml_index_purpose AS secondary_type,
+       CASE xml_index_purpose WHEN 'P' THEN 'PATH' WHEN 'V' THEN 'VALUE' WHEN 'R' THEN 'PROPERTY' END AS secondary_type_desc,
+       0 AS has_filter, CAST(NULL AS TEXT) AS filter_definition,
+       using_xml_index IS NOT NULL AS xml_index_type,
+       CASE WHEN using_xml_index IS NULL THEN 'PRIMARY_XML' ELSE 'SECONDARY_XML' END AS xml_index_type_description,
+       CAST(NULL AS INTEGER) AS path_id, 0 AS auto_created
+FROM __sys_indexes WHERE kind = 3;
 
 DROP VIEW IF EXISTS __view_sys_syscolumns;
 CREATE VIEW __view_sys_syscolumns AS

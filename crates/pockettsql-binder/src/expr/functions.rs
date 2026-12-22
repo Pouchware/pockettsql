@@ -1798,9 +1798,10 @@ fn lower_call_body(
                     "(SELECT CASE UPPER(TRIM(({prop_e}))) \
                       WHEN 'INDEXID' THEN i.index_id \
                       WHEN 'ISUNIQUE' THEN i.is_unique \
-                      WHEN 'ISCLUSTERED' THEN i.is_primary_key \
+                      WHEN 'ISCLUSTERED' THEN COALESCE(i.is_clustered, i.is_primary_key) \
+                      WHEN 'ISCOLUMNSTORE' THEN COALESCE(i.kind, 0) IN (5, 6) \
                       WHEN 'ISFULLTEXTKEY' THEN 0 \
-                      WHEN 'ISDISABLED' THEN 0 \
+                      WHEN 'ISDISABLED' THEN i.is_disabled \
                       ELSE NULL END \
                       FROM __sys_indexes i \
                       WHERE i.object_id = ({oid_e}) \

@@ -198,6 +198,14 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::NoOp);
         }
+        if !or_alter && self.check_kw("PRIMARY") && self.check_kw_at(1, "XML") && self.check_kw_at(2, "INDEX") {
+            self.pos += 3;
+            return self.parse_xml_index(true);
+        }
+        if !or_alter && self.check_kw("XML") && self.check_kw_at(1, "INDEX") {
+            self.pos += 2;
+            return self.parse_xml_index(false);
+        }
         if !or_alter && self.eat_kw("XML") {
             while !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
@@ -838,14 +846,21 @@ impl<'a> Parser<'a> {
                 where_clause,
             });
         }
+        let columnstore = self.eat_kw("COLUMNSTORE");
         if self.eat_kw("INDEX") {
             let name = self.parse_new_name()?;
             self.expect_kw("ON")?;
             let table = self.parse_object_name()?;
+            if columnstore {
+                return self.parse_columnstore(unique, clustered, name, table).map(Stmt::CreateIndex);
+            }
             self.expect_tok(&TokenKind::LParen)?;
             let columns = self.parse_order_by_list()?;
             self.expect_tok(&TokenKind::RParen)?;
             let mut included_columns = Vec::new();
+            if clustered && self.check_kw("INCLUDE") {
+                return Err(SqlError::new(10601, 16, 1, "Cannot specify included columns for a clustered index.").with_line(self.current_line()));
+            }
             if self.eat_kw("INCLUDE") {
                 self.expect_tok(&TokenKind::LParen)?;
                 while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
@@ -856,18 +871,25 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_tok(&TokenKind::RParen)?;
             }
+            if clustered && self.check_kw("WHERE") {
+                return Err(SqlError::syntax("Incorrect syntax near 'WHERE'.", self.current_line()));
+            }
             let where_clause = if self.eat_kw("WHERE") {
                 Some(self.parse_condition()?)
             } else {
                 None
             };
             let mut ignore_dup_key = false;
+            let mut drop_existing = false;
             if self.eat_kw("WITH") {
                 if self.eat_tok(&TokenKind::LParen) {
+                    drop_existing = self.option_is_on("DROP_EXISTING");
                     ignore_dup_key = self.parse_index_options()? == Some(true);
                 } else {
                     loop {
-                        ignore_dup_key |= self.parse_identifier()?.eq_ignore_ascii_case("IGNORE_DUP_KEY");
+                        let option = self.parse_identifier()?;
+                        ignore_dup_key |= option.eq_ignore_ascii_case("IGNORE_DUP_KEY");
+                        drop_existing |= option.eq_ignore_ascii_case("DROP_EXISTING");
                         if self.eat_tok(&TokenKind::Eq)
                             && !self.eat_kw("ON")
                             && !self.eat_kw("OFF")
@@ -891,6 +913,8 @@ impl<'a> Parser<'a> {
                 included_columns,
                 where_clause,
                 ignore_dup_key,
+                kind: IndexKind::Rows,
+                drop_existing,
             }));
         }
 
@@ -1400,6 +1424,12 @@ impl<'a> Parser<'a> {
         let name = self.parse_new_name()?;
         let unique = self.eat_kw("UNIQUE");
         let clustered = self.parse_clustering() == Some(true);
+        if self.eat_kw("COLUMNSTORE") {
+            let start = self.pos;
+            let index = self.parse_columnstore(unique, clustered, name, ObjectName { parts: Vec::new() })?;
+            let filter = index.where_clause.is_some().then(|| self.filter_text(start));
+            return Ok(TableConstraint::Index(Box::new(InlineIndex { index, column: column.map(str::to_owned), filter })));
+        }
         let columns = match column {
             Some(column) if !self.check_tok(&TokenKind::LParen) =>
                 vec![OrderByExpr { expr: Expr::Ident(column.to_owned()), asc: true }],
@@ -1411,6 +1441,9 @@ impl<'a> Parser<'a> {
             }
         };
         let mut included_columns = Vec::new();
+        if clustered && self.check_kw("INCLUDE") {
+            return Err(SqlError::new(10601, 15, 2, "Cannot specify included columns for a clustered index.").with_line(self.current_line()));
+        }
         if self.eat_kw("INCLUDE") {
             self.expect_tok(&TokenKind::LParen)?;
             included_columns = self.parse_ident_list()?;
@@ -1426,7 +1459,7 @@ impl<'a> Parser<'a> {
         Ok(TableConstraint::Index(Box::new(InlineIndex {
             index: CreateIndexStmt {
                 clustered, name, table: ObjectName { parts: Vec::new() }, unique, columns, included_columns, where_clause,
-                ignore_dup_key, data_space,
+                ignore_dup_key, data_space, kind: IndexKind::Rows, drop_existing: false,
             },
             column: column.map(str::to_owned),
             filter,
@@ -1748,18 +1781,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::DropStatistics { targets });
         }
         if self.eat_kw("INDEX") {
-            let if_exists = self.parse_if_exists()?;
-            let name = self.parse_new_name()?;
-            let table = if self.eat_kw("ON") {
-                Some(self.parse_object_name()?)
-            } else {
-                None
-            };
-            return Ok(Stmt::DropIndex {
-                name,
-                table,
-                if_exists,
-            });
+            return self.parse_drop_index();
         }
         Err(self.unexpected())
     }

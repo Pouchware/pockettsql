@@ -1,6 +1,6 @@
 use pockettsql_types::collation::Name;
 use pockettsql_types::error::ErrorOrigin;
-use pockettsql_parser::{SelectAssignStmt, SetOptionStmt};
+use pockettsql_parser::{IndexKind, SelectAssignStmt, SetOptionStmt};
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
@@ -128,6 +128,12 @@ impl Session {
                     let meta = self
                         .find_temp_table(tbl)
                         .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
+                    if ci.drop_existing && !self.temp_definitions.get(&meta.physical_name)
+                        .is_some_and(|known| known.indexes.iter().any(|index| index.name.same_name(&ci.name)))
+                    {
+                        return Err(SqlError::new(7999, 16, 9, format!(
+                            "Could not find any index named '{}' for table '{}'.", ci.name, ci.table.display())));
+                    }
                     execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
                     if let Some(definition) = self.temp_definitions.get_mut(&meta.physical_name) {
                         definition.indexes.push(ci.clone());
@@ -168,6 +174,10 @@ impl Session {
                     } else if tbl.starts_with('#') {
                         if let Some(meta) = self.find_temp_table(tbl) {
                             execute_drop_index_on_meta(&self.conn, &meta, name, false)?;
+                            // The other indexes are found by their storage.
+                            if let Some(known) = self.temp_definitions.get_mut(&meta.physical_name) {
+                                known.indexes.retain(|index| index.kind == IndexKind::Rows || !index.name.same_name(name));
+                            }
                             self.refresh_temp_ignored_keys(&meta)?;
                         } else if !*if_exists {
                             return Err(SqlError::new(

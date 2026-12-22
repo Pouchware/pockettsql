@@ -11,6 +11,7 @@ mod alter_tsql;
 mod ddl;
 mod dml;
 mod expr;
+mod indexes;
 mod select;
 
 /// Parse a dynamic SQL signature with the same direction and type syntax

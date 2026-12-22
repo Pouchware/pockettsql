@@ -5,7 +5,8 @@
 //! errors repeat the name as written, others only its last part.
 use pockettsql_types::collation::Name;
 use super::*;
-use pockettsql_parser::{AlterTableAction, ModuleWrite};
+use pockettsql_binder::ddl::is_columnstore;
+use pockettsql_parser::{AlterTableAction, IndexKind, ModuleWrite};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -255,8 +256,9 @@ impl Session {
             return Ok(());
         }
         let shown = index.table.display();
+        let xml = matches!(index.kind, IndexKind::PrimaryXml | IndexKind::SecondaryXml { .. });
         match self.target_kind(&index.table)? {
-            None => return Err(missing(1088, 12, &shown)),
+            None => return Err(missing(1088, if xml { 201 } else { 12 }, &shown)),
             Some(Kind::Table) => {}
             Some(Kind::View) => {
                 let view = self.find_module_cached(index.table.schema_name().unwrap_or("dbo"), index.table.table_name(), Some("V"))?;
@@ -277,7 +279,7 @@ impl Session {
         });
         for name in keys.chain(index.included_columns.iter().map(String::as_str)) {
             if !table.columns.iter().any(|column| column.name.same_name(name)) {
-                return Err(SqlError::new(1911, 16, 1, format!(
+                return Err(SqlError::new(1911, 16, if xml { 201 } else { 1 }, format!(
                     "Column name '{name}' does not exist in the target table or view.")));
             }
         }
@@ -346,7 +348,12 @@ impl Session {
                 }
                 self.check_module(&trigger.name, Kind::Trigger, trigger.write)?;
                 match self.object_kind(&trigger.table)? {
-                    Some(Kind::Table) => Ok(()),
+                    Some(Kind::Table) => match self.resolve_user_table(&trigger.table) {
+                        Ok(table) if is_columnstore(&self.conn, table.object_id)? => Err(SqlError::new(35358, 16, 1, format!(
+                            "CREATE TRIGGER on table '{}' failed because you cannot create a trigger on a table with a clustered columnstore index. Consider enforcing the logic of the trigger in some other way, or if you must use a trigger, use a heap or B-tree index instead.",
+                            trigger.table.display()))),
+                        _ => Ok(()),
+                    },
                     Some(Kind::View) if trigger.is_instead_of => Ok(()),
                     Some(_) => invalid(6),
                     None => invalid(4),

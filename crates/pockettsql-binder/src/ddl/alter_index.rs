@@ -591,6 +591,9 @@ fn alter_table_inner(
                     if *if_exists { continue; }
                     return Err(could_not_drop(SqlError::new(3728, 16, 1, format!("'{cname}' is not a constraint."))));
                 };
+                if kind == "PK" {
+                    special_indexes::require_no_xml_index(conn, &meta, cname).map_err(could_not_drop)?;
+                }
                 if matches!(kind.as_str(), "PK" | "UQ") {
                     pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname).map_err(could_not_drop)?;
                 }
@@ -1050,7 +1053,6 @@ pub fn execute_create_index_on_meta(
     stmt: &CreateIndexStmt,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
-
     atomic_ddl(conn, || create_index_inner(conn, meta, stmt, record_catalog))
 }
 
@@ -1060,6 +1062,18 @@ fn create_index_inner(
     stmt: &CreateIndexStmt,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
+    let mut kept = None;
+    if stmt.drop_existing {
+        match special_indexes::replace(conn, meta, stmt, record_catalog)? {
+            special_indexes::Replaced::Constraint => return Ok(()),
+            special_indexes::Replaced::Index(id) => kept = id,
+        }
+    }
+    if stmt.kind != IndexKind::Rows {
+        let filter = stmt.where_clause.as_ref()
+            .map(|filter| lower_ddl_expr(filter, conn, &DdlScope::catalog(meta))).transpose()?;
+        return special_indexes::create(conn, meta, stmt, filter.as_deref(), kept, record_catalog);
+    }
     let keyed = stmt.columns.iter().filter_map(|key| match &key.expr {
         Expr::Ident(name) => Some(name),
         Expr::CompoundIdent(parts) => parts.last(),
@@ -1074,7 +1088,11 @@ fn create_index_inner(
             "Cannot create filtered index '{}' on table '{}' because the statement sets the IGNORE_DUP_KEY option to ON. Rewrite the statement so that it does not use the IGNORE_DUP_KEY option.",
             stmt.name, stmt.table.display())));
     }
-    let next_idx = if record_catalog { keys::allocate_index_id(conn, meta, stmt.clustered)? } else { 0 };
+    let next_idx = match kept {
+        Some(id) => id,
+        None if record_catalog => keys::allocate_index_id(conn, meta, stmt.clustered)?,
+        None => 0,
+    };
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
     for o in &stmt.columns {
@@ -1143,6 +1161,9 @@ fn create_index_inner(
         ),
         None => (sqlite_ident(&idx_phys), sqlite_ident(&meta.physical_name)),
     };
+    if record_catalog {
+        special_indexes::require_new_name(conn, meta, stmt)?;
+    }
     conn.execute_batch(&format!(
         "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
         sqlite_cols.join(", ")
@@ -1354,7 +1375,7 @@ pub fn execute_drop_index_on_meta(
     atomic_ddl(conn, || drop_index_inner(conn, meta, name, record_catalog))
 }
 
-fn drop_index_inner(
+pub(super) fn drop_index_inner(
     conn: &Connection,
     meta: &TableMeta,
     name: &str,
@@ -1393,6 +1414,7 @@ fn drop_index_inner(
     if !record_catalog {
         return Ok(());
     }
+    special_indexes::drop_secondary(conn, meta, name)?;
     conn.execute(
         "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
         params![meta.object_id, name],

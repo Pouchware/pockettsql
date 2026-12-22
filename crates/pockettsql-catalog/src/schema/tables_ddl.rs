@@ -49,6 +49,9 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_indexes ADD COLUMN partition_scheme INTEGER NULL",
         "ALTER TABLE __sys_indexes ADD COLUMN partition_column INTEGER NULL",
         "ALTER TABLE __sys_partition_functions ADD COLUMN type_spec TEXT NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN kind INTEGER NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN using_xml_index INTEGER NULL",
+        "ALTER TABLE __sys_indexes ADD COLUMN xml_index_purpose TEXT NULL",
         "ALTER TABLE __sys_partition_functions ADD COLUMN expression TEXT NULL",
     ];
     for ddl in MIGRATIONS {

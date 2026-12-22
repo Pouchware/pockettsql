@@ -1199,7 +1199,7 @@ impl Session {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition, is_unique_constraint, is_primary_key, COALESCE(is_clustered,is_primary_key) FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
+                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition, is_unique_constraint, is_primary_key, COALESCE(is_clustered,is_primary_key), kind IS NULL FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         let all_idxs: Vec<_> = stmt
@@ -1214,6 +1214,7 @@ impl Session {
                     r.get::<_, i64>(6)? != 0,
                     r.get::<_, bool>(7)?,
                     r.get::<_, bool>(8)?,
+                    r.get::<_, bool>(9)?,
                 ))
             })
             .map_err(|e| SqlError::internal(e.to_string()))?
@@ -1244,7 +1245,7 @@ impl Session {
         }
 
         if let Some(ignore) = ignore_dup_key {
-            for (id, name, unique, _, _, _, constraint, primary, _) in &matching {
+            for (id, name, unique, _, _, _, constraint, primary, _, _) in &matching {
                 if *constraint || *primary {
                     return Err(SqlError::new(1979, 16, 1, format!(
                         "Cannot use index option ignore_dup_key to alter index '{name}' as it enforces a primary or unique constraint.")));
@@ -1257,7 +1258,7 @@ impl Session {
                     params![tm.object_id, id, ignore]).map_err(|e| self.map_sqlite_err(e))?;
             }
         }
-        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint, primary, clustered) in matching {
+        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint, primary, clustered, stored) in matching {
             let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
             let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
                 Some((sch_alias, bare)) => (
@@ -1293,7 +1294,7 @@ impl Session {
                     }
                 }
                 AlterIndexAction::Rebuild => {
-                    if !clustered && !primary {
+                    if !clustered && !primary && stored {
                         self.conn
                             .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
                             .map_err(|e| SqlError::internal(e.to_string()))?;

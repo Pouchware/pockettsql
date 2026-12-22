@@ -1499,6 +1499,25 @@ pub struct CreateIndexStmt {
     pub where_clause: Option<Expr>,
     pub ignore_dup_key: bool,
     pub data_space: Option<DataSpace>,
+    pub kind: IndexKind,
+    /// The index replaces the one that has its name.
+    pub drop_existing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexKind {
+    /// A B-tree of rows.
+    Rows,
+    Columnstore,
+    PrimaryXml,
+    SecondaryXml { using: String, purpose: XmlIndexPurpose },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XmlIndexPurpose {
+    Path,
+    Value,
+    Property,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -4,7 +4,7 @@ use pockettsql_catalog::{
     ColumnCatalogMeta, TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
     record_check_constraint, upsert_temporal_meta,
 };
-use pockettsql_parser::{definition,
+use pockettsql_parser::{IndexKind, definition,
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
     ObjectName, OrderByExpr, ReferentialAction, TableConstraint,
 };
@@ -30,9 +30,11 @@ mod ignored_keys;
 mod keys;
 pub(crate) use keys::is_key_type;
 pub use keys::key_size_limit;
+pub use special_indexes::is_columnstore;
 mod nullable_keys;
 pub mod partitions;
 mod rename;
+mod special_indexes;
 mod system_versioning;
 pub use system_versioning::{period_default, refused};
 pub use ignored_keys::{declared_ignored_keys, install_ignored_keys, refresh_ignored_keys};

@@ -4607,3 +4607,24 @@ Differences that remain:
 - Two names that differ only in case cannot exist together in a case-sensitive database.
 - `ALTER DATABASE ... COLLATE` does not check for objects that depend on the collation (5075, 5072).
 - Statements in these databases do not use the compiled fast path.
+
+### Cursors
+
+Measured on SQL Server 2022 and 2025. A cursor follows its tables:
+
+- A default, `FORWARD_ONLY` or `DYNAMIC` cursor reads the present rows. It skips a deleted row and
+  finds changed and new rows after its position. `@@CURSOR_ROWS` is -1.
+- `KEYSET`, `SCROLL` without a kind, and a cursor with `TOP`, `OFFSET`, a subquery in the select
+  list or an order without an index keep the rows of `OPEN` and read their present values. A
+  deleted row gives `@@FETCH_STATUS` -2. Without a unique key the cursor is static.
+- `STATIC`, `DISTINCT`, grouping, windows and `UNION` keep the rows and values of `OPEN`.
+- The values of variables are the ones at `DECLARE`.
+- A cursor is forward-only unless it is `SCROLL`, `STATIC`, `KEYSET` or `DYNAMIC` (16911, 16925).
+- `UPDATE` and `DELETE` accept `WHERE CURRENT OF` (16917, 16929, 16931, 16932, 16933, 16947).
+
+Known differences: a cursor over a view, a common table expression or a derived table is static and
+read-only here, and dynamic on the server. A `FAST_FORWARD` cursor with `DISTINCT` is static here.
+`FETCH` without `INTO` does not return the column `ROWSTAT`. When the current row is deleted, a new
+row with a lower key in the same step is read next. A dynamic cursor over more than 100 rows
+notices a passed row that an `UPDATE` moves ahead only when a new row arrives. Rows of a heap come
+in the order of their insertion, not of the free space in its pages.

@@ -5,6 +5,7 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::row_writes::{WriteTarget, sole_delete, sole_update};
 use super::*;
+use pockettsql_binder::binder::updated_columns;
 
 /// Whether the statements that EXEC runs decide on @@ERROR. A system
 /// procedure without statements of its own succeeds as one statement.
@@ -1347,6 +1348,21 @@ impl Session {
             let sql = self.update_plan_sql(upd)?;
             return self.emit_showplan(&sql, outputs);
         }
+        let positioned;
+        let mut position = None;
+        let upd = match &upd.where_clause {
+            Some(current @ Expr::CurrentOf { .. }) => {
+                let target = self.update_target(upd)?;
+                let mut stmt = upd.clone();
+                let assigned = updated_columns(upd);
+                stmt.where_clause = Some(self.current_row_condition(
+                    current, written_name(&upd.target, upd.alias.as_deref(), &target), &assigned, outputs)?);
+                position = Some(current);
+                positioned = stmt;
+                &positioned
+            }
+            _ => upd,
+        };
         let target = self.update_target(upd)?;
         let sole = if target.planned { None } else { sole_update(upd) };
         let upd = sole.as_ref().unwrap_or(upd);
@@ -1369,6 +1385,9 @@ impl Session {
         self.current_dml_target_oid = oid;
         result?;
         self.report_written_table(&target, &upd.target, outputs);
+        if let Some(position) = position {
+            self.current_row_written(position)?;
+        }
         Ok(FlowSignal::None)
     }
 
@@ -1377,6 +1396,18 @@ impl Session {
             let sql = self.delete_plan_sql(del)?;
             return self.emit_showplan(&sql, outputs);
         }
+        let positioned;
+        let del = match &del.where_clause {
+            Some(current @ Expr::CurrentOf { .. }) => {
+                let target = self.delete_target(del)?;
+                let mut stmt = del.clone();
+                stmt.where_clause = Some(self.current_row_condition(
+                    current, written_name(&del.target, del.alias.as_deref(), &target), &[], outputs)?);
+                positioned = stmt;
+                &positioned
+            }
+            _ => del,
+        };
         let target = self.delete_target(del)?;
         let sole = if target.planned { None } else { sole_delete(del) };
         let del = sole.as_ref().unwrap_or(del);
@@ -2036,242 +2067,12 @@ impl Session {
             _ => unreachable!(),
         }
     }
+}
 
-    fn find_cursor(&mut self, name: &str, is_global: bool, is_var: bool) -> Result<&mut CursorState, SqlError> {
-        let key = name.name_key();
-        if is_var {
-            return self.cursor_vars.get_mut(&key)
-                .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
-                .as_mut()
-                .ok_or_else(|| SqlError::new(16950, 16, 2, format!(
-                    "The variable '@{name}' does not currently have a cursor allocated to it.")));
-        }
-        let local = if is_global { None } else { self.cursors.get_mut(&key) };
-        match local {
-            Some(cursor) => Ok(cursor),
-            None => self.global_cursors.get_mut(&key).ok_or_else(|| SqlError::new(
-                16916, 16, 1, format!("A cursor with the name '{name}' does not exist."))),
-        }
-    }
-
-    fn exec_cursor_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
-        match stmt {
-            Stmt::DeclareCursor {
-                name,
-                is_global,
-                scrollable,
-                query,
-            } => {
-                let scope = if *is_global { &self.global_cursors } else { &self.cursors };
-                if scope.contains_key(&name.name_key()) {
-                    return Err(SqlError::new(16915, 16, 1, format!("A cursor with the name '{name}' already exists.")));
-                }
-                // DECLARE resolves names, but the rows wait for OPEN.
-                if let Err(error) = bind_select(query, &self.conn, self)
-                    && matches!(error.number, 207 | 208 | 209 | 4104 | 4121)
-                {
-                    return Err(error);
-                }
-                let state = CursorState {
-                    query: query.clone(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    pos: -1,
-                    is_open: false,
-                    scrollable: *scrollable,
-                };
-                if *is_global {
-                    self.global_cursors.insert(name.name_key(), state);
-                } else {
-                    self.cursors.insert(name.name_key(), state);
-                }
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::DeclareCursorVar(var) => {
-                self.cursor_vars.insert(var.name_key(), None);
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::SetCursorVar {
-                var,
-                scrollable,
-                query,
-                ..
-            } => {
-                let key = var.name_key();
-                if !self.cursor_vars.contains_key(&key) {
-                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
-                }
-                self.cursor_vars.insert(
-                    key,
-                    Some(CursorState {
-                        query: query.clone(),
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        pos: -1,
-                        is_open: false,
-                        scrollable: *scrollable,
-                    }),
-                );
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::OpenCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                let cursor = self.find_cursor(name, *is_global, *is_var)?;
-                if cursor.is_open {
-                    return Err(SqlError::new(16905, 16, 1, "The cursor is already open."));
-                }
-                let query = cursor.query.clone();
-                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
-                let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
-                let bound = bind_select(eff_query, &self.conn, self);
-                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
-                self.drop_mstvf_temps(&mstvf_temps);
-                let rs = rs_res?;
-                let row_cnt = rs.rows.len() as i32;
-                let cursor = self.find_cursor(name, *is_global, *is_var)?;
-                cursor.columns = rs.columns;
-                cursor.rows = rs.rows;
-                cursor.pos = -1;
-                cursor.is_open = true;
-                self.last_cursor_rows = row_cnt;
-                self.runtime.write().cursor_rows = row_cnt as i64;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::FetchCursor {
-                orientation,
-                name,
-                is_global,
-                is_var,
-                into_vars,
-            } => {
-                let offset_val: Option<isize> = match orientation {
-                    FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
-                        Some(self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize)
-                    }
-                    _ => None,
-                };
-                let (row_opt, cols_meta) = {
-                    let c = self.find_cursor(name, *is_global, *is_var)?;
-                    if !c.is_open {
-                        self.fetch_status = -1;
-                        return Err(SqlError::new(16917, 16, 2, "Cursor is not open."));
-                    }
-                    if !into_vars.is_empty() && into_vars.len() != c.columns.len() {
-                        self.fetch_status = -1;
-                        return Err(SqlError::new(16924, 16, 1,
-                            "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns."));
-                    }
-                    if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
-                        return Err(SqlError::new(
-                            16911,
-                            16,
-                            1,
-                            format!("fetch: The fetch type {} cannot be used with forward only cursors.", match orientation {
-                                FetchOrientation::Next => "next",
-                                FetchOrientation::Prior => "prior",
-                                FetchOrientation::First => "first",
-                                FetchOrientation::Last => "last",
-                                FetchOrientation::Absolute(_) => "absolute",
-                                FetchOrientation::Relative(_) => "relative",
-                            }),
-                        ));
-                    }
-                    let len = c.rows.len() as isize;
-                    match orientation {
-                        FetchOrientation::Next => c.pos += 1,
-                        FetchOrientation::Prior => c.pos -= 1,
-                        FetchOrientation::First => c.pos = 0,
-                        FetchOrientation::Last => c.pos = len - 1,
-                        FetchOrientation::Absolute(_) => {
-                            let n = offset_val.unwrap_or(0);
-                            c.pos = if n > 0 {
-                                n - 1
-                            } else if n < 0 {
-                                len + n
-                            } else {
-                                -1
-                            };
-                        }
-                        FetchOrientation::Relative(_) => {
-                            c.pos += offset_val.unwrap_or(0);
-                        }
-                    }
-                    if len == 0 || c.pos < 0 || c.pos >= len {
-                        c.pos = if c.pos < 0 { -1 } else { len };
-                        (None, c.columns.clone())
-                    } else {
-                        (Some(c.rows[c.pos as usize].clone()), c.columns.clone())
-                    }
-                };
-                if let Some(row) = row_opt {
-                    if into_vars.is_empty() {
-                        outputs.push(ExecOutput::ResultSet(ResultSet {
-                            columns: cols_meta,
-                            rows: vec![row],
-                        }));
-                    } else {
-                        for (var_name, val) in into_vars.iter().zip(row) {
-                            let vkey = var_name.name_key();
-                            if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
-                                let coerced = coerce_value(val, &ty)?;
-                                self.vars.insert(vkey, (ty, coerced));
-                            }
-                        }
-                    }
-                    self.fetch_status = 0;
-                } else {
-                    self.fetch_status = -1;
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::CloseCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                let cursor = self.find_cursor(name, *is_global, *is_var)?;
-                if !cursor.is_open {
-                    return Err(SqlError::new(16917, 16, 1, "Cursor is not open."));
-                }
-                cursor.is_open = false;
-                cursor.rows.clear();
-                cursor.pos = -1;
-                self.last_cursor_rows = 0;
-                self.runtime.write().cursor_rows = 0;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::DeallocateCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                self.find_cursor(name, *is_global, *is_var)?;
-                let key = name.name_key();
-                if *is_var {
-                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
-                        *slot = None;
-                    }
-                } else if *is_global || self.cursors.remove(&key).is_none() {
-                    self.global_cursors.remove(&key);
-                }
-                self.last_cursor_rows = 0;
-                self.runtime.write().cursor_rows = 0;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-
-            _ => unreachable!(),
-        }
-    }
-
+/// The table that a statement writes, and its name in the scope of the statement.
+fn written_name<'a>(name: &'a ObjectName, alias: Option<&'a str>, target: &'a WriteTarget) -> Option<(&'a TableMeta, &'a str)> {
+    let table = target.table.as_ref()?;
+    Some((table, if target.planned { alias.unwrap_or(name.table_name()) } else { &table.physical_name }))
 }
 
 /// Whether the statement had started when it failed.
@@ -2280,7 +2081,7 @@ fn failed_at_run_time(error: &SqlError) -> bool {
     matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
         || matches!(error.number, 220 | 229 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
             | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
-        || (error.origin == ErrorOrigin::Dml && error.number == 547)
+        || (error.origin == ErrorOrigin::Dml && matches!(error.number, 547 | 16917 | 16929 | 16931..=16933 | 16947))
 }
 
 fn known_collation(name: &str) -> Result<&'static pockettsql_types::CollationInfo, SqlError> {

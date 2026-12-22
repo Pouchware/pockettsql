@@ -588,10 +588,10 @@ impl Session {
                 SqlValue::SmallInt(1),
                 SqlValue::SmallInt(1),
                 SqlValue::SmallInt(if c.is_open { 1 } else { 0 }),
-                SqlValue::Int(c.rows.len() as i32),
+                SqlValue::Int(c.row_count()),
                 SqlValue::SmallInt(self.fetch_status as i16),
-                SqlValue::SmallInt(c.rows.first().map(|r| r.len()).unwrap_or(0) as i16),
-                SqlValue::Int(c.rows.len() as i32),
+                SqlValue::SmallInt(c.columns.len() as i16),
+                SqlValue::Int(c.row_count()),
                 SqlValue::SmallInt(0),
                 SqlValue::Int(0),
             ]);
@@ -672,8 +672,8 @@ impl Session {
                 SqlValue::String(name.clone()),
                 SqlValue::String(name.clone()),
                 SqlValue::Int(if c.is_open { 1 } else { 0 }),
-                SqlValue::Int(c.rows.len() as i32),
-                SqlValue::SmallInt(c.rows.first().map(|r| r.len()).unwrap_or(0) as i16),
+                SqlValue::Int(c.row_count()),
+                SqlValue::SmallInt(c.columns.len() as i16),
                 SqlValue::Int(0),
             ]);
         }

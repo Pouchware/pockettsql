@@ -1203,9 +1203,9 @@ impl ScalarUdfVm<'_> {
                 }
                 Ok(FlowSignal::None)
             }
-            Stmt::DeclareCursor { name, query, .. } => {
+            Stmt::DeclareCursor { name, cursor, .. } => {
                 self.cursors
-                    .insert(name.name_key(), (*query.clone(), None));
+                    .insert(name.name_key(), (cursor.query.clone(), None));
                 Ok(FlowSignal::None)
             }
             Stmt::OpenCursor { name, .. } => {

@@ -483,6 +483,42 @@ fn top_level_compile_and_syntax_error_parity() {
 
     let cases = vec![
         ErrCase {
+            name: "cursor_static_is_read_only_16929",
+            setup: "CREATE TABLE CurErr (id INT PRIMARY KEY); INSERT CurErr VALUES (1);",
+            bad_sql: "DECLARE @i INT; DECLARE c CURSOR LOCAL STATIC FOR SELECT id FROM CurErr; OPEN c; FETCH NEXT FROM c INTO @i; UPDATE CurErr SET id = 1 WHERE CURRENT OF c;",
+            expected_num: 16929,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "The cursor is READ ONLY.",
+        },
+        ErrCase {
+            name: "cursor_position_without_a_row_16931",
+            setup: "CREATE TABLE CurErr (id INT PRIMARY KEY); INSERT CurErr VALUES (1);",
+            bad_sql: "DECLARE @i INT; DECLARE c CURSOR LOCAL FOR SELECT id FROM CurErr; OPEN c; DELETE CurErr WHERE CURRENT OF c;",
+            expected_num: 16931,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "There are no rows in the current fetch buffer.",
+        },
+        ErrCase {
+            name: "cursor_position_of_a_deleted_row_16947",
+            setup: "CREATE TABLE CurErr (id INT PRIMARY KEY); INSERT CurErr VALUES (1);",
+            bad_sql: "DECLARE @i INT; DECLARE c CURSOR LOCAL FOR SELECT id FROM CurErr; OPEN c; FETCH NEXT FROM c INTO @i; DELETE CurErr; UPDATE CurErr SET id = 1 WHERE CURRENT OF c;",
+            expected_num: 16947,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "No rows were updated or deleted.",
+        },
+        ErrCase {
+            name: "cursor_moves_forward_only_16911",
+            setup: "CREATE TABLE CurErr (id INT PRIMARY KEY); INSERT CurErr VALUES (1);",
+            bad_sql: "DECLARE @i INT; DECLARE c CURSOR LOCAL FOR SELECT id FROM CurErr; OPEN c; FETCH PRIOR FROM c INTO @i;",
+            expected_num: 16911,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "fetch: The fetch type prior cannot be used with forward only cursors.",
+        },
+        ErrCase {
             name: "syntax_near_keyword_156",
             setup: "",
             bad_sql: "SELECT FROM",

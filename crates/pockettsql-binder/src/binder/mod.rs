@@ -21,6 +21,8 @@ use crate::lower::sqlite_ident;
 use crate::subst::subst_select;
 
 
+mod cursor;
+pub use cursor::{CursorShape, CursorSource, cursor_shape};
 mod describe;
 mod dml;
 mod from;

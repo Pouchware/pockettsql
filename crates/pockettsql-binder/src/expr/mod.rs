@@ -1708,6 +1708,8 @@ fn lower_value(
             sql_type: SqlType::Null,
             nullable: true,
         }),
+        // The engine puts the row of the cursor here before it binds a write.
+        Expr::CurrentOf { .. } => Ok(BoundExpr { sql: "0".into(), sql_type: SqlType::Bit, nullable: false }),
         Expr::NextValueFor { name, over } => next_value(name, over.as_ref(), ctx, scope),
         Expr::Collate { expr, collation } => {
             let be = lower_expr(expr, ctx, scope)?;

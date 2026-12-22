@@ -747,31 +747,15 @@ impl Session {
     pub(super) fn sync_cursor_status(&self) {
         let mut map = HashMap::new();
         for (name, c) in &self.cursors {
-            let code = if !c.is_open {
-                -1
-            } else if c.rows.is_empty() {
-                0
-            } else {
-                1
-            };
-            map.insert(("local".to_string(), name.clone()), code);
+            map.insert(("local".to_string(), name.clone()), c.status());
         }
         for (name, c) in &self.global_cursors {
-            let code = if !c.is_open {
-                -1
-            } else if c.rows.is_empty() {
-                0
-            } else {
-                1
-            };
-            map.insert(("global".to_string(), name.clone()), code);
+            map.insert(("global".to_string(), name.clone()), c.status());
         }
         for (name, opt_c) in &self.cursor_vars {
             let code = match opt_c {
                 None => -2,
-                Some(c) if !c.is_open => -1,
-                Some(c) if c.rows.is_empty() => 0,
-                Some(_) => 1,
+                Some(c) => c.status(),
             };
             map.insert(("variable".to_string(), format!("@{name}")), code);
             map.insert(("variable".to_string(), name.clone()), code);

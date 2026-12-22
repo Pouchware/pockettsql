@@ -781,6 +781,7 @@ impl Session {
                             || !upd.from.is_empty()
                             || !upd.var_assignments.is_empty()
                             || !upd.xml_modifies.is_empty()
+                            || matches!(upd.where_clause, Some(Expr::CurrentOf { .. }))
                             || is_temp_or_var_obj(&upd.target)
                             || upd.target.parts.len() > 2
                         {
@@ -793,6 +794,7 @@ impl Session {
                             || del.top.is_some()
                             || del.output.is_some()
                             || !del.from.is_empty()
+                            || matches!(del.where_clause, Some(Expr::CurrentOf { .. }))
                             || is_temp_or_var_obj(&del.target)
                             || del.target.parts.len() > 2
                         {

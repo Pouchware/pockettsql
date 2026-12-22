@@ -242,6 +242,7 @@ impl<'a> Relations<'a> {
             | QuotedIdent(_)
             | CompoundIdent(_)
             | DollarAction
+            | CurrentOf { .. }
             | Default => {}
             NextValueFor { name, over } => {
                 self.sequences.push((name, over.as_ref(), self.place));

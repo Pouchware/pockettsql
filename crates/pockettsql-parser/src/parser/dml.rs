@@ -275,7 +275,10 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_condition()?)
+            Some(match self.parse_current_of()? {
+                Some(position) => position,
+                None => self.parse_condition()?,
+            })
         } else {
             None
         };
@@ -310,7 +313,10 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_condition()?)
+            Some(match self.parse_current_of()? {
+                Some(position) => position,
+                None => self.parse_condition()?,
+            })
         } else {
             None
         };

@@ -1671,7 +1671,7 @@ fn wave18_babelfish_tsql_compat() {
     assert_eq!(rs_al.columns[0].name, "a");
     assert_eq!(rs_al.rows[0][0], SqlValue::Int(42));
 
-    // 3. Default DECLARE cur CURSOR FOR ... supports FETCH PRIOR/LAST, while FORWARD_ONLY raises 16911
+    // 3. A SCROLL cursor supports FETCH PRIOR/LAST, a default or FORWARD_ONLY cursor raises 16911
     sess.execute_batch(
         "CREATE TABLE dbo.w18_cur (v INT);
          INSERT INTO dbo.w18_cur VALUES (10), (20);",
@@ -1680,7 +1680,7 @@ fn wave18_babelfish_tsql_compat() {
     let rs_cur = first_rs(
         sess.execute_batch(
             "DECLARE @x INT, @y INT;
-             DECLARE c_def CURSOR FOR SELECT v FROM dbo.w18_cur ORDER BY v;
+             DECLARE c_def CURSOR SCROLL FOR SELECT v FROM dbo.w18_cur ORDER BY v;
              OPEN c_def;
              FETCH LAST FROM c_def INTO @x;
              FETCH PRIOR FROM c_def INTO @y;

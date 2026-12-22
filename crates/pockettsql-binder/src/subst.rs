@@ -220,7 +220,7 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
         },
         Expr::DollarAction => Expr::DollarAction,
         Expr::Default => Expr::Default,
-        Expr::NextValueFor { .. } => expr.clone(),
+        Expr::CurrentOf { .. } | Expr::NextValueFor { .. } => expr.clone(),
         Expr::QuantifiedCompare {
             left,
             op,

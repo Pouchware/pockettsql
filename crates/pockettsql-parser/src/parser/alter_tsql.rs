@@ -758,37 +758,52 @@ impl<'a> Parser<'a> {
         Ok((name, is_global, false))
     }
 
-    pub(super) fn parse_cursor_options_and_query(&mut self, pre_scroll: bool, default_global: bool) -> Result<(bool, bool, Box<SelectStmt>), SqlError> {
+    /// The options after CURSOR, and whether the cursor is global.
+    pub(super) fn parse_cursor_definition(&mut self, insensitive: bool, scroll: bool, default_global: bool) -> Result<(bool, CursorDefinition), SqlError> {
         let mut is_global = default_global;
-        let mut scrollable: Option<bool> = if pre_scroll { Some(true) } else { None };
-        let mut static_or_keyset = false;
+        let mut kind = insensitive.then_some(CursorKind::Static);
+        let (mut scroll, mut forward_only, mut read_only) = (scroll, false, false);
         while !self.is_eof() && !self.check_kw("FOR") {
             let opt = self.parse_identifier()?.to_ascii_uppercase();
             match opt.as_str() {
                 "LOCAL" => is_global = false,
                 "GLOBAL" => is_global = true,
-                "SCROLL" => scrollable = Some(true),
-                "FORWARD_ONLY" | "FAST_FORWARD" => scrollable = Some(false),
-                "STATIC" | "KEYSET" => static_or_keyset = true,
+                "SCROLL" => scroll = true,
+                "FORWARD_ONLY" => forward_only = true,
+                "READ_ONLY" => read_only = true,
+                "FAST_FORWARD" => kind = Some(CursorKind::FastForward),
+                "STATIC" => kind = Some(CursorKind::Static),
+                "KEYSET" => kind = Some(CursorKind::Keyset),
+                "DYNAMIC" => kind = Some(CursorKind::Dynamic),
                 _ => {}
             }
         }
         self.expect_kw("FOR")?;
-        let query = Box::new(self.parse_select()?);
+        let query = self.parse_select()?;
+        let mut update_of = None;
         if self.eat_kw("FOR") {
             if self.eat_kw("READ") {
                 self.expect_kw("ONLY")?;
+                read_only = true;
             } else if self.eat_kw("UPDATE") {
                 if self.eat_kw("OF") {
-                    let _ = self.parse_ident_list()?;
+                    update_of = Some(self.parse_ident_list()?);
                 }
             } else {
                 return Err(self.unexpected());
             }
         }
-        let _ = static_or_keyset;
-        let is_scrollable = scrollable.unwrap_or(true);
-        Ok((is_global, is_scrollable, query))
+        Ok((is_global, CursorDefinition { kind, scroll, forward_only, read_only, update_of, query }))
+    }
+
+    /// `CURRENT OF cursor`, after WHERE.
+    pub(super) fn parse_current_of(&mut self) -> Result<Option<Expr>, SqlError> {
+        if !(self.check_kw("CURRENT") && self.check_kw_at(1, "OF")) {
+            return Ok(None);
+        }
+        self.pos += 2;
+        let (cursor, is_global, is_var) = self.parse_cursor_target()?;
+        Ok(Some(Expr::CurrentOf { cursor, is_global, is_var }))
     }
 
     pub(super) fn parse_declare(&mut self) -> Result<Stmt, SqlError> {
@@ -804,22 +819,15 @@ impl<'a> Parser<'a> {
             || self.check_kw_at(1, "SCROLL"))
         {
             let name = self.parse_new_name()?;
-            let mut pre_scroll = false;
+            let (mut scroll, mut insensitive) = (false, false);
             while !self.is_eof() && !self.check_kw("CURSOR") {
                 let kw = self.parse_identifier()?;
-                if kw.eq_ignore_ascii_case("SCROLL") {
-                    pre_scroll = true;
-                }
+                scroll |= kw.eq_ignore_ascii_case("SCROLL");
+                insensitive |= kw.eq_ignore_ascii_case("INSENSITIVE");
             }
             self.expect_kw("CURSOR")?;
-            let (is_global, scrollable, query) =
-                self.parse_cursor_options_and_query(pre_scroll, true)?;
-            return Ok(Stmt::DeclareCursor {
-                name,
-                is_global,
-                scrollable,
-                query,
-            });
+            let (is_global, cursor) = self.parse_cursor_definition(insensitive, scroll, true)?;
+            return Ok(Stmt::DeclareCursor { name, is_global, cursor: Box::new(cursor) });
         }
         if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))
             && (self.check_kw_at(1, "TABLE")
@@ -929,15 +937,9 @@ impl<'a> Parser<'a> {
             }
             let op = self.parse_assign_op()?;
             if op.is_none() && self.eat_kw("CURSOR") {
-                let (is_global, scrollable, query) =
-                    self.parse_cursor_options_and_query(false, false)?;
+                let (_, cursor) = self.parse_cursor_definition(false, false, false)?;
                 self.resolve_target(target, 3);
-                return Ok(Stmt::SetCursorVar {
-                    var: v,
-                    is_global,
-                    scrollable,
-                    query,
-                });
+                return Ok(Stmt::SetCursorVar { var: v, cursor: Box::new(cursor) });
             }
             let value = self.parse_expr()?;
             self.resolve_target(target, 1);

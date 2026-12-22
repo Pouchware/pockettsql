@@ -261,15 +261,12 @@ pub enum Stmt {
     DeclareCursor {
         name: String,
         is_global: bool,
-        scrollable: bool,
-        query: Box<SelectStmt>,
+        cursor: Box<CursorDefinition>,
     },
     DeclareCursorVar(String),
     SetCursorVar {
         var: String,
-        is_global: bool,
-        scrollable: bool,
-        query: Box<SelectStmt>,
+        cursor: Box<CursorDefinition>,
     },
     OpenCursor {
         name: String,
@@ -672,6 +669,26 @@ pub enum Stmt {
         targets: Vec<(ObjectName, String)>,
     },
     NoOp,
+}
+
+/// How a cursor follows the changes of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Static,
+    Keyset,
+    Dynamic,
+    FastForward,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorDefinition {
+    pub kind: Option<CursorKind>,
+    pub scroll: bool,
+    pub forward_only: bool,
+    pub read_only: bool,
+    /// The columns of `FOR UPDATE OF`.
+    pub update_of: Option<Vec<String>>,
+    pub query: SelectStmt,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1574,6 +1591,12 @@ pub enum Expr {
     },
     DollarAction,
     Default,
+    /// `WHERE CURRENT OF` in an UPDATE or a DELETE.
+    CurrentOf {
+        cursor: String,
+        is_global: bool,
+        is_var: bool,
+    },
     NextValueFor {
         name: ObjectName,
         over: Option<WindowSpec>,

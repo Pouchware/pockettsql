@@ -77,21 +77,13 @@ mod transaction;
 mod write_target;
 mod write_candidate;
 mod insert_flow;
+mod cursors;
 mod udf_vm;
 
 pub(crate) use stmt_dispatch::view_columns;
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
+use cursors::CursorState;
 use fast_path::builtin_static_sys_var;
-
-#[derive(Debug, Clone)]
-pub(super) struct CursorState {
-    query: Box<SelectStmt>,
-    columns: Vec<ColumnMeta>,
-    rows: Vec<Vec<SqlValue>>,
-    pos: isize,
-    is_open: bool,
-    scrollable: bool,
-}
 
 #[derive(Debug, Clone)]
 pub(super) struct ApiCursorState {

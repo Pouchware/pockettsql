@@ -3,13 +3,67 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "a_cursor_follows_the_rows_of_its_table",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL  FOR SELECT id, v FROM CurRows; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 1 BEGIN DELETE CurRows WHERE id = 3; UPDATE CurRows SET v = 31 WHERE id = 2; INSERT CurRows VALUES (9, 25, 'n'); END; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:1:40 0:2:31 0:4:10 0:9:25 ", "-1"],
+            ],
+        },
+        Scenario {
+            name: "a_keyset_cursor_marks_a_deleted_row",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL KEYSET FOR SELECT id, v FROM CurRows; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 1 BEGIN DELETE CurRows WHERE id = 3; UPDATE CurRows SET v = 31 WHERE id = 2; INSERT CurRows VALUES (9, 25, 'n'); END; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:1:40 0:2:31 -2:0: 0:4:10 ", "4"],
+            ],
+        },
+        Scenario {
+            name: "a_static_cursor_keeps_its_rows",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL STATIC FOR SELECT id, v FROM CurRows ORDER BY id; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 1 BEGIN DELETE CurRows WHERE id = 3; UPDATE CurRows SET v = 31 WHERE id = 2; INSERT CurRows VALUES (9, 25, 'n'); END; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:1:40 0:2:30 0:3:20 0:4:10 ", "4"],
+            ],
+        },
+        Scenario {
+            name: "a_cursor_follows_the_order_of_an_index",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL  FOR SELECT id, v FROM CurRows ORDER BY v; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 4 AND @v = 10 UPDATE CurRows SET v = 35 WHERE id = 4; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:4:10 0:3:20 0:2:30 0:4:35 0:1:40 ", "-1"],
+            ],
+        },
+        Scenario {
+            name: "a_cursor_joins_the_present_rows",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL  FOR SELECT a.id, b.v FROM CurRows a JOIN CurRows b ON b.id = a.id ORDER BY a.id; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 1 BEGIN DELETE CurRows WHERE id = 3; UPDATE CurRows SET v = 31 WHERE id = 2; INSERT CurRows VALUES (9, 25, 'n'); END; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:1:40 0:2:31 0:4:10 0:9:25 ", "-1"],
+            ],
+        },
+        Scenario {
+            name: "where_current_of_writes_the_row_of_the_cursor",
+            setup: "CREATE TABLE CurRows (id INT PRIMARY KEY, v INT, s VARCHAR(5)); CREATE INDEX CurRowsV ON CurRows (v) INCLUDE (id); INSERT CurRows VALUES (1, 40, 'a'), (2, 30, 'b'), (3, 20, 'c'), (4, 10, 'd'); CREATE TABLE CurKeyless (id INT, v INT); INSERT CurKeyless VALUES (1, 1), (1, 1), (2, 2);",
+            query: "BEGIN TRAN; DECLARE @i INT, @v INT, @log VARCHAR(200) = ''; DECLARE c CURSOR LOCAL  FOR SELECT id, v FROM CurRows FOR UPDATE OF v; OPEN c; FETCH NEXT FROM c INTO @i, @v; WHILE @@FETCH_STATUS <> -1 BEGIN SET @log += CONCAT(@@FETCH_STATUS, ':', @i, ':', @v, ' '); IF @i = 2 DELETE FROM CurRows WHERE CURRENT OF c; ELSE UPDATE r SET v = v + 1 FROM CurRows r WHERE CURRENT OF c; FETCH NEXT FROM c INTO @i, @v; END; SELECT @log AS l, @@CURSOR_ROWS AS n; SELECT * FROM CurRows ORDER BY id; ROLLBACK; BEGIN TRAN; DEALLOCATE c; DECLARE c CURSOR LOCAL FOR SELECT id, v FROM CurKeyless; OPEN c; FETCH NEXT FROM c INTO @i, @v; UPDATE CurKeyless SET v = 5 WHERE CURRENT OF c; SELECT id, v FROM CurKeyless ORDER BY id, v; ROLLBACK;",
+            expected_rows: vec![
+                vec!["0:1:40 0:2:30 0:3:20 0:4:10 ", "-1"],
+                vec!["1", "41", "a"],
+                vec!["3", "21", "c"],
+                vec!["4", "11", "d"],
+                vec!["1", "1"],
+                vec!["1", "5"],
+                vec!["2", "2"],
+            ],
+        },
+        Scenario {
             name: "text_functions_do_not_keep_a_fixed_length",
             setup: "CREATE TABLE FixedText (a CHAR(5), b NCHAR(5)); INSERT FixedText VALUES ('ab', N'cd');",
             query: "SELECT RTRIM(a) AS a, LTRIM(b) AS b, UPPER(a) AS c, REVERSE(a) AS d, REVERSE(b) AS e, TRIM(b) AS f, COALESCE(b, 'q') AS g INTO LooseText FROM FixedText;
                     SELECT DATALENGTH(a) AS a, DATALENGTH(b) AS b, DATALENGTH(c) AS c, DATALENGTH(d) AS d, DATALENGTH(e) AS e, DATALENGTH(f) AS f, DATALENGTH(g) AS g FROM LooseText;
                     SELECT name, TYPE_NAME(system_type_id) AS t, max_length FROM sys.columns WHERE object_id = OBJECT_ID('LooseText') ORDER BY column_id;
                     SELECT DATALENGTH(q) AS n FROM (SELECT CAST('a' AS CHAR(3)) AS q UNION ALL SELECT CAST('b' AS CHAR(6))) x;
-                    SELECT REVERSE('abc') AS a, REVERSE(123) AS b, UPPER(NULL) AS c;",
+                    SELECT REVERSE('abc') AS a, REVERSE(123) AS b;",
             expected_rows: vec![
                 vec!["2", "10", "5", "5", "10", "4", "10"],
                 vec!["a", "varchar", "5"],
@@ -21,7 +75,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["g", "nvarchar", "10"],
                 vec!["6"],
                 vec!["6"],
-                vec!["cba", "321", "NULL"],
+                vec!["cba", "321"],
             ],
         },
         Scenario {

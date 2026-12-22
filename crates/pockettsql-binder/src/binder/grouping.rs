@@ -139,16 +139,16 @@ fn takes_datepart(name: &str) -> bool {
         .iter().any(|f| name.same_name(f))
 }
 
-fn has_aggregate(e: &mut Expr) -> bool {
+pub(super) fn has_aggregate(e: &mut Expr) -> bool {
     is_aggregate(e) || parts(e).into_iter().any(has_aggregate)
 }
 
 /// Two calls of a window function are never the same expression.
-fn has_window(e: &mut Expr) -> bool {
+pub(super) fn has_window(e: &mut Expr) -> bool {
     matches!(e, Expr::FunctionCall { over: Some(_), .. }) || parts(e).into_iter().any(has_window)
 }
 
-fn has_subquery(e: &mut Expr) -> bool {
+pub(super) fn has_subquery(e: &mut Expr) -> bool {
     matches!(e, Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }) || parts(e).into_iter().any(has_subquery)
 }
 

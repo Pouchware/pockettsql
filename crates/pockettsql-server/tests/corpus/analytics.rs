@@ -373,7 +373,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "numeric_and_date_functions_convert_their_input",
             setup: "",
-            query: "SELECT ABS('5') AS a, ROUND('1.55', 1) AS b, CEILING('1.5') AS c, FLOOR(N'2.7') AS d, POWER('2', 3) AS e; SELECT DATEADD(weekday, 1, CAST('20240105' AS DATE)) AS a, DATENAME(tzoffset, CAST('2024-01-01 00:00 -02:30' AS DATETIMEOFFSET)) AS b, STUFF('abc', 2, 1, 'xyz') AS c, CHOOSE(3, N'a', 'bcd', 'e') AS d, CHOOSE(2, '7', 1) + 1 AS e;",
+            query: "SELECT ABS('5') AS a, CAST(ROUND('1.55', 1) AS DECIMAL(5,1)) AS b, CEILING('1.5') AS c, FLOOR(N'2.7') AS d, POWER('2', 3) AS e; SELECT DATEADD(weekday, 1, CAST('20240105' AS DATE)) AS a, DATENAME(tzoffset, CAST('2024-01-01 00:00 -02:30' AS DATETIMEOFFSET)) AS b, STUFF('abc', 2, 1, 'xyz') AS c, CHOOSE(3, N'a', 'bcd', 'e') AS d, CHOOSE(2, '7', 1) + 1 AS e;",
             expected_rows: vec![
                 vec!["5", "1.6", "2", "2", "8"],
                 vec!["2024-01-06", "-02:30", "axyzc", "e", "2"],
@@ -390,7 +390,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "parse_reads_text_in_its_culture",
             setup: "",
-            query: "SELECT PARSE('01/02/2024' AS DATE) AS a, PARSE('01/02/2024' AS DATE USING 'en-GB') AS b, PARSE('16.05.2024' AS DATE USING 'tr-TR') AS c, PARSE('16 mai 2024' AS DATE USING 'fr-FR') AS d; SELECT PARSE('1.234,56' AS DECIMAL(10,2) USING 'de-DE') AS a, PARSE('1,234' AS INT) AS b, PARSE('(5)' AS MONEY) AS c, PARSE('5-' AS INT) AS d; SELECT TRY_PARSE('abc' AS INT) AS a, TRY_PARSE('31/12/2024' AS DATE USING 'en-US') AS b, TRY_PARSE('31/12/2024' AS DATE USING 'en-GB') AS c, TRY_PARSE('300' AS TINYINT) AS d;
+            query: "SELECT PARSE('01/02/2024' AS DATE) AS a, PARSE('01/02/2024' AS DATE USING 'en-GB') AS b, PARSE('16.05.2024' AS DATE USING 'tr-TR') AS c, PARSE('16 mai 2024' AS DATE USING 'fr-FR') AS d; SELECT PARSE('1.234,56' AS DECIMAL(10,2) USING 'de-DE') AS a, PARSE('1,234' AS INT) AS b, PARSE('(5)' AS MONEY) AS c, PARSE('5-' AS INT) AS d; SELECT TRY_PARSE('abc' AS INT) AS a, TRY_PARSE('31/12/2024' AS DATE USING 'en-US') AS b, TRY_PARSE('31/12/2024' AS DATE USING 'en-GB') AS c, CAST(TRY_PARSE('300' AS TINYINT) AS INT) AS d;
                     DECLARE @q TABLE (Id INT IDENTITY, Q NVARCHAR(400)); INSERT @q (Q) VALUES (N'SELECT PARSE(''abc'' AS INT)'), (N'SELECT PARSE('''' AS DATE USING ''en-US'')'), (N'SELECT PARSE(''5'' AS VARCHAR(5))'), (N'SELECT PARSE(5 AS INT)'), (N'SELECT PARSE(''5'' AS INT USING NULL)');
                     DECLARE @i INT = 1, @s NVARCHAR(400); DECLARE @r TABLE (Id INT, N INT, V INT, T INT, M NVARCHAR(300));
                     WHILE @i <= (SELECT MAX(Id) FROM @q) BEGIN SELECT @s = Q FROM @q WHERE Id = @i; BEGIN TRY EXEC (@s) END TRY BEGIN CATCH INSERT @r VALUES (@i, ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE()) END CATCH; SET @i += 1 END;

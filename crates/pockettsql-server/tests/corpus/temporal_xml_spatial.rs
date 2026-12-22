@@ -1,6 +1,12 @@
 use super::Scenario;
 
-pub fn scenarios() -> Vec<Scenario> {
+pub fn scenarios(profile: pockettsql_types::SqlServerVersion) -> Vec<Scenario> {
+    let latest = profile == pockettsql_types::SqlServerVersion::Sql2025;
+    let (missing_index_column, wrong_kind, missing_sequence) = if latest {
+        ("Column name 'zz' does not exist in the target table, index or view.", "224", "211")
+    } else {
+        ("Column name 'zz' does not exist in the target table or view.", "3", "1")
+    };
     vec![
         Scenario {
             name: "temporal_system_versioning_insert_update_delete",
@@ -121,10 +127,10 @@ INSERT dbo.trg_t SELECT a + 20 FROM inserted WHERE a = 2');
                 vec!["3705", "1", "Cannot use DROP TABLE with 'dbo.nm_p' because 'dbo.nm_p' is a procedure. Use DROP PROCEDURE."],
                 vec!["3701", "5", "Cannot drop the table 'dbo.nosuch', because it does not exist or you do not have permission."],
                 vec!["4708", "2", "Could not truncate object 'dbo.nm_p' because it is not a table."],
-                vec!["1911", "1", "Column name 'zz' does not exist in the target table or view."],
+                vec!["1911", "1", missing_index_column],
                 vec!["2809", "1", "The request for procedure 'nm_t' failed because 'nm_t' is a table object."],
-                vec!["208", "3", "Invalid object name 'dbo.nm_p'."],
-                vec!["208", "1", "Invalid object name 'dbo.nosuch'."],
+                vec!["208", wrong_kind, "Invalid object name 'dbo.nm_p'."],
+                vec!["208", missing_sequence, "Invalid object name 'dbo.nosuch'."],
                 vec!["4121", "1", "Cannot find either column \"dbo\" or the user-defined function or aggregate \"dbo.nosuch\", or the name is ambiguous."],
                 vec!["218", "1", "Could not find the type 'dbo.nosuch'. Either it does not exist or you do not have the necessary permission."],
                 vec!["15151", "1", "Cannot find the schema 'nosuch', because it does not exist or you do not have permission."],

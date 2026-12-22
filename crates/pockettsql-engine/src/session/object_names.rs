@@ -105,6 +105,29 @@ impl Session {
         })
     }
 
+    /// Some errors have another state or text in SQL Server 2025.
+    pub(super) fn adapt_to_version(&self, error: &mut SqlError) {
+        let latest = self.instance.sql_version() == pockettsql_types::SqlServerVersion::Sql2025;
+        match (error.number, error.state) {
+            (208, 3) if latest => error.state = 224,
+            // The binder gives a missing sequence the state of the latest version.
+            (208, 211) if !latest => error.state = 1,
+            (1911, _) if latest => {
+                error.message = error.message.replace("target table or view.", "target table, index or view.");
+            }
+            _ => {}
+        }
+    }
+
+    /// Errors that stop a client text before its first statement.
+    pub(super) fn check_batch(&self, batch: &pockettsql_parser::Batch) -> Result<(), SqlError> {
+        pockettsql_binder::ddl::check_batch(&batch.statements, &|name| self.write_target_exists(name))
+            .map_err(|mut error| {
+                self.adapt_to_version(&mut error);
+                error
+            })
+    }
+
     /// Error 208 has state 3 when the name belongs to an object without rows.
     pub(super) fn mark_wrong_kind(&self, error: &mut SqlError) {
         if (error.number, error.state) == (208, 1)

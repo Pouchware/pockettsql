@@ -83,9 +83,7 @@ impl Session {
     /// The innermost statement that fails gives the error its line.
     fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>) {
         self.mark_wrong_kind(error);
-        if error.number == 1911 && self.instance.sql_version() == pockettsql_types::SqlServerVersion::Sql2025 {
-            error.message = error.message.replace("target table or view.", "target table, index or view.");
-        }
+        self.adapt_to_version(error);
         let module = |name: &ObjectName| Some(Arc::from(name.table_name()));
         match stmt {
             // Binding the arguments happens before the first line.

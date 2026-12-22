@@ -1362,7 +1362,7 @@ impl Session {
         let parsed = self.parse_dynamic_text(&stmt_sql, names())?;
         if let [batch] = parsed.batches.as_slice() {
             batch.variables.check(names())?;
-            pockettsql_binder::ddl::check_batch(&batch.statements, &|name| self.write_target_exists(name))?;
+            self.check_batch(batch)?;
         }
         if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
             let start = outputs.len();

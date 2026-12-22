@@ -82,7 +82,7 @@ pub fn corpus_scenarios(profile: pockettsql_types::SqlServerVersion) -> Vec<Scen
     out.extend(xml_types::scenarios());
     out.extend(spatial_broker_fts::scenarios());
     out.extend(collations_tz::scenarios());
-    out.extend(temporal_xml_spatial::scenarios());
+    out.extend(temporal_xml_spatial::scenarios(profile));
     out.extend(security_rbac_ddm_rls::scenarios());
     out.extend(tooling_introspection::scenarios(profile));
     out.extend(sqllogic_deep::scenarios());

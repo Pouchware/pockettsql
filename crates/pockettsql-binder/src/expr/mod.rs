@@ -1623,5 +1623,9 @@ fn require_sequence(name: &ObjectName, ctx: &BindContext<'_>) -> Result<(), SqlE
         .and_then(|mut stmt| stmt.query_row(
             [name.table_name(), name.schema_name().unwrap_or(ctx.default_schema)], |row| row.get(0)))
         .map_err(|error| SqlError::internal(error.to_string()))?;
-    if exists { Ok(()) } else { Err(SqlError::invalid_object(&name.display())) }
+    if exists {
+        Ok(())
+    } else {
+        Err(SqlError::new(208, 16, 211, format!("Invalid object name '{}'.", name.display())))
+    }
 }

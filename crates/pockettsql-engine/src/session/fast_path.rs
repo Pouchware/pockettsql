@@ -65,12 +65,14 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
-        let result = self.compiled_select_inner(sql, pdef, rpc_args, client_ce, sink);
+        let mut result = self.compiled_select_inner(sql, pdef, rpc_args, client_ce, sink);
         // A failed read cannot lend a stale snapshot to a retry. The inner
         // statement guard has reset the statement before the snapshot ends.
-        match &result {
+        match &mut result {
             Err(error) => {
                 self.release_read_snapshot();
+                self.mark_wrong_kind(error);
+                self.adapt_to_version(error);
                 self.record_statement_error(error);
             }
             Ok(Some(_)) => self.last_error = 0,

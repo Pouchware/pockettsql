@@ -210,7 +210,7 @@ their source type so fractional numbers and fractional text differ.
   retain more memory. Compiled writes fall back while a pin is active.
   Registration racing an already admitted write remains unverified.
 - Do not use partial rowid probe results for lock admission. An incomplete
-  probe uses the table lock. Table-level versus row-level snapshot conflict
+  probe locks every row. Table-level versus row-level snapshot conflict
   tracking still needs independent validation.
 - Autocommit trigger writes use a session transaction so nested BEGIN and
   COMMIT see the enclosing statement. Babelfish JDBC/BABEL-2079 covers this.
@@ -4959,8 +4959,9 @@ Known differences:
 - Waits on the single writer of SQLite are not shown as lock waits.
 - The server queues requests, so a third session can be blocked by the second.
   Here every waiting session names an owner of the lock.
-- Lock modes are S, U, X, Sch-S and Sch-M, with IS or IX on the table. There are
-  no page, metadata and database locks, and no key range modes.
+- Tables have the modes IS, IX, S, SIX, X, Sch-S and Sch-M, and keys S, U and X.
+  There are no page, metadata and database locks. A lock on all rows or on the
+  space between them shows as one key, and not with a key range mode.
 - The text of a simple statement is what the client sent, not the parameterized
   form. Statement offsets are 0 and -1.
 - `open_transaction_count` does not count the transaction of an autocommit
@@ -4968,3 +4969,45 @@ Known differences:
 - A request that runs in the compiled fast path without waiting does not change
   `last_request_start_time`.
 - System sessions are not listed.
+
+## Lock hints and READPAST
+
+Measured on SQL Server 2022: 56 statements that hold locks, and 20 statements of
+a second session against each of them. 467 of the 1120 results differed. With
+`--data-dir` 51 are left, and each one belongs to a difference below.
+
+- `TABLOCK` and `TABLOCKX` took no lock. Hints in a CTE, a derived table, a
+  subquery, `IF`, `SET`, `SELECT @x =`, a cursor and a source of `INSERT` took
+  none either.
+- `UPDLOCK` with an alias, a join or `TOP` locked the whole table. A statement now
+  locks the rows that it reads or writes.
+- `READPAST` did not skip rows. Two workers could take the same job from a queue,
+  or wait for each other. `SELECT TOP (1) ... WITH (UPDLOCK, READPAST)`, an
+  `UPDATE` through a CTE, `UPDATE TOP (1)` and `DELETE TOP (1)` now give each job to
+  one worker. `lock_hints_test.rs` runs four workers on each of them.
+- An `INSERT` locked the table. It now stops only a scan and a locked range.
+- With `--data-dir`, a second writer waited up to 75 seconds for the first one. It
+  ignored `SET LOCK_TIMEOUT`, and a cancellation closed the connection. It now
+  ends with error 1222 or with the cancellation.
+
+A scan locks or waits for every row, and `SERIALIZABLE` and `HOLDLOCK` also lock the
+space for new rows. The query plan of SQLite decides whether a statement scans.
+An `UPDATE`, `DELETE` or `MERGE` of more than 5000 rows locks the table if no other
+session is in the way.
+
+Known differences:
+
+- SQLite has one writer for each file. Until the first writer ends, a second one
+  waits even for other rows and other tables. Without a lock timeout it gets error
+  1222 after 30 seconds, because such a wait can be part of a deadlock.
+- With `--memory`, readers can also wait for a `DELETE`, `INSERT` or `MERGE` that is
+  not committed.
+- `NOLOCK` reads the last committed rows, not the changes of other transactions.
+- A locked range covers all space for new rows, not only the space next to its
+  keys. The row after the range is not locked.
+- `READPAST` also skips rows that `PAGLOCK` has locked.
+- `NOWAIT` does not see an `UPDATE` that changed no row.
+- A hint on a view has no effect on its tables, and hints inside a view or a
+  function are ignored. A table of another database takes no locks.
+- A query that needs a row of an outer query locks every row if it has a locking
+  hint, and does not wait otherwise.

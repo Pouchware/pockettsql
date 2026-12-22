@@ -1303,6 +1303,7 @@ fn engine_schema_scripts_foreign_keys_and_dependencies() {
     sess.execute_batch(
         r#"
         CREATE SCHEMA [app_1];
+GO
         CREATE TABLE dbo.KindProperty (
             Id UNIQUEIDENTIFIER PRIMARY KEY,
             SchemaName NVARCHAR(128) NOT NULL,

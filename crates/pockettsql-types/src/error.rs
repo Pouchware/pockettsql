@@ -37,6 +37,8 @@ pub struct SqlError {
     pub procedure: Option<Arc<str>>,
     /// A trigger failed: its caller cannot continue and loses the transaction.
     pub aborts_batch: bool,
+    /// It ended a procedure, trigger or dynamic batch on its way to the caller.
+    pub left_scope: bool,
     pub trailing_info: Option<Box<SqlError>>,
 }
 
@@ -83,6 +85,7 @@ impl SqlError {
     }
 
     pub fn leaves_execution_scope(mut self) -> Self {
+        self.left_scope = true;
         if let ErrorOrigin::SchemaProbeTimeout { local_binding } = &mut self.origin {
             *local_binding = false;
         }
@@ -90,6 +93,15 @@ impl SqlError {
             *local_binding = false;
         }
         self
+    }
+
+    /// Whether the statement failed before it ran. CATCH sees that only from
+    /// outside the procedure or batch of the statement.
+    pub fn is_local_compile_error(&self) -> bool {
+        !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection)
+            && matches!(self.number,
+                102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 2705 | 2715 | 2744
+                | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)
     }
 
     pub fn constraint_summary(&self) -> Option<Self> {
@@ -136,6 +148,7 @@ impl SqlError {
             line: Self::UNLOCATED,
             procedure: None,
             aborts_batch: false,
+            left_scope: false,
             trailing_info: None,
         }
     }

@@ -932,7 +932,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 return Ok(Some(value));
             }
-            return Ok(Some(self.parse_identifier()?));
+            return Ok(Some(self.parse_new_name()?));
         }
 
         match self.peek() {
@@ -955,7 +955,7 @@ impl<'a> Parser<'a> {
             Some(Token {
                 kind: TokenKind::Ident(s),
                 ..
-            }) if !(is_clause_boundary_kw(s)
+            }) if !(is_clause_boundary_kw(s) || is_reserved_word(s)
                 || (s.eq_ignore_ascii_case("GO") && self.is_standalone_go())) =>
             {
                 let s = s.clone();
@@ -1195,7 +1195,7 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
                 let alias = self
                     .parse_optional_alias(false)?
-                    .ok_or_else(|| self.syntax_err("VALUES table requires an alias."))?;
+                    .ok_or_else(|| self.unexpected())?;
                 let columns = if self.eat_tok(&TokenKind::LParen) {
                     let cols = self.parse_ident_list()?;
                     self.expect_tok(&TokenKind::RParen)?;
@@ -1213,7 +1213,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             let alias = self
                 .parse_optional_alias(false)?
-                .ok_or_else(|| self.syntax_err("Derived table requires an alias."))?;
+                .ok_or_else(|| self.unexpected())?;
             let columns = if self.eat_tok(&TokenKind::LParen) {
                 let cols = self.parse_ident_list()?;
                 self.expect_tok(&TokenKind::RParen)?;

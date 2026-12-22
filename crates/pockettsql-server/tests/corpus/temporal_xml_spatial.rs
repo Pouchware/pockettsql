@@ -95,6 +95,90 @@ INSERT dbo.trg_t SELECT a + 20 FROM inserted WHERE a = 2');
                 vec!["3"]],
         },
         Scenario {
+            name: "names_of_missing_and_other_objects",
+            setup: "CREATE TABLE dbo.nm_t (a INT); EXEC('CREATE PROCEDURE dbo.nm_p AS SELECT 1'); CREATE SEQUENCE dbo.nm_s;",
+            query: "CREATE TABLE #run (id INT IDENTITY, s NVARCHAR(200));
+                    INSERT #run (s) VALUES ('CREATE TABLE dbo.nm_p (a INT)'), ('CREATE TABLE nosuch.t (a INT)'),
+                      ('ALTER VIEW dbo.nm_p AS SELECT 1 a'), ('ALTER PROCEDURE dbo.nosuch AS SELECT 1'),
+                      ('ALTER TABLE dbo.nm_t ADD a INT'), ('DROP TABLE dbo.nm_p'), ('DROP TABLE dbo.nosuch'),
+                      ('TRUNCATE TABLE dbo.nm_p'), ('CREATE INDEX i ON dbo.nm_t (zz)'), ('EXEC dbo.nm_t'),
+                      ('SELECT * FROM dbo.nm_p'), ('SELECT NEXT VALUE FOR dbo.nosuch'), ('SELECT dbo.nosuch(1)'),
+                      ('DROP TYPE dbo.nosuch'), ('GRANT SELECT ON SCHEMA::nosuch TO public'), ('OPEN nosuch'),
+                      ('KILL 32000'), ('EXEC sp_executesql ''SELECT 1''');
+                    DECLARE @i INT = 1, @s NVARCHAR(200);
+                    WHILE @i <= 18 BEGIN
+                      SELECT @s = s FROM #run WHERE id = @i;
+                      BEGIN TRY EXEC (@s) END TRY
+                      BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                      SET @i += 1;
+                    END;",
+            expected_rows: vec![
+                vec!["2714", "6", "There is already an object named 'nm_p' in the database."],
+                vec!["2760", "1", "The specified schema name \"nosuch\" either does not exist or you do not have permission to use it."],
+                vec!["2010", "1", "Cannot perform alter on 'dbo.nm_p' because it is an incompatible object type."],
+                vec!["208", "6", "Invalid object name 'dbo.nosuch'."],
+                vec!["2705", "4", "Column names in each table must be unique. Column name 'a' in table 'dbo.nm_t' is specified more than once."],
+                vec!["3705", "1", "Cannot use DROP TABLE with 'dbo.nm_p' because 'dbo.nm_p' is a procedure. Use DROP PROCEDURE."],
+                vec!["3701", "5", "Cannot drop the table 'dbo.nosuch', because it does not exist or you do not have permission."],
+                vec!["4708", "2", "Could not truncate object 'dbo.nm_p' because it is not a table."],
+                vec!["1911", "1", "Column name 'zz' does not exist in the target table or view."],
+                vec!["2809", "1", "The request for procedure 'nm_t' failed because 'nm_t' is a table object."],
+                vec!["208", "3", "Invalid object name 'dbo.nm_p'."],
+                vec!["208", "1", "Invalid object name 'dbo.nosuch'."],
+                vec!["4121", "1", "Cannot find either column \"dbo\" or the user-defined function or aggregate \"dbo.nosuch\", or the name is ambiguous."],
+                vec!["218", "1", "Could not find the type 'dbo.nosuch'. Either it does not exist or you do not have the necessary permission."],
+                vec!["15151", "1", "Cannot find the schema 'nosuch', because it does not exist or you do not have permission."],
+                vec!["16916", "1", "A cursor with the name 'nosuch' does not exist."],
+                vec!["6106", "2", "Process ID 32000 is not an active process ID."],
+                vec!["214", "2", "Procedure expects parameter '@statement' of type 'ntext/nchar/nvarchar'."]],
+        },
+        Scenario {
+            name: "module_definitions_open_their_batch",
+            setup: "",
+            query: "BEGIN TRY EXEC('SELECT 1; CREATE VIEW dbo.fs_v AS SELECT 1 a') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('IF 1 = 1 CREATE VIEW dbo.fs_v AS SELECT 1 a') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('CREATE VIEW dbo.fs_v AS SELECT 1 a; SELECT 2') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    EXEC('CREATE SCHEMA fs CREATE TABLE t (a INT) CREATE VIEW v AS SELECT a FROM fs.t GRANT SELECT ON v TO public');
+                    SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID('fs') ORDER BY name;",
+            expected_rows: vec![
+                vec!["111", "'CREATE VIEW' must be the first statement in a query batch."],
+                vec!["156", "Incorrect syntax near the keyword 'VIEW'."],
+                vec!["156", "Incorrect syntax near the keyword 'SELECT'."],
+                vec!["t"], vec!["v"]],
+        },
+        Scenario {
+            name: "a_caught_schema_error_dooms_the_transaction",
+            setup: "CREATE TABLE dbo.dm_t (a INT);",
+            query: "BEGIN TRAN;
+                    BEGIN TRY CREATE TABLE dbo.dm_t (a INT) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH;
+                    ROLLBACK; BEGIN TRAN;
+                    BEGIN TRY CREATE INDEX i ON dbo.dm_t (zz) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH;
+                    ROLLBACK; BEGIN TRAN;
+                    BEGIN TRY DROP TABLE dbo.nosuch END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH;
+                    ROLLBACK; BEGIN TRAN;
+                    BEGIN TRY EXEC('BEGIN TRY SELECT * FROM dbo.nosuch END TRY BEGIN CATCH SELECT 0 END CATCH') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH;
+                    ROLLBACK;",
+            expected_rows: vec![vec!["2714", "-1"], vec!["1911", "-1"], vec!["3701", "1"], vec!["208", "1"]],
+        },
+        Scenario {
+            name: "schema_permissions_and_set_options_of_modules",
+            setup: "CREATE USER sp_u WITHOUT LOGIN; EXEC('CREATE SCHEMA sps'); CREATE TABLE sps.t (a INT); INSERT sps.t VALUES (7);
+                    CREATE TABLE dbo.sp_o (a INT);
+                    EXEC('CREATE TRIGGER dbo.sp_r ON dbo.sp_o AFTER INSERT AS SET DATEFIRST 3; SELECT @@OPTIONS & 16384');",
+            query: "GRANT SELECT ON SCHEMA::sps TO sp_u;
+                    EXECUTE AS USER = 'sp_u'; SELECT a FROM sps.t; REVERT;
+                    DENY SELECT ON OBJECT::sps.t TO sp_u;
+                    BEGIN TRY EXECUTE AS USER = 'sp_u'; EXEC('SELECT a FROM sps.t') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; REVERT;
+                    INSERT dbo.sp_o VALUES (1); SELECT @@DATEFIRST;
+                    EXEC('SET DATEFIRST 2'); SELECT @@DATEFIRST;",
+            expected_rows: vec![vec!["7"], vec!["229"], vec!["16384"], vec!["7"], vec!["7"]],
+        },
+        Scenario {
             name: "undeclared_variables_fail_the_whole_batch",
             setup: "",
             query: "CREATE TABLE #log (i INT);

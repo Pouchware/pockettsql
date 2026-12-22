@@ -76,7 +76,9 @@ impl Policy {
         StatementFailure {
             disposition,
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
-            doom_if_caught: abort || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
+            doom_if_caught: abort || (error.number != 3726 && is_batch_txn_aborting_error(error.number, is_dml))
+                || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
+                || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
             report_statement_end: is_dml && disposition != Disposition::Rollback,
             inside_trigger: false,
         }
@@ -157,8 +159,8 @@ fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
         num,
         155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
             | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
-            | 2812 | 3701 | 3902 | 3903 | 3914 | 6106 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
-            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 15151 | 16905 | 16915 | 16950
+            | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
+            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 15151 | 16905 | 16911 | 16915..=16917 | 16924 | 16950
     )
 }
 

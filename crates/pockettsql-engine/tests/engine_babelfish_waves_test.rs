@@ -17,13 +17,13 @@ fn wave3_babelfish_tsql_compat() {
             .unwrap()
     };
 
-    // Currency literal + ::fn_helpcollations + ::isnull + USER + database_principals
+    // Currency literal + ::fn_helpcollations + USER + database_principals
     let rs = first_rs(
         sess.execute_batch(
             "DECLARE @u NVARCHAR(30); SET @u = USER;
              SELECT CONVERT(varchar(20), CAST($23.12 AS MONEY), 2),
                     (SELECT COUNT(*) FROM ::fn_helpcollations() WHERE [Name] = 'SQL_Latin1_General_CP1_CI_AS'),
-                    (SELECT * FROM ::isnull(NULL, 0)),
+                    ISNULL(NULL, 0),
                     USER,
                     @u,
                     (SELECT COUNT(*) FROM database_principals WHERE name = 'dbo');",
@@ -42,7 +42,9 @@ fn wave3_babelfish_tsql_compat() {
         "CREATE TABLE dbo.u_def (id INT, usr VARCHAR(30) NOT NULL DEFAULT USER);
          INSERT INTO dbo.u_def (id) VALUES (1);
          CREATE UNIQUE INDEX ix_u_def ON dbo.u_def(id) WITH IGNORE_DUP_KEY;
+GO
          CREATE VIEW dbo.v_paren AS (SELECT 42 AS n);
+GO
          CREATE PROCEDURE dbo.p_paren AS (SELECT usr FROM dbo.u_def);",
     )
     .unwrap();
@@ -820,6 +822,7 @@ fn wave10_babelfish_tsql_compat() {
     // 6. CREATE VIEW with CTE & WITH CHECK OPTION
     sess.execute_batch(
         "CREATE VIEW dbo.w10_view WITH VIEW_METADATA AS WITH c AS (SELECT 42 AS v) SELECT v FROM c;
+GO
          CREATE VIEW dbo.w10_check_v AS SELECT a FROM dbo.w10_ti WHERE a < 10 WITH CHECK OPTION;",
     )
     .unwrap();
@@ -1763,6 +1766,7 @@ fn wave19_babelfish_tsql_compat() {
     sess.execute_batch(
         "CREATE TABLE dbo.w19_j (id INT, j NVARCHAR(MAX));
          INSERT INTO dbo.w19_j VALUES (1, N'{\"c\":{\"e\":\"a@b.com\"}}');
+GO
          CREATE VIEW dbo.w19_jv AS SELECT id, JSON_QUERY(j, '$.c') AS jc FROM dbo.w19_j;",
     )
     .unwrap();
@@ -1820,13 +1824,13 @@ fn wave19_babelfish_tsql_compat() {
     assert!(sess.execute_batch("SELECT 2E+ 1;").is_err());
 
     // 4. Real DROP SCHEMA + Msg 3729 + Msg 15151
-    sess.execute_batch("CREATE SCHEMA w19_s; CREATE TABLE w19_s.t (a INT);")
+    sess.execute_batch("CREATE SCHEMA w19_s CREATE TABLE t (a INT);")
         .unwrap();
     assert_eq!(
         sess.execute_batch("DROP SCHEMA w19_s;").unwrap_err().number,
         3729
     );
-    sess.execute_batch("DROP TABLE w19_s.t; DROP SCHEMA w19_s; CREATE SCHEMA w19_s; DROP SCHEMA w19_s;")
+    sess.execute_batch("DROP TABLE w19_s.t; DROP SCHEMA w19_s;")
         .unwrap();
     assert_eq!(
         sess.execute_batch("DROP SCHEMA w19_s;").unwrap_err().number,
@@ -2126,6 +2130,7 @@ fn wave21_babelfish_full_parity() {
     // 4. AFTER trigger emits ResultSet BEFORE outer DML RowCount
     sess.execute_batch(
         "CREATE TABLE dbo.w21_tr (id INT);
+GO
          CREATE TRIGGER dbo.trg_w21 ON dbo.w21_tr AFTER INSERT AS BEGIN SELECT 'from_trigger'; END;",
     )
     .unwrap();
@@ -2217,6 +2222,7 @@ fn wave22_p0_critical_fixes() {
     sess.execute_batch(
         "CREATE TABLE dbo.p0_main (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
          CREATE TABLE dbo.p0_audit (aid INT IDENTITY(100,1) PRIMARY KEY, ref_id INT);
+GO
          CREATE TRIGGER dbo.trg_p0_audit ON dbo.p0_main AFTER INSERT AS
          BEGIN
              INSERT INTO dbo.p0_audit (ref_id) SELECT id FROM inserted;
@@ -2346,6 +2352,7 @@ fn wave23_p1_tsql_wire_parity() {
          UPDATE dbo.p1_t SET v &= 7 WHERE id = 1;
          CREATE SEQUENCE dbo.p1_seq START WITH 1 INCREMENT BY 1;
          ALTER SEQUENCE dbo.p1_seq NO CACHE;
+GO
          CREATE TRIGGER dbo.p1_trg ON dbo.p1_t WITH ENCRYPTION AFTER INSERT AS BEGIN RETURN; END;",
     )
     .unwrap();
@@ -2450,6 +2457,7 @@ fn wave24_p2_catalog_sps_tsql() {
          ALTER TABLE dbo.p2_t DROP COLUMN IF EXISTS extra;
          ALTER TABLE dbo.p2_t SET (LOCK_ESCALATION = TABLE);
          INSERT INTO dbo.p2_t VALUES (1, 'a'), (2, 'b');
+GO
          CREATE TRIGGER dbo.trg_p2 ON dbo.p2_t AFTER INSERT AS BEGIN RETURN; END;",
     )
     .unwrap();

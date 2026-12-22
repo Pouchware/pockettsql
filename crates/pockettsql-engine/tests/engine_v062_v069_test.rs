@@ -41,6 +41,7 @@ fn v062_babelfish_builtin_functions() {
     sess.execute_batch(
         "CREATE TABLE dbo.TIdV062 (id INT IDENTITY(100, 5) PRIMARY KEY, name VARCHAR(20));
          CREATE TABLE dbo.TLogV062 (nl INT, nl_after INT, nl_io INT, host VARCHAR(50));
+GO
          CREATE TRIGGER dbo.tr_v062 ON dbo.TIdV062 AFTER INSERT AS
          BEGIN
             INSERT INTO dbo.TLogV062
@@ -132,6 +133,7 @@ fn v063_odbc_catalog_sps_and_api_cursors() {
         "CREATE TABLE dbo.ItemsV063 (id INT PRIMARY KEY, name VARCHAR(50));
          CREATE INDEX IX_ItemsV063_Name ON dbo.ItemsV063(name);
          INSERT INTO dbo.ItemsV063 VALUES (1, 'alpha'), (2, 'beta');
+GO
          CREATE PROCEDURE dbo.usp_EchoV063 @p1 INT, @p2 VARCHAR(20) OUTPUT AS
          BEGIN SET @p2 = 'ok'; RETURN @p1; END;",
     )
@@ -481,8 +483,11 @@ fn v064_constraints_openquery_partitioning_roles() {
     sess.execute_batch(
         "CREATE USER reader_u WITHOUT LOGIN;
          EXEC sp_addrolemember N'db_datareader', N'reader_u';
+GO
          CREATE PROCEDURE dbo.usp_ReadOrd AS BEGIN SELECT COUNT(*) FROM dbo.OrdV064; END;
+GO
          CREATE PROCEDURE dbo.usp_DynOrd AS BEGIN EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.OrdV064'; END;
+GO
          GRANT EXECUTE ON dbo.usp_ReadOrd TO reader_u;
          GRANT EXECUTE ON dbo.usp_DynOrd TO reader_u;
          CREATE USER ddl_u WITHOUT LOGIN;
@@ -553,10 +558,12 @@ fn v067_uddt_temp_bulk_insert_exec_output_and_columns_updated() {
              Phone dbo.PhoneType,
              Bal dbo.MoneyAmt
          );
+GO
          CREATE FUNCTION dbo.fn_EchoPhone(@p dbo.PhoneType) RETURNS dbo.PhoneType
          AS BEGIN
              RETURN @p;
          END;
+GO
          DECLARE @ph dbo.PhoneType = N'+905551112233';
          INSERT INTO dbo.CustomersV067 (Phone, Bal) VALUES (dbo.fn_EchoPhone(@ph), CAST(42.5 AS dbo.MoneyAmt));",
     )
@@ -677,6 +684,7 @@ fn v067_uddt_temp_bulk_insert_exec_output_and_columns_updated() {
     sess.execute_batch(
         "CREATE TABLE dbo.AuditTarget (Id INT PRIMARY KEY, A INT, B NVARCHAR(20), C INT);
          CREATE TABLE dbo.AuditLog (Ev NVARCHAR(20), UpdB BIT, Mask VARBINARY(16));
+GO
          CREATE TRIGGER dbo.tr_AuditTarget ON dbo.AuditTarget AFTER INSERT, UPDATE AS
          BEGIN
              INSERT INTO dbo.AuditLog (Ev, UpdB, Mask)
@@ -1135,19 +1143,25 @@ fn multi_object_drop_and_var_only_update() {
     // Multi-object DROP VIEW / PROCEDURE / FUNCTION
     sess.execute_batch(
         "CREATE VIEW dbo.v_a AS SELECT 1 AS a;
+GO
          CREATE VIEW dbo.v_b AS SELECT 2 AS b;
+GO
          DROP VIEW dbo.v_a, dbo.v_b;",
     )
     .unwrap();
     sess.execute_batch(
         "CREATE PROCEDURE dbo.sp_a AS SELECT 1;
+GO
          CREATE PROC dbo.sp_b AS SELECT 2;
+GO
          DROP PROC dbo.sp_a, dbo.sp_b;",
     )
     .unwrap();
     sess.execute_batch(
         "CREATE FUNCTION dbo.fn_a() RETURNS INT AS BEGIN RETURN 1; END;
+GO
          CREATE FUNCTION dbo.fn_b() RETURNS INT AS BEGIN RETURN 2; END;
+GO
          DROP FUNCTION dbo.fn_a, dbo.fn_b;",
     )
     .unwrap();

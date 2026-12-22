@@ -59,6 +59,7 @@ pub fn statement_sources<'a>(input: &'a str, quoted: bool, expected: &[Stmt]) ->
     for stmt in expected {
         p.skip_semicolons();
         let before = p.pos;
+        p.place = Place::First;
         if p.is_eof() || &p.parse_stmt()? != stmt || p.pos <= before {
             return Err(SqlError::internal("Archive statement differs from parsed batch"));
         }
@@ -90,6 +91,7 @@ pub fn statement_start(input: &str, quoted_identifier: bool, index: usize) -> Re
             return Ok(p.tokens[p.pos].span.start);
         }
         let before = p.pos;
+        p.place = Place::First;
         p.parse_stmt()?;
         if p.pos == before {
             return Err(p.unexpected());
@@ -111,12 +113,25 @@ pub fn parse_object_name(input: &str) -> Result<ObjectName, SqlError> {
 pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
     let tokens = tokenize(input)?;
     let mut p = Parser::new(input, tokens);
-    let stmts = p.parse_stmt_list(false).map_err(|error| error.in_module(p.module.clone()))?;
+    p.batch_list = true;
+    let stmts = p.parse_stmt_list(false).and_then(|stmts| p.errors.take().map_or(Ok(stmts), Err))
+        .map_err(|error| error.in_module(p.module.clone()))?;
     Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module) })
 }
 
 type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
 type QueueActivationOpts = (Option<bool>, Option<ObjectName>, Option<i32>);
+
+/// Where a statement stands. Definitions of modules must open their batch.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Place {
+    #[default]
+    Nested,
+    First,
+    Later,
+    /// In CREATE SCHEMA, where more statements can follow.
+    Element,
+}
 
 struct Parser<'a> {
     input: &'a str,
@@ -124,6 +139,11 @@ struct Parser<'a> {
     pos: usize,
     marks: Marks,
     batch_start: usize,
+    place: Place,
+    /// Whether the next statement list is a whole batch.
+    batch_list: bool,
+    /// Errors that do not stop the parser.
+    errors: Option<SqlError>,
     /// The module whose definition is being parsed.
     module: Option<Arc<str>>,
 }
@@ -136,6 +156,9 @@ impl<'a> Parser<'a> {
             pos: 0,
             marks: Marks::default(),
             batch_start: 0,
+            place: Place::Nested,
+            batch_list: false,
+            errors: None,
             module: None,
         }
     }
@@ -213,7 +236,7 @@ impl<'a> Parser<'a> {
     fn unexpected(&self) -> SqlError {
         match self.peek() {
             Some(t) => {
-                if is_reserved_tsql_keyword(&t.lexeme) {
+                if is_reserved_word(&t.lexeme) {
                     SqlError::new(
                         156,
                         15,
@@ -305,7 +328,14 @@ impl<'a> Parser<'a> {
             }
             let before = self.pos;
             self.batch_start = before;
-            let stmts = self.parse_stmt_list(true)?;
+            self.batch_list = true;
+            let stmts = self.parse_stmt_list(true).map_err(|error| match self.errors.take() {
+                Some(first) => first.followed_by(error),
+                None => error,
+            })?;
+            if let Some(error) = self.errors.take() {
+                return Err(error);
+            }
             if stmts.is_empty() && self.pos == before && !self.is_eof() && !self.check_kw("GO") {
                 return Err(self.unexpected());
             }
@@ -324,6 +354,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt_list(&mut self, stop_on_go: bool) -> Result<StmtList, SqlError> {
+        let whole_batch = std::mem::take(&mut self.batch_list);
         let mut stmts = StmtList::default();
         loop {
             self.skip_semicolons();
@@ -341,6 +372,11 @@ impl<'a> Parser<'a> {
             }
             let before = self.pos;
             let line = self.current_line();
+            self.place = match (whole_batch, stmts.is_empty()) {
+                (false, _) => Place::Nested,
+                (true, true) => Place::First,
+                (true, false) => Place::Later,
+            };
             stmts.push(self.parse_stmt()?, line);
             if self.pos == before {
                 return Err(self.unexpected());
@@ -362,7 +398,95 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         self.marks.statements.insert(self.pos);
+        let place = std::mem::take(&mut self.place);
+        if let Some((offset, name)) = self.module_definition() {
+            return self.parse_module_definition(place, offset, name);
+        }
+        self.parse_stmt_kind()
+    }
 
+    /// The offset of the kind of module that a CREATE or ALTER defines, and
+    /// the name that the server gives to the statement.
+    fn module_definition(&self) -> Option<(usize, &'static str)> {
+        let create = self.check_kw("CREATE");
+        if !create && !self.check_kw("ALTER") {
+            return None;
+        }
+        let offset = if create && self.check_kw_at(1, "OR") && self.check_kw_at(2, "ALTER") { 3 } else { 1 };
+        let is = |kind| self.check_kw_at(offset, kind);
+        let name = match create {
+            _ if is("PROC") || is("PROCEDURE") => "CREATE/ALTER PROCEDURE",
+            true if is("VIEW") => "CREATE VIEW",
+            true if is("FUNCTION") => "CREATE FUNCTION",
+            true if is("TRIGGER") => "CREATE TRIGGER",
+            true if is("SCHEMA") => "CREATE SCHEMA",
+            false if is("VIEW") => "ALTER VIEW",
+            false if is("FUNCTION") => "ALTER FUNCTION",
+            false if is("TRIGGER") => "ALTER TRIGGER",
+            _ => return None,
+        };
+        Some((offset, name))
+    }
+
+    fn parse_module_definition(&mut self, place: Place, offset: usize, name: &str) -> Result<Stmt, SqlError> {
+        let not_first = |name: &str, line| SqlError::new(111, 15, 1,
+            format!("'{name}' must be the first statement in a query batch.")).with_line(line);
+        let start = self.pos;
+        match place {
+            Place::Nested => {
+                self.pos += if offset == 3 { 1 } else { offset };
+                Err(self.unexpected())
+            }
+            Place::Element => self.parse_stmt_kind(),
+            Place::First => {
+                let stmt = self.parse_stmt_kind()?;
+                if matches!(stmt, Stmt::CreateView(_) | Stmt::CreateFunction(_) | Stmt::CreateSchema { .. }) {
+                    self.skip_semicolons();
+                    if !self.is_eof() && !self.check_kw("GO") {
+                        let error = self.unexpected();
+                        return Err(match self.module_definition() {
+                            Some((_, name)) if matches!(stmt, Stmt::CreateView(_)) =>
+                                error.followed_by(not_first(name, self.current_line())),
+                            _ => error,
+                        });
+                    }
+                }
+                Ok(stmt)
+            }
+            Place::Later => {
+                let caller = self.module.take();
+                let line = self.tokens[start].span.line;
+                let stmt = self.parse_stmt_kind();
+                let end = self.pos.min(self.tokens.len());
+                // Only a procedure names itself and has the error at its end.
+                let mut error = if name == "CREATE/ALTER PROCEDURE" {
+                    not_first(name, self.tokens[end - 1].span.line)
+                } else {
+                    self.module = caller;
+                    not_first(name, line)
+                };
+                if matches!(stmt, Ok(Stmt::CreateFunction(_))) {
+                    for pair in self.tokens[start..end].windows(2) {
+                        if pair[0].lexeme.eq_ignore_ascii_case("RETURN")
+                            && (matches!(pair[1].kind, TokenKind::IntLit(_) | TokenKind::StringLit { .. } | TokenKind::LParen)
+                                || pair[1].lexeme.eq_ignore_ascii_case("NULL"))
+                        {
+                            error = error.followed_by(SqlError::new(178, 15, 1,
+                                "A RETURN statement with a return value cannot be used in this context.")
+                                .with_line(pair[0].span.line));
+                        }
+                    }
+                }
+                self.errors = Some(match self.errors.take() {
+                    Some(first) => first.followed_by(error),
+                    None => error,
+                });
+                stmt
+            }
+        }
+    }
+
+    fn parse_stmt_kind(&mut self) -> Result<Stmt, SqlError> {
         if self.check_kw("WITH") {
             let (xml_namespaces, ctes) = {
                 self.expect_kw("WITH")?;
@@ -782,11 +906,16 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::NoOp);
         }
         if self.eat_kw("KILL") {
-            let _ = self.parse_expr()?;
+            let negative = self.eat_tok(&TokenKind::Minus);
+            let Some(Token { kind: TokenKind::IntLit(digits), .. }) = self.peek() else {
+                return Err(self.unexpected());
+            };
+            let session = digits.parse::<i64>().unwrap_or(i64::MAX);
+            self.advance();
             if self.eat_kw("WITH") {
                 let _ = self.eat_kw("STATUSONLY");
             }
-            return Ok(Stmt::NoOp);
+            return Ok(Stmt::Kill(if negative { -session } else { session }));
         }
         if self.eat_kw("SETUSER") {
             if let Some(Token {
@@ -1089,6 +1218,14 @@ impl<'a> Parser<'a> {
         let name = s.clone();
         self.pos += 1;
         Ok(name)
+    }
+
+    /// The name of a new column or an alias.
+    fn parse_new_name(&mut self) -> Result<String, SqlError> {
+        if matches!(self.peek(), Some(Token { kind: TokenKind::Ident(s), .. }) if is_reserved_word(s)) {
+            return Err(self.unexpected());
+        }
+        self.parse_identifier()
     }
 
     fn parse_object_name_or_var(&mut self) -> Result<ObjectName, SqlError> {
@@ -1580,46 +1717,31 @@ fn is_table_hint_kw(s: &str) -> bool {
     )
 }
 
-fn is_reserved_tsql_keyword(s: &str) -> bool {
-    is_reserved_expr_kw(s)
-        || matches!(
-            s.to_ascii_uppercase().as_str(),
-            "TABLE"
-                | "INTO"
-                | "VALUES"
-                | "SET"
-                | "BY"
-                | "OR"
-                | "AND"
-                | "IN"
-                | "IS"
-                | "NULL"
-                | "NOT"
-                | "DEFAULT"
-                | "PRIMARY"
-                | "KEY"
-                | "FOREIGN"
-                | "REFERENCES"
-                | "CONSTRAINT"
-                | "CHECK"
-                | "UNIQUE"
-                | "INDEX"
-                | "VIEW"
-                | "PROCEDURE"
-                | "FUNCTION"
-                | "TRIGGER"
-                | "DATABASE"
-                | "SCHEMA"
-                | "CASE"
-                | "WHEN"
-                | "THEN"
-                | "TOP"
-                | "DISTINCT"
-                | "ASC"
-                | "DESC"
-                | "BETWEEN"
-                | "LIKE"
-                | "EXISTS"
-                | "OUTPUT"
-        )
+// Measured on SQL Server 2022 and 2025. Sorted, because the lookup is binary.
+const RESERVED_WORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN", "BETWEEN",
+    "BREAK", "BROWSE", "BULK", "BY", "CASCADE", "CASE", "CHECK", "CHECKPOINT", "CLOSE", "CLUSTERED",
+    "COALESCE", "COLLATE", "COLUMN", "COMMIT", "COMPUTE", "CONSTRAINT", "CONTAINS", "CONTAINSTABLE",
+    "CONTINUE", "CONVERT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME",
+    "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR", "DATABASE", "DBCC", "DEALLOCATE", "DECLARE",
+    "DEFAULT", "DELETE", "DENY", "DESC", "DISTINCT", "DISTRIBUTED", "DOUBLE", "DROP", "ELSE", "END",
+    "ERRLVL", "ESCAPE", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "EXIT", "EXTERNAL", "FETCH", "FILE",
+    "FILLFACTOR", "FOR", "FOREIGN", "FREETEXT", "FREETEXTTABLE", "FROM", "FULL", "FUNCTION", "GOTO",
+    "GRANT", "GROUP", "HAVING", "HOLDLOCK", "IDENTITY", "IDENTITYCOL", "IDENTITY_INSERT", "IF",
+    "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "KILL", "LEFT",
+    "LIKE", "LINENO", "MERGE", "NATIONAL", "NOCHECK", "NONCLUSTERED", "NOT", "NULL", "NULLIF", "OF",
+    "OFF", "OFFSETS", "ON", "OPEN", "OPENDATASOURCE", "OPENQUERY", "OPENROWSET", "OPENXML",
+    "OPTION", "OR", "ORDER", "OUTER", "OVER", "PERCENT", "PIVOT", "PLAN", "PRIMARY", "PRINT",
+    "PROC", "PROCEDURE", "PUBLIC", "RAISERROR", "READ", "READTEXT", "RECONFIGURE", "REFERENCES",
+    "REPLICATION", "RESTORE", "RESTRICT", "RETURN", "REVERT", "REVOKE", "RIGHT", "ROLLBACK",
+    "ROWCOUNT", "ROWGUIDCOL", "RULE", "SAVE", "SCHEMA", "SELECT", "SEMANTICKEYPHRASETABLE",
+    "SESSION_USER", "SET", "SETUSER", "SHUTDOWN", "SOME", "STATISTICS", "SYSTEM_USER", "TABLE",
+    "TABLESAMPLE", "TEXTSIZE", "THEN", "TO", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE",
+    "TRY_CONVERT", "TSEQUAL", "UNION", "UNIQUE", "UNPIVOT", "UPDATE", "UPDATETEXT", "USE", "USER",
+    "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "WRITETEXT",
+];
+
+/// Words that name something only in brackets or quotes.
+fn is_reserved_word(s: &str) -> bool {
+    RESERVED_WORDS.binary_search(&s.to_ascii_uppercase().as_str()).is_ok()
 }

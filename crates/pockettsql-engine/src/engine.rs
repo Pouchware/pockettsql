@@ -784,6 +784,7 @@ pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
         | Stmt::SaveTran { .. }
         | Stmt::Return(_)
         | Stmt::Print(_)
+        | Stmt::Kill(_)
         | Stmt::Throw(_)
         | Stmt::RaisError { .. }
         | Stmt::WaitForDelay(_)

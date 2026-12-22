@@ -534,7 +534,11 @@ pub fn upsert_module(
 
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     if let Some((oid, existing_ty)) = existing {
-        if !or_alter || existing_ty != object_type {
+        if or_alter && existing_ty != object_type {
+            return Err(SqlError::new(2010, 16, 1, format!(
+                "Cannot perform alter on '{schema_name}.{name}' because it is an incompatible object type.")));
+        }
+        if !or_alter {
             return Err(SqlError::object_already_exists(&format!("{schema_name}.{name}")));
         }
         conn.execute(
@@ -918,7 +922,8 @@ pub fn create_table_type(
         .optional()
         .map_err(|e| SqlError::internal(e.to_string()))?;
     if exists.is_some() {
-        return Err(SqlError::object_already_exists(&format!("{schema_name}.{name}")));
+        return Err(SqlError::new(219, 16, 1, format!(
+            "The type '{schema_name}.{name}' already exists, or you do not have permission to create it.")));
     }
     conn.execute(
         "INSERT INTO __sys_table_types (schema_id, name, columns_json) VALUES (?1, ?2, ?3)",
@@ -997,7 +1002,8 @@ pub fn create_alias_type(
         .map_err(|e| SqlError::internal(e.to_string()))?;
     let exists_table = find_table_type(conn, schema_name, name)?.is_some();
     if exists_alias.is_some() || exists_table {
-        return Err(SqlError::object_already_exists(&format!("{schema_name}.{name}")));
+        return Err(SqlError::new(219, 16, 1, format!(
+            "The type '{schema_name}.{name}' already exists, or you do not have permission to create it.")));
     }
     let sys_id = resolved_base.system_type_id() as i64;
     let max_len = resolved_base.max_length_bytes() as i64;

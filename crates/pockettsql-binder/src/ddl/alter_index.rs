@@ -986,6 +986,10 @@ fn create_index_inner(
     .map_err(|e| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
             SqlError::new(1505, 16, 1, format!("Duplicate key found while creating unique index '{}'.", stmt.name))
+        } else if e.to_string().contains("already exists") {
+            SqlError::new(1913, 16, 1, format!(
+                "The operation failed because an index or statistics with name '{}' already exists on table '{}'.",
+                stmt.name, stmt.table.display()))
         } else {
             storage_error(e)
         }
@@ -1164,7 +1168,8 @@ pub fn execute_drop_index(
         11,
         7,
         format!(
-            "Cannot drop the index '{name}', because it does not exist or you do not have permission."
+            "Cannot drop the index '{}', because it does not exist or you do not have permission.",
+            table.map_or_else(|| name.to_owned(), |table| format!("{}.{name}", table.display()))
         ),
     ))
 }

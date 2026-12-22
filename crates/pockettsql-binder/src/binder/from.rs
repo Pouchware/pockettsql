@@ -134,19 +134,6 @@ pub(super) fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
-                        let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
-                        if let Some(res) = try_lower_scalar_fn_as_table_factor(
-                            name,
-                            args,
-                            &qual,
-                            ctx,
-                            &combined_outer,
-                        ) {
-                            let (rsql, rscope) = res?;
-                            extend_join_scope(&mut scope, rscope, &j.join_type);
-                            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
-                            continue;
-                        }
                     } else if matches!(
                         fn_upper.as_str(),
                         "FN_LISTEXTENDEDPROPERTY"
@@ -513,65 +500,6 @@ fn lower_apply_values(
     let scope = apply_scope(&col_types, alias, ctx);
     let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
     Ok((sql, scope))
-}
-
-fn try_lower_scalar_fn_as_table_factor(
-    name: &ObjectName,
-    args: &[Expr],
-    qual: &str,
-    ctx: &mut BindContext<'_>,
-    outer_scope: &[ScopeColumn],
-) -> Option<Result<(String, Vec<ScopeColumn>), SqlError>> {
-    let schema = name.schema_name().unwrap_or(ctx.default_schema);
-    let tbl = name.table_name();
-    let is_user_scalar_fn = ctx
-        .find_module_cached(schema, tbl, Some("FN"))
-        .ok()
-        .flatten()
-        .is_some()
-        || (name.schema_name().is_none()
-            && ctx
-                .find_module_cached("dbo", tbl, Some("FN"))
-                .ok()
-                .flatten()
-                .is_some());
-    let is_builtin_candidate = name.schema_name().is_none()
-        || name
-            .schema_name()
-            .is_some_and(|s| s.eq_ignore_ascii_case("sys") || s.eq_ignore_ascii_case("dbo"));
-    if !is_user_scalar_fn && !is_builtin_candidate {
-        return None;
-    }
-    let fn_expr = Expr::FunctionCall {
-        name: name.clone(),
-        distinct: false,
-        args: args.iter().cloned().map(FunctionArg::Expr).collect(),
-        within_group: None,
-        over: None,
-        ignore_nulls: false,
-    };
-    match lower_expr(&fn_expr, ctx, outer_scope) {
-        Ok(be) => {
-            let sql = format!("(SELECT {} AS \"col1\") AS {}", be.sql, sqlite_ident(qual));
-            let scope = vec![ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: String::new(),
-                physical_name: "col1".into(),
-                sql_type: be.sql_type,
-                nullable: be.nullable,
-                is_identity: false,
-                computed_sql: None,
-            }];
-            Some(Ok((sql, scope)))
-        }
-        Err(e) => {
-            if is_user_scalar_fn {
-                Some(Err(e))
-            } else {
-                None
-            }
-        }
-    }
 }
 
 fn lower_mstvf_table_factor(
@@ -1574,15 +1502,6 @@ fn lower_table_function(
                     ctx,
                     outer_scope,
                 );
-            }
-            if let Some(res) = try_lower_scalar_fn_as_table_factor(
-                name,
-                args,
-                &qual,
-                ctx,
-                outer_scope,
-            ) {
-                return res;
             }
             Err(SqlError::invalid_object(&name.display()))
         }

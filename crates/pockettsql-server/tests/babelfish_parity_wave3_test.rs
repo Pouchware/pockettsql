@@ -466,6 +466,7 @@ fn wave3_v072_ddl_triggers_eventdata_alter_and_sps() {
     // 4. ALTER SCHEMA ... TRANSFER + ALTER USER
     sess.execute_batch(
         "CREATE SCHEMA archive72;
+GO
          CREATE TABLE dbo.Movable (Id INT PRIMARY KEY, Tag NVARCHAR(20));
          INSERT INTO dbo.Movable VALUES (1, N'ok');
          ALTER SCHEMA archive72 TRANSFER dbo.Movable;",
@@ -915,6 +916,7 @@ fn wave3_v074_crypto_approle_catalog_sps_and_tds() {
     sess.execute_batch(
         r#"
         CREATE SCHEMA Sales74;
+GO
         CREATE APPLICATION ROLE AppSales74 WITH PASSWORD = 'Role!Pwd1', DEFAULT_SCHEMA = Sales74;
         "#,
     )

@@ -87,6 +87,7 @@ impl Session {
 
     /// The innermost statement that fails gives the error its line.
     fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>) {
+        self.mark_wrong_kind(error);
         let module = |name: &ObjectName| Some(Arc::from(name.table_name()));
         match stmt {
             // Binding the arguments happens before the first line.
@@ -368,6 +369,7 @@ impl Session {
             self.check_schema_access(stmt)?;
         }
         self.validate_catalog_scope(stmt)?;
+        self.check_object_names(stmt)?;
         if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
                 Stmt::CreateTable(_) | Stmt::Select(_) => Some("CREATE TABLE"),
@@ -781,8 +783,17 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateSchema { name } => {
+            Stmt::CreateSchema { name, elements } => {
                 execute_create_schema(&self.conn, name)?;
+                for (index, element) in elements.iter().enumerate() {
+                    if let Err(mut error) = self.exec_stmt(element, &mut Vec::new()) {
+                        let _ = execute_drop_schema(&self.conn, name, true);
+                        error.locate(elements.line(index).unwrap_or(1), None);
+                        let mut last = SqlError::new(2759, 16, 0, "CREATE SCHEMA failed due to previous errors.");
+                        last.locate(elements.line(elements.len() - 1).unwrap_or(1), None);
+                        return Err(error.followed_by(last));
+                    }
+                }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -865,12 +876,16 @@ impl Session {
             }
             Stmt::DropTables { names, if_exists } => {
                 let mut pending: Vec<&ObjectName> = names.iter().collect();
+                // Each table that cannot be dropped has its own error.
+                let mut failed: Option<SqlError> = None;
                 while !pending.is_empty() {
                     let mut next_pending = Vec::new();
                     let mut dropped_any = false;
                     let mut first_fk_err: Option<SqlError> = None;
                     for name in &pending {
-                        match self.drop_single_table(name, *if_exists, outputs) {
+                        let result = self.check_drop(name, super::object_names::Kind::Table, *if_exists)
+                            .and_then(|()| self.drop_single_table(name, *if_exists, outputs));
+                        match result {
                             Ok(()) => dropped_any = true,
                             Err(e) if is_fk_drop_error(&e) && pending.len() > 1 => {
                                 if first_fk_err.is_none() {
@@ -878,6 +893,10 @@ impl Session {
                                 }
                                 next_pending.push(*name);
                             }
+                            Err(e) if matches!(e.number, 3701 | 3705) => failed = Some(match failed.take() {
+                                Some(first) => first.followed_by(e),
+                                None => e,
+                            }),
                             Err(e) => return Err(e),
                         }
                     }
@@ -888,6 +907,9 @@ impl Session {
                         break;
                     }
                     pending = next_pending;
+                }
+                if let Some(error) = failed {
+                    return Err(error);
                 }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
@@ -910,7 +932,7 @@ impl Session {
                             cv.name.table_name(),
                             "V",
                             &cv.raw_sql,
-                            cv.or_alter,
+                            cv.write.replaces(),
                         )?;
                         Ok(())
                     },
@@ -949,7 +971,7 @@ impl Session {
                             cp.name.table_name(),
                             "P",
                             &cp.raw_sql,
-                            cp.or_alter,
+                            cp.write.replaces(),
                         )?;
                         let pmeta = params_to_catalog_meta(&s.conn, &cp.params, None);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
@@ -1004,7 +1026,7 @@ impl Session {
                             cf.name.table_name(),
                             obj_ty,
                             &cf.raw_sql,
-                            cf.or_alter,
+                            cf.write.replaces(),
                         )?;
                         let ret_ty = match &cf.kind {
                             FunctionKind::Scalar { return_type, .. } => Some(return_type),
@@ -1364,7 +1386,7 @@ impl Session {
                             false,
                             false,
                             &ct.raw_sql,
-                            ct.or_alter,
+                            ct.write.replaces(),
                         )?;
                         Ok(())
                     },
@@ -1385,7 +1407,7 @@ impl Session {
                         false,
                         false,
                         &ct.raw_sql,
-                        ct.or_alter,
+                        ct.write.replaces(),
                     )?;
                 } else {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
@@ -1406,7 +1428,7 @@ impl Session {
                         false,
                         false,
                         &ct.raw_sql,
-                        ct.or_alter,
+                        ct.write.replaces(),
                     )?;
                 }
             }
@@ -1457,7 +1479,7 @@ impl Session {
                             on_del,
                             ct.is_instead_of,
                             &ct.raw_sql,
-                            ct.or_alter,
+                            ct.write.replaces(),
                         )?;
                         Ok(())
                     },
@@ -2005,7 +2027,8 @@ impl Session {
                         .optional()
                         .map_err(|e| self.map_sqlite_err(e))?;
                     let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
-                        return Err(SqlError::invalid_object(&object.display()));
+                        return Err(SqlError::new(15151, 16, 1, format!(
+                            "Cannot find the object '{obj_name}', because it does not exist or you do not have permission.")));
                     };
                     self.conn
                         .execute(
@@ -2037,6 +2060,23 @@ impl Session {
         }
     }
 
+    fn find_cursor(&mut self, name: &str, is_global: bool, is_var: bool) -> Result<&mut CursorState, SqlError> {
+        let key = name.to_ascii_lowercase();
+        if is_var {
+            return self.cursor_vars.get_mut(&key)
+                .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                .as_mut()
+                .ok_or_else(|| SqlError::new(16950, 16, 2, format!(
+                    "The variable '@{name}' does not currently have a cursor allocated to it.")));
+        }
+        let local = if is_global { None } else { self.cursors.get_mut(&key) };
+        match local {
+            Some(cursor) => Ok(cursor),
+            None => self.global_cursors.get_mut(&key).ok_or_else(|| SqlError::new(
+                16916, 16, 1, format!("A cursor with the name '{name}' does not exist."))),
+        }
+    }
+
     fn exec_cursor_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         match stmt {
             Stmt::DeclareCursor {
@@ -2045,6 +2085,16 @@ impl Session {
                 scrollable,
                 query,
             } => {
+                let scope = if *is_global { &self.global_cursors } else { &self.cursors };
+                if scope.contains_key(&name.to_ascii_lowercase()) {
+                    return Err(SqlError::new(16915, 16, 1, format!("A cursor with the name '{name}' already exists.")));
+                }
+                // DECLARE resolves names, but the rows wait for OPEN.
+                if let Err(error) = bind_select(query, &self.conn, self)
+                    && matches!(error.number, 207 | 208 | 209 | 4104 | 4121)
+                {
+                    return Err(error);
+                }
                 let state = CursorState {
                     query: query.clone(),
                     columns: Vec::new(),
@@ -2095,28 +2145,11 @@ impl Session {
                 is_global,
                 is_var,
             } => {
-                let key = name.to_ascii_lowercase();
-                let query = if *is_var {
-                    self.cursor_vars
-                        .get(&key)
-                        .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
-                        .as_ref()
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| {
-                            SqlError::new(16950, 16, 2, format!("The variable '@{name}' does not currently have a cursor allocated to it."))
-                        })?
-                } else if *is_global {
-                    self.global_cursors
-                        .get(&key)
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
-                } else {
-                    self.cursors
-                        .get(&key)
-                        .or_else(|| self.global_cursors.get(&key))
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
-                };
+                let cursor = self.find_cursor(name, *is_global, *is_var)?;
+                if cursor.is_open {
+                    return Err(SqlError::new(16905, 16, 1, "The cursor is already open."));
+                }
+                let query = cursor.query.clone();
                 let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
                 let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
                 let bound = bind_select(eff_query, &self.conn, self);
@@ -2124,21 +2157,11 @@ impl Session {
                 self.drop_mstvf_temps(&mstvf_temps);
                 let rs = rs_res?;
                 let row_cnt = rs.rows.len() as i32;
-                let target_opt = if *is_var {
-                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
-                } else if *is_global {
-                    self.global_cursors.get_mut(&key)
-                } else if self.cursors.contains_key(&key) {
-                    self.cursors.get_mut(&key)
-                } else {
-                    self.global_cursors.get_mut(&key)
-                };
-                if let Some(c) = target_opt {
-                    c.columns = rs.columns;
-                    c.rows = rs.rows;
-                    c.pos = -1;
-                    c.is_open = true;
-                }
+                let cursor = self.find_cursor(name, *is_global, *is_var)?;
+                cursor.columns = rs.columns;
+                cursor.rows = rs.rows;
+                cursor.pos = -1;
+                cursor.is_open = true;
                 self.last_cursor_rows = row_cnt;
                 self.runtime.write().cursor_rows = row_cnt as i64;
                 self.sync_cursor_status();
@@ -2157,32 +2180,30 @@ impl Session {
                     }
                     _ => None,
                 };
-                let key = name.to_ascii_lowercase();
                 let (row_opt, cols_meta) = {
-                    let c_opt = if *is_var {
-                        self.cursor_vars
-                            .get_mut(&key)
-                            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
-                            .as_mut()
-                    } else if *is_global {
-                        self.global_cursors.get_mut(&key)
-                    } else if self.cursors.contains_key(&key) {
-                        self.cursors.get_mut(&key)
-                    } else {
-                        self.global_cursors.get_mut(&key)
-                    };
-                    let Some(c) = c_opt else {
-                        return Err(SqlError::internal(format!("Cursor '{name}' does not exist.")));
-                    };
+                    let c = self.find_cursor(name, *is_global, *is_var)?;
                     if !c.is_open {
-                        return Err(SqlError::internal(format!("Cursor '{name}' is not open.")));
+                        self.fetch_status = -1;
+                        return Err(SqlError::new(16917, 16, 2, "Cursor is not open."));
+                    }
+                    if !into_vars.is_empty() && into_vars.len() != c.columns.len() {
+                        self.fetch_status = -1;
+                        return Err(SqlError::new(16924, 16, 1,
+                            "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns."));
                     }
                     if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
                         return Err(SqlError::new(
                             16911,
                             16,
                             1,
-                            "fetch: The fetch type cannot be used with forward only cursors.",
+                            format!("fetch: The fetch type {} cannot be used with forward only cursors.", match orientation {
+                                FetchOrientation::Next => "next",
+                                FetchOrientation::Prior => "prior",
+                                FetchOrientation::First => "first",
+                                FetchOrientation::Last => "last",
+                                FetchOrientation::Absolute(_) => "absolute",
+                                FetchOrientation::Relative(_) => "relative",
+                            }),
                         ));
                     }
                     let len = c.rows.len() as isize;
@@ -2238,21 +2259,13 @@ impl Session {
                 is_global,
                 is_var,
             } => {
-                let key = name.to_ascii_lowercase();
-                let target_opt = if *is_var {
-                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
-                } else if *is_global {
-                    self.global_cursors.get_mut(&key)
-                } else if self.cursors.contains_key(&key) {
-                    self.cursors.get_mut(&key)
-                } else {
-                    self.global_cursors.get_mut(&key)
-                };
-                if let Some(c) = target_opt {
-                    c.is_open = false;
-                    c.rows.clear();
-                    c.pos = -1;
+                let cursor = self.find_cursor(name, *is_global, *is_var)?;
+                if !cursor.is_open {
+                    return Err(SqlError::new(16917, 16, 1, "Cursor is not open."));
                 }
+                cursor.is_open = false;
+                cursor.rows.clear();
+                cursor.pos = -1;
                 self.last_cursor_rows = 0;
                 self.runtime.write().cursor_rows = 0;
                 self.sync_cursor_status();
@@ -2263,6 +2276,7 @@ impl Session {
                 is_global,
                 is_var,
             } => {
+                self.find_cursor(name, *is_global, *is_var)?;
                 let key = name.to_ascii_lowercase();
                 if *is_var {
                     if let Some(slot) = self.cursor_vars.get_mut(&key) {

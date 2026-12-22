@@ -103,7 +103,8 @@ impl Instance {
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         if deleted == 0 && !if_exists {
-            return Err(SqlError::invalid_object(name));
+            return Err(SqlError::new(15151, 16, 1, format!(
+                "Cannot drop the login '{name}', because it does not exist or you do not have permission.")));
         }
         Ok(())
     }

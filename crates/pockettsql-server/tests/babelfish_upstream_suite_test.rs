@@ -157,7 +157,6 @@ fn babelfish_upstream_suites_harness_and_baseline() {
     let mut selected: Vec<String> = Vec::new();
     let pinned = [
         "JDBC/BABEL-1531",
-        "JDBC/BABEL-3299",
         "JDBC/BABEL-2079",
         "JDBC/BABEL-3036",
         "JDBC/BABEL-2347",

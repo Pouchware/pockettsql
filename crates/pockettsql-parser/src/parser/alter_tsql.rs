@@ -5,16 +5,16 @@ impl<'a> Parser<'a> {
         let start_tok_idx = self.pos;
         self.expect_kw("ALTER")?;
         if self.eat_kw("VIEW") {
-            return self.parse_view_def(start_tok_idx, true);
+            return self.parse_view_def(start_tok_idx, ModuleWrite::Alter);
         }
         if self.eat_kw("PROCEDURE") || self.eat_kw("PROC") {
-            return self.parse_procedure_def(start_tok_idx, true);
+            return self.parse_procedure_def(start_tok_idx, ModuleWrite::Alter);
         }
         if self.eat_kw("FUNCTION") {
-            return self.parse_function_def(start_tok_idx, true);
+            return self.parse_function_def(start_tok_idx, ModuleWrite::Alter);
         }
         if self.eat_kw("TRIGGER") {
-            return self.parse_trigger_def(start_tok_idx, true);
+            return self.parse_trigger_def(start_tok_idx, ModuleWrite::Alter);
         }
         if self.eat_kw("SEQUENCE") {
             let name = self.parse_object_name()?;
@@ -1532,6 +1532,7 @@ impl<'a> Parser<'a> {
             };
             let result_sets = self.parse_optional_result_sets()?;
             return Ok(ExecStmt {
+                dynamic: true,
                 proc_name: ObjectName::single("sp_executesql"),
                 return_var: None,
                 args,
@@ -1658,6 +1659,7 @@ impl<'a> Parser<'a> {
         let result_sets = self.parse_optional_result_sets()?;
 
         Ok(ExecStmt {
+            dynamic: false,
             proc_name,
             return_var,
             args,
@@ -1795,20 +1797,21 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let mut class = SecurableClass::Object;
         let target = if self.eat_kw("ON") {
-            if (self.check_kw("OBJECT")
-                || self.check_kw("SCHEMA")
-                || self.check_kw("DATABASE")
-                || self.check_kw("LOGIN")
-                || self.check_kw("SERVER"))
-                && matches!(
-                    self.peek_n(1),
-                    Some(Token {
-                        kind: TokenKind::ColonColon | TokenKind::Colon,
-                        ..
-                    })
-                )
+            if let Some(Token { kind: TokenKind::Ident(word), .. }) = self.peek()
+                && matches!(self.peek_n(1), Some(Token { kind: TokenKind::ColonColon | TokenKind::Colon, .. }))
             {
+                class = match word.to_ascii_uppercase().as_str() {
+                    "OBJECT" => SecurableClass::Object,
+                    "SCHEMA" => SecurableClass::Schema,
+                    "DATABASE" => SecurableClass::Database,
+                    "TYPE" => SecurableClass::Type,
+                    "USER" => SecurableClass::User,
+                    "ROLE" => SecurableClass::Role,
+                    "LOGIN" | "SERVER" => SecurableClass::Other,
+                    _ => return Err(self.unexpected()),
+                };
                 self.advance();
                 if !self.eat_tok(&TokenKind::ColonColon) {
                     self.advance();
@@ -1817,6 +1820,7 @@ impl<'a> Parser<'a> {
             }
             Some(self.parse_object_name()?)
         } else {
+            class = SecurableClass::Database;
             None
         };
         if kind == PermKind::Revoke {
@@ -1841,6 +1845,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::PermissionStmt {
             kind,
             permissions,
+            class,
             target,
             principal,
         })

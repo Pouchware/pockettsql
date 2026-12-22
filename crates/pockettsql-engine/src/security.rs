@@ -1,6 +1,6 @@
 use chrono::Utc;
 use pockettsql_catalog::{ensure_schema, find_module, find_table};
-use pockettsql_parser::{ObjectName, PermKind};
+use pockettsql_parser::{ObjectName, PermKind, SecurableClass};
 use pockettsql_types::SqlError;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -47,6 +47,12 @@ pub(crate) fn exec_create_user(
     conn.execute(
         "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role, login_name) VALUES (?1, ?2, 'S', 'SQL_USER', 'dbo', ?3, 0, ?4)",
         params![pid, name, now, login],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO __sys_permissions (class_desc, major_id, grantee_principal_id, permission_name, state)
+         VALUES ('DATABASE', 0, ?1, 'CONNECT', 'G')",
+        params![pid],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(())
@@ -211,26 +217,53 @@ pub(crate) fn exec_alter_role(
 pub(crate) fn exec_permission_stmt(
     conn: &Connection,
     kind: &PermKind,
+    db_name: &str,
     permissions: &[String],
+    class: SecurableClass,
     target: Option<&ObjectName>,
     principal: &str,
 ) -> Result<(), SqlError> {
-    let pid = find_principal_id(conn, principal, None)?
-        .ok_or_else(|| SqlError::new(15151, 16, 1, format!("Cannot find the user '{principal}', because it does not exist or you do not have permission.")))?;
-
     let (class_desc, major_id) = if let Some(obj) = target {
-        let schema = obj.schema_name().unwrap_or("dbo");
         let name = obj.table_name();
-        if let Some(tm) = find_table(conn, schema, name)? {
-            ("OBJECT_OR_COLUMN", tm.object_id)
-        } else if let Some(mm) = find_module(conn, schema, name, None)? {
-            ("OBJECT_OR_COLUMN", mm.object_id)
-        } else {
-            return Err(SqlError::invalid_object(&obj.display()));
+        let missing = |kind: &str| SqlError::new(15151, 16, 1, format!(
+            "Cannot find the {kind} '{name}', because it does not exist or you do not have permission."));
+        let lookup = |sql: &str, params: &[&dyn rusqlite::ToSql]| conn.query_row(sql, params, |row| row.get::<_, i64>(0))
+            .optional().map_err(|e| SqlError::internal(e.to_string()));
+        match class {
+            SecurableClass::Object | SecurableClass::Other => {
+                let schema = obj.schema_name().unwrap_or("dbo");
+                let id = if let Some(table) = find_table(conn, schema, name)? {
+                    table.object_id
+                } else if let Some(module) = find_module(conn, schema, name, None)? {
+                    module.object_id
+                } else {
+                    return Err(missing("object"));
+                };
+                ("OBJECT_OR_COLUMN", id)
+            }
+            SecurableClass::Schema => ("SCHEMA", lookup(
+                "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name])?.ok_or_else(|| missing("schema"))?),
+            SecurableClass::Database if name.eq_ignore_ascii_case(db_name) => ("DATABASE", 0),
+            SecurableClass::Database => return Err(missing("database")),
+            SecurableClass::Type => ("TYPE", lookup(
+                "SELECT t.id FROM (SELECT user_type_id AS id, schema_id, name FROM __sys_alias_types
+                                   UNION ALL SELECT type_table_object_id, schema_id, name FROM __sys_table_types) t
+                 JOIN __sys_schemas s ON s.schema_id = t.schema_id
+                 WHERE t.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                   AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name, obj.schema_name().unwrap_or("dbo")])?.ok_or_else(|| missing("type"))?),
+            SecurableClass::User => ("DATABASE_PRINCIPAL",
+                find_principal_id(conn, name, Some("S"))?.ok_or_else(|| missing("user"))?),
+            SecurableClass::Role => ("DATABASE_PRINCIPAL",
+                find_principal_id(conn, name, Some("R"))?.ok_or_else(|| missing("role"))?),
         }
     } else {
         ("DATABASE", 0)
     };
+    let pid = find_principal_id(conn, principal, None)?
+        .ok_or_else(|| SqlError::new(15151, 16, 1, format!(
+            "Cannot find the user '{principal}', because it does not exist or you do not have permission.")))?;
 
     for perm in permissions {
         let perm_up = perm.to_ascii_uppercase();
@@ -442,11 +475,15 @@ pub(crate) fn check_object_permission_with_chain(
     for (pid, _) in &principals {
         let mut stmt = conn
             .prepare(
-                "SELECT state FROM __sys_permissions WHERE grantee_principal_id = ?1 AND (major_id = 0 OR major_id = ?2) AND permission_name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                "SELECT state FROM __sys_permissions WHERE grantee_principal_id = ?1
+                   AND permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (?3, 'CONTROL')
+                   AND (class_desc = 'DATABASE' OR class_desc = 'OBJECT_OR_COLUMN' AND major_id = ?2
+                     OR class_desc = 'SCHEMA' AND major_id =
+                        (SELECT schema_id FROM __sys_schemas WHERE name = ?4 COLLATE SQL_Latin1_General_CP1_CI_AS))",
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         let mut rows = stmt
-            .query(params![pid, object_id, perm])
+            .query(params![pid, object_id, perm, schema_name])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         while let Some(r) = rows.next().map_err(|e| SqlError::internal(e.to_string()))? {
             let st: String = r.get(0).map_err(|e| SqlError::internal(e.to_string()))?;

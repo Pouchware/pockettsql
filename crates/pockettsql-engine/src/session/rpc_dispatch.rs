@@ -1048,6 +1048,8 @@ impl Session {
                             &call.params,
                             &mut outputs,
                         )?;
+                    } else if let Some(error) = self.uncallable(&call.proc_name)? {
+                        return Err(error);
                     } else {
                         return Err(SqlError::new(
                             2812,
@@ -1230,6 +1232,9 @@ impl Session {
         let parent_base = self.transaction_trace.as_mut().map(|trace| {
             std::mem::replace(&mut trace.base, trace.position)
         });
+        if !exec_stmt.dynamic && exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql") {
+            check_statement_types(&rpc_params)?;
+        }
         let rpc_res = self.execute_rpc_into(
             RpcCall {
                 proc_name,
@@ -1343,7 +1348,10 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let Some(stmt_param) = params.first() else {
-            return Err(SqlError::invalid_syntax("sp_executesql requires @statement."));
+            let mut error = SqlError::new(201, 16, 10,
+                "Procedure or function 'sp_executesql' expects parameter '@statement', which was not supplied.");
+            error.locate(1, Some(&"sp_executesql".into()));
+            return Err(error);
         };
         let stmt_sql = stmt_param.value.to_display_string();
 
@@ -1486,17 +1494,20 @@ impl Session {
         let saved_chain = self.ownership_chain_schema.take();
         let entry_trancount = self.transaction.depth();
         let mut progress = 0;
-        let mut last_res = Ok(FlowSignal::None);
         let parent_batch = self.in_execute_batch;
         self.in_execute_batch |= needs_wal_sql;
-        for b in batches.iter() {
-            self.scope_identity = None;
-            self.hoist_declares(&b.statements);
-            last_res = self.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
-            if last_res.is_err() {
-                break;
+        let last_res = self.with_module_options(|session| {
+            let mut last_res = Ok(FlowSignal::None);
+            for b in batches.iter() {
+                session.scope_identity = None;
+                session.hoist_declares(&b.statements);
+                last_res = session.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
+                if last_res.is_err() {
+                    break;
+                }
             }
-        }
+            last_res
+        });
         self.in_execute_batch = parent_batch;
         self.ownership_chain_schema = saved_chain;
         self.scope_identity = saved_scope_id;
@@ -1650,4 +1661,18 @@ impl Session {
     }
 
 
+}
+
+/// `EXEC(...)` accepts any text, but sp_executesql only Unicode.
+fn check_statement_types(params: &[RpcParam]) -> Result<(), SqlError> {
+    for (param, name, state) in [(params.first(), "@statement", 2), (params.get(1), "@params", 3)] {
+        let Some(param) = param else { continue };
+        if !param.value.is_null() && !matches!(param.sql_type, SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::NText) {
+            let mut error = SqlError::new(214, 16, state, format!(
+                "Procedure expects parameter '{name}' of type 'ntext/nchar/nvarchar'."));
+            error.locate(1, Some(&"sp_executesql".into()));
+            return Err(error);
+        }
+    }
+    Ok(())
 }

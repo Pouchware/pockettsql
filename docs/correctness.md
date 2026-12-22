@@ -4081,5 +4081,32 @@ Known differences: the text after a syntax error is not checked; `sql:variable()
 - ROLLBACK recreated table variables in the user's database, not in temporary
   storage, because SQLite stores their definition without TEMP.
 
+- SET in a trigger or in dynamic SQL lasted until the end of the session. It now
+  ends with the module, as it did for procedures.
+- An error of CREATE, ALTER or TRUNCATE left the transaction usable in CATCH. It
+  now has XACT_STATE() -1. DROP of a missing object, 3726 and 15151 keep it.
+- CATCH saw errors of compilation in its own scope. 207, 208, 2705 and the like
+  now end the batch, and only a TRY block outside the procedure or dynamic batch
+  sees them.
+
 Known differences: 207 has the line of the statement, not of the column; message
 8153 (NULL eliminated by an aggregate) is not sent; a failed statement in TRY sends no DONE.
+
+## Names of objects
+
+- Each statement now checks that its name exists and has the right kind before
+  it runs, in one place (`object_names.rs`), with the number, state and name form
+  of the server: 208, 1088, 2010, 2705, 2714, 2760, 2809, 3701, 3705, 4121,
+  4701, 4708, 4902, 8197, 15151 and the cursor errors 16905 to 16950.
+- CREATE of a view, module or schema that did not open its batch succeeded, and
+  the text after a view or schema ran as a new statement. These now fail with
+  111 or 156. Test scripts without GO had to change. An archive that holds such
+  a batch from an older version can no longer be replayed.
+- CREATE SCHEMA takes its tables, views and permissions into the new schema.
+- GRANT, DENY and REVOKE accept SCHEMA, DATABASE, TYPE, USER and ROLE. A schema
+  permission covers its objects, and CONTROL includes the other permissions.
+- A scalar function in FROM returned one row. The server rejects it with 208.
+
+Known differences: errors of a cursor name have line 1, not 0; the errors that
+the server finds after a first syntax error are mostly not sent; CREATE DEFAULT and
+CREATE RULE are unsupported.

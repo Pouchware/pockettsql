@@ -1428,6 +1428,7 @@ impl Session {
                     session.exec_stmt_list(&ct.body, outputs)
                 });
                 self.module_name = caller;
+                let result = result.map_err(SqlError::leaves_execution_scope);
                 match result {
                     Ok(FlowSignal::Goto(label)) => {
                         trig_res = Err(SqlError::new(

@@ -1118,8 +1118,11 @@ fn babelfish_constraints_openquery_partitioning_roles_and_cache() {
     sess.execute_batch(
         "CREATE USER bf_reader WITHOUT LOGIN;
          EXEC sp_addrolemember N'db_datareader', N'bf_reader';
+GO
          CREATE PROCEDURE dbo.usp_ReadParent AS BEGIN SELECT COUNT(*) FROM dbo.Parent; END;
+GO
          CREATE PROCEDURE dbo.usp_DynParent AS BEGIN EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.Parent'; END;
+GO
          GRANT EXECUTE ON dbo.usp_ReadParent TO bf_reader;
          GRANT EXECUTE ON dbo.usp_DynParent TO bf_reader;
          EXEC sp_addrolemember N'db_denydatareader', N'bf_reader';",

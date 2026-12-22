@@ -63,6 +63,7 @@ mod update_rows;
 mod replay;
 mod execution_mode;
 pub mod mars;
+mod object_names;
 pub use transaction::events as transaction_events;
 mod table_access;
 mod bulk_order;
@@ -1177,6 +1178,8 @@ impl Session {
             match variables.check(parameters) {
                 Ok(()) => error,
                 Err(undeclared) if hidden => undeclared,
+                Err(undeclared) if error.number == 111 && undeclared.shown_line() >= error.shown_line() =>
+                    error.followed_by(undeclared),
                 Err(undeclared) => undeclared.followed_by(error),
             }
         })

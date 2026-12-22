@@ -447,6 +447,7 @@ impl Session {
             Stmt::PermissionStmt {
                 kind,
                 permissions,
+                class,
                 target,
                 principal,
             } => {
@@ -458,7 +459,9 @@ impl Session {
                 if let Err(err) = crate::security::exec_permission_stmt(
                     &self.conn,
                     kind,
+                    &self.current_db(),
                     permissions,
+                    *class,
                     target.as_ref(),
                     principal,
                 ) && !(err.number == 15151
@@ -825,7 +828,14 @@ impl Session {
                 }
                 result
             }
-            Stmt::SetOption(opt) => self.exec_set_option_stmt(opt),
+            Stmt::SetOption(opt) => {
+                let signal = self.exec_set_option_stmt(opt)?;
+                if opt.option.eq_ignore_ascii_case("LANGUAGE") && self.try_depth == 0 {
+                    outputs.push(ExecOutput::info(5703, 0, 1,
+                        format!("Changed language setting to {}.", self.language)));
+                }
+                Ok(signal)
+            }
             Stmt::If {
                 condition,
                 then_branch,
@@ -865,7 +875,7 @@ impl Session {
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
                 match try_res {
-                    Err(err) if err.is_attention() || matches!(err.origin,
+                    Err(err) if err.is_attention() || err.is_local_compile_error() || matches!(err.origin,
                         ErrorOrigin::ConstraintCreation { local_binding: true, .. }
                         | ErrorOrigin::SchemaProbeTimeout { local_binding: true }) => Err(err),
                     Ok(sig) => Ok(sig),
@@ -940,6 +950,19 @@ impl Session {
                     None
                 };
                 Ok(FlowSignal::Return(val))
+            }
+            Stmt::Kill(session) => {
+                if *session <= 0 {
+                    return Err(SqlError::new(6101, 16, 1, format!("Session ID {session} is not valid.")));
+                }
+                let active: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __view_sys_dm_exec_sessions WHERE session_id = ?1)",
+                    params![session], |row| row.get(0)).map_err(|e| self.map_sqlite_err(e))?;
+                if !active {
+                    return Err(SqlError::new(6106, 16, 2, format!(
+                        "Process ID {session} is not an active process ID.")));
+                }
+                Ok(FlowSignal::None)
             }
             Stmt::Print(expr) => {
                 let val = self.eval_expr_typed(expr, Some(&SqlType::NVarChar(None)))?;
@@ -1851,7 +1874,7 @@ impl Session {
                 SqlError::new(
                     1088,
                     16,
-                    7,
+                    11,
                     format!(
                         "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
                         tbl_name.display()
@@ -1866,7 +1889,7 @@ impl Session {
                     1,
                     format!(
                         "Table '{}' does not have the identity property. Cannot perform SET operation.",
-                        tm.table_name
+                        tbl_name.display()
                     ),
                 ));
             }
@@ -1992,7 +2015,21 @@ impl Session {
                 opt.value.clone()
             };
             if !resolved.trim().is_empty() {
-                self.language = resolved;
+                let found = self.conn.query_row(
+                    "SELECT name, datefirst, dateformat FROM __view_sys_syslanguages
+                     WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                        OR alias = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![resolved.trim()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .optional().map_err(|e| self.map_sqlite_err(e))?;
+                let Some(language) = found else {
+                    // TRY hides this error, but CATCH does not run.
+                    if self.try_depth > 0 {
+                        return Ok(FlowSignal::None);
+                    }
+                    return Err(SqlError::new(2740, 16, 1, format!(
+                        "SET LANGUAGE failed because '{resolved}' is not an official language name or a language alias on this SQL Server.")));
+                };
+                (self.language, self.datefirst, self.dateformat) = language;
             }
         }
         self.sync_runtime_set_options();

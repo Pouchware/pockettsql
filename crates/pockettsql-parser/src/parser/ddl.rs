@@ -10,6 +10,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
+        let write = if or_alter { ModuleWrite::CreateOrAlter } else { ModuleWrite::Create };
         if !or_alter && self.eat_kw("DATABASE") {
             if self.eat_kw("ENCRYPTION") {
                 self.expect_kw("KEY")?;
@@ -108,7 +109,24 @@ impl<'a> Parser<'a> {
                 }
                 sch
             };
-            return Ok(Stmt::CreateSchema { name });
+            let mut elements = StmtList::default();
+            while (self.check_kw("CREATE") && (self.check_kw_at(1, "TABLE") || self.check_kw_at(1, "VIEW")))
+                || self.check_kw("GRANT") || self.check_kw("DENY") || self.check_kw("REVOKE")
+            {
+                let line = self.current_line();
+                self.place = Place::Element;
+                let mut element = self.parse_stmt()?;
+                if let Stmt::CreateTable(CreateTableStmt { name: object, .. })
+                    | Stmt::CreateView(CreateViewStmt { name: object, .. })
+                    | Stmt::PermissionStmt { class: SecurableClass::Object, target: Some(object), .. } = &mut element
+                    && object.parts.len() == 1
+                {
+                    object.parts.insert(0, name.clone());
+                }
+                elements.push(element, line);
+            }
+            self.module = None;
+            return Ok(Stmt::CreateSchema { name, elements });
         }
         if !or_alter && self.eat_kw("LOGIN") {
             let name = self.parse_identifier()?;
@@ -378,7 +396,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateTable(self.parse_create_table()?));
         }
         if self.eat_kw("VIEW") {
-            return self.parse_view_def(start_tok_idx, or_alter);
+            return self.parse_view_def(start_tok_idx, write);
         }
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_object_name()?;
@@ -473,13 +491,13 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateSynonym { name, target });
         }
         if self.eat_kw("PROCEDURE") || self.eat_kw("PROC") {
-            return self.parse_procedure_def(start_tok_idx, or_alter);
+            return self.parse_procedure_def(start_tok_idx, write);
         }
         if self.eat_kw("FUNCTION") {
-            return self.parse_function_def(start_tok_idx, or_alter);
+            return self.parse_function_def(start_tok_idx, write);
         }
         if self.eat_kw("TRIGGER") {
-            return self.parse_trigger_def(start_tok_idx, or_alter);
+            return self.parse_trigger_def(start_tok_idx, write);
         }
 
         if !or_alter && self.eat_kw("SEQUENCE") {
@@ -985,7 +1003,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
-        let name = self.parse_identifier()?;
+        let name = self.parse_new_name()?;
         if self.eat_kw("AS") {
             let start = self.pos;
             let computed = if self.eat_tok(&TokenKind::LParen) {
@@ -1731,7 +1749,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn parse_view_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+    pub(super) fn parse_view_def(&mut self, start_tok_idx: usize, write: ModuleWrite) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.module = Some(name.table_name().into());
         let columns = if self.eat_tok(&TokenKind::LParen) {
@@ -1759,7 +1777,7 @@ impl<'a> Parser<'a> {
         let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateView(CreateViewStmt {
             name,
-            or_alter,
+            write,
             columns,
             query,
             raw_sql,
@@ -1827,7 +1845,7 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    pub(super) fn parse_procedure_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+    pub(super) fn parse_procedure_def(&mut self, start_tok_idx: usize, write: ModuleWrite) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.module = Some(name.table_name().into());
         let has_parens = self.eat_tok(&TokenKind::LParen);
@@ -1853,14 +1871,14 @@ impl<'a> Parser<'a> {
         let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateProcedure(CreateProcedureStmt {
             name,
-            or_alter,
+            write,
             params,
             body,
             raw_sql,
         }))
     }
 
-    pub(super) fn parse_function_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+    pub(super) fn parse_function_def(&mut self, start_tok_idx: usize, write: ModuleWrite) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.module = Some(name.table_name().into());
         self.expect_tok(&TokenKind::LParen)?;
@@ -1961,7 +1979,7 @@ impl<'a> Parser<'a> {
         let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateFunction(CreateFunctionStmt {
             name,
-            or_alter,
+            write,
             params,
             kind,
             raw_sql,
@@ -1979,7 +1997,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn parse_trigger_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+    pub(super) fn parse_trigger_def(&mut self, start_tok_idx: usize, write: ModuleWrite) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.module = Some(name.table_name().into());
         self.expect_kw("ON")?;
@@ -2064,7 +2082,7 @@ impl<'a> Parser<'a> {
         let raw_sql = self.module_text(start_tok_idx);
         Ok(Stmt::CreateTrigger(CreateTriggerStmt {
             name,
-            or_alter,
+            write,
             table,
             scope,
             events,

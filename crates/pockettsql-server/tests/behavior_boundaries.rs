@@ -680,7 +680,9 @@ fn referenced_index_identity_survives_reopen_and_blocks_destructive_ddl() {
 fn driver_key_metadata_uses_ordinals_owner_and_odbc_rules() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
-    s.execute_batch("CREATE SCHEMA sales; CREATE TABLE P(a INT,b INT,c INT CONSTRAINT uc UNIQUE,
+    s.execute_batch("CREATE SCHEMA sales;
+        GO
+        CREATE TABLE P(a INT,b INT,c INT CONSTRAINT uc UNIQUE,
         CONSTRAINT pk_rev PRIMARY KEY(b,a));
         CREATE TABLE C(x INT REFERENCES P(c) ON DELETE CASCADE);
         CREATE TABLE sales.C(x INT REFERENCES P(c) ON UPDATE CASCADE);").unwrap();
@@ -985,6 +987,7 @@ fn derived_write_limits_and_rowversion_ignore_user_rowid_values() {
     let mut s = engine.open_session("master", "sa").unwrap();
     s.execute_batch("CREATE TABLE ShadowRv(rowid INT, v INT, stamp ROWVERSION);
         INSERT ShadowRv(rowid,v) VALUES(7,1),(7,2),(7,3);
+GO
         CREATE VIEW Editable AS SELECT rowid,v FROM ShadowRv;").unwrap();
     for (sql, expected) in [
         ("SELECT COUNT(DISTINCT stamp) FROM ShadowRv", 3),

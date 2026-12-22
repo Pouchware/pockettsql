@@ -1,0 +1,340 @@
+//! The names in a DDL statement, checked before it changes anything.
+//!
+//! Tables, modules, synonyms and sequences share one namespace in a schema.
+//! The numbers, states and spellings are measurements of SQL Server 2022: some
+//! errors repeat the name as written, others only its last part.
+use super::*;
+use pockettsql_parser::{AlterTableAction, ModuleWrite};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Table,
+    View,
+    Procedure,
+    Function,
+    Trigger,
+    Synonym,
+    Sequence,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Table => "table",
+            Kind::View => "view",
+            Kind::Procedure => "procedure",
+            Kind::Function => "function",
+            Kind::Trigger => "trigger",
+            Kind::Synonym => "synonym",
+            Kind::Sequence => "sequence",
+        }
+    }
+}
+
+fn missing(number: i32, state: u8, name: &str) -> SqlError {
+    SqlError::new(number, 16, state, format!(
+        "Cannot find the object \"{name}\" because it does not exist or you do not have permissions."))
+}
+
+fn cannot_drop(state: u8, word: &str, name: &str) -> SqlError {
+    SqlError::new(3701, 11, state, format!(
+        "Cannot drop the {word} '{name}', because it does not exist or you do not have permission."))
+}
+
+fn unique_columns<'a>(names: impl Iterator<Item = &'a str>, table: &str) -> Result<(), SqlError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(duplicate_column(3, name, table));
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_column(state: u8, column: &str, table: &str) -> SqlError {
+    SqlError::new(2705, 16, state, format!(
+        "Column names in each table must be unique. Column name '{column}' in table '{table}' is specified more than once."))
+}
+
+impl Session {
+    fn object_kind(&self, name: &ObjectName) -> Result<Option<Kind>, SqlError> {
+        let found: Option<String> = self.conn.prepare_cached(
+            "SELECT o.kind FROM (
+                 SELECT 'U' AS kind, schema_id, name FROM __sys_tables
+                 UNION ALL SELECT object_type, schema_id, name FROM __sys_modules
+                 UNION ALL SELECT 'SN', schema_id, name FROM __sys_synonyms
+                 UNION ALL SELECT 'SO', schema_id, name FROM __sys_sequences) o
+             JOIN __sys_schemas s ON s.schema_id = o.schema_id
+             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+               AND o.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1")
+            .and_then(|mut stmt| stmt.query_row(
+                params![name.schema_name().unwrap_or("dbo"), name.table_name()], |row| row.get(0)).optional())
+            .map_err(|e| self.map_sqlite_err(e))?;
+        Ok(found.map(|kind| match kind.trim() {
+            "U" => Kind::Table,
+            "V" => Kind::View,
+            "P" => Kind::Procedure,
+            "TR" => Kind::Trigger,
+            "SN" => Kind::Synonym,
+            "SO" => Kind::Sequence,
+            _ => Kind::Function,
+        }))
+    }
+
+    /// Why EXEC cannot run a name that is no procedure.
+    pub(super) fn uncallable(&self, called: &str) -> Result<Option<SqlError>, SqlError> {
+        let name = ObjectName { parts: called.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect() };
+        if let Some(db) = name.db_name().filter(|db| !db.is_empty())
+            && !self.instance.list_databases()?.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(db))
+        {
+            return Ok(Some(SqlError::new(911, 16, 4, format!(
+                "Database '{db}' does not exist. Make sure that the name is entered correctly."))));
+        }
+        Ok(match self.object_kind(&name)? {
+            None | Some(Kind::Procedure) => None,
+            Some(Kind::Synonym) => {
+                let target = self.resolve_synonym_obj(&name)?.map_or_else(|| name.display(), |target| target.display());
+                Some(SqlError::new(2812, 16, 62, format!("Could not find stored procedure '{target}'.")))
+            }
+            Some(kind) => {
+                let bare = name.table_name();
+                let word = if kind == Kind::Function { "table valued function" } else { kind.word() };
+                Some(SqlError::new(2809, 16, 1, format!(
+                    "The request for procedure '{bare}' failed because '{bare}' is a {word} object.")))
+            }
+        })
+    }
+
+    /// Error 208 has state 3 when the name belongs to an object without rows.
+    pub(super) fn mark_wrong_kind(&self, error: &mut SqlError) {
+        if (error.number, error.state) == (208, 1)
+            && let Some(name) = error.message.strip_prefix("Invalid object name '").and_then(|m| m.strip_suffix("'."))
+            && let Ok(name) = pockettsql_parser::parse_object_name(name)
+            && let Ok(Some(Kind::Procedure | Kind::Function | Kind::Sequence | Kind::Trigger)) = self.object_kind(&name)
+        {
+            error.state = 3;
+        }
+    }
+
+    fn require_schema(&self, name: &ObjectName) -> Result<(), SqlError> {
+        let Some(schema) = name.schema_name().filter(|schema| !schema.is_empty()) else { return Ok(()) };
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+            params![schema], |row| row.get(0)).map_err(|e| self.map_sqlite_err(e))?;
+        if exists || ["dbo", "sys", "information_schema", "guest"].iter().any(|s| s.eq_ignore_ascii_case(schema)) {
+            return Ok(());
+        }
+        Err(SqlError::new(2760, 16, 1, format!(
+            "The specified schema name \"{schema}\" either does not exist or you do not have permission to use it.")))
+    }
+
+    fn require_free_name(&self, name: &ObjectName, state: u8, shown: &str) -> Result<(), SqlError> {
+        self.require_schema(name)?;
+        if self.object_kind(name)?.is_none() {
+            return Ok(());
+        }
+        let mut error = SqlError::object_already_exists(shown);
+        error.state = state;
+        Err(error)
+    }
+
+    fn check_module(&self, name: &ObjectName, kind: Kind, write: ModuleWrite) -> Result<(), SqlError> {
+        let state = if kind == Kind::Trigger { 2 } else { 3 };
+        if write == ModuleWrite::Create {
+            return self.require_free_name(name, state, name.table_name());
+        }
+        if write == ModuleWrite::CreateOrAlter {
+            self.require_schema(name)?;
+        }
+        match self.object_kind(name)? {
+            Some(found) if found == kind => Ok(()),
+            Some(_) => Err(SqlError::new(2010, 16, 1, format!(
+                "Cannot perform alter on '{}' because it is an incompatible object type.", name.display()))),
+            None if write == ModuleWrite::Alter => {
+                let mut error = SqlError::invalid_object(&name.display());
+                error.state = 6;
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn check_drop(&self, name: &ObjectName, kind: Kind, if_exists: bool) -> Result<(), SqlError> {
+        if name.table_name().starts_with('#') {
+            return Ok(());
+        }
+        let shown = name.display();
+        match self.object_kind(name)? {
+            Some(found) if found == kind => Ok(()),
+            Some(found) => {
+                let (wanted, found) = (kind.word(), found.word());
+                Err(SqlError::new(3705, 16, 1, format!(
+                    "Cannot use DROP {} with '{shown}' because '{shown}' is a {found}. Use DROP {}.",
+                    wanted.to_uppercase(), found.to_uppercase())))
+            }
+            None if if_exists => Ok(()),
+            None => Err(cannot_drop(5, kind.word(), &shown)),
+        }
+    }
+
+    /// The kind of an existing target. Temporary tables have their own store.
+    fn target_kind(&self, name: &ObjectName) -> Result<Option<Kind>, SqlError> {
+        if name.table_name().starts_with(['#', '@']) {
+            return Ok(self.resolve_user_table(name).is_ok().then_some(Kind::Table));
+        }
+        self.object_kind(name)
+    }
+
+    fn check_new_index(&self, index: &pockettsql_parser::CreateIndexStmt) -> Result<(), SqlError> {
+        // Global temporary tables live in another database.
+        if index.table.table_name().starts_with("##") {
+            return Ok(());
+        }
+        let shown = index.table.display();
+        match self.target_kind(&index.table)? {
+            None => return Err(missing(1088, 12, &shown)),
+            Some(Kind::Table) => {}
+            Some(Kind::View) => return Err(SqlError::new(1939, 16, 1, format!(
+                "Cannot create index on view '{}' because the view is not schema bound.", index.table.table_name()))),
+            Some(_) => return Err(SqlError::new(1914, 16, 2, format!(
+                "Index cannot be created on object '{shown}' because the object is not a user table or view."))),
+        }
+        let Ok(table) = self.resolve_user_table(&index.table) else { return Ok(()) };
+        let keys = index.columns.iter().filter_map(|key| match &key.expr {
+            Expr::Ident(name) => Some(name.as_str()),
+            Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
+            _ => None,
+        });
+        let mut seen = HashSet::new();
+        for name in keys.chain(index.included_columns.iter().map(String::as_str)) {
+            if !table.columns.iter().any(|column| column.name.eq_ignore_ascii_case(name)) {
+                return Err(SqlError::new(1911, 16, 1, format!(
+                    "Column name '{name}' does not exist in the target table or view.")));
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(SqlError::new(1909, 16, 1, format!(
+                    "Cannot use duplicate column names in index. Column name '{name}' listed more than once.")));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_altered_table(&self, stmt: &pockettsql_parser::AlterTableStmt) -> Result<(), SqlError> {
+        if stmt.name.table_name().starts_with("##") {
+            return Ok(());
+        }
+        let shown = stmt.name.display();
+        match self.target_kind(&stmt.name)? {
+            None => return Err(missing(4902, 1, &shown)),
+            Some(Kind::Table) => {}
+            Some(_) => return Err(SqlError::new(4909, 16, 1, format!(
+                "Cannot alter '{shown}' because it is not a table."))),
+        }
+        let added = || stmt.actions.iter().filter_map(|action| match action {
+            AlterTableAction::AddColumn(column) => Some(column.name.as_str()),
+            _ => None,
+        });
+        if added().next().is_none() {
+            return Ok(());
+        }
+        unique_columns(added(), stmt.name.table_name())?;
+        let table = self.resolve_user_table(&stmt.name)?;
+        for name in added() {
+            if table.columns.iter().any(|column| column.name.eq_ignore_ascii_case(name)) {
+                return Err(duplicate_column(4, name, &shown));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_object_names(&self, stmt: &Stmt) -> Result<(), SqlError> {
+        let create_table = |name: &ObjectName| if name.table_name().starts_with('#') {
+            Ok(())
+        } else {
+            self.require_free_name(name, 6, name.table_name())
+        };
+        match stmt {
+            Stmt::Select(select) => select.body.into_target().map_or(Ok(()), create_table),
+            Stmt::CreateTable(table) => {
+                create_table(&table.name)?;
+                unique_columns(table.columns.iter().map(|c| c.name.as_str()), table.name.table_name())
+            }
+            Stmt::DeclareTable { name, columns, .. } =>
+                unique_columns(columns.iter().map(|c| c.name.as_str()), &format!("@{}", name.trim_start_matches('@'))),
+            Stmt::CreateView(view) => self.check_module(&view.name, Kind::View, view.write),
+            Stmt::CreateProcedure(procedure) if procedure.name.table_name().starts_with('#') => Ok(()),
+            Stmt::CreateProcedure(procedure) => self.check_module(&procedure.name, Kind::Procedure, procedure.write),
+            Stmt::CreateFunction(function) => self.check_module(&function.name, Kind::Function, function.write),
+            Stmt::CreateTrigger(trigger) if matches!(trigger.scope, TriggerScope::Table(_)) => {
+                let invalid = |state| Err(SqlError::new(8197, 16, state, format!(
+                    "The object '{}' does not exist or is invalid for this operation.", trigger.table.display())));
+                if self.require_schema(&trigger.name).is_err() {
+                    return invalid(4);
+                }
+                self.check_module(&trigger.name, Kind::Trigger, trigger.write)?;
+                match self.object_kind(&trigger.table)? {
+                    Some(Kind::Table) => Ok(()),
+                    Some(Kind::View) if trigger.is_instead_of => Ok(()),
+                    Some(_) => invalid(6),
+                    None => invalid(4),
+                }
+            }
+            Stmt::CreateSequence { name, .. } | Stmt::CreateSynonym { name, .. } =>
+                self.require_free_name(name, 8, &name.display()),
+            Stmt::CreateTypeTable { name, .. } | Stmt::CreateTypeAlias { name, .. } => self.require_schema(name),
+            Stmt::AlterTable(table) => self.check_altered_table(table),
+            Stmt::CreateIndex(index) => self.check_new_index(index),
+            Stmt::TruncateTable { name } if !name.table_name().starts_with("##") => match self.target_kind(name)? {
+                None => Err(missing(4701, 1, name.table_name())),
+                Some(Kind::Table) => Ok(()),
+                Some(_) => Err(SqlError::new(4708, 16, 2, format!(
+                    "Could not truncate object '{}' because it is not a table.", name.display()))),
+            },
+            Stmt::DropView { name, if_exists } => self.check_drop(name, Kind::View, *if_exists),
+            Stmt::DropProcedure { name, if_exists } => self.check_drop(name, Kind::Procedure, *if_exists),
+            Stmt::DropFunction { name, if_exists } => self.check_drop(name, Kind::Function, *if_exists),
+            Stmt::DropSequence { name, if_exists } => self.check_drop(name, Kind::Sequence, *if_exists),
+            Stmt::DropSynonym { name, if_exists } => self.check_drop(name, Kind::Synonym, *if_exists),
+            Stmt::DropTrigger { name, if_exists, scope: None | Some(TriggerScope::Table(_)) } =>
+                self.check_drop(name, Kind::Trigger, *if_exists),
+            Stmt::DropTable { name, if_exists } => self.check_drop(name, Kind::Table, *if_exists),
+            Stmt::DropType { name, if_exists: false } => {
+                let exists: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM (SELECT schema_id, name FROM __sys_alias_types
+                                                  UNION ALL SELECT schema_id, name FROM __sys_table_types) t
+                         JOIN __sys_schemas s ON s.schema_id = t.schema_id
+                         WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                           AND t.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    params![name.schema_name().unwrap_or("dbo"), name.table_name()], |row| row.get(0))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if exists { Ok(()) } else {
+                    Err(SqlError::new(218, 16, 1, format!(
+                        "Could not find the type '{}'. Either it does not exist or you do not have the necessary permission.",
+                        name.display())))
+                }
+            }
+            Stmt::DropDatabase { name, if_exists: false } => {
+                if self.instance.list_databases()?.iter().any(|(_, known, ..)| known.eq_ignore_ascii_case(name)) {
+                    return Ok(());
+                }
+                Err(cannot_drop(1, "database", name))
+            }
+            Stmt::AlterSequence { name, .. } if self.object_kind(name)? != Some(Kind::Sequence) =>
+            {
+                let mut error = SqlError::new(15151, 16, 1, format!(
+                    "Cannot alter the sequence '{}', because it does not exist or you do not have permission.",
+                    name.table_name()));
+                error.aborts_batch = true;
+                Err(error)
+            }
+            Stmt::DropIndex { name, table: Some(table), if_exists: false } if !table.table_name().starts_with("##") => {
+                let shown = format!("{}.{name}", table.display());
+                match self.target_kind(table)? {
+                    None => Err(cannot_drop(6, "index", &shown)),
+                    Some(_) => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}

@@ -597,10 +597,10 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("role_principal_id", INT, false), ("member_principal_id", INT, false),
         ])),
         ("SYS", "DATABASE_PERMISSIONS") => Some(view("__view_sys_database_permissions", &[
-            ("class", TINYINT, false), ("class_desc", NV60, false), ("major_id", INT, false),
+            ("class", TINYINT, false), ("class_desc", NV60, true), ("major_id", INT, false),
             ("minor_id", INT, false), ("grantee_principal_id", INT, false),
             ("grantor_principal_id", INT, false), ("type", SqlType::Char(4), false),
-            ("permission_name", NV128, false), ("state", CH1, false), ("state_desc", NV60, true),
+            ("permission_name", NV128, true), ("state", CH1, false), ("state_desc", NV60, true),
         ])),
         ("SYS", "SECURITY_POLICIES") => Some(view("__view_sys_security_policies", &[
             ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),

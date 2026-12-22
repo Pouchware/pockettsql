@@ -1575,6 +1575,7 @@ fn lower_value(
             nullable: true,
         }),
         Expr::NextValueFor(obj) => {
+            require_sequence(obj, ctx)?;
             let schema_idx = ctx.push_param(SqlValue::String(
                 obj.schema_name().unwrap_or(ctx.default_schema).to_string(),
             ));
@@ -1609,3 +1610,18 @@ fn lower_value(
     }
 }
 
+
+/// A missing sequence fails before the first row.
+fn require_sequence(name: &ObjectName, ctx: &BindContext<'_>) -> Result<(), SqlError> {
+    if name.db_name().is_some_and(|db| !db.is_empty()) {
+        return Ok(());
+    }
+    let exists: bool = ctx.conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id
+         WHERE q.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+           AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)")
+        .and_then(|mut stmt| stmt.query_row(
+            [name.table_name(), name.schema_name().unwrap_or(ctx.default_schema)], |row| row.get(0)))
+        .map_err(|error| SqlError::internal(error.to_string()))?;
+    if exists { Ok(()) } else { Err(SqlError::invalid_object(&name.display())) }
+}

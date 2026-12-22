@@ -1,5 +1,19 @@
 use pockettsql_types::SqlType;
 
+/// How a module definition treats an object with the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleWrite {
+    Create,
+    CreateOrAlter,
+    Alter,
+}
+
+impl ModuleWrite {
+    pub fn replaces(self) -> bool {
+        self != Self::Create
+    }
+}
+
 /// Statements in text order with the line on which each one starts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StmtList {
@@ -147,6 +161,8 @@ pub enum Stmt {
     },
     CreateSchema {
         name: String,
+        /// The objects and permissions that belong to the statement.
+        elements: StmtList,
     },
     DropSchema {
         name: String,
@@ -412,6 +428,7 @@ pub enum Stmt {
     PermissionStmt {
         kind: PermKind,
         permissions: Vec<String>,
+        class: SecurableClass,
         target: Option<ObjectName>,
         principal: String,
     },
@@ -607,6 +624,7 @@ pub enum Stmt {
     Exec(ExecStmt),
     Return(Option<Expr>),
     Print(Expr),
+    Kill(i64),
     Throw(Option<(Expr, Expr, Expr)>),
     RaisError {
         message: Expr,
@@ -715,6 +733,8 @@ pub enum ResultSetsSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecStmt {
+    /// `EXEC('text')`, which the parser writes as sp_executesql.
+    pub dynamic: bool,
     pub proc_name: ObjectName,
     pub return_var: Option<String>,
     pub args: Vec<ExecArg>,
@@ -843,7 +863,7 @@ pub enum SetOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateProcedureStmt {
     pub name: ObjectName,
-    pub or_alter: bool,
+    pub write: ModuleWrite,
     pub params: Vec<ProcParam>,
     pub body: StmtList,
     pub raw_sql: String,
@@ -863,7 +883,7 @@ pub struct ProcParam {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateViewStmt {
     pub name: ObjectName,
-    pub or_alter: bool,
+    pub write: ModuleWrite,
     pub columns: Vec<String>,
     pub query: Box<SelectStmt>,
     pub raw_sql: String,
@@ -872,7 +892,7 @@ pub struct CreateViewStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateFunctionStmt {
     pub name: ObjectName,
-    pub or_alter: bool,
+    pub write: ModuleWrite,
     pub params: Vec<ProcParam>,
     pub kind: FunctionKind,
     pub raw_sql: String,
@@ -912,7 +932,7 @@ pub enum AlterIndexAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTriggerStmt {
     pub name: ObjectName,
-    pub or_alter: bool,
+    pub write: ModuleWrite,
     pub table: ObjectName,
     pub scope: TriggerScope,
     pub events: Vec<TriggerEvent>,
@@ -1120,6 +1140,17 @@ pub enum InsertSource {
     Select(Box<SelectStmt>),
     Exec(ExecStmt),
     DefaultValues,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurableClass {
+    Database,
+    Object,
+    Schema,
+    Type,
+    User,
+    Role,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

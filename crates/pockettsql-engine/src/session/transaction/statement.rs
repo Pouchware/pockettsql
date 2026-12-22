@@ -73,6 +73,7 @@ impl Session {
                     | Stmt::Declare(_)
                     | Stmt::DeclareTable { .. }
                     | Stmt::Print(_)
+                    | Stmt::Kill(_)
                     | Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::BeginEnd(_)

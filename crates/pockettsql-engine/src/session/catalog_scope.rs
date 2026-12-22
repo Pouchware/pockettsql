@@ -11,6 +11,11 @@ impl Session {
                 .db_name()
                 .is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
         {
+            if let Some(db) = obj.db_name()
+                && !self.instance.list_databases()?.iter().any(|(_, name, ..)| name.eq_ignore_ascii_case(db))
+            {
+                return Err(SqlError::new(2702, 16, 2, format!("Database '{db}' does not exist.")));
+            }
             return Err(SqlError::internal(format!(
                 "Cross-database target '{}' is unsupported for this operation. Execute in the target database.",
                 obj.display()

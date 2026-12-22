@@ -440,6 +440,12 @@ fn lower_call_body(
             return lower_method_call(target_be, name.table_name(), &arg_exprs, ctx, scope);
         }
     }
+    // Only user-defined functions have a schema, and there is none like this.
+    if name.parts.len() >= 2 && !name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys")) {
+        return Err(SqlError::new(4121, 16, 1, format!(
+            "Cannot find either column \"{}\" or the user-defined function or aggregate \"{}\", or the name is ambiguous.",
+            name.parts[0], name.display())));
+    }
 
     if name.parts.len() == 1 && fn_upper == "UPDATE" && args.len() == 1 {
         let col_name = match &args[0] {
@@ -1871,15 +1877,23 @@ fn lower_call_body(
                            SELECT 1 FROM __sys_permissions p \
                            JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
                            WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND p.permission_name = ({perm_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND (({sec_expr}) IS NULL OR p.major_id = 0 OR p.major_id = ({obj_lookup})) \
+                             AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (({perm_expr}), 'CONTROL') \
+                             AND (p.class_desc = 'DATABASE' OR ({sec_expr}) IS NOT NULL AND ( \
+                                  p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup}) \
+                                  OR p.class_desc = 'SCHEMA' AND p.major_id IN ( \
+                                     SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup}) \
+                                     UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup})))) \
                              AND p.state = 'G' \
                          ) AND NOT EXISTS( \
                            SELECT 1 FROM __sys_permissions p \
                            JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
                            WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND p.permission_name = ({perm_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND (({sec_expr}) IS NULL OR p.major_id = 0 OR p.major_id = ({obj_lookup})) \
+                             AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (({perm_expr}), 'CONTROL') \
+                             AND (p.class_desc = 'DATABASE' OR ({sec_expr}) IS NOT NULL AND ( \
+                                  p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup}) \
+                                  OR p.class_desc = 'SCHEMA' AND p.major_id IN ( \
+                                     SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup}) \
+                                     UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup})))) \
                              AND p.state = 'D' \
                          ) THEN 1 ELSE 0 END)"
                     ),
@@ -2133,8 +2147,9 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        other => BoundExpr {
-            sql: format!("{other}({distinct_prefix}{})", arg_sqls.join(", ")),
+        _ => BoundExpr {
+            // An unknown name appears in the error as written.
+            sql: format!("{}({distinct_prefix}{})", name.table_name(), arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(None),
             nullable: true,
         },

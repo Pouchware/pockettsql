@@ -422,7 +422,9 @@ fn odbc_5_metadata_sps() {
              pid INT REFERENCES meta_parent(id),
              val NVARCHAR(50)
          );
+GO
          CREATE VIEW meta_view AS SELECT id, code FROM meta_parent;
+GO
          CREATE PROCEDURE meta_proc @p1 INT, @p2 NVARCHAR(20) OUTPUT AS
              SELECT @p1 AS A; SET @p2 = N'ok';",
     )

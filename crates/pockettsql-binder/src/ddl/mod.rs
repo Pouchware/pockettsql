@@ -35,7 +35,13 @@ pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlErr
         )
         .ok();
     if existing.is_some() {
-        return Err(SqlError::object_already_exists(name));
+        let first = if ["dbo", "sys", "guest", "information_schema"].iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            SqlError::new(2760, 16, 1, format!(
+                "The specified schema name \"{name}\" either does not exist or you do not have permission to use it."))
+        } else {
+            SqlError::object_already_exists(name)
+        };
+        return Err(first.followed_by(SqlError::new(2759, 16, 0, "CREATE SCHEMA failed due to previous errors.")));
     }
     ensure_schema(conn, name)?;
     Ok(())

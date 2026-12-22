@@ -1098,17 +1098,20 @@ impl Instance {
                     register_sqlite_extensions(&anchor, anchor_rt)
                         .map_err(|e| SqlError::internal(e.to_string()))?;
                     anchor
-                        .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
+                        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
                         .map_err(|e| SqlError::internal(e.to_string()))?;
                     anchors.insert(key.clone(), anchor);
                 }
-                Connection::open_with_flags(
+                let conn = Connection::open_with_flags(
                     &uri,
                     OpenFlags::SQLITE_OPEN_READ_WRITE
                         | OpenFlags::SQLITE_OPEN_CREATE
                         | OpenFlags::SQLITE_OPEN_URI,
                 )
-                .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?
+                .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
+                conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                conn
             }
             StorageMode::Directory(dir) => {
                 let safe = key;
@@ -1402,7 +1405,7 @@ fn remove_file_retry(p: &Path) -> Result<(), SqlError> {
 
 fn memory_db_uri(instance_tag: &str, key: &str) -> String {
     let encoded = safe_uri_db_key(key);
-    format!("file:pockettsql_{instance_tag}_{encoded}?mode=memory&cache=shared")
+    crate::mem_vfs::uri(&format!("{instance_tag}/{encoded}"))
 }
 
 fn safe_uri_db_key(key: &str) -> String {

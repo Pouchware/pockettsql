@@ -371,7 +371,7 @@ impl Session {
         while repeatable(stmt)
             && !self.transaction.doomed()
             // A WAL snapshot older than another commit can never be upgraded.
-            && !(self.transaction.storage_active() && self.instance.is_directory_mode())
+            && !self.transaction.storage_active()
             && std::time::Instant::now() < deadline
         {
             self.check_attention()?;

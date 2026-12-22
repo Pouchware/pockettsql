@@ -3982,9 +3982,10 @@ reliable local locks, or switching to another directory during a request.
 ## Physical storage contention between sessions
 
 SQL Server sessions working on different objects do not block each other.
-SQLite admits one writer per file, and a shared-cache memory database rejects
-access to `sqlite_master` and to the catalog tables at once while another
-connection changes them. These rejections reached clients as error 50000
+SQLite admits one writer per file, and the shared-cache memory databases of that
+time (see "Databases in memory") rejected access to
+`sqlite_master` and to the catalog tables at once while another connection changed
+them. These rejections reached clients as error 50000
 (`database table is locked`), and `DROP DATABASE` failed with
 `Restore operation already active` when two sessions dropped different
 databases at the same time.
@@ -4952,9 +4953,6 @@ for that transaction until the client gave up. The view no longer reads storage.
 
 Known differences:
 
-- With `--memory`, another session of the same database waits while a schema
-  change is uncommitted, also for `SELECT 1`. The limit comes from SQLite. A
-  session in another database is not affected, and neither is `--data-dir`.
 - `VIEW SERVER STATE` is not checked. Only sysadmin shows the other sessions.
 - Waits on the single writer of SQLite are not shown as lock waits.
 - The server queues requests, so a third session can be blocked by the second.
@@ -5000,8 +4998,6 @@ Known differences:
 - SQLite has one writer for each file. Until the first writer ends, a second one
   waits even for other rows and other tables. Without a lock timeout it gets error
   1222 after 30 seconds.
-- With `--memory`, readers can also wait for a `DELETE`, `INSERT` or `MERGE` that is
-  not committed.
 - `NOLOCK` reads the last committed rows, not the changes of other transactions.
 - A locked range covers all space for new rows, not only the space next to its
   keys. The row after the range is not locked.
@@ -5024,7 +5020,7 @@ the text names a wait for the writer of SQLite.
 - `EXEC`, dynamic SQL, a cursor or a write to a table variable in a transaction
   took the only writer of the file, also if nothing was written. Every other
   writer had to wait for the commit. Now only a write to a table takes it.
-- With `--data-dir`, a transaction that had read data could not write after
+- A transaction that had read data could not write after
   another session committed, and got error 1222. It happened after
   `INSERT #t SELECT ...` and with `REPEATABLE READ` and `SERIALIZABLE`. The
   transaction now begins again as the writer and keeps its temporary tables. The
@@ -5074,3 +5070,26 @@ temporary tables and `TransactionScope`. All of them pass in both storage modes 
 the database keeps its rows. SQL Server 2022 chose 23 deadlock victims in each of two
 runs. A test that holds its transaction open makes the other writers wait, so with
 200 ms in each test the run took 26 to 27 seconds, and 18 seconds on SQL Server.
+
+## Databases in memory
+
+`--memory` used the shared cache of SQLite, which locks each table that a
+transaction reads until the transaction ends. An open `SNAPSHOT` transaction stopped
+all writers until their command timeout, and an uncommitted `CREATE TABLE` stopped
+every other session of the database. `--data-dir` had neither problem.
+
+The databases are now files that exist only in the memory of the process and use the
+write-ahead log, the same as `--data-dir`. Nothing is written to disk. Both storage
+modes have the same known differences in the lock measurements above: 23 of 680 and 20
+of 440 steps, where `--memory` had 41 and 36.
+
+Measured on SQL Server 2022 and in both modes with 8 parallel workers: `SqlBulkCopy`, table
+parameters, MARS, `sp_getapplock`, `SNAPSHOT` with error 3960, a job queue with
+`READPAST`, cancellation and command timeouts. All 56 tests pass. With the shared cache
+42 to 45 of them passed.
+
+Known differences:
+
+- Each new connection reads the catalog once, which takes a few milliseconds. A test
+  suite that creates a database for each test needs 1.9 instead of 1.3 seconds for 8
+  databases. SQL Server needs 3.8 seconds.

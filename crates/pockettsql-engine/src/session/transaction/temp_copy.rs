@@ -104,8 +104,7 @@ impl Session {
         use rusqlite::TransactionState::{Read, Write};
         let state = |db: &str| self.conn.transaction_state(Some(db));
         let databases = || (0..).map_while(|i| self.conn.db_name(i).ok()).filter(|db| db != "temp");
-        if !self.instance.is_directory_mode()
-            || !self.transaction.can_repeat_storage()
+        if !self.transaction.can_repeat_storage()
             || self.has_staged_ops()
             || self.open_boundaries > 0
             || self.trigger_depth > 0

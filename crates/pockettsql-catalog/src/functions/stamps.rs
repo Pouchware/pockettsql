@@ -65,9 +65,7 @@ static DIRECTORIES: LazyLock<Mutex<HashMap<PathBuf, Weak<Ranges>>>> =
     LazyLock::new(Default::default);
 
 pub(super) fn register(conn: &Connection) -> Result<()> {
-    let disk = conn
-        .path()
-        .filter(|p| !p.is_empty())
+    let disk = crate::mem_vfs::path_on_disk(conn)
         .and_then(|p| Path::new(p).parent())
         .map(|dir| {
             let path = dir.join(".pockettsql-rowversions.sqlite");

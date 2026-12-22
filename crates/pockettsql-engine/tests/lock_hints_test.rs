@@ -299,3 +299,26 @@ fn parallel_rollbacks_do_not_disturb_other_sessions() {
         assert_eq!(rows(&setup.execute_batch("SELECT COUNT(*) FROM dbo.u UNION ALL SELECT SUM(score) FROM dbo.p").unwrap()), ["50", "125250"]);
     }
 }
+
+/// A transaction that only reads row versions does not stop a writer.
+#[test]
+fn a_snapshot_transaction_does_not_block_writers() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("snapshot");
+    for engine in [&memory, &disk] {
+        let mut writer = engine.open_session("master", "sa").unwrap();
+        writer.execute_batch("CREATE DATABASE versions; ALTER DATABASE versions SET ALLOW_SNAPSHOT_ISOLATION ON").unwrap();
+        let mut writer = engine.open_session("versions", "sa").unwrap();
+        writer.execute_batch("CREATE TABLE dbo.t(id int PRIMARY KEY, v int); INSERT dbo.t VALUES (1, 10), (2, 10)").unwrap();
+        let mut reader = engine.open_session("versions", "sa").unwrap();
+        let sum = "SELECT SUM(v) FROM dbo.t";
+        reader.execute_batch("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRAN").unwrap();
+        assert_eq!(rows(&reader.execute_batch(sum).unwrap()), ["20"]);
+        let start = Instant::now();
+        writer.execute_batch("UPDATE dbo.t SET v = 50 WHERE id = 1").unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(rows(&reader.execute_batch(sum).unwrap()), ["20"]);
+        assert_eq!(reader.execute_batch("UPDATE dbo.t SET v = 0 WHERE id = 1").unwrap_err().number, 3960);
+        assert_eq!(rows(&writer.execute_batch(sum).unwrap()), ["60"]);
+    }
+}

@@ -55,9 +55,6 @@ impl Session {
             }
         }
         self.store_writes_for(stmt)?;
-        if self.keeps_tables_locked(stmt) {
-            self.take_writer()?;
-        }
         let reads = match stmt {
             // The statements of a procedure decide for themselves.
             Stmt::Exec(call) => runs_statements(call),
@@ -109,24 +106,6 @@ impl Session {
 }
 
 impl Session {
-    /// Without a file, a storage transaction locks every table that it reads
-    /// until it ends, and a writer waits for it. The lock manager knows only
-    /// writers, so such a reader must be one.
-    fn keeps_tables_locked(&self, stmt: &Stmt) -> bool {
-        if self.instance.is_directory_mode() || !self.transaction.storage_active() || self.isolation_level == IsolationLevel::Snapshot {
-            return false;
-        }
-        let queries = stmt.read_queries();
-        let names = || queries.iter().flat_map(|q| q.from.iter()).flat_map(TableRef::relations).filter_map(|factor| match factor {
-            TableFactor::Table { name, .. } => Some(name),
-            _ => None,
-        });
-        // A query of only such tables uses another connection.
-        let apart = matches!(stmt, Stmt::Select(_)) && self.isolation_level == IsolationLevel::ReadCommitted
-            && !names().any(is_temp_or_var_obj);
-        !apart && names().any(|name| !is_temp_or_var_obj(name))
-    }
-
     /// Storage gets the first writes of a transaction only when something
     /// needs them. An expression that reads a table does.
     pub(in crate::session) fn store_writes_for(&mut self, stmt: &Stmt) -> Result<(), SqlError> {

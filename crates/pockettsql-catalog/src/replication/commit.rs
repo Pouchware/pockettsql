@@ -161,7 +161,7 @@ impl WalArchiver {
         let (entry, line) = Self::encode(&state, db, sql.trim())?;
         let _lease = lock_directory(dir)?;
         let mut file = Self::open_append(dir, &state)?;
-        let durable = conn.path().filter(|p| !p.is_empty());
+        let durable = crate::mem_vfs::path_on_disk(conn);
         if let Some(path) = durable {
             let intent = Intent {
                 db: entry.db.clone(),

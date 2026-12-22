@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod aes_vfs;
+pub mod mem_vfs;
 pub mod applock;
 pub mod broker;
 pub mod cdc_ct;
@@ -124,9 +125,7 @@ mod tests {
         let rt_special = Arc::new(RwLock::new(SessionRuntimeInfo::new("db#test?1", "sa")));
         let (c_name, c_conn) = inst.open_database_connection("db#test?1", rt_special).unwrap();
         assert_eq!(c_name, "db#test?1");
-        let file_list: String = c_conn
-            .query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
-            .unwrap();
-        assert!(file_list.is_empty(), "expected pure in-memory db, got file path {file_list}");
+        assert_eq!(crate::mem_vfs::path_on_disk(&c_conn), None);
+        assert!(!c_conn.path().unwrap().contains(['#', '?']));
     }
 }

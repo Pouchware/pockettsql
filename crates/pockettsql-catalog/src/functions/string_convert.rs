@@ -626,7 +626,7 @@ pub(super) fn register_string_and_convert_udfs(
         let (offset, length) = (ctx.get::<Option<i64>>(2)?, ctx.get::<Option<i64>>(3)?);
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             let column = value_ref_to_string(ctx.get_raw(4));
-            return Err(tsql_udf_err(5302, 16, 1, &format!("Mutator 'write()' on '{column}' cannot be called on a null value.")));
+            return Err(tsql_udf_err(5302, 16, 1, format!("Mutator 'write()' on '{column}' cannot be called on a null value.")));
         }
         if offset.is_some_and(|n| n < 0) || length.is_some_and(|n| n < 0) {
             return Err(tsql_udf_err(583, 16, 0, "Negative offset or length in write."));

@@ -617,13 +617,16 @@ fn is_numeric(text: &str) -> bool {
     if !rest.is_empty() {
         return false;
     }
-    let value: f64 = mantissa.replace(',', "").parse().unwrap_or(0.0);
+    let plain = mantissa.replace(',', "");
     if currency || has_comma {
-        // Only money takes these.
-        let limit = if negative { 922_337_203_685_477.580_8 } else { 922_337_203_685_477.580_7 };
-        return value <= limit;
+        // Only money takes these. It counts ten-thousandths.
+        let (whole, fraction) = plain.split_once('.').unwrap_or((&plain, ""));
+        let units: String = whole.chars().chain(fraction.chars().chain(std::iter::repeat('0')).take(4)).collect();
+        let round = fraction.as_bytes().get(4).is_some_and(|digit| *digit >= b'5');
+        let limit = i128::from(i64::MAX) + i128::from(negative);
+        return units.parse::<i128>().is_ok_and(|n| n + i128::from(round) <= limit);
     }
-    value.is_finite()
+    plain.parse::<f64>().map_or(true, f64::is_finite)
 }
 
 pub use pockettsql_types::temporal::{round_sql_datetime, round_smalldatetime};

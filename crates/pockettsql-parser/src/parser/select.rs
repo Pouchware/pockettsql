@@ -42,8 +42,11 @@ impl<'a> Parser<'a> {
                         }) => v.clone(),
                         _ => return Err(self.unexpected()),
                     };
+                    self.mark_variable(Role::Target);
+                    let target = self.pos - 1;
                     let op = self.parse_assign_op()?;
                     let expr = self.parse_expr()?;
+                    self.resolve_target(target, 1);
                     let value = Self::assigned_value(op, Expr::Var(var_name.clone()), expr);
                     assignments.push((var_name, value));
                     if !self.eat_tok(&TokenKind::Comma) {

@@ -55,6 +55,26 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
         },
         Scenario {
+            name: "undeclared_variables_fail_the_whole_batch",
+            setup: "",
+            query: "CREATE TABLE #log (i INT);
+                    BEGIN TRY EXEC('INSERT #log VALUES (1); IF 1 = 0 SELECT @u') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('INSERT #log VALUES (1); SET @u = 1; DECLARE @u INT') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC('INSERT #log VALUES (1); DELETE FROM @t') END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY EXEC sp_executesql N'INSERT #log VALUES (1); DECLARE @p INT', N'@p INT', 1 END TRY
+                    BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_STATE() END CATCH;
+                    DECLARE @@z INT = 4;
+                    SELECT COUNT(*), @@z FROM #log;",
+            expected_rows: vec![
+                vec!["137", "2", "Must declare the scalar variable \"@u\"."],
+                vec!["137", "1", "Must declare the scalar variable \"@u\"."],
+                vec!["1087", "2", "Must declare the table variable \"@t\"."],
+                vec!["134", "1"], vec!["0", "4"]],
+        },
+        Scenario {
             name: "binary_values_follow_the_source_type",
             setup: "",
             query: "SELECT CONVERT(VARCHAR(40), CAST(CAST(1.5 AS DECIMAL(2,1)) AS VARBINARY(20)), 1),

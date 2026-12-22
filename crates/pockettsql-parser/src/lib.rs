@@ -2,10 +2,12 @@ pub mod ast;
 pub mod lexer;
 pub mod parser;
 mod relations;
+mod variables;
 
 pub use ast::*;
 pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};
-pub use parser::{parse_batch, parse_batches, parse_batches_with_options, parse_object_name};
+pub use variables::Variables;
+pub use parser::{variables_before_error, parse_batch, parse_batches, parse_batches_with_options, parse_object_name};
 
 #[cfg(test)]
 mod tests {

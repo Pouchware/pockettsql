@@ -9,6 +9,15 @@ fn is_storage_lock(error: &rusqlite::Error) -> bool {
 }
 
 impl Session {
+    /// A text without compile errors. The general path reports all errors.
+    fn compilable(&self, sql: &str, pdef: &str) -> Option<crate::engine::ParsedBatchEntry> {
+        let entry = self.parse_cached(sql).ok()?;
+        let declared = if pdef.is_empty() { Arc::default() } else { self.parse_pdef_shared(pdef).ok()? };
+        let resolved = entry.batches.iter()
+            .all(|batch| batch.variables.check(declared.iter().map(|d| d.orig_name.as_ref())).is_ok());
+        resolved.then_some(entry)
+    }
+
     pub(super) fn parse_pdef_shared(&self, pdef_trimmed: &str) -> Result<Arc<[CachedVarDecl]>, SqlError> {
         if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
             return Ok(cached);
@@ -234,7 +243,7 @@ impl Session {
                 {
                     return Ok(None);
                 }
-                let entry = self.parse_cached(sql)?;
+                let Some(entry) = self.compilable(sql, pdef_trimmed) else { return Ok(None) };
                 if entry.has_write || entry.has_ddl {
                     return Ok(None);
                 }
@@ -732,7 +741,7 @@ impl Session {
                 {
                     return Ok(None);
                 }
-                let entry = self.parse_cached(sql)?;
+                let Some(entry) = self.compilable(sql, pdef_trimmed) else { return Ok(None) };
                 if !entry.has_write || entry.has_ddl {
                     return Ok(None);
                 }

@@ -1251,7 +1251,7 @@ impl Session {
         self.maybe_sync_db_cache();
         self.last_input_sql.clear();
         self.last_input_sql.push_str(sql);
-        let parsed = match self.parse_cached(sql) {
+        let parsed = match self.parse_client_text(sql) {
             Ok(b) => b,
             Err(e) => {
                 self.last_error = e.number;

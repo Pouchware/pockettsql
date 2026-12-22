@@ -1775,6 +1775,7 @@ impl<'a> Parser<'a> {
                 }) => v.clone(),
                 _ => return Err(self.unexpected()),
             };
+            self.mark_variable(Role::Parameter);
             let _ = self.eat_kw("AS");
             let mut is_cursor = false;
             let (sql_type, table_type) = if self.eat_kw("CURSOR") {
@@ -1867,6 +1868,7 @@ impl<'a> Parser<'a> {
                     }) => v.clone(),
                     _ => return Err(self.unexpected()),
                 };
+                self.mark_variable(Role::Parameter);
                 let _ = self.eat_kw("AS");
                 let sql_type = self.parse_sql_type_or_alias()?;
                 let _ = self.eat_kw("VARYING");
@@ -1917,6 +1919,7 @@ impl<'a> Parser<'a> {
                 }) => v.clone(),
                 _ => unreachable!(),
             };
+            self.mark_variable(Role::Parameter);
             self.expect_kw("TABLE")?;
             let (columns, constraints, _) = self.parse_table_body()?;
             self.skip_module_with_options();

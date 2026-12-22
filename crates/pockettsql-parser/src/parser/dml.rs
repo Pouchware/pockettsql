@@ -172,6 +172,10 @@ impl<'a> Parser<'a> {
             }) = self.peek().cloned()
             {
                 self.advance();
+                self.mark_variable(Role::Assign);
+                if var_assignments.is_empty() {
+                    self.marks.resumes.insert(self.pos - 1);
+                }
                 let mark = self.pos;
                 let op = self.parse_assign_op()?;
                 if let Some((prefix, column)) = self.eat_assigned_column()? {

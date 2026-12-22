@@ -4048,3 +4048,16 @@ reads `SET @x = column = value` as a comparison.
 
 Known differences: `CHECKSUM`; the comparison of a `tinyint` constant with a longer
 binary constant; the nullable flag of COALESCE and GREATEST with a binary argument.
+
+## Undeclared variables
+
+- A batch ran the statements before an undeclared variable, and an undeclared
+  variable in a branch that did not run was no error. The parser now records each
+  variable, and `pockettsql-parser/src/variables.rs` resolves them in text order
+  before the first statement. The batch reports errors 134, 137 and 1087.
+- The server reports one error for each statement and for each SELECT in it. It
+  resolves the target of SET after the value, but the target of UPDATE before it.
+- An unknown name with `@@` is a local variable.
+
+Known differences: the text after a syntax error is not checked; errors of a module
+do not carry its name; `sql:variable()` with an unknown name reports no error 9501.

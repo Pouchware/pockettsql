@@ -1336,7 +1336,14 @@ impl Session {
         };
         let stmt_sql = stmt_param.value.to_display_string();
 
-        let parsed = self.parse_cached(&stmt_sql)?;
+        let signature = params.get(1).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string());
+        let declared = signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| self.parse_pdef_shared(s)).transpose()?;
+        let names = || declared.iter().flat_map(|list| list.iter().map(|d| d.orig_name.as_ref()));
+        let parsed = self.parse_dynamic_text(&stmt_sql, names())?;
+        if let [batch] = parsed.batches.as_slice() {
+            batch.variables.check(names())?;
+        }
         if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
             let start = outputs.len();
             let result = self.with_replica_boundary(|session| {

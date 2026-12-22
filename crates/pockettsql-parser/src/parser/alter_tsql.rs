@@ -823,6 +823,7 @@ impl<'a> Parser<'a> {
                 }) => v.clone(),
                 _ => unreachable!(),
             };
+            self.mark_variable(Role::Table);
             let _ = self.eat_kw("AS");
             self.expect_kw("TABLE")?;
             let (columns, constraints, _) = self.parse_table_body()?;
@@ -842,8 +843,11 @@ impl<'a> Parser<'a> {
                 }) => v.clone(),
                 _ => return Err(self.unexpected()),
             };
+            self.mark_variable(Role::Scalar);
+            let declared = self.pos - 1;
             let _ = self.eat_kw("AS");
             if self.eat_kw("CURSOR") {
+                self.marks.roles.insert(declared, Role::Other);
                 cursor_vars.push(name);
             } else {
                 let saved = self.pos;
@@ -851,6 +855,7 @@ impl<'a> Parser<'a> {
                     Ok(ty) => (ty, None),
                     Err(_) => {
                         self.pos = saved;
+                        self.marks.roles.insert(declared, Role::Other);
                         (SqlType::NVarChar(None), Some(self.parse_object_name()?))
                     }
                 };
@@ -891,12 +896,15 @@ impl<'a> Parser<'a> {
         }) = self.peek().cloned()
         {
             self.advance();
+            self.mark_variable(Role::Target);
+            let target = self.pos - 1;
             if self.eat_tok(&TokenKind::Dot) {
                 let m = self.parse_identifier()?;
                 if m.eq_ignore_ascii_case("modify") {
                     self.expect_tok(&TokenKind::LParen)?;
                     let dml = self.parse_ident_or_string()?;
                     self.expect_tok(&TokenKind::RParen)?;
+                    self.resolve_target(target, 1);
                     return Ok(Stmt::XmlModifyVar { var: v, dml });
                 }
                 return Err(self.syntax_err(format!("Unsupported variable method '.{m}'.")));
@@ -905,6 +913,7 @@ impl<'a> Parser<'a> {
             if op.is_none() && self.eat_kw("CURSOR") {
                 let (is_global, scrollable, query) =
                     self.parse_cursor_options_and_query(false, false)?;
+                self.resolve_target(target, 3);
                 return Ok(Stmt::SetCursorVar {
                     var: v,
                     is_global,
@@ -913,6 +922,7 @@ impl<'a> Parser<'a> {
                 });
             }
             let value = self.parse_expr()?;
+            self.resolve_target(target, 1);
             let value = Self::assigned_value(op, Expr::Var(v.clone()), value);
             return Ok(Stmt::SetVar { name: v, value });
         }
@@ -1564,6 +1574,7 @@ impl<'a> Parser<'a> {
                     && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Eq, .. }))
                 {
                     self.advance();
+                    self.mark_variable(Role::Name);
                     self.advance();
                     Some(v)
                 } else {

@@ -311,7 +311,9 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                         }
                     }
                 }
-                RawToken::SysVar => TokenKind::SysVar(slice[2..].to_string()),
+                RawToken::SysVar if is_system_function(&slice[2..]) => TokenKind::SysVar(slice[2..].to_string()),
+                // Any other name with `@@` is a local variable.
+                RawToken::SysVar => TokenKind::Var(slice[1..].to_string()),
                 RawToken::Var => TokenKind::Var(slice[1..].to_string()),
                 RawToken::GlobalTemp => TokenKind::GlobalTempTable(slice.to_string()),
                 RawToken::Temp => TokenKind::TempTable(slice.to_string()),
@@ -423,4 +425,15 @@ fn line_for_offset(line_starts: &[usize], offset: usize) -> i32 {
         Ok(idx) => (idx + 1) as i32,
         Err(idx) => idx as i32,
     }
+}
+
+fn is_system_function(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "CONNECTIONS", "CPU_BUSY", "CURSOR_ROWS", "DATEFIRST", "DBTS", "ERROR", "FETCH_STATUS", "IDENTITY", "IDLE",
+        "IO_BUSY", "LANGID", "LANGUAGE", "LOCK_TIMEOUT", "MAX_CONNECTIONS", "MAX_PRECISION", "MICROSOFTVERSION",
+        "NESTLEVEL", "OPTIONS", "PACK_RECEIVED", "PACK_SENT", "PACKET_ERRORS", "PROCID", "REMSERVER", "ROWCOUNT",
+        "SERVERNAME", "SERVICENAME", "SPID", "TEXTSIZE", "TIMETICKS", "TOTAL_ERRORS", "TOTAL_READ", "TOTAL_WRITE",
+        "TRANCOUNT", "VERSION",
+    ];
+    NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
 }

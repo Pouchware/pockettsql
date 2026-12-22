@@ -2,6 +2,7 @@ use pockettsql_types::{SqlError, SqlType};
 
 use crate::ast::*;
 use crate::lexer::{Token, TokenKind, tokenize, tokenize_with_options};
+use crate::variables::{Marks, Role, Variables};
 
 
 mod alter_tsql;
@@ -30,6 +31,22 @@ pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Resul
     let tokens = tokenize_with_options(input, quoted_identifier)?;
     let mut p = Parser::new(input, tokens);
     p.parse_batches()
+}
+
+/// The variables up to a syntax error, and whether an undeclared name just
+/// before the syntax error hides it.
+pub fn variables_before_error(input: &str, quoted_identifier: bool) -> (Variables, bool) {
+    let Ok(tokens) = tokenize_with_options(input, quoted_identifier) else {
+        return Default::default();
+    };
+    let mut p = Parser::new(input, tokens);
+    if p.parse_batches().is_ok() {
+        return Default::default();
+    }
+    let end = p.pos.min(p.tokens.len());
+    let variables = Variables::collect(&p.tokens[..end], p.batch_start, &p.marks);
+    let hidden = variables.hides_error_at(end);
+    (variables, hidden)
 }
 
 /// Recover independently executable statement sources for one parsed batch.
@@ -93,7 +110,7 @@ pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
     let tokens = tokenize(input)?;
     let mut p = Parser::new(input, tokens);
     let stmts = p.parse_stmt_list(false)?;
-    Ok(Batch { statements: stmts })
+    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks) })
 }
 
 type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
@@ -103,6 +120,8 @@ struct Parser<'a> {
     input: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    marks: Marks,
+    batch_start: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -111,7 +130,19 @@ impl<'a> Parser<'a> {
             input,
             tokens,
             pos: 0,
+            marks: Marks::default(),
+            batch_start: 0,
         }
+    }
+
+    /// Note that the value of the target at `position` ends here.
+    fn resolve_target(&mut self, position: usize, state: u8) {
+        self.marks.targets.insert(self.pos, (position, state));
+    }
+
+    /// Note the role of the variable that was just consumed.
+    fn mark_variable(&mut self, role: Role) {
+        self.marks.roles.insert(self.pos - 1, role);
     }
 
     fn is_eof(&self) -> bool {
@@ -254,12 +285,14 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let before = self.pos;
+            self.batch_start = before;
             let stmts = self.parse_stmt_list(true)?;
             if stmts.is_empty() && self.pos == before && !self.is_eof() && !self.check_kw("GO") {
                 return Err(self.unexpected());
             }
             if !stmts.is_empty() {
-                batches.push(Batch { statements: stmts });
+                let variables = Variables::collect(&self.tokens[..self.pos], before, &self.marks);
+                batches.push(Batch { statements: stmts, variables });
             }
             if self.check_kw("GO") {
                 self.advance();
@@ -301,6 +334,7 @@ impl<'a> Parser<'a> {
         if self.is_eof() {
             return Err(self.unexpected());
         }
+        self.marks.statements.insert(self.pos);
 
         if self.check_kw("WITH") {
             let (xml_namespaces, ctes) = {
@@ -1011,18 +1045,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_identifier(&mut self) -> Result<String, SqlError> {
-        match self.advance() {
-            Some(Token {
-                kind:
-                    TokenKind::Ident(s)
-                    | TokenKind::BracketIdent(s)
-                    | TokenKind::QuotedIdent(s)
-                    | TokenKind::TempTable(s)
-                    | TokenKind::GlobalTempTable(s),
-                ..
-            }) => Ok(s.clone()),
-            _ => Err(self.unexpected()),
-        }
+        let Some(Token {
+            kind:
+                TokenKind::Ident(s)
+                | TokenKind::BracketIdent(s)
+                | TokenKind::QuotedIdent(s)
+                | TokenKind::TempTable(s)
+                | TokenKind::GlobalTempTable(s),
+            ..
+        }) = self.peek()
+        else {
+            return Err(self.unexpected());
+        };
+        let name = s.clone();
+        self.pos += 1;
+        Ok(name)
     }
 
     fn parse_object_name_or_var(&mut self) -> Result<ObjectName, SqlError> {
@@ -1032,6 +1069,10 @@ impl<'a> Parser<'a> {
         }) = self.peek().cloned()
         {
             self.advance();
+            // `@x.nodes()` reads a scalar.
+            if !self.check_tok(&TokenKind::Dot) {
+                self.mark_variable(Role::Source);
+            }
             return Ok(ObjectName::single(format!("@{v}")));
         }
         self.parse_object_name()

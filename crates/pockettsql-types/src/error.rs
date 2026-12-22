@@ -111,6 +111,15 @@ impl SqlError {
         Self::new(102, 15, 1, message).with_line(line)
     }
 
+    /// Report another error after this one and the errors it carries.
+    pub fn followed_by(mut self, next: Self) -> Self {
+        self.trailing_info = Some(Box::new(match self.trailing_info.take() {
+            Some(info) => info.followed_by(next),
+            None => next,
+        }));
+        self
+    }
+
     pub fn undeclared_variable(name: &str) -> Self {
         Self::new(
             137,

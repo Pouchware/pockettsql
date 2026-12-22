@@ -1156,6 +1156,30 @@ impl Session {
         Ok(entry)
     }
 
+    /// Parse a batch of the client and resolve its variables.
+    pub(super) fn parse_client_text(&self, sql: &str) -> Result<ParsedBatchEntry, SqlError> {
+        let parsed = self.parse_dynamic_text(sql, [])?;
+        if let [batch] = parsed.batches.as_slice() {
+            batch.variables.check([])?;
+        }
+        Ok(parsed)
+    }
+
+    /// Parse a text whose parameters come from a separate signature. An
+    /// undeclared variable comes before the syntax error that follows it.
+    pub(super) fn parse_dynamic_text<'a>(
+        &self, sql: &str, parameters: impl IntoIterator<Item = &'a str>,
+    ) -> Result<ParsedBatchEntry, SqlError> {
+        self.parse_cached(sql).map_err(|error| {
+            let (variables, hidden) = pockettsql_parser::variables_before_error(sql, self.quoted_identifier);
+            match variables.check(parameters) {
+                Ok(()) => error,
+                Err(undeclared) if hidden => undeclared,
+                Err(undeclared) => undeclared.followed_by(error),
+            }
+        })
+    }
+
     pub(crate) fn clear_parse_cache(&self) {
         self.parse_cache.clear();
         let mut l1 = self.local_parse_cache.borrow_mut();

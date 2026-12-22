@@ -461,7 +461,7 @@ impl<'a> BindContext<'a> {
     pub fn resolve_sys_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
         self.vars
             .get_sys_var(name)
-            .ok_or_else(|| SqlError::syntax(format!("Unknown system variable '@@{name}'."), 1))
+            .ok_or_else(|| SqlError::undeclared_variable(&format!("@@{name}")))
     }
 
     pub fn find_synonym_cached(&self, schema: &str, name: &str) -> Result<Option<String>, SqlError> {

@@ -3,6 +3,7 @@ use pockettsql_types::SqlType;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
     pub statements: Vec<Stmt>,
+    pub variables: crate::Variables,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

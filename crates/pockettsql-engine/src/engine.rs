@@ -971,7 +971,9 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
     let has_ddl = batches
         .iter()
         .any(|b| b.statements.iter().any(stmt_is_ddl_like));
-    let is_fast_inline = if batches.len() == 1 && batches[0].statements.len() == 1 {
+    let is_fast_inline = if batches.len() == 1 && batches[0].statements.len() == 1
+        && batches[0].variables.check([]).is_ok()
+    {
         match &batches[0].statements[0] {
             Stmt::Select(sel) => is_fast_inline_select(sel),
             Stmt::Exec(exec)

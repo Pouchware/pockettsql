@@ -2351,8 +2351,9 @@ fn wave23_p1_tsql_wire_parity() {
     .unwrap();
     let rs_upd = first_rs(
         sess.execute_batch(
-            "SELECT v, PARSE('42' AS INT USING 'en-US'), CASE WHEN 5 !< 3 AND 3 !> 5 THEN 1 ELSE 0 END
-             FROM dbo.p1_t
+            "DECLARE @x INT = 1;
+             SELECT v, PARSE('42' AS INT USING 'en-US'), CASE WHEN 5 !< 3 AND 3 !> 5 THEN 1 ELSE 0 END
+             FROM dbo.p1_t WHERE id = @x
              FOR BROWSE
              OPTION (OPTIMIZE FOR (@x = 1), USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION'));",
         )

@@ -954,6 +954,7 @@ impl Session {
             Stmt::While { condition, body } => {
                 loop {
                     self.check_attention()?;
+                    self.lock_reads(&stmt.read_queries())?;
                     let holds = self.eval_condition(condition)?;
                     self.rowcount = 0;
                     if !holds {
@@ -1327,13 +1328,7 @@ impl Session {
             .collect();
 
         let autocommit = self.transaction.depth() == 0;
-        let _locks = self.statement_write_locks();
-        let touched = if !autocommit || _locks.is_some() {
-            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)
-                .map_err(|error| self.write_lock_error(error))?
-        } else {
-            Vec::new()
-        };
+        let touched = std::mem::take(&mut self.statement_rows);
         if self.cancel_flag.load(Ordering::Acquire) {
             return Err(SqlError::cancelled());
         }

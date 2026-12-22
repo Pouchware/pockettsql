@@ -126,7 +126,7 @@ fn committed_reader_shares_cancellation_and_never_hides_local_data() {
     let reader_for = |s: &mut Session, sql: &str| {
         let batch = parse_batch(sql).unwrap();
         let Stmt::Select(sel) = &batch.statements[0] else { panic!("expected query") };
-        s.committed_reader(sel).unwrap()
+        s.committed_reader(&sel.table_references()).unwrap()
     };
     assert!(reader_for(&mut s, "SELECT id FROM #scratch").is_none());
     assert!(reader_for(&mut s, "SELECT id FROM t WHERE id IN (SELECT id FROM #scratch)").is_none());

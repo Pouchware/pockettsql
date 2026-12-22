@@ -355,6 +355,8 @@ pub struct BindContext<'a> {
     /// Columns that a subquery of the select list or HAVING cannot read.
     pub(crate) ungrouped: Vec<grouping::Ungrouped>,
     pub table_aliases: Vec<(String, TableMeta)>,
+    /// Tables that a query reads with READPAST, each with its row key.
+    pub(crate) skip_locked: Vec<(String, String)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
     /// The row of a VALUES list with several rows, from 1.
@@ -417,6 +419,7 @@ impl<'a> BindContext<'a> {
             limit_levels: Vec::new(),
             ungrouped: Vec::new(),
             table_aliases: Vec::new(),
+            skip_locked: Vec::new(),
             active_rls_objects: Vec::new(),
             grouping: None,
             value_row: 0,            sequences: Vec::new(),

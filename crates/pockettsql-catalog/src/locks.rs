@@ -37,48 +37,71 @@ impl IsolationLevel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
+    /// On a table, by a session that locks some of its rows.
+    IntentShared,
+    IntentExclusive,
     Shared,
+    SharedIntentExclusive,
     Update,
     Exclusive,
+    /// On the gap of a table, by a session that has added rows.
+    Insert,
     /// Pre-bind wait only. Never retained as a transaction data lock.
     SchemaProbe,
-    /// Read committed waits for existing writers without retaining a lock
-    /// after the probe. The SQLite read supplies the committed snapshot.
-    ReadProbe,
     SchemaModification(usize),
 }
 
 impl LockMode {
     fn name(self) -> &'static str {
         match self {
-            Self::Shared | Self::ReadProbe => "S",
+            Self::IntentShared => "IS",
+            Self::IntentExclusive => "IX",
+            Self::Shared => "S",
+            Self::SharedIntentExclusive => "SIX",
             Self::Update => "U",
-            Self::Exclusive => "X",
+            Self::Exclusive | Self::Insert => "X",
             Self::SchemaModification(_) => "Sch-M",
             Self::SchemaProbe => "Sch-S",
         }
     }
 
     fn compatible(a: Self, b: Self) -> bool {
-        let held = |mode| if mode == Self::ReadProbe { Self::Shared } else { mode };
-        matches!(
-            (held(a), held(b)),
-            (Self::Shared, Self::Shared)
-                | (Self::Shared, Self::Update)
-                | (Self::Update, Self::Shared)
-        )
+        use LockMode::{Insert, IntentExclusive, IntentShared, Shared, SharedIntentExclusive, Update};
+        matches!((a, b),
+            (IntentShared, IntentShared | IntentExclusive | Shared | SharedIntentExclusive | Update)
+            | (IntentExclusive | Shared | SharedIntentExclusive | Update, IntentShared)
+            | (IntentExclusive, IntentExclusive)
+            | (Shared, Shared | Update)
+            | (Update, Shared)
+            | (Insert, Insert))
     }
 
     fn strengthen(cur: Self, req: Self) -> Self {
+        use LockMode::{Exclusive, Insert, IntentExclusive, IntentShared, SchemaModification, Shared, SharedIntentExclusive, Update};
         match (cur, req) {
-            (Self::SchemaModification(depth), _) | (_, Self::SchemaModification(depth)) =>
-                Self::SchemaModification(depth),
-            (Self::Exclusive, _) | (_, Self::Exclusive) => Self::Exclusive,
-            (Self::Update, _) | (_, Self::Update) => Self::Update,
-            _ => Self::Shared,
+            (SchemaModification(depth), _) | (_, SchemaModification(depth)) => SchemaModification(depth),
+            (a, b) if a == b => a,
+            (IntentShared, other) | (other, IntentShared) => other,
+            (IntentExclusive | SharedIntentExclusive, Shared | IntentExclusive | SharedIntentExclusive)
+            | (Shared, IntentExclusive | SharedIntentExclusive) => SharedIntentExclusive,
+            (Shared, Update) | (Update, Shared) => Update,
+            // A range that the session has locked and has added rows to.
+            (Insert, _) | (_, Insert) => Exclusive,
+            _ => Exclusive,
         }
     }
+
+    /// The lock on the table that a lock on one of its rows needs.
+    #[must_use]
+    pub fn intent(self) -> Self {
+        if self == Self::Shared { Self::IntentShared } else { Self::IntentExclusive }
+    }
 }
+
+/// Every row that a statement scans.
+const EVERY_ROW: &str = "*";
+/// The space between the rows, where new rows go.
+const GAP: &str = "+";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LockKey {
@@ -103,6 +126,16 @@ impl LockKey {
         }
     }
 
+    pub fn every_row(db: &str, table_oid: i64) -> Self {
+        Self::row(db, table_oid, EVERY_ROW)
+    }
+
+    /// Without the space between two rows, a lock on a range is a lock on all
+    /// of the gaps of its table.
+    pub fn gap(db: &str, table_oid: i64) -> Self {
+        Self::row(db, table_oid, GAP)
+    }
+
     pub fn row(db: &str, table_oid: i64, row_key: impl Into<String>) -> Self {
         Self {
             db: db.to_ascii_lowercase(),
@@ -117,6 +150,13 @@ struct Waiter {
     key: LockKey,
     mode: LockMode,
     since: Instant,
+}
+
+/// The rows that READPAST does not read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LockedRows {
+    pub every: bool,
+    pub rows: HashSet<i64>,
 }
 
 /// A lock that a session has or waits for.
@@ -171,8 +211,8 @@ impl LockState {
         self.schema_objects.retain(|key, _| self.holders.contains_key(key));
     }
 
-    // A table request overlaps every row. A row request overlaps only the
-    // same row and its enclosing table. Use the same test after a timeout.
+    // A row has an intent lock on its table, so a table request does not look
+    // at rows. A scan overlaps every row. Use the same test after a timeout.
     fn blockers(&self, tx_id: u64, key: &LockKey, mode: LockMode, schema_oid: Option<i64>) -> Vec<u64> {
         let mut owners = Vec::new();
         let mut visit = |bucket: &HashMap<u64, LockMode>| {
@@ -182,19 +222,30 @@ impl LockState {
                 }
             }
         };
-        if key.row_key.is_some() {
-            if let Some(bucket) = self.holders.get(key) {
-                visit(bucket);
-            }
-            if let Some(bucket) = self.holders.get(&LockKey::table(&key.db, key.table_oid)) {
-                visit(bucket);
-            }
-        } else {
-            for (held, bucket) in &self.holders {
-                if held.table_oid == key.table_oid && held.db == key.db {
-                    visit(bucket);
+        if let Some(bucket) = self.holders.get(key) {
+            visit(bucket);
+        }
+        match key.row_key.as_deref() {
+            None | Some(GAP) => {}
+            Some(EVERY_ROW) => for (held, bucket) in &self.holders {
+                if held.table_oid != key.table_oid || held.db != key.db {
+                    continue;
                 }
-            }
+                match held.row_key.as_deref() {
+                    None | Some(EVERY_ROW) => {}
+                    // A locked gap stops only new rows. A scan stops at rows
+                    // that another session has added.
+                    Some(GAP) => {
+                        let added = bucket.iter().filter(|(_, held)| matches!(held, LockMode::Insert | LockMode::Exclusive))
+                            .map(|(&owner, _)| (owner, LockMode::Exclusive)).collect();
+                        visit(&added);
+                    }
+                    Some(_) => visit(bucket),
+                }
+            },
+            Some(_) => if let Some(bucket) = self.holders.get(&LockKey::every_row(&key.db, key.table_oid)) {
+                visit(bucket);
+            },
         }
         if let Some(oid) = schema_oid {
             // Sch-M conflicts with data locks even when only one row is held.
@@ -326,6 +377,7 @@ impl<'a> LockWait<'a> {
 
 pub struct LockManager {
     occupied: AtomicBool,
+    releases: AtomicU64,
     state: Mutex<LockState>,
     cv: Condvar,
 }
@@ -340,6 +392,7 @@ impl LockManager {
     pub fn new() -> Self {
         Self {
             occupied: AtomicBool::new(false),
+            releases: AtomicU64::new(0),
             state: Mutex::new(LockState::default()),
             cv: Condvar::new(),
         }
@@ -347,6 +400,12 @@ impl LockManager {
 
     pub fn has_holders(&self) -> bool {
         self.occupied.load(Ordering::Acquire)
+    }
+
+    /// Changes when a session gives its locks back. Rows that were read before
+    /// can be others since then.
+    pub fn releases(&self) -> u64 {
+        self.releases.load(Ordering::Acquire)
     }
 
     pub fn set_session_priority(&self, session_id: u64, priority: i8) {
@@ -366,7 +425,37 @@ impl LockManager {
         mode: LockMode,
         wait: impl Into<LockWait<'a>>,
     ) -> Result<(), SqlError> {
-        self.acquire_new(tx_id, key, mode, wait.into(), None).map(|_| ())
+        self.acquire_new(tx_id, key, mode, wait.into(), None, mode != LockMode::SchemaProbe).map(|_| ())
+    }
+
+    /// Wait until the lock is possible, but do not keep it. Return whether
+    /// another session was in the way.
+    pub fn pass<'a>(&self, tx_id: u64, key: LockKey, mode: LockMode, wait: impl Into<LockWait<'a>>) -> Result<bool, SqlError> {
+        self.request(tx_id, key, mode, wait.into(), None, false).map(|(_, waited)| waited)
+    }
+
+    /// Keep the lock. Return whether another session was in the way.
+    pub fn hold<'a>(&self, tx_id: u64, key: LockKey, mode: LockMode, wait: impl Into<LockWait<'a>>) -> Result<bool, SqlError> {
+        self.request(tx_id, key, mode, wait.into(), None, true).map(|(_, waited)| waited)
+    }
+
+    /// The rows of a table that a session cannot lock now.
+    pub fn locked_rows(&self, tx_id: u64, db: &str, table_oid: i64, mode: LockMode) -> LockedRows {
+        let state = self.state.lock();
+        let mut found = LockedRows::default();
+        for (key, bucket) in &state.holders {
+            if key.table_oid != table_oid || !key.db.eq_ignore_ascii_case(db)
+                || bucket.iter().all(|(&owner, &held)| owner == tx_id || LockMode::compatible(held, mode))
+            {
+                continue;
+            }
+            match key.row_key.as_deref() {
+                Some(EVERY_ROW) => found.every = true,
+                Some(row) => found.rows.extend(row.parse::<i64>().ok()),
+                None => {}
+            }
+        }
+        found
     }
 
     /// A session-local cached statement owns one gate across all its
@@ -397,7 +486,7 @@ impl LockManager {
         &self, tx_id: u64, key: LockKey, depth: usize, wait: impl Into<LockWait<'a>>, schema_oid: Option<i64>,
     ) -> Result<Option<LockKey>, SqlError> {
         let wait = wait.into();
-        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), wait, schema_oid)?;
+        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), wait, schema_oid, true)?;
         if !new {
             return Ok(None);
         }
@@ -431,9 +520,17 @@ impl LockManager {
     }
 
     fn acquire_new(
-        &self, tx_id: u64, key: LockKey, mode: LockMode, wait: LockWait<'_>, schema_oid: Option<i64>,
+        &self, tx_id: u64, key: LockKey, mode: LockMode, wait: LockWait<'_>, schema_oid: Option<i64>, keep: bool,
     ) -> Result<bool, SqlError> {
+        self.request(tx_id, key, mode, wait, schema_oid, keep).map(|(new, _)| new)
+    }
+
+    /// Whether the session did not have the lock, and whether it had to wait.
+    fn request(
+        &self, tx_id: u64, key: LockKey, mode: LockMode, wait: LockWait<'_>, schema_oid: Option<i64>, keep: bool,
+    ) -> Result<(bool, bool), SqlError> {
         let schema = matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_));
+        let mut waited = false;
         let mut st = self.state.lock();
         loop {
             if wait.cancelled() {
@@ -461,8 +558,8 @@ impl LockManager {
             let blockers = st.blockers(tx_id, &key, mode, schema_oid);
             if blockers.is_empty() {
                 st.wait_for.remove(&tx_id);
-                if matches!(mode, LockMode::SchemaProbe | LockMode::ReadProbe) {
-                    return Ok(false);
+                if !keep {
+                    return Ok((false, waited));
                 }
                 if let Some(oid) = schema_oid {
                     st.schema_objects.insert(key.clone(), oid);
@@ -474,7 +571,7 @@ impl LockManager {
                     .unwrap_or(mode);
                 let new = bucket.insert(tx_id, new_mode).is_none();
                 self.occupied.store(true, Ordering::Release);
-                return Ok(new);
+                return Ok((new, waited));
             }
 
             if let Some(cycle) = st.deadlock_cycle_participants(tx_id, &blockers) {
@@ -496,6 +593,7 @@ impl LockManager {
                 self.cv.notify_all();
             }
 
+            waited = true;
             let blockers = blockers.into_iter().collect();
             match st.wait_for.get_mut(&tx_id) {
                 Some(waiter) => waiter.blockers = blockers,
@@ -553,30 +651,17 @@ impl LockManager {
             }
         }
         if changed {
+            self.releases.fetch_add(1, Ordering::AcqRel);
             self.cv.notify_all();
         }
     }
 
-    /// The locks that are held. A lock on a row has an intent lock on its table.
+    /// The locks that are held.
     pub fn held(&self) -> Vec<LockRequest> {
         let state = self.state.lock();
-        let mut found = Vec::new();
-        let mut intents: BTreeMap<(u64, String, i64), &'static str> = BTreeMap::new();
-        for (key, holders) in &state.holders {
-            for (&session, &mode) in holders {
-                let lock = state.describe(session, key, mode);
-                if lock.row.is_some() && let Some(object) = lock.object {
-                    let intent = intents.entry((session, lock.database.clone(), object)).or_insert("IS");
-                    if lock.mode != "S" {
-                        *intent = "IX";
-                    }
-                }
-                found.push(lock);
-            }
-        }
-        found.extend(intents.into_iter().map(|((session, database, object), mode)| LockRequest {
-            session, database, object: Some(object), row: None, mode, waited: None, blocker: 0, blocker_mode: "",
-        }));
+        let mut found: Vec<_> = state.holders.iter()
+            .flat_map(|(key, holders)| holders.iter().map(|(&session, &mode)| state.describe(session, key, mode)))
+            .collect();
         found.sort_by_key(|lock| (lock.session, lock.object, lock.row.is_some()));
         found
     }
@@ -881,7 +966,7 @@ mod schema_tests {
     fn read_committed_waits_without_retaining_or_downgrading_locks() {
         let locks = LockManager::new();
         let row = LockKey::row("db", 42, "9");
-        let probe = |id| locks.acquire(id, row.clone(), LockMode::ReadProbe, 0);
+        let probe = |id| locks.pass(id, row.clone(), LockMode::Shared, 0);
         probe(1).unwrap();
         assert!(!locks.has_holders());
         locks.acquire(1, row.clone(), LockMode::Update, 0).unwrap();
@@ -890,10 +975,43 @@ mod schema_tests {
         probe(1).unwrap();
         let err = probe(2).unwrap_err();
         assert_eq!((err.number, err.state), (1222, 51));
-        locks.acquire(2, LockKey::row("db", 42, "10"), LockMode::ReadProbe, 0).unwrap();
+        locks.acquire(2, LockKey::row("db", 42, "10"), LockMode::Shared, 0).unwrap();
         locks.release_all(1);
-        probe(2).unwrap();
+        locks.release_all(2);
+        assert!(!probe(2).unwrap());
         assert!(!locks.has_holders());
+    }
+
+    #[test]
+    fn scans_gaps_and_tables_meet_the_locks_of_rows() {
+        let locks = LockManager::new();
+        let table = LockKey::table("db", 42);
+        let (one, all, gap) = (LockKey::row("db", 42, "1"), LockKey::every_row("db", 42), LockKey::gap("db", 42));
+        let free = |key: &LockKey, mode| locks.pass(2, key.clone(), mode, 0).is_ok();
+        let hold = |key: &LockKey, mode: LockMode| {
+            locks.acquire(1, table.clone(), mode.intent(), 0).unwrap();
+            locks.acquire(1, key.clone(), mode, 0).unwrap();
+        };
+        hold(&one, LockMode::Update);
+        assert!(free(&all, LockMode::Shared) && !free(&all, LockMode::Update) && free(&gap, LockMode::Insert));
+        assert!(!free(&table, LockMode::Shared) && free(&table, LockMode::IntentExclusive));
+        assert_eq!(locks.locked_rows(2, "DB", 42, LockMode::Update), LockedRows { every: false, rows: HashSet::from([1]) });
+        assert_eq!(locks.locked_rows(2, "db", 42, LockMode::Shared), LockedRows::default());
+        locks.release_all(1);
+        // Two sessions can add rows, but neither can lock the range of the other.
+        hold(&gap, LockMode::Insert);
+        assert!(free(&gap, LockMode::Insert) && !free(&gap, LockMode::Shared));
+        assert!(!free(&all, LockMode::Shared) && free(&one, LockMode::Shared));
+        locks.release_all(1);
+        hold(&gap, LockMode::Shared);
+        assert!(!free(&gap, LockMode::Insert) && free(&gap, LockMode::Shared) && free(&all, LockMode::Update));
+        hold(&all, LockMode::Shared);
+        assert!(free(&one, LockMode::Update) && !free(&one, LockMode::Exclusive));
+        assert!(free(&table, LockMode::Shared) && !free(&table, LockMode::Exclusive));
+        locks.acquire(1, table.clone(), LockMode::Shared, 0).unwrap();
+        locks.acquire(1, table.clone(), LockMode::IntentExclusive, 0).unwrap();
+        assert!(free(&table, LockMode::IntentShared) && !free(&table, LockMode::Shared));
+        assert!(!free(&table, LockMode::IntentExclusive));
     }
 
     #[test]

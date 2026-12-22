@@ -399,6 +399,7 @@ impl Session {
     fn open_cursor(&mut self, cursor: &mut CursorState) -> Result<(), SqlError> {
         let Some(definition) = cursor.definition.clone() else { return Err(SqlError::internal("The cursor has no query.")) };
         cursor.database = self.current_db();
+        self.with_cursor_vars(cursor, |session| session.lock_reads(&definition.query.read_queries()))?;
         let shape = if definition.kind == Some(CursorKind::Static) {
             None
         } else {

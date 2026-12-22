@@ -669,8 +669,8 @@ fn lower_relation(
             system_time,
             tablesample,
             alias,
-            ..
-        } => lower_table_source(name, system_time, tablesample, alias, ctx, outer_scope),
+            hints,
+        } => lower_table_source(name, system_time, tablesample, alias, hints, ctx, outer_scope),
         TableFactor::Derived {
             query,
             alias,
@@ -763,6 +763,7 @@ fn lower_table_source(
     system_time: &Option<SystemTimeClause>,
     tablesample: &Option<Box<TableSample>>,
     alias: &Option<String>,
+    hints: &[String],
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
@@ -830,6 +831,9 @@ fn lower_table_source(
             let versions = temporal_opt.is_some();
             if let Some(meta) = meta_opt {
                 ctx.mark_storage_statement();
+                if !versions && tablesample.is_none() && hints.iter().any(|h| h == "READPAST") {
+                    ctx.skip_locked.push((qual.clone(), format!("{}.{}", sqlite_ident(&qual), meta.storage_rowid()?)));
+                }
                 ctx.table_aliases.push((qual.clone(), meta));
             }
             let sql = if let (Some(st_clause), Some(tm)) = (system_time, temporal_opt) {

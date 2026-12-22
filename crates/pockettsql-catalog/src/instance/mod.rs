@@ -726,9 +726,8 @@ impl Instance {
     /// them for the next statement.
     pub fn save_sequences(&self, db: &str, conn: &Connection) {
         if self.sequences.has_unsaved() && self.is_directory_mode() && conn.is_autocommit() {
-            let _ = conn.busy_timeout(Duration::from_millis(50));
+            let _wait = crate::storage_wait::StorageWait::enter(Duration::ZERO, &Arc::default());
             let _ = self.sequences.save(&db.to_ascii_lowercase(), conn, false);
-            let _ = conn.busy_timeout(Duration::from_secs(15));
         }
     }
 
@@ -1083,7 +1082,7 @@ impl Instance {
     }
 
     fn open_storage_db(&self, db_name: &str, runtime: Arc<RwLock<SessionRuntimeInfo>>, key: String, create: bool) -> Result<Connection, SqlError> {
-        let conn = match &self.mode {
+        let mut conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
                 let uri = memory_db_uri(instance_tag, &key);
                 let mut anchors = self.mem_anchors.lock();
@@ -1168,7 +1167,8 @@ impl Instance {
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
             .and_then(|()| crate::functions::sequences::register(&conn, runtime, Arc::clone(&self.sequences)))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .and_then(|()| conn.busy_handler(Some(crate::storage_wait::StorageWait::pause as fn(i32) -> bool)))
             .map_err(|e| SqlError::internal(e.to_string()))?;
         Ok(conn)
     }

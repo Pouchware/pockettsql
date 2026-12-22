@@ -1612,11 +1612,6 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    pub(super) fn skip_table_hints(&mut self) -> Result<(), SqlError> {
-        let _ = self.parse_table_hints()?;
-        Ok(())
-    }
-
     pub(super) fn is_table_hint_kw_at(&self, offset: usize) -> bool {
         matches!(
             self.peek_n(offset),

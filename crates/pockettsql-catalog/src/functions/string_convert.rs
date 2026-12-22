@@ -1157,6 +1157,13 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(value)
     })?;
 
+    let skipped = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_row_free", 2, move |ctx| {
+        let runtime = skipped.read();
+        let Some(rows) = runtime.skipped_rows.get(&ctx.get::<i64>(0)?) else { return Ok(true) };
+        Ok(ctx.get::<Option<i64>>(1)?.is_none_or(|row| !rows.every && !rows.rows.contains(&row)))
+    })?;
+
     use ScalarResult::{Arg, Owned};
     // Arg(0) asks SQLite to return the original value. Do not build owned
     // strings or fetch the database name just to prove that a value fits.

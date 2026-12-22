@@ -687,6 +687,9 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     // UPDATE and DELETE predicates need the target's declared comparison
     // domain just like SELECT, including when TOP introduces a subquery.
     ctx.table_aliases.push((target_qual.clone(), target_meta.clone()));
+    if stmt.hints.iter().any(|h| h == "READPAST") {
+        ctx.skip_locked.push((target_qual.clone(), format!("{phys}.{}", target_meta.storage_rowid()?)));
+    }
     let scope: Vec<ScopeColumn> = cols
         .iter()
         .map(|c| ScopeColumn {
@@ -795,6 +798,9 @@ pub fn bind_delete(
     // UPDATE and DELETE predicates need the target's declared comparison
     // domain just like SELECT, including when TOP introduces a subquery.
     ctx.table_aliases.push((target_qual.clone(), target_meta.clone()));
+    if stmt.hints.iter().any(|h| h == "READPAST") {
+        ctx.skip_locked.push((target_qual.clone(), format!("{phys}.{}", target_meta.storage_rowid()?)));
+    }
     let scope: Vec<ScopeColumn> = cols
         .iter()
         .map(|c| ScopeColumn {

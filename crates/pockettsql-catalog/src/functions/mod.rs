@@ -114,6 +114,8 @@ pub struct SessionRuntimeInfo {
     pub write_candidates: Vec<WriteCandidate>,
     /// Values that the current UPDATE has assigned to variables.
     pub running_values: Vec<Option<rusqlite::types::Value>>,
+    /// The rows of each table that the current statement skips with READPAST.
+    pub skipped_rows: std::collections::HashMap<i64, crate::locks::LockedRows>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,7 @@ impl Default for SessionRuntimeInfo {
             language: "us_english".into(),
             write_candidates: Vec::new(),
             running_values: Vec::new(),
+            skipped_rows: std::collections::HashMap::new(),
             options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
         }
     }

@@ -179,14 +179,14 @@ fn find_target(target: &ObjectName, from: &[TableRef]) -> Result<Option<Place>, 
 }
 
 /// The FROM clause with the target in it, and the position of the target.
-fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef]) -> Result<(Vec<TableRef>, Place), SqlError> {
+fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef], hints: &[String]) -> Result<(Vec<TableRef>, Place), SqlError> {
     let mut from = from.to_vec();
     if let Some(place) = find_target(target, &from)? {
         return Ok((from, place));
     }
     from.insert(0, TableRef {
         factor: TableFactor::Table {
-            name: target.clone(), system_time: None, tablesample: None, hints: Vec::new(), alias: alias.map(str::to_owned),
+            name: target.clone(), system_time: None, tablesample: None, hints: hints.to_vec(), alias: alias.map(str::to_owned),
         },
         joins: Vec::new(),
     });
@@ -197,7 +197,7 @@ fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef]) -> R
 pub fn from_with_target(
     target: &ObjectName, alias: Option<&str>, from: &[TableRef],
 ) -> Result<(Vec<TableRef>, String), SqlError> {
-    let (from, place) = with_target(target, alias, from)?;
+    let (from, place) = with_target(target, alias, from, &[])?;
     let name = exposed_name(relation(&from, place)).to_owned();
     Ok((from, name))
 }
@@ -495,7 +495,7 @@ pub fn written_table(
     conn: &Connection, vars: &dyn SessionVarsView,
 ) -> Result<WrittenTable, SqlError> {
     let ctx = BindContext::new(conn, vars);
-    let (mut from, place) = with_target(target, alias, from)?;
+    let (mut from, place) = with_target(target, alias, from, &[])?;
     Ok(open(target, &mut from, place, &mut ctes.to_vec(), wanted, &ctx)?.base)
 }
 
@@ -624,6 +624,7 @@ struct Statement<'a> {
     filter: Option<&'a Expr>,
     top: Option<&'a TopClause>,
     output: Option<&'a OutputClause>,
+    hints: &'a [String],
 }
 
 /// An outer join can give a row without a target row.
@@ -652,7 +653,7 @@ fn target_can_be_missing(from: &[TableRef], place: Place) -> bool {
 
 impl Statement<'_> {
     fn read(&self, wanted: Option<&[String]>, ctx: &mut BindContext<'_>) -> Result<Rows, SqlError> {
-        let (mut from, place) = with_target(self.target, self.alias, self.from)?;
+        let (mut from, place) = with_target(self.target, self.alias, self.from, self.hints)?;
         let mut ctes = self.ctes.to_vec();
         let access = open(self.target, &mut from, place, &mut ctes, wanted, ctx)?;
         let qualifier = exposed_name(relation(&from, place)).to_owned();
@@ -755,6 +756,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
         filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+        hints: &stmt.hints,
     };
     let rows = read.read(Some(&updated_columns(stmt)), &mut ctx)?;
     if let Some(out) = &stmt.output {
@@ -790,6 +792,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
         filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+        hints: &stmt.hints,
     };
     let rows = read.read(None, &mut ctx)?;
     rows.access.base.table.accepts(HistoryWrite::Delete, || vars.current_database())?;
@@ -822,7 +825,7 @@ pub fn plan_merge(
 ) -> Result<MergeTarget, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
-    let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, output: None };
+    let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, output: None, hints: &[] };
     let rows = read.read((!written.is_empty()).then_some(written), &mut ctx)?;
     let columns: Vec<_> = rows.access.columns.iter().filter_map(|(name, base)| {
         let column = rows.scope.iter().find(|c| c.display_name.same_name(name))?;

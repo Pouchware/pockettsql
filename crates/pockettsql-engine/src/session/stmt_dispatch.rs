@@ -1,3 +1,5 @@
+use super::row_locks::WrittenRows;
+use pockettsql_catalog::storage_wait::StorageWait;
 use pockettsql_types::collation::Name;
 use pockettsql_parser::CreateTriggerStmt;
 use super::dml_triggers::is_fk_drop_error;
@@ -296,6 +298,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         let start = outputs.len();
+        let _wait = StorageWait::enter(self.storage_limit(), &self.cancel_flag);
         if let Some(name) = command_name(stmt) {
             self.activity.set_command(name);
         }
@@ -307,6 +310,12 @@ impl Session {
             }
             result => result,
         }
+    }
+
+    /// Two sessions can wait for each other in a way that the lock manager
+    /// does not see, so no wait for storage is endless.
+    fn storage_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::try_from(self.lock_timeout_ms).unwrap_or(30_000).min(30_000))
     }
 
     /// Every reading of the clock in a statement returns the same time.
@@ -337,8 +346,7 @@ impl Session {
             || (stmt_is_ddl_like(stmt)
                 && !matches!(stmt, Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. }
                     | Stmt::AlterDatabase { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. }));
-        let limit = u64::try_from(self.lock_timeout_ms).unwrap_or(30_000).min(30_000);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit);
+        let deadline = std::time::Instant::now() + StorageWait::left();
         let mut delay = std::time::Duration::from_millis(1);
         while repeatable
             && !self.transaction.doomed()
@@ -355,6 +363,7 @@ impl Session {
                 result => return result,
             }
         }
+        self.check_attention()?;
         Err(SqlError::lock_timeout(false))
     }
 
@@ -497,6 +506,7 @@ impl Session {
         };
         let mut res = match indexed.filter(|_| executes) {
             Some(table) => self.with_key_warnings(table, outputs, |s, out| s.exec_stmt_inner(stmt, out)),
+            None if executes => self.with_statement_locks(stmt, |s| s.exec_stmt_inner(stmt, outputs)),
             None => self.exec_stmt_inner(stmt, outputs),
         };
         if res.is_err() {
@@ -1197,12 +1207,12 @@ impl Session {
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
         if let Some(dest) = sel.body.into_target() {
-            let result = self.acquire_select_logical_locks(eff_sel, &self.conn).and_then(|()| {
+            let result = (|| {
                 if self.transaction.depth() > 0 && !self.transaction.storage_active() {
                     self.materialize_tx_to_sqlite()?;
                 }
                 self.exec_select_into(eff_sel, dest, outputs)
-            });
+            })();
             self.drop_mstvf_temps(&mstvf_temps);
             result?;
             if self.transaction.depth() > 0 {
@@ -1210,9 +1220,8 @@ impl Session {
             }
             return Ok(FlowSignal::None);
         }
-        let committed = self.committed_reader(eff_sel)?;
+        let committed = self.committed_reader(&eff_sel.table_references())?;
         let reader = committed.as_ref().unwrap_or(&self.conn);
-        self.acquire_select_logical_locks(eff_sel, reader)?;
 
         let planner_cfg = pockettsql_planner::PlannerConfig {
             parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
@@ -1238,6 +1247,7 @@ impl Session {
         let mut rs_opt = if !self.fmtonly
             && !self.has_staged_ops()
             && !self.has_nondefault_planner_set_options()
+            && self.runtime.read().skipped_rows.is_empty()
         {
             match pockettsql_planner::try_plan_and_execute(
                 eff_sel,
@@ -1402,6 +1412,12 @@ impl Session {
         let local = target.table.as_ref().filter(|t| t.object_id > 0);
         let names: Vec<String> = upd.assignments.iter().map(|(name, _)| name.clone()).collect();
         self.check_written_table(local, target.checked, "UPDATE", &upd.target, &names)?;
+        if !target.fires_instead() {
+            self.lock_written_rows(&WrittenRows {
+                target: &upd.target, alias: upd.alias.as_deref(), from: &upd.from, ctes: &upd.ctes,
+                filter: upd.where_clause.as_ref(), top: upd.top.as_ref(), hints: &upd.hints,
+            })?;
+        }
         let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
@@ -1447,6 +1463,12 @@ impl Session {
         let del = sole.as_ref().unwrap_or(del);
         let local = target.table.as_ref().filter(|t| t.object_id > 0);
         self.check_written_table(local, target.checked, "DELETE", &del.target, &[])?;
+        if !target.fires_instead() {
+            self.lock_written_rows(&WrittenRows {
+                target: &del.target, alias: del.alias.as_deref(), from: &del.from, ctes: &del.ctes,
+                filter: del.where_clause.as_ref(), top: del.top.as_ref(), hints: &del.hints,
+            })?;
+        }
         let verb = std::mem::replace(&mut self.current_dml_verb, "DELETE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {

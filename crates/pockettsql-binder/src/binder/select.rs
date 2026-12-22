@@ -1249,6 +1249,9 @@ pub fn collect_rls_predicates(
 ) -> Result<Vec<String>, SqlError> {
     let mut conds = Vec::new();
     for (qual_opt, meta) in aliases {
+        if let Some((_, key)) = ctx.skip_locked.iter().rev().find(|(name, _)| Some(name) == qual_opt.as_ref()) {
+            conds.push(format!("tsql_row_free({}, {key})", meta.object_id));
+        }
         if ctx.active_rls_objects.contains(&meta.object_id) {
             continue;
         }

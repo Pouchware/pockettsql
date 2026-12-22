@@ -67,6 +67,7 @@ mod permissions;
 mod rename;
 mod table_scope;
 mod temp_alter;
+mod row_locks;
 mod row_writes;
 mod schema_binding;
 mod replay;
@@ -338,6 +339,10 @@ pub struct Session {
     next_xml_doc: i32,
     pending_bulk: Option<PendingBulkInsert>,
     pub(crate) cancel_flag: Arc<AtomicBool>,
+    /// The current statement has taken locks.
+    statement_locks: bool,
+    /// The rows that the current statement writes outside of a transaction.
+    statement_rows: Vec<(i64, String)>,
     fmtonly: bool,
     noexec: bool,
     showplan_all: bool,
@@ -889,6 +894,8 @@ impl Session {
             next_xml_doc: 1,
             pending_bulk: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            statement_locks: false,
+            statement_rows: Vec::new(),
             fmtonly: false,
             noexec: false,
             showplan_all: false,

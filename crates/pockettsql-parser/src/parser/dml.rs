@@ -11,7 +11,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_object_name()?
         };
-        self.skip_table_hints()?;
+        let hints = self.parse_table_hints()?;
 
         let columns = if self.check_tok(&TokenKind::LParen)
             && !self.check_kw_at(1, "SELECT")
@@ -61,6 +61,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(InsertStmt {
+            hints,
             ctes: Vec::new(),
             table,
             top,
@@ -165,7 +166,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("UPDATE")?;
         let top = self.parse_top_clause()?;
         let target = self.parse_object_name_or_var()?;
-        self.skip_table_hints()?;
+        let hints = self.parse_table_hints()?;
         self.expect_kw("SET")?;
 
         let mut assignments = Vec::new();
@@ -285,6 +286,7 @@ impl<'a> Parser<'a> {
         let (max_recursion, _) = self.parse_query_options()?;
 
         Ok(UpdateStmt {
+            hints,
             ctes: Vec::new(),
             top,
             target,
@@ -304,9 +306,9 @@ impl<'a> Parser<'a> {
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("FROM");
         let target = self.parse_object_name_or_var()?;
-        self.skip_table_hints()?;
+        let mut hints = self.parse_table_hints()?;
         let alias = self.parse_optional_alias(false)?;
-        self.skip_table_hints()?;
+        hints.extend(self.parse_table_hints()?);
         let output = self.parse_output_clause()?;
         let from = if self.eat_kw("FROM") {
             self.parse_from_list()?
@@ -324,6 +326,7 @@ impl<'a> Parser<'a> {
         let (max_recursion, _) = self.parse_query_options()?;
 
         Ok(DeleteStmt {
+            hints,
             ctes: Vec::new(),
             top,
             target,
@@ -340,9 +343,9 @@ impl<'a> Parser<'a> {
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;
-        self.skip_table_hints()?;
+        let mut hints = self.parse_table_hints()?;
         let target_alias = self.parse_optional_alias(false)?;
-        self.skip_table_hints()?;
+        hints.extend(self.parse_table_hints()?);
         self.expect_kw("USING")?;
         let source = self.parse_table_factor()?;
         self.expect_kw("ON")?;
@@ -418,6 +421,7 @@ impl<'a> Parser<'a> {
         let output = self.parse_output_clause()?;
         let (max_recursion, _) = self.parse_query_options()?;
         Ok(MergeStmt {
+            hints,
             ctes: Vec::new(),
             top,
             target,

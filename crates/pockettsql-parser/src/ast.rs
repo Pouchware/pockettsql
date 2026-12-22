@@ -998,6 +998,8 @@ pub struct MergeStmt {
     pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub target: ObjectName,
+    /// The table hints of the target.
+    pub hints: Vec<String>,
     pub target_alias: Option<String>,
     pub source: TableFactor,
     pub on: Expr,
@@ -1204,6 +1206,8 @@ pub struct OutputClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: ObjectName,
+    /// The table hints of the target.
+    pub hints: Vec<String>,
     /// Only when the target is one of them.
     pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
@@ -1254,6 +1258,8 @@ pub struct UpdateStmt {
     pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub target: ObjectName,
+    /// The table hints of the target.
+    pub hints: Vec<String>,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
     pub var_assignments: Vec<VarAssignment>,
@@ -1270,6 +1276,8 @@ pub struct DeleteStmt {
     pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub target: ObjectName,
+    /// The table hints of the target.
+    pub hints: Vec<String>,
     pub alias: Option<String>,
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,

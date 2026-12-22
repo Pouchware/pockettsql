@@ -25,6 +25,13 @@ pub(super) struct WriteTarget {
     pub checks: Option<(TableMeta, Vec<ViewCheck>)>,
 }
 
+impl WriteTarget {
+    /// A trigger runs instead of the write.
+    pub fn fires_instead(&self) -> bool {
+        self.instead_of.is_some()
+    }
+}
+
 /// The rows of a plan, in a TEMP table.
 struct Evaluated<'p> {
     plan: &'p RowPlan,
@@ -41,12 +48,20 @@ struct Images {
 /// An alias of the only table in the statement needs no FROM clause.
 pub(super) fn sole_update(upd: &UpdateStmt) -> Option<UpdateStmt> {
     let (name, alias) = sole_target(&upd.target, &upd.from).filter(|(n, _)| !is_cte(n, &upd.ctes))?;
-    Some(UpdateStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..upd.clone() })
+    Some(UpdateStmt { target: name.clone(), alias: alias.cloned(), hints: target_hints(&upd.hints, &upd.from), from: Vec::new(), ..upd.clone() })
+}
+
+fn target_hints(own: &[String], from: &[TableRef]) -> Vec<String> {
+    let mut hints = own.to_vec();
+    if let [TableRef { factor: pockettsql_parser::TableFactor::Table { hints: named, .. }, .. }] = from {
+        hints.extend(named.iter().cloned());
+    }
+    hints
 }
 
 pub(super) fn sole_delete(del: &DeleteStmt) -> Option<DeleteStmt> {
     let (name, alias) = sole_target(&del.target, &del.from).filter(|(n, _)| !is_cte(n, &del.ctes))?;
-    Some(DeleteStmt { target: name.clone(), alias: alias.cloned(), from: Vec::new(), ..del.clone() })
+    Some(DeleteStmt { target: name.clone(), alias: alias.cloned(), hints: target_hints(&del.hints, &del.from), from: Vec::new(), ..del.clone() })
 }
 
 pub(super) fn skipped_trigger(view: &ObjectName) -> SqlError {
@@ -417,6 +432,7 @@ impl Session {
         &mut self, upd: &UpdateStmt, target: &WriteTarget, outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let probe = DeleteStmt {
+            hints: upd.hints.clone(),
             ctes: upd.ctes.clone(), top: upd.top.clone(), target: upd.target.clone(), alias: upd.alias.clone(),
             output: None, from: upd.from.clone(), where_clause: upd.where_clause.clone(), max_recursion: upd.max_recursion,
         };

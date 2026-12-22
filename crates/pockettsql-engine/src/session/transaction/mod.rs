@@ -19,8 +19,8 @@ pub(super) struct Resources {
     // Never share a committed reader across logical transactions.
     committed_reader: Option<(u64, Connection)>,
     archive: Option<publication::Record>,
-    snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
-    touched_rows: Vec<(i64, String)>,
+    pub(super) snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
+    pub(super) touched_rows: Vec<(i64, String)>,
     staged_ops: Vec<StagedTxOp>,
     // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
     bulk_untrusted: Vec<(&'static str, i64, i64)>,
@@ -32,16 +32,6 @@ pub(super) struct Resources {
 // outer transaction name, in contrast, is matched exactly.
 fn savepoint_key(name: &str) -> String {
     pockettsql_types::Collation::default().fold(name.trim_end_matches(' '))
-}
-
-// Autocommit locks survive every exit from the statement, including errors.
-// Explicit transactions release their own locks at COMMIT or ROLLBACK.
-pub(super) struct StatementLocks(Arc<pockettsql_catalog::Instance>, u64);
-
-impl Drop for StatementLocks {
-    fn drop(&mut self) {
-        self.0.lock_manager.release_all(self.1);
-    }
 }
 
 // A duplicate key can commit allocation state while rejecting every row.
@@ -491,11 +481,8 @@ impl Session {
         // Bulk data can arrive long after INSERT BULK. Acquire logical locks
         // before taking the SQLite writer, just as for a regular INSERT.
         let persistent = !pending.is_temp && count > 0;
-        let _locks = persistent.then(|| self.statement_write_locks()).flatten();
-        if persistent && (self.transaction.depth() > 0 || _locks.is_some()) {
-            self.lock_write_keys(tm.object_id, &tm.table_name, Vec::new())
-                .map_err(|error| self.write_lock_error(error))?;
-        }
+        let _locks = persistent.then(|| self.lock_bulk_rows(tm.object_id)).transpose()
+            .map_err(|error| self.write_lock_error(error))?.flatten();
         self.check_attention()?;
         let mut generated = None;
         let mut conflict = None;
@@ -1795,7 +1782,7 @@ impl Session {
     // A TEMP write can pin a main-database snapshot even though this
     // transaction has no changes there. READ COMMITTED needs a statement
     // snapshot after the writer releases its lock, not the TEMP snapshot.
-    pub(super) fn committed_reader(&mut self, sel: &SelectStmt) -> Result<Option<Connection>, SqlError> {
+    pub(super) fn committed_reader(&mut self, refs: &[&ObjectName]) -> Result<Option<Connection>, SqlError> {
         if self.transaction.depth() == 0 || !self.transaction.storage_active()
             || self.isolation_level != IsolationLevel::ReadCommitted
             || self.has_staged_ops() || self.transaction.schema_changed()
@@ -1812,7 +1799,6 @@ impl Session {
         if self.conn.db_name(2).is_ok() {
             return Ok(None);
         }
-        let refs = sel.table_references();
         if refs.is_empty() || refs.iter().any(|name| is_temp_or_var_obj(name)
             || name.db_name().is_some()
             || name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys"))) {
@@ -1848,147 +1834,6 @@ impl Session {
         }
     }
 
-    pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt, reader: &Connection) -> Result<(), SqlError> {
-        let explicit = self.transaction.depth() > 0;
-        let contended = self.instance.lock_manager.has_holders();
-        if !explicit && !contended {
-            return Ok(());
-        }
-        let SetExpr::Query(q) = &sel.body else {
-            return Ok(());
-        };
-        let db_now = self.current_db();
-        for tref in &q.from {
-            for f in tref.relations() {
-                let TableFactor::Table { name, hints, .. } = f else {
-                    continue;
-                };
-                if is_temp_or_var_obj(name) {
-                    continue;
-                }
-                let has_nolock = hints
-                    .iter()
-                    .any(|h| h == "NOLOCK" || h == "READUNCOMMITTED");
-                if has_nolock || self.isolation_level == IsolationLevel::ReadUncommitted {
-                    continue;
-                }
-                let retain = explicit && (hints.iter().any(|h| matches!(h.as_str(),
-                    "XLOCK" | "UPDLOCK" | "HOLDLOCK" | "REPEATABLEREAD" | "SERIALIZABLE"))
-                    || matches!(self.isolation_level, IsolationLevel::RepeatableRead | IsolationLevel::Serializable));
-                let mode = if !retain {
-                    let locking_read = hints.iter().any(|h| h == "READCOMMITTEDLOCK")
-                        || (self.isolation_level == IsolationLevel::ReadCommitted
-                            && !self.instance.snapshot_manager.db_flags(&db_now).1);
-                    (contended && locking_read).then_some(LockMode::ReadProbe)
-                } else if hints.iter().any(|h| h == "XLOCK") {
-                    Some(LockMode::Exclusive)
-                } else if hints.iter().any(|h| h == "UPDLOCK") {
-                    Some(LockMode::Update)
-                } else {
-                    Some(LockMode::Shared)
-                };
-                let Some(lock_mode) = mode else {
-                    continue;
-                };
-                let schema = name.schema_name().unwrap_or("dbo");
-                let Some(tm) = find_table(reader, schema, name.table_name())? else {
-                    continue;
-                };
-                // Probe matching rowids on filtered single-table SELECT so disjoint rows do not block each other.
-                let mut row_locked = false;
-                if q.from.len() == 1
-                    && tref.joins.is_empty()
-                    && let Some(w) = &q.where_clause
-                    && let Some(first_col) = tm.columns.first()
-                {
-                    let rowid_sel = SelectStmt {
-                        ctes: sel.ctes.clone(),
-                        xml_namespaces: Vec::new(),
-                        body: SetExpr::Query(QuerySpec {
-                            distinct: false,
-                            top: q.top.clone(),
-                            projection: vec![SelectItem::Expr {
-                                expr: Expr::Ident(first_col.name.clone()),
-                                alias: None,
-                            }],
-                            into: None,
-                            from: vec![pockettsql_parser::TableRef {
-                                factor: TableFactor::Table {
-                                    name: name.clone(),
-                                    system_time: None,
-                                    tablesample: None,
-                                    hints: Vec::new(),
-                                    alias: None,
-                                },
-                                joins: Vec::new(),
-                            }],
-                            where_clause: Some(w.clone()),
-                            group_by: Vec::new(),
-                            group_by_sets: None,
-                            having: None,
-                            window_defs: Vec::new(),
-                        }),
-                        order_by: Vec::new(),
-                        offset: None,
-                        fetch: None,
-                        for_json: None,
-                        for_xml: None,
-                        max_recursion: sel.max_recursion,
-                        query_hints: Default::default(),
-                    };
-                    if let Ok(key) = tm.storage_rowid()
-                        && let Ok(b) = bind_select(&rowid_sel, reader, self)
-                        && let Some(from_idx) = b.sql.find(" FROM ")
-                    {
-                        let probe_sql = format!("SELECT {key}{}", &b.sql[from_idx..]);
-                        let sqlite_params: Vec<rusqlite::types::Value> =
-                            b.params.iter().map(sql_value_to_sqlite_param).collect();
-                        let probe = || -> rusqlite::Result<Vec<i64>> {
-                            let mut st = reader.prepare(&probe_sql)?;
-                            st.query_map(rusqlite::params_from_iter(sqlite_params.iter()), |r| r.get(0))?.collect()
-                        };
-                        if let Ok(ids) = probe() {
-                            for rid in ids {
-                                self.instance.lock_manager.acquire(
-                                    self.session_id,
-                                    LockKey::row(&db_now, tm.object_id, rid.to_string()),
-                                    lock_mode,
-                                    self.lock_wait(),
-                                )?;
-                                row_locked = true;
-                            }
-                        }
-                    }
-                }
-                if !row_locked {
-                    self.instance.lock_manager.acquire(
-                        self.session_id,
-                        LockKey::table(&db_now, tm.object_id),
-                        lock_mode,
-                        self.lock_wait(),
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn storage_key_for_lock(&self, oid: i64) -> Result<&'static str, SqlError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT name FROM __sys_columns WHERE object_id=?1 AND lower(name) IN ('rowid','_rowid_','oid')"
-        ).map_err(|e| self.map_sqlite_err(e))?;
-        let names = stmt.query_map([oid], |r| r.get::<_,String>(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e| self.map_sqlite_err(e))?;
-        pockettsql_catalog::schema::storage_rowid(names.iter().map(String::as_str))
-    }
-
-    pub(super) fn statement_write_locks(&self) -> Option<StatementLocks> {
-        (self.transaction.depth() == 0 && (self.lock_timeout_ms >= 0
-            || self.instance.lock_manager.has_holders()
-            || self.instance.snapshot_manager.has_snapshot_activity()))
-            .then(|| StatementLocks(Arc::clone(&self.instance), self.session_id))
-    }
-
     pub(super) fn write_lock_error(&self, error: SqlError) -> SqlError {
         if error.is_attention() {
             error.with_origin(pockettsql_types::error::ErrorOrigin::Attention {
@@ -1997,101 +1842,6 @@ impl Session {
         } else {
             error
         }
-    }
-
-    pub(super) fn acquire_write_logical_locks_and_check_snapshot(
-        &mut self,
-        bound: &pockettsql_binder::BoundWrite,
-        sqlite_params: &[rusqlite::types::Value],
-    ) -> Result<Vec<(i64, String)>, SqlError> {
-        let Some(oid) = self.current_dml_target_oid else {
-            return Ok(Vec::new());
-        };
-        let meta_info: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT name, physical_name FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
-                params![oid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let Some((tname, phys)) = meta_info else {
-            return Ok(Vec::new());
-        };
-
-        let mut target_row_keys: Vec<String> = Vec::new();
-        if let Some(where_idx) = bound.sql.find(" WHERE ")
-            && (bound.sql.starts_with("UPDATE ") || bound.sql.starts_with("DELETE FROM "))
-            && let Ok(key) = self.storage_key_for_lock(oid)
-        {
-            let where_part = &bound.sql[where_idx..];
-            let (rewritten_where, probe_params) = remap_sqlite_numbered_params(where_part, sqlite_params);
-            let probe_sql = format!(
-                "SELECT {key} FROM {}{}",
-                sqlite_table_ref(&phys),
-                rewritten_where
-            );
-            // The lock probe is an optimization. If it cannot enumerate
-            // every row, discard the entire prefix and lock the table.
-            let probe = || -> rusqlite::Result<Vec<String>> {
-                let mut st = self.conn.prepare(&probe_sql)?;
-                let rows = st.query_map(rusqlite::params_from_iter(probe_params.iter()), |r| {
-                    r.get::<_, i64>(0).map(|rid| rid.to_string())
-                })?;
-                rows.collect()
-            };
-            if let Ok(keys) = probe() {
-                target_row_keys = keys;
-            }
-        }
-        self.lock_write_keys(oid, &tname, target_row_keys)
-    }
-
-    fn lock_write_keys(
-        &mut self,
-        oid: i64,
-        tname: &str,
-        mut target_row_keys: Vec<String>,
-    ) -> Result<Vec<(i64, String)>, SqlError> {
-        let db_now = self.current_db();
-        if target_row_keys.is_empty() {
-            target_row_keys.push("__table__".to_string());
-        }
-
-        if self.isolation_level == IsolationLevel::Snapshot
-            && let Some(snap_ver) = &self.tx_resources.snapshot_ver
-        {
-            for rk in &target_row_keys {
-                self.instance.snapshot_manager.check_write_conflict(
-                    &db_now,
-                    oid,
-                    rk,
-                    snap_ver,
-                    tname,
-                )?;
-            }
-        }
-        for rk in &target_row_keys {
-            let lkey = if rk == "__table__" {
-                LockKey::table(&db_now, oid)
-            } else {
-                LockKey::row(&db_now, oid, rk.clone())
-            };
-            self.instance.lock_manager.acquire(
-                self.session_id,
-                lkey,
-                LockMode::Exclusive,
-                self.lock_wait(),
-            )?;
-            if self.transaction.depth() > 0 {
-                self.tx_resources.touched_rows.push((oid, rk.clone()));
-            }
-        }
-        if self.transaction.depth() > 0 {
-            return Ok(Vec::new());
-        }
-        Ok(target_row_keys.into_iter().map(|rk| (oid, rk)).collect())
     }
 
     /// Multi-step writes can mutate storage before entering run_bound_write.

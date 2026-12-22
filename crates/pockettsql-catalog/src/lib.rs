@@ -8,6 +8,7 @@ pub mod functions;
 pub mod hierarchy;
 pub mod instance;
 pub mod locks;
+pub mod storage_wait;
 pub mod replication;
 pub mod schema;
 pub mod spatial;

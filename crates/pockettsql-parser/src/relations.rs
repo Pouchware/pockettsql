@@ -1,11 +1,28 @@
 //! Syntactic table references for pre-bind checks. Catalog expansion of
 //! synonyms, views and functions still belongs to the binder.
+use std::borrow::Cow;
+
 use crate::ast::*;
+
+/// One query of a statement, for the locks on the rows that it reads.
+#[derive(Debug)]
+pub struct ReadQuery<'a> {
+    /// The common table expressions that the query can name.
+    pub ctes: Vec<&'a Cte>,
+    pub from: Cow<'a, [TableRef]>,
+    pub filter: Option<&'a Expr>,
+    /// Only when it limits the rows of the tables and not of groups.
+    pub top: Option<&'a TopClause>,
+    pub order_by: &'a [OrderByExpr],
+    /// The table that the statement writes, with its alias.
+    pub target: Option<(&'a ObjectName, Option<&'a str>)>,
+}
 
 #[derive(Default)]
 pub(crate) struct Relations<'a> {
     names: Vec<&'a ObjectName>,
-    ctes: Vec<&'a str>,
+    ctes: Vec<&'a Cte>,
+    queries: Vec<ReadQuery<'a>>,
     /// The uses of NEXT VALUE FOR, each with the error of its place.
     pub(crate) sequences: Vec<(&'a ObjectName, Option<&'a WindowSpec>, Option<i32>)>,
     place: Option<i32>,
@@ -53,9 +70,21 @@ impl SelectStmt {
         r.select(self);
         r.names
     }
+
+    /// This query and the queries in it.
+    pub fn read_queries(&self) -> Vec<ReadQuery<'_>> {
+        let mut r = Relations::default();
+        r.select(self);
+        r.queries
+    }
 }
 
 impl Stmt {
+    /// The queries of this statement, without the statements that it contains.
+    pub fn read_queries(&self) -> Vec<ReadQuery<'_>> {
+        Relations::of(self).queries
+    }
+
     /// What this statement reads, without the statements that it contains.
     pub fn reads(&self) -> Reads<'_> {
         Relations::of(self).reads
@@ -116,6 +145,7 @@ impl<'a> Relations<'a> {
             Stmt::SelectAssign(q) => {
                 r.with(&q.ctes);
                 r.has_source = !q.from.is_empty();
+                r.reads_rows(&q.from, q.where_clause.as_ref(), q.top.as_ref().filter(|_| q.group_by.is_empty() && !q.distinct), &q.order_by);
                 r.enter(|r| {
                     r.top(&q.top);
                     r.exprs(q.assignments.iter().map(|(_, e)| e));
@@ -164,9 +194,18 @@ impl<'a> Relations<'a> {
     }
 
     fn reads_table(&mut self, name: &'a ObjectName, alias: Option<&'a str>, written: bool) {
-        let cte = name.parts.len() == 1 && self.ctes.iter().any(|c| c.eq_ignore_ascii_case(name.table_name()));
+        let cte = name.parts.len() == 1 && self.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name.table_name()));
         if !cte && let Some(scope) = self.scope() {
             scope.tables.push(ReadTable { name, alias, written });
+        }
+    }
+
+    fn reads_rows(
+        &mut self, from: impl Into<Cow<'a, [TableRef]>>, filter: Option<&'a Expr>, top: Option<&'a TopClause>, order_by: &'a [OrderByExpr],
+    ) {
+        let from = from.into();
+        if !from.is_empty() {
+            self.queries.push(ReadQuery { ctes: self.ctes.clone(), from, filter, top, order_by, target: None });
         }
     }
 
@@ -199,6 +238,8 @@ impl<'a> Relations<'a> {
             }
             Stmt::Update(u) => {
                 r.with(&u.ctes);
+                r.reads_rows(&u.from, u.where_clause.as_ref(), None, &[]);
+                r.writes_first(&u.target, u.alias.as_deref(), &u.from);
                 r.target(&u.target, &u.from, u.alias.as_deref());
                 r.top(&u.top);
                 r.output(&u.output);
@@ -208,6 +249,8 @@ impl<'a> Relations<'a> {
             }
             Stmt::Delete(d) => {
                 r.with(&d.ctes);
+                r.reads_rows(&d.from, d.where_clause.as_ref(), None, &[]);
+                r.writes_first(&d.target, d.alias.as_deref(), &d.from);
                 r.target(&d.target, &d.from, d.alias.as_deref());
                 r.top(&d.top);
                 r.output(&d.output);
@@ -215,6 +258,7 @@ impl<'a> Relations<'a> {
             }
             Stmt::Merge(m) => {
                 r.with(&m.ctes);
+                r.reads_rows(vec![TableRef { factor: m.source.clone(), joins: Vec::new() }], None, None, &[]);
                 r.table(&m.target);
                 r.reads_table(&m.target, m.target_alias.as_deref(), true);
                 r.top(&m.top);
@@ -243,12 +287,19 @@ impl<'a> Relations<'a> {
         }
     }
 
+    /// The query of an UPDATE or DELETE with a FROM clause has a target.
+    fn writes_first(&mut self, target: &'a ObjectName, alias: Option<&'a str>, from: &[TableRef]) {
+        if !from.is_empty() && let Some(query) = self.queries.last_mut() {
+            query.target = Some((target, alias));
+        }
+    }
+
     fn table(&mut self, n: &'a ObjectName) {
         if n.parts.len() != 1
             || !self
                 .ctes
                 .iter()
-                .any(|c| c.eq_ignore_ascii_case(n.table_name()))
+                .any(|c| c.name.eq_ignore_ascii_case(n.table_name()))
         {
             self.names.push(n);
         }
@@ -263,7 +314,7 @@ impl<'a> Relations<'a> {
     }
     fn with(&mut self, ctes: &'a [Cte]) {
         for cte in ctes {
-            self.ctes.push(&cte.name);
+            self.ctes.push(cte);
             self.within(11719, |r| r.select(&cte.query));
         }
     }
@@ -271,7 +322,11 @@ impl<'a> Relations<'a> {
         let depth = self.ctes.len();
         self.with(&q.ctes);
         let first = self.reads.scopes.len();
+        let own = self.queries.len();
         self.set(&q.body);
+        if matches!(&q.body, SetExpr::Query(spec) if !spec.from.is_empty()) {
+            self.queries[own].order_by = &q.order_by;
+        }
         // The order of a single query sees its tables.
         let source = self.has_source;
         self.has_source |= matches!(&q.body, SetExpr::Query(spec) if !spec.from.is_empty());
@@ -297,6 +352,8 @@ impl<'a> Relations<'a> {
     }
     fn query(&mut self, q: &'a QuerySpec) {
         let outer = std::mem::replace(&mut self.has_source, !q.from.is_empty());
+        self.reads_rows(&q.from, q.where_clause.as_ref(),
+            q.top.as_ref().filter(|_| !q.distinct && q.group_by.is_empty() && q.having.is_none()), &[]);
         self.top(&q.top);
         self.items(&q.projection);
         self.sources(&q.from);

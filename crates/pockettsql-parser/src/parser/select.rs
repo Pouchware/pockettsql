@@ -1215,6 +1215,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_table_factor_inner(&mut self) -> Result<TableFactor, SqlError> {
+        // The ODBC escape for an outer join.
+        if self.check_tok(&TokenKind::LBrace) && self.check_kw_at(1, "OJ") {
+            self.pos += 2;
+            let inner = self.parse_table_ref()?;
+            self.expect_tok(&TokenKind::RBrace)?;
+            return Ok(TableFactor::Nested(Box::new(inner)));
+        }
         if self.eat_tok(&TokenKind::LParen) {
             if self.eat_kw("VALUES") {
                 let mut rows = Vec::new();

@@ -1131,6 +1131,16 @@ impl Session {
             };
             return self.run_exec_stmt(&named, outputs);
         }
+        if let Some(user) = &exec_stmt.as_user {
+            // The user lasts as long as the batch, also when it fails.
+            let depth = self.user_stack.len();
+            self.exec_stmt(&Stmt::ExecuteAsUser(user.clone()), &mut Vec::new())?;
+            let batch = ExecStmt { as_user: None, ..exec_stmt.clone() };
+            let result = self.run_exec_stmt(&batch, outputs);
+            self.user_stack.truncate(depth);
+            self.sync_runtime_user();
+            return result;
+        }
         if let Some(srv_name) = &exec_stmt.at_server {
             let cfg = self.instance.get_linked_server(srv_name)?.ok_or_else(|| {
                 SqlError::new(

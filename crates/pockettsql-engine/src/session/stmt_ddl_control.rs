@@ -25,10 +25,15 @@ impl Session {
                                 TriggerEvent::Update => "UPDATE",
                                 TriggerEvent::Delete => "DELETE",
                             };
-                            crate::security::check_object_permission_with_chain(
-                                &self.conn, &self.current_db(), self.current_user_name(), oid,
-                                permission, self.ownership_chain_schema.as_deref(),
-                            )?;
+                            let updated = m.when_clauses.iter().filter_map(|when| match when {
+                                pockettsql_parser::MergeWhen::Matched { action, .. }
+                                | pockettsql_parser::MergeWhen::NotMatchedBySource { action, .. } => Some(action),
+                                pockettsql_parser::MergeWhen::NotMatchedByTarget { .. } => None,
+                            }).filter_map(|action| match action {
+                                pockettsql_parser::MergeMatchedAction::Update(items) if permission == "UPDATE" => Some(items),
+                                _ => None,
+                            }).flatten().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+                            self.require_named(oid, permission, &updated)?;
                         }
                     }
                 }
@@ -492,24 +497,40 @@ impl Session {
                 permissions,
                 class,
                 target,
-                principal,
+                principals,
             } => {
+                if permissions.iter().any(|(name, _)| matches!(name.as_str(), "ALL" | "ALL PRIVILEGES")) {
+                    outputs.push(ExecOutput::info(4628, 0, 2,
+                        "The ALL permission is deprecated and maintained only for compatibility. It DOES NOT imply ALL permissions defined on the entity."));
+                }
+                let fixed = |name: &String| ["sa", "dbo", "sys", "information_schema"].iter().any(|p| p.same_name(name))
+                    || name.same_name(self.current_user_name());
+                if principals.iter().any(fixed) {
+                    outputs.push(ExecOutput::info(4624, 0, 2,
+                        "Cannot grant, deny, or revoke permissions to sa, dbo, entity owner, information_schema, sys, or yourself."));
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
+                }
                 crate::security::check_security_admin(
                     &self.conn,
                     self.current_user_name(),
                     self.is_current_principal_sysadmin(),
-                )?;
+                ).map_err(|e| match target {
+                    Some(name) if *class == pockettsql_parser::SecurableClass::Object => SqlError::new(15151, 16, 1, format!(
+                        "Cannot find the object '{}', because it does not exist or you do not have permission.", name.table_name())),
+                    _ => e,
+                })?;
                 if let Err(err) = crate::security::exec_permission_stmt(
                     &self.conn,
-                    kind,
+                    *kind,
                     &self.current_db(),
                     permissions,
                     *class,
                     target.as_ref(),
-                    principal,
+                    principals,
                 ) && !(err.number == 15151
                     && target.is_none()
-                    && self.instance.login_exists(principal))
+                    && principals.iter().all(|name| self.instance.login_exists(name)))
                 {
                     return Err(err);
                 }

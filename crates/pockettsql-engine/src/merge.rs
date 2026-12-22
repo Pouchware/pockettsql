@@ -589,7 +589,6 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         query_hints: Default::default(),
     };
     let sel = select(vec![SelectItem::Wildcard]);
-    sess.check_select_permissions(&sel)?;
     let bound = bind_select(&sel, sess.conn(), sess)?;
     let mut qualifiers = Vec::with_capacity(bound.columns.len());
     for name in &names {

@@ -627,6 +627,17 @@ CREATE TABLE IF NOT EXISTS __sys_permissions (
     PRIMARY KEY (class_desc, major_id, grantee_principal_id, permission_name)
 );
 
+-- A permission on one column. State R takes the column out of a permission on
+-- the whole object.
+CREATE TABLE IF NOT EXISTS __sys_column_permissions (
+    major_id INTEGER NOT NULL,
+    column_id INTEGER NOT NULL,
+    grantee_principal_id INTEGER NOT NULL,
+    permission_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    state TEXT NOT NULL,
+    PRIMARY KEY (major_id, column_id, grantee_principal_id, permission_name)
+);
+
 CREATE TABLE IF NOT EXISTS __sys_security_policies (
     object_id INTEGER PRIMARY KEY AUTOINCREMENT,
     schema_id INTEGER NOT NULL,

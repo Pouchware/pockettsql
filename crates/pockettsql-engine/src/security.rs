@@ -85,6 +85,8 @@ pub(crate) fn exec_drop_user(
         params![pid],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute("DELETE FROM __sys_column_permissions WHERE grantee_principal_id = ?1", params![pid])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute(
         "DELETE FROM __sys_principals WHERE principal_id = ?1",
         params![pid],
@@ -187,6 +189,8 @@ pub(crate) fn exec_drop_role(
         params![pid],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute("DELETE FROM __sys_column_permissions WHERE grantee_principal_id = ?1", params![pid])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute(
         "DELETE FROM __sys_principals WHERE principal_id = ?1",
         params![pid],
@@ -223,12 +227,12 @@ pub(crate) fn exec_alter_role(
 
 pub(crate) fn exec_permission_stmt(
     conn: &Connection,
-    kind: &PermKind,
+    kind: PermKind,
     db_name: &str,
-    permissions: &[String],
+    permissions: &[(String, Vec<String>)],
     class: SecurableClass,
     target: Option<&ObjectName>,
-    principal: &str,
+    principals: &[String],
 ) -> Result<(), SqlError> {
     let (class_desc, major_id) = if let Some(obj) = target {
         let name = obj.table_name();
@@ -268,37 +272,154 @@ pub(crate) fn exec_permission_stmt(
     } else {
         ("DATABASE", 0)
     };
-    let pid = find_principal_id(conn, principal, None)?
+    let internal = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    let find_grantee = |name: &str| find_principal_id(conn, name, None)?
         .ok_or_else(|| SqlError::new(15151, 16, 1, format!(
-            "Cannot find the user '{principal}', because it does not exist or you do not have permission.")))?;
-
-    for perm in permissions {
-        let perm_up = perm.to_ascii_uppercase();
-        match kind {
-            PermKind::Grant => {
-                conn.execute(
-                    "INSERT OR REPLACE INTO __sys_permissions (class_desc, major_id, grantee_principal_id, permission_name, state) VALUES (?1, ?2, ?3, ?4, 'G')",
-                    params![class_desc, major_id, pid, perm_up],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+            "Cannot find the user '{name}', because it does not exist or you do not have permission.")));
+    let grantees = principals.iter().map(|name| find_grantee(name)).collect::<Result<Vec<_>, _>>()?;
+    let mut entries: Vec<(String, &[String])> = Vec::new();
+    for (name, columns) in permissions {
+        match name.as_str() {
+            "ALL" | "ALL PRIVILEGES" => entries.extend(all_permissions(conn, class_desc, major_id)?.iter()
+                .filter(|p| columns.is_empty() || matches!(**p, "SELECT" | "UPDATE" | "REFERENCES"))
+                .map(|p| ((*p).to_owned(), columns.as_slice()))),
+            "EXEC" => entries.push(("EXECUTE".into(), columns)),
+            _ => entries.push((name.clone(), columns)),
+        }
+    }
+    let state = match kind { PermKind::Grant => "G", PermKind::Deny => "D", PermKind::Revoke => "R" };
+    for (permission, columns) in &entries {
+        let mut ids = Vec::with_capacity(columns.len());
+        for column in *columns {
+            let id: Option<i64> = conn.query_row(
+                "SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![major_id, column], |r| r.get(0)).optional().map_err(internal)?;
+            ids.push(id.ok_or_else(|| SqlError::new(4615, 16, 1, format!("Invalid column name '{column}'.")))?);
+        }
+        for pid in &grantees {
+            let whole: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE class_desc = ?1 AND major_id = ?2 AND grantee_principal_id = ?3 AND permission_name = ?4)",
+                params![class_desc, major_id, pid, permission], |r| r.get(0)).map_err(internal)?;
+            for id in &ids {
+                // A column needs its own entry to differ from the object.
+                if kind == PermKind::Revoke && !whole {
+                    conn.execute(
+                        "DELETE FROM __sys_column_permissions WHERE major_id = ?1 AND column_id = ?2 AND grantee_principal_id = ?3 AND permission_name = ?4",
+                        params![major_id, id, pid, permission]).map_err(internal)?;
+                } else {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO __sys_column_permissions (major_id, column_id, grantee_principal_id, permission_name, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![major_id, id, pid, permission, state]).map_err(internal)?;
+                }
             }
-            PermKind::Deny => {
-                conn.execute(
-                    "INSERT OR REPLACE INTO __sys_permissions (class_desc, major_id, grantee_principal_id, permission_name, state) VALUES (?1, ?2, ?3, ?4, 'D')",
-                    params![class_desc, major_id, pid, perm_up],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+            if !ids.is_empty() {
+                continue;
             }
-            PermKind::Revoke => {
+            // A statement on the whole object replaces what its columns had.
+            if class_desc == "OBJECT_OR_COLUMN" {
                 conn.execute(
-                    "DELETE FROM __sys_permissions WHERE class_desc = ?1 AND major_id = ?2 AND grantee_principal_id = ?3 AND permission_name = ?4 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                    params![class_desc, major_id, pid, perm_up],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+                    "DELETE FROM __sys_column_permissions WHERE major_id = ?1 AND grantee_principal_id = ?2 AND permission_name = ?3",
+                    params![major_id, pid, permission]).map_err(internal)?;
+            }
+            if kind == PermKind::Revoke {
+                conn.execute(
+                    "DELETE FROM __sys_permissions WHERE class_desc = ?1 AND major_id = ?2 AND grantee_principal_id = ?3 AND permission_name = ?4",
+                    params![class_desc, major_id, pid, permission]).map_err(internal)?;
+            } else {
+                conn.execute(
+                    "INSERT OR REPLACE INTO __sys_permissions (class_desc, major_id, grantee_principal_id, permission_name, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![class_desc, major_id, pid, permission, state]).map_err(internal)?;
             }
         }
     }
     Ok(())
+}
+
+/// The permissions that ALL stands for.
+fn all_permissions(conn: &Connection, class_desc: &str, major_id: i64) -> Result<&'static [&'static str], SqlError> {
+    if class_desc == "DATABASE" {
+        return Ok(&["BACKUP DATABASE", "BACKUP LOG", "CREATE DATABASE", "CREATE DEFAULT", "CREATE FUNCTION",
+            "CREATE PROCEDURE", "CREATE RULE", "CREATE TABLE", "CREATE VIEW"]);
+    }
+    let kind: Option<String> = conn.query_row("SELECT object_type FROM __sys_modules WHERE object_id = ?1", [major_id], |r| r.get(0))
+        .optional().map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(match kind.as_deref().map(str::trim) {
+        Some("P") => &["EXECUTE"],
+        Some("FN") => &["EXECUTE", "REFERENCES"],
+        _ => &["DELETE", "INSERT", "REFERENCES", "SELECT", "UPDATE"],
+    })
+}
+
+/// The columns that a statement needs a permission on.
+#[derive(Clone, Copy)]
+pub(crate) enum Columns<'a> {
+    All,
+    Some(&'a std::collections::BTreeSet<i64>),
+}
+
+/// Check a permission that the columns of the object can have on their own.
+pub(crate) fn check_columns(
+    conn: &Connection, db_name: &str, user: &str, object_id: i64, perm: &str, columns: Columns<'_>, chain: Option<&str>,
+) -> Result<(), SqlError> {
+    let whole = check_object_permission_with_chain(conn, db_name, user, object_id, perm, chain);
+    let internal = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    let any: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_column_permissions WHERE major_id = ?1 AND permission_name = ?2)",
+        params![object_id, perm], |r| r.get(0)).map_err(internal)?;
+    if !any {
+        return whole;
+    }
+    let (schema, name): (String, String) = conn.query_row(
+        "SELECT s.name, o.name FROM (SELECT object_id, schema_id, name FROM __sys_tables
+                                     UNION ALL SELECT object_id, schema_id, name FROM __sys_modules) o
+         JOIN __sys_schemas s ON s.schema_id = o.schema_id WHERE o.object_id = ?1",
+        [object_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(internal)?;
+    let principals = collect_principal_and_roles(conn, user);
+    if chain.is_some_and(|chain| chain.same_name(&schema)) || principals.iter().any(|(_, role)| role.eq_ignore_ascii_case("db_owner")) {
+        return Ok(());
+    }
+    // Each principal has one answer for a column: its own entry, or that of the object.
+    let mut entries = conn.prepare(
+        "SELECT c.column_id, c.name,
+                COALESCE((SELECT state FROM __sys_column_permissions p WHERE p.major_id = c.object_id AND p.column_id = c.column_id
+                              AND p.grantee_principal_id = ?2 AND p.permission_name = ?3),
+                         (SELECT state FROM __sys_permissions p WHERE p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = c.object_id
+                              AND p.grantee_principal_id = ?2 AND p.permission_name = ?3)),
+                EXISTS(SELECT 1 FROM __sys_column_permissions p WHERE p.major_id = c.object_id
+                              AND p.grantee_principal_id = ?2 AND p.permission_name = ?3)
+         FROM __sys_columns c WHERE c.object_id = ?1 ORDER BY c.column_id").map_err(internal)?;
+    let mut states: std::collections::BTreeMap<i64, (String, bool, bool)> = Default::default();
+    let mut own = false;
+    for (principal, _) in &principals {
+        let rows = entries.query_map(params![object_id, principal, perm],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?)))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>()).map_err(internal)?;
+        for (id, column, state, declared) in rows {
+            own |= declared;
+            let entry = states.entry(id).or_insert_with(|| (column, false, false));
+            entry.1 |= state.as_deref() == Some("G");
+            entry.2 |= state.as_deref() == Some("D");
+        }
+    }
+    if !own {
+        return whole;
+    }
+    // A permission from the schema, the database or a fixed role covers all columns.
+    let outer = whole.is_ok() && !states.values().any(|(_, granted, _)| *granted);
+    let mut denied: Option<SqlError> = None;
+    for (id, (column, granted, refused)) in &states {
+        let needed = match columns { Columns::All => true, Columns::Some(ids) => ids.contains(id) };
+        if !needed || (*granted || outer) && !*refused {
+            continue;
+        }
+        let error = SqlError::new(230, 14, 1, format!(
+            "The {perm} permission was denied on the column '{column}' of the object '{name}', database '{db_name}', schema '{schema}'."));
+        denied = Some(match denied.take() {
+            Some(first) => first.followed_by(error),
+            None => error,
+        });
+    }
+    denied.map_or(Ok(()), Err)
 }
 
 pub(crate) fn exec_create_security_policy(
@@ -600,6 +721,27 @@ pub(crate) fn check_ddl_permission(
     ))
 }
 
+/// A statement on an object says that the object is missing, not that a
+/// permission is.
+pub(crate) fn denied_ddl(stmt: &pockettsql_parser::Stmt) -> Option<SqlError> {
+    use pockettsql_parser::Stmt;
+    let drop = |kind: &str, name: &ObjectName| Some(SqlError::new(3701, 14, 20, format!(
+        "Cannot drop the {kind} '{}', because it does not exist or you do not have permission.", name.display())));
+    let find = |state, name: &ObjectName| Some(SqlError::new(1088, 16, state, format!(
+        "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", name.display())));
+    match stmt {
+        Stmt::DropTable { name, .. } => drop("table", name),
+        Stmt::DropTables { names, .. } => drop("table", names.first()?),
+        Stmt::DropView { name, .. } => drop("view", name),
+        Stmt::DropProcedure { name, .. } => drop("procedure", name),
+        Stmt::DropFunction { name, .. } => drop("function", name),
+        Stmt::TruncateTable { name, .. } => find(7, name),
+        Stmt::AlterTable(table) => find(13, &table.name),
+        Stmt::CreateIndex(index) => find(12, &index.table),
+        _ => None,
+    }
+}
+
 pub(crate) fn check_access_admin(
     conn: &Connection,
     user: &str,
@@ -736,6 +878,8 @@ pub(crate) fn exec_drop_application_role(
         params![pid],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute("DELETE FROM __sys_column_permissions WHERE grantee_principal_id = ?1", params![pid])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute(
         "DELETE FROM __sys_app_roles WHERE principal_id = ?1",
         params![pid],

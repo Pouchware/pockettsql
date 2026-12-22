@@ -9,6 +9,36 @@ pub(crate) struct Relations<'a> {
     /// The uses of NEXT VALUE FOR, each with the error of its place.
     pub(crate) sequences: Vec<(&'a ObjectName, Option<&'a WindowSpec>, Option<i32>)>,
     place: Option<i32>,
+    reads: Reads<'a>,
+    scope: Option<usize>,
+}
+
+/// What a statement reads, for the check of its permissions.
+#[derive(Default, Debug)]
+pub struct Reads<'a> {
+    pub scopes: Vec<ReadScope<'a>>,
+    /// Functions that the statement calls by a name with a schema, and
+    /// whether they are the source of rows.
+    pub calls: Vec<(&'a ObjectName, bool)>,
+}
+
+/// The tables of one query and the columns that it names. A name that none of
+/// them has can belong to a query around it.
+#[derive(Default, Debug)]
+pub struct ReadScope<'a> {
+    pub parent: Option<usize>,
+    pub tables: Vec<ReadTable<'a>>,
+    pub columns: Vec<Vec<&'a str>>,
+    /// Every column of all tables, or of the one with this name.
+    pub stars: Vec<Option<&'a str>>,
+}
+
+#[derive(Debug)]
+pub struct ReadTable<'a> {
+    pub name: &'a ObjectName,
+    pub alias: Option<&'a str>,
+    /// The statement writes it, and reads it only where it names a column.
+    pub written: bool,
 }
 
 impl SelectStmt {
@@ -20,6 +50,32 @@ impl SelectStmt {
 }
 
 impl Stmt {
+    /// What this statement reads, without the statements that it contains.
+    pub fn reads(&self) -> Reads<'_> {
+        let mut r = Relations::default();
+        match self {
+            Stmt::Print(e) | Stmt::Return(Some(e)) | Stmt::SetVar { value: e, .. }
+            | Stmt::If { condition: e, .. } | Stmt::While { condition: e, .. } => r.expr(e),
+            Stmt::Declare(items) => r.exprs(items.iter().filter_map(|d| d.init.as_ref())),
+            Stmt::DeclareCursor { cursor, .. } => r.select(&cursor.query),
+            Stmt::SelectAssign(q) => {
+                r.with(&q.ctes);
+                r.enter(|r| {
+                    r.top(&q.top);
+                    r.exprs(q.assignments.iter().map(|(_, e)| e));
+                    r.sources(&q.from);
+                    r.clause(q.where_clause.iter().chain(&q.group_by)
+                        .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
+                    r.order(&q.order_by);
+                    r.clause(q.offset.iter().chain(&q.fetch));
+                });
+            }
+            Stmt::Insert(_) => r.statement(self),
+            _ => r.enter(|r| r.statement(self)),
+        }
+        r.reads
+    }
+
     pub fn query_table_references(&self) -> Vec<&ObjectName> {
         let mut r = Relations::default();
         r.statement(self);
@@ -34,6 +90,38 @@ impl<'a> Relations<'a> {
         self.place = outer.or(Some(error));
         read(self);
         self.place = outer;
+    }
+
+    /// Read the clauses of one query. Return its scope.
+    fn enter(&mut self, read: impl FnOnce(&mut Self)) {
+        let outer = self.scope;
+        self.reads.scopes.push(ReadScope { parent: outer, ..ReadScope::default() });
+        self.scope = Some(self.reads.scopes.len() - 1);
+        read(self);
+        self.scope = outer;
+    }
+
+    fn scope(&mut self) -> Option<&mut ReadScope<'a>> {
+        self.scope.map(|i| &mut self.reads.scopes[i])
+    }
+
+    fn reads_table(&mut self, name: &'a ObjectName, alias: Option<&'a str>, written: bool) {
+        let cte = name.parts.len() == 1 && self.ctes.iter().any(|c| c.eq_ignore_ascii_case(name.table_name()));
+        if !cte && let Some(scope) = self.scope() {
+            scope.tables.push(ReadTable { name, alias, written });
+        }
+    }
+
+    fn star(&mut self, table: Option<&'a str>) {
+        if let Some(scope) = self.scope() {
+            scope.stars.push(table);
+        }
+    }
+
+    fn column(&mut self, parts: Vec<&'a str>) {
+        if let Some(scope) = self.scope() {
+            scope.columns.push(parts);
+        }
     }
 
     pub(crate) fn statement(&mut self, stmt: &'a Stmt) {
@@ -52,7 +140,7 @@ impl<'a> Relations<'a> {
             }
             Stmt::Update(u) => {
                 r.with(&u.ctes);
-                r.target(&u.target, &u.from);
+                r.target(&u.target, &u.from, u.alias.as_deref());
                 r.top(&u.top);
                 r.output(&u.output);
                 r.exprs(u.assignments.iter().map(|(_, e)| e));
@@ -61,7 +149,7 @@ impl<'a> Relations<'a> {
             }
             Stmt::Delete(d) => {
                 r.with(&d.ctes);
-                r.target(&d.target, &d.from);
+                r.target(&d.target, &d.from, d.alias.as_deref());
                 r.top(&d.top);
                 r.output(&d.output);
                 r.clause(&d.where_clause);
@@ -69,6 +157,7 @@ impl<'a> Relations<'a> {
             Stmt::Merge(m) => {
                 r.with(&m.ctes);
                 r.table(&m.target);
+                r.reads_table(&m.target, m.target_alias.as_deref(), true);
                 r.top(&m.top);
                 r.factor(&m.source);
                 r.expr(&m.on);
@@ -105,10 +194,11 @@ impl<'a> Relations<'a> {
             self.names.push(n);
         }
     }
-    fn target(&mut self, n: &'a ObjectName, from: &'a [TableRef]) {
+    fn target(&mut self, n: &'a ObjectName, from: &'a [TableRef], own: Option<&'a str>) {
         let alias = n.parts.len()==1 && from.iter().flat_map(TableRef::relations).any(|f| matches!(f,TableFactor::Table{alias:Some(a),..} if a.eq_ignore_ascii_case(n.table_name())));
         if !alias {
             self.table(n);
+            self.reads_table(n, own, true);
         }
         self.sources(from);
     }
@@ -121,28 +211,36 @@ impl<'a> Relations<'a> {
     pub(crate) fn select(&mut self, q: &'a SelectStmt) {
         let depth = self.ctes.len();
         self.with(&q.ctes);
+        let first = self.reads.scopes.len();
         self.set(&q.body);
+        // The order of a single query sees its tables.
+        let outer = self.scope;
+        if self.reads.scopes.len() > first {
+            self.scope = Some(first);
+        }
         self.order(&q.order_by);
+        self.scope = outer;
         self.clause(q.offset.iter().chain(&q.fetch));
         self.ctes.truncate(depth);
     }
     fn set(&mut self, set: &'a SetExpr) {
         match set {
-            SetExpr::Query(q) => {
-                self.top(&q.top);
-                self.items(&q.projection);
-                self.sources(&q.from);
-                self.clause(q.where_clause.iter().chain(&q.group_by)
-                    .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
-                for w in &q.window_defs {
-                    self.window(&w.spec);
-                }
-            }
+            SetExpr::Query(q) => self.enter(|r| r.query(q)),
             SetExpr::SetOp { left, right, .. } => {
                 self.set(left);
                 self.set(right);
             }
             SetExpr::Parenthesized(q) => self.select(q),
+        }
+    }
+    fn query(&mut self, q: &'a QuerySpec) {
+        self.top(&q.top);
+        self.items(&q.projection);
+        self.sources(&q.from);
+        self.clause(q.where_clause.iter().chain(&q.group_by)
+            .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
+        for w in &q.window_defs {
+            self.window(&w.spec);
         }
     }
     fn top(&mut self, top: &'a Option<TopClause>) {
@@ -160,8 +258,10 @@ impl<'a> Relations<'a> {
     }
     fn items(&mut self, items: &'a [SelectItem]) {
         for item in items {
-            if let SelectItem::Expr { expr, .. } = item {
-                self.expr(expr);
+            match item {
+                SelectItem::Expr { expr, .. } => self.expr(expr),
+                SelectItem::Wildcard => self.star(None),
+                SelectItem::QualifiedWildcard(name) => self.star(Some(name.table_name())),
             }
         }
     }
@@ -184,9 +284,11 @@ impl<'a> Relations<'a> {
                 name,
                 system_time,
                 tablesample,
+                alias,
                 ..
             } => {
                 self.table(name);
+                self.reads_table(name, alias.as_deref(), false);
                 use SystemTimeClause::*;
                 match system_time {
                     Some(AsOf(e)) => self.expr(e),
@@ -200,7 +302,10 @@ impl<'a> Relations<'a> {
             }
             TableFactor::Derived { query, .. } => self.within(11719, |r| r.select(query)),
             TableFactor::Values { rows, .. } => self.within(11719, |r| r.exprs(rows.iter().flatten())),
-            TableFactor::TableFunction { args, .. } => self.exprs(args),
+            TableFactor::TableFunction { name, args, .. } => {
+                self.reads.calls.push((name, true));
+                self.exprs(args);
+            }
             TableFactor::XmlNodes { source, xpath, .. } => self.exprs([source, xpath]),
             TableFactor::Pivot {
                 source, agg_col, ..
@@ -238,12 +343,11 @@ impl<'a> Relations<'a> {
             | Binary(_)
             | Var(_)
             | SysVar(_)
-            | Ident(_)
-            | QuotedIdent(_)
-            | CompoundIdent(_)
             | DollarAction
             | CurrentOf { .. }
             | Default => {}
+            Ident(name) | QuotedIdent(name) => self.column(vec![name]),
+            CompoundIdent(parts) => self.column(parts.iter().map(|p| p.as_str()).collect()),
             NextValueFor { name, over } => {
                 self.sequences.push((name, over.as_ref(), self.place));
                 if let Some(w) = over {
@@ -341,9 +445,13 @@ impl<'a> Relations<'a> {
             } => {
                 let outer = self.place;
                 self.place = outer.or_else(|| crate::sequence_use::call_error(name.table_name(), over.is_some()));
+                if name.parts.len() > 1 {
+                    self.reads.calls.push((name, false));
+                }
                 for arg in args {
-                    if let FunctionArg::Expr(e) = arg {
-                        self.expr(e);
+                    match arg {
+                        FunctionArg::Expr(e) => self.expr(e),
+                        FunctionArg::Star => self.star(None),
                     }
                 }
                 self.place = outer;

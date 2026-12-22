@@ -735,13 +735,24 @@ SELECT role_principal_id, member_principal_id FROM __sys_role_members;
 
 DROP VIEW IF EXISTS __view_sys_database_permissions;
 CREATE VIEW __view_sys_database_permissions AS
-SELECT CASE class_desc WHEN 'DATABASE' THEN 0 WHEN 'OBJECT_OR_COLUMN' THEN 1 WHEN 'SCHEMA' THEN 3 ELSE 0 END AS class,
-       class_desc, major_id, 0 AS minor_id, grantee_principal_id,
+SELECT CASE class_desc WHEN 'DATABASE' THEN 0 WHEN 'OBJECT_OR_COLUMN' THEN 1 WHEN 'SCHEMA' THEN 3
+                       WHEN 'DATABASE_PRINCIPAL' THEN 4 WHEN 'TYPE' THEN 6 ELSE 0 END AS class,
+       class_desc, major_id, minor_id, grantee_principal_id,
        1 AS grantor_principal_id,
-       SUBSTR(permission_name, 1, 4) AS type,
+       CASE permission_name
+           WHEN 'SELECT' THEN 'SL' WHEN 'INSERT' THEN 'IN' WHEN 'UPDATE' THEN 'UP' WHEN 'DELETE' THEN 'DL'
+           WHEN 'EXECUTE' THEN 'EX' WHEN 'REFERENCES' THEN 'RF' WHEN 'CONTROL' THEN 'CL' WHEN 'ALTER' THEN 'AL'
+           WHEN 'CONNECT' THEN 'CO' WHEN 'IMPERSONATE' THEN 'IM' WHEN 'TAKE OWNERSHIP' THEN 'TO'
+           WHEN 'VIEW DEFINITION' THEN 'VW' WHEN 'VIEW DATABASE STATE' THEN 'VWDS' WHEN 'SHOWPLAN' THEN 'SPLN'
+           WHEN 'UNMASK' THEN 'UMSK' WHEN 'CREATE TABLE' THEN 'CRTB' WHEN 'CREATE VIEW' THEN 'CRVW'
+           WHEN 'CREATE PROCEDURE' THEN 'CRPR' WHEN 'CREATE FUNCTION' THEN 'CRFN' WHEN 'CREATE SCHEMA' THEN 'CRSM'
+           WHEN 'CREATE TYPE' THEN 'CRTY' WHEN 'CREATE ROLE' THEN 'CRRL' WHEN 'CREATE SYNONYM' THEN 'CRSN'
+           ELSE SUBSTR(permission_name, 1, 4) END AS type,
        permission_name, state,
        CASE state WHEN 'G' THEN 'GRANT' WHEN 'W' THEN 'GRANT_WITH_GRANT_OPTION' WHEN 'D' THEN 'DENY' ELSE 'REVOKE' END AS state_desc
-FROM __sys_permissions;
+FROM (SELECT class_desc, major_id, 0 AS minor_id, grantee_principal_id, permission_name, state FROM __sys_permissions
+      UNION ALL
+      SELECT 'OBJECT_OR_COLUMN', major_id, column_id, grantee_principal_id, permission_name, state FROM __sys_column_permissions);
 
 DROP VIEW IF EXISTS __view_sys_security_policies;
 CREATE VIEW __view_sys_security_policies AS

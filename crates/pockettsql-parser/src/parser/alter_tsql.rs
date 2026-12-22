@@ -1228,7 +1228,12 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Stmt::Dbcc(DbccStmt::DropCleanBuffers { no_infomsgs }))
             }
-            "USEROPTIONS" => Ok(Stmt::Dbcc(DbccStmt::UserOptions)),
+            "USEROPTIONS" => {
+                if self.eat_kw("WITH") {
+                    self.expect_kw("NO_INFOMSGS")?;
+                }
+                Ok(Stmt::Dbcc(DbccStmt::UserOptions))
+            }
             "SHOW_STATISTICS" => {
                 self.expect_tok(&TokenKind::LParen)?;
                 let table = self.parse_dbcc_string_or_obj()?;
@@ -1427,6 +1432,9 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_begin(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("BEGIN")?;
+        if self.check_kw("DISTRIBUTED") && (self.check_kw_at(1, "TRAN") || self.check_kw_at(1, "TRANSACTION")) {
+            self.advance();
+        }
         if self.eat_kw("TRAN") || self.eat_kw("TRANSACTION") {
             let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
                 Some(self.parse_transaction_name()?)
@@ -1584,6 +1592,18 @@ impl<'a> Parser<'a> {
                 });
             }
             self.expect_tok(&TokenKind::RParen)?;
+            let as_user = if self.eat_kw("AS") {
+                if !self.eat_kw("LOGIN") {
+                    self.expect_kw("USER")?;
+                }
+                self.expect_tok(&TokenKind::Eq)?;
+                if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
+                    return Err(self.unexpected());
+                }
+                Some(self.parse_ident_or_string()?)
+            } else {
+                None
+            };
             let at_server = if self.eat_kw("AT") {
                 Some(self.parse_identifier()?)
             } else {
@@ -1598,6 +1618,7 @@ impl<'a> Parser<'a> {
                 args,
                 result_sets,
                 at_server,
+                as_user,
             });
         }
         self.parse_exec_body(false)
@@ -1735,6 +1756,7 @@ impl<'a> Parser<'a> {
             args,
             result_sets,
             at_server: None,
+            as_user: None,
         })
     }
 
@@ -1862,7 +1884,12 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            permissions.push(words.join(" "));
+            let mut columns = Vec::new();
+            if self.eat_tok(&TokenKind::LParen) {
+                columns = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+            }
+            permissions.push((words.join(" "), columns));
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
@@ -1888,17 +1915,34 @@ impl<'a> Parser<'a> {
                     let _ = self.eat_tok(&TokenKind::Colon);
                 }
             }
-            Some(self.parse_object_name()?)
+            let object = self.parse_object_name()?;
+            if class == SecurableClass::Object && self.eat_tok(&TokenKind::LParen) {
+                let columns = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                if permissions.iter().any(|(_, own)| !own.is_empty()) {
+                    return Err(SqlError::new(1019, 15, 1, "Invalid column list after object name in GRANT/REVOKE statement."));
+                }
+                permissions.iter_mut().for_each(|(_, own)| own.clone_from(&columns));
+            }
+            Some(object)
         } else {
             class = SecurableClass::Database;
             None
         };
+        let whole = |name: &str| !matches!(name, "SELECT" | "UPDATE" | "REFERENCES" | "UNMASK" | "ALL" | "ALL PRIVILEGES");
+        if permissions.iter().any(|(name, columns)| !columns.is_empty() && (target.is_none() || class != SecurableClass::Object || whole(name))) {
+            return Err(SqlError::new(1020, 15, 1,
+                "Sub-entity lists (such as column or security expressions) cannot be specified for entity-level permissions."));
+        }
         if kind == PermKind::Revoke {
             let _ = self.eat_kw("FROM") || self.eat_kw("TO");
         } else {
             self.expect_kw("TO")?;
         }
-        let principal = self.parse_identifier()?;
+        let mut principals = vec![self.parse_identifier()?];
+        while self.eat_tok(&TokenKind::Comma) {
+            principals.push(self.parse_identifier()?);
+        }
         loop {
             if self.eat_kw("WITH") {
                 if self.eat_kw("GRANT") {
@@ -1917,7 +1961,7 @@ impl<'a> Parser<'a> {
             permissions,
             class,
             target,
-            principal,
+            principals,
         })
     }
 

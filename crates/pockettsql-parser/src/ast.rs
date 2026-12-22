@@ -427,10 +427,11 @@ pub enum Stmt {
     },
     PermissionStmt {
         kind: PermKind,
-        permissions: Vec<String>,
+        /// Each permission with the columns that it covers, or none for all.
+        permissions: Vec<(String, Vec<String>)>,
         class: SecurableClass,
         target: Option<ObjectName>,
-        principal: String,
+        principals: Vec<String>,
     },
     ExecuteAsUser(String),
     Revert,
@@ -771,6 +772,8 @@ pub struct ExecStmt {
     pub args: Vec<ExecArg>,
     pub result_sets: Option<ResultSetsSpec>,
     pub at_server: Option<String>,
+    /// The user or login that a dynamic batch runs as.
+    pub as_user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

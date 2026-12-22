@@ -1163,6 +1163,7 @@ impl<'a> Parser<'a> {
     fn is_block_begin(&self) -> bool {
         self.check_kw("BEGIN")
             && !self.check_kw_at(1, "TRAN")
+            && !self.check_kw_at(1, "DISTRIBUTED")
             && !self.check_kw_at(1, "TRANSACTION")
             && !self.check_kw_at(1, "TRY")
             && !self.check_kw_at(1, "DIALOG")
@@ -1193,6 +1194,7 @@ impl<'a> Parser<'a> {
                 || self.eat_kw("ENCRYPTION")
                 || self.eat_kw("SCHEMABINDING")
                 || self.eat_kw("NATIVE_COMPILATION")
+                || self.eat_kw("VIEW_METADATA")
             {
             } else {
                 break;

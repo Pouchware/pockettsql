@@ -425,7 +425,7 @@ impl Session {
                 &self.current_db(),
                 self.current_user_name(),
                 req_perm,
-            )?;
+            ).map_err(|e| crate::security::denied_ddl(stmt).unwrap_or(e))?;
         }
         if self.transaction.depth() == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
@@ -554,6 +554,7 @@ impl Session {
             return Err(SqlError::cancelled());
         }
         self.prepare_statement_transaction(stmt)?;
+        self.check_statement_permissions(stmt)?;
         match stmt {
             Stmt::UpdateStatistics { target } => {
                 let meta = self.resolve_user_table(target)?;
@@ -622,9 +623,6 @@ impl Session {
                         }
                         target_meta_opt = Some(tm);
                     }
-                }
-                if let pockettsql_parser::InsertSource::Select(sel) = &ins.source {
-                    self.check_select_permissions(sel)?;
                 }
                 let prev_verb = self.current_dml_verb;
                 let prev_oid = self.current_dml_target_oid;
@@ -1154,7 +1152,6 @@ impl Session {
     }
 
     fn exec_select_stmt(&mut self, sel: &SelectStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
-        self.check_select_permissions(sel)?;
         self.check_select_disabled_clustered_indexes(sel)?;
         if sel.body.into_target().is_some() && (self.showplan_text || self.showplan_xml || self.showplan_all) {
             let (bound, _) = pockettsql_binder::binder::bind_select_into(sel, &self.conn, self)?;
@@ -1367,7 +1364,8 @@ impl Session {
         let sole = if target.planned { None } else { sole_update(upd) };
         let upd = sole.as_ref().unwrap_or(upd);
         let local = target.table.as_ref().filter(|t| t.object_id > 0);
-        self.check_written_table(local, target.checked, "UPDATE", &upd.target)?;
+        let names: Vec<String> = upd.assignments.iter().map(|(name, _)| name.clone()).collect();
+        self.check_written_table(local, target.checked, "UPDATE", &upd.target, &names)?;
         let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
@@ -1412,7 +1410,7 @@ impl Session {
         let sole = if target.planned { None } else { sole_delete(del) };
         let del = sole.as_ref().unwrap_or(del);
         let local = target.table.as_ref().filter(|t| t.object_id > 0);
-        self.check_written_table(local, target.checked, "DELETE", &del.target)?;
+        self.check_written_table(local, target.checked, "DELETE", &del.target, &[])?;
         let verb = std::mem::replace(&mut self.current_dml_verb, "DELETE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {
@@ -1440,17 +1438,11 @@ impl Session {
     }
 
     fn check_written_table(
-        &self, table: Option<&TableMeta>, permissions: bool, action: &str, name: &ObjectName,
+        &self, table: Option<&TableMeta>, permissions: bool, action: &str, name: &ObjectName, columns: &[String],
     ) -> Result<(), SqlError> {
         let Some(table) = table else { return Ok(()) };
         self.check_table_clustered_index_enabled(table.object_id, &name.display())?;
-        if !permissions || self.is_current_principal_sysadmin() {
-            return Ok(());
-        }
-        crate::security::check_object_permission_with_chain(
-            &self.conn, &self.current_db(), self.current_user_name(), table.object_id, action,
-            self.ownership_chain_schema.as_deref(),
-        )
+        if permissions { self.require_named(table.object_id, action, columns) } else { Ok(()) }
     }
 
     fn report_written_table(&mut self, target: &WriteTarget, name: &ObjectName, outputs: &mut Vec<ExecOutput>) {

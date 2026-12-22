@@ -23,6 +23,8 @@ impl<'a> Parser<'a> {
             let mut min_value = None;
             let mut max_value = None;
             let mut cycle = None;
+            let mut cache = None;
+            let start = self.pos;
             while !self.is_stmt_end() {
                 if self.eat_kw("RESTART") {
                     if self.eat_kw("WITH") {
@@ -47,18 +49,23 @@ impl<'a> Parser<'a> {
                     } else if self.eat_kw("CYCLE") {
                         cycle = Some(false);
                     } else if self.eat_kw("CACHE") {
-                        // NO CACHE accepted
+                        cache = Some(SequenceCache::Off);
                     } else {
                         return Err(self.unexpected());
                     }
-                } else if self.eat_kw("CACHE") || self.eat_kw("START") {
-                    let _ = self.eat_kw("WITH");
-                    if !self.is_stmt_end() {
-                        let _ = self.parse_i64_lit();
-                    }
+                } else if self.eat_kw("CACHE") {
+                    let sized = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::IntLit(_) | TokenKind::Minus));
+                    cache = Some(if sized { SequenceCache::Size(self.parse_i64_lit()?) } else { SequenceCache::Default });
+                } else if self.check_kw("START") || self.check_kw("AS") {
+                    let (number, argument) = if self.check_kw("AS") { (11711, "AS") } else { (11710, "START WITH") };
+                    return Err(SqlError::new(number, 15, 1,
+                        format!("Argument '{argument}' cannot be used in an ALTER SEQUENCE statement.")).with_line(self.current_line()));
                 } else {
                     break;
                 }
+            }
+            if self.pos == start {
+                return Err(SqlError::new(11715, 15, 1, "No properties specified for ALTER SEQUENCE.").with_line(self.current_line()));
             }
             return Ok(Stmt::AlterSequence {
                 name,
@@ -67,6 +74,7 @@ impl<'a> Parser<'a> {
                 min_value,
                 max_value,
                 cycle,
+                cache,
             });
         }
         if self.eat_kw("SCHEMA") {

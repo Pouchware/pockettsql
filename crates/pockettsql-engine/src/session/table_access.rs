@@ -234,7 +234,7 @@ impl<'a> Access<'a> {
             | CompoundIdent(_)
             | DollarAction
             | Default
-            | NextValueFor(_) => false,
+            | NextValueFor { .. } => false,
         }
     }
 }

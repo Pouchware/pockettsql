@@ -1705,18 +1705,7 @@ fn lower_value(
             sql_type: SqlType::Null,
             nullable: true,
         }),
-        Expr::NextValueFor(obj) => {
-            require_sequence(obj, ctx)?;
-            let schema_idx = ctx.push_param(SqlValue::String(
-                obj.schema_name().unwrap_or(ctx.default_schema).to_string(),
-            ));
-            let name_idx = ctx.push_param(SqlValue::String(obj.table_name().to_string()));
-            Ok(BoundExpr {
-                sql: format!("tsql_next_seq(?{schema_idx}, ?{name_idx})"),
-                sql_type: SqlType::BigInt,
-                nullable: false,
-            })
-        }
+        Expr::NextValueFor { name, over } => next_value(name, over.as_ref(), ctx, scope),
         Expr::Collate { expr, collation } => {
             let be = lower_expr(expr, ctx, scope)?;
             let canon = pockettsql_types::canonical_collation_name(collation).ok_or_else(|| {
@@ -1749,20 +1738,82 @@ fn lower_value(
 
 
 /// A missing sequence fails before the first row.
-fn require_sequence(name: &ObjectName, ctx: &BindContext<'_>) -> Result<(), SqlError> {
-    if name.db_name().is_some_and(|db| !db.is_empty()) {
-        return Ok(());
+static NEXT_SITE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+/// All references to a sequence in one row have the same value, so each
+/// reference tells the storage function where it stands.
+pub(crate) fn next_value(
+    name: &ObjectName, over: Option<&pockettsql_parser::WindowSpec>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    if ctx.vars.rowcount_limit() > 0 {
+        return Err(pockettsql_parser::sequence_error(11739));
     }
-    let exists: bool = ctx.conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id
+    let sql_type = sequence_type(name, ctx)?;
+    let schema = name.schema_name().unwrap_or(ctx.default_schema).to_string();
+    let key = format!("{}.{}", schema.name_key(), name.table_name().name_key());
+    if ctx.sequences.iter().any(|(used, other)| *used == key && other.as_ref() != over) {
+        return Err(SqlError::new(11727, 16, 1,
+            "NEXT VALUE FOR functions for a given sequence object must have exactly the same OVER clause definition."));
+    }
+    ctx.sequences.push((key, over.cloned()));
+    let rank = match over {
+        None => String::new(),
+        Some(over) => {
+            let rank = Expr::FunctionCall {
+                name: ObjectName { parts: vec!["ROW_NUMBER".into()] }, distinct: false, args: Vec::new(),
+                within_group: None, over: Some(over.clone()), ignore_nulls: false,
+            };
+            format!(", {}", lower_expr(&rank, ctx, scope)?.sql)
+        }
+    };
+    let schema = ctx.push_param(SqlValue::String(schema));
+    let object = ctx.push_param(SqlValue::String(name.table_name().to_string()));
+    let site = ctx.push_param(SqlValue::BigInt(NEXT_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let row = ctx.push_param(SqlValue::BigInt(ctx.value_row));
+    Ok(BoundExpr {
+        sql: branch_sql(format!("tsql_next_seq(?{schema}, ?{object}, ?{site}, ?{row}{rank})"), &SqlType::BigInt, &sql_type),
+        sql_type,
+        nullable: false,
+    })
+}
+
+impl BindContext<'_> {
+    /// The statement binds and runs once for every row.
+    pub fn bind_single_row(&mut self) {
+        self.value_row = NEXT_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sequence_type(name: &ObjectName, ctx: &BindContext<'_>) -> Result<SqlType, SqlError> {
+    if name.db_name().is_some_and(|db| !db.is_empty()) {
+        return Ok(SqlType::BigInt);
+    }
+    let schema = name.schema_name().unwrap_or(ctx.default_schema);
+    use rusqlite::OptionalExtension;
+    let internal = |error: rusqlite::Error| SqlError::internal(error.to_string());
+    let found: Option<(u8, u8)> = ctx.conn.prepare_cached(
+        "SELECT q.system_type_id, q.precision FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id
          WHERE q.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-           AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)")
-        .and_then(|mut stmt| stmt.query_row(
-            [name.table_name(), name.schema_name().unwrap_or(ctx.default_schema)], |row| row.get(0)))
-        .map_err(|error| SqlError::internal(error.to_string()))?;
-    if exists {
-        Ok(())
-    } else {
-        Err(SqlError::new(208, 16, 211, format!("Invalid object name '{}'.", name.display())))
+           AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS")
+        .and_then(|mut stmt| stmt.query_row([name.table_name(), schema], |row| Ok((row.get(0)?, row.get(1)?))).optional())
+        .map_err(internal)?;
+    match found {
+        Some((48, _)) => Ok(SqlType::TinyInt),
+        Some((52, _)) => Ok(SqlType::SmallInt),
+        Some((56, _)) => Ok(SqlType::Int),
+        Some((id @ (106 | 108), precision)) => Ok(SqlType::fixed_decimal(precision, 0, id == 108)),
+        Some(_) => Ok(SqlType::BigInt),
+        None => {
+            let other: bool = ctx.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM (SELECT schema_id, name FROM __sys_tables UNION ALL SELECT schema_id, name FROM __sys_modules) o
+                 JOIN __sys_schemas s ON s.schema_id = o.schema_id
+                 WHERE o.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                [name.table_name(), schema], |row| row.get(0)).map_err(internal)?;
+            Err(if other {
+                SqlError::new(11726, 16, 1, format!("Object '{}' is not a sequence object.", name.display()))
+            } else {
+                SqlError::new(208, 16, 211, format!("Invalid object name '{}'.", name.display()))
+            })
+        }
     }
 }

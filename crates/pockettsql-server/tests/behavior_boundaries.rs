@@ -781,6 +781,37 @@ fn custom_identity_checks_only_allocated_rows_in_every_source() {
 }
 
 #[test]
+fn a_sequence_repeats_no_value_after_a_restart() {
+    let dir = std::env::temp_dir().join(format!("pql_sequence_restart_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let next = |s: &mut pockettsql_engine::Session| -> i32 {
+        s.execute_batch("INSERT Numbered(v) VALUES(1);").unwrap();
+        s.execute_batch("DECLARE @last INT = (SELECT MAX(n) FROM Numbered);
+            IF (SELECT COUNT(*) FROM Numbered) <> (SELECT COUNT(DISTINCT n) FROM Numbered) THROW 50000, 'repeated', 1;
+            RAISERROR('last', 16, 1) WITH SETERROR;").unwrap_err().number
+    };
+    // An unclean stop can skip values, but it repeats none.
+    for clean in [false, true, false] {
+        let instance = Instance::open_dir(&dir).unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("IF OBJECT_ID('Numbered') IS NULL BEGIN
+                CREATE SEQUENCE Numbers AS INT START WITH 10;
+                CREATE TABLE Numbered(n INT NOT NULL DEFAULT(NEXT VALUE FOR Numbers), v INT);
+            END;").unwrap();
+        for _ in 0..70 {
+            assert_eq!(next(&mut s), 50000);
+        }
+        s.execute_batch("BEGIN TRAN; INSERT Numbered(v) SELECT TOP 40 v FROM Numbered; COMMIT;").unwrap();
+        drop(s);
+        if clean {
+            assert!(instance.checkpoint_report().1.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn custom_identity_survives_deletion_rollback_rebuild_and_restart() {
     let dir = std::env::temp_dir().join(format!("pql_custom_identity_{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();

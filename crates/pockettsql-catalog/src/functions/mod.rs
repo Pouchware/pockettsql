@@ -26,6 +26,8 @@ pub use clock::{ClockScope, SessionClock};
 
 mod crypto_agg;
 mod clock;
+pub(crate) mod sequences;
+pub use sequences::SequenceState;
 mod datetime;
 mod json_path;
 mod json_vector;
@@ -210,43 +212,6 @@ impl SessionRuntimeInfo {
             db_name: db_name.into(),
             login_name: login_name.into(),
             ..Default::default()
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SequenceState {
-    pub current: i64,
-    pub increment: i64,
-    pub min_val: i64,
-    pub max_val: i64,
-    pub cycle: bool,
-    pub started: bool,
-}
-
-impl SequenceState {
-    pub fn next_val(&mut self) -> Result<i64, String> {
-        if !self.started {
-            self.started = true;
-            return Ok(self.current);
-        }
-        let next = self.current.checked_add(self.increment);
-        let in_bounds = match next {
-            Some(v) => v >= self.min_val && v <= self.max_val,
-            None => false,
-        };
-        if in_bounds {
-            self.current = next.unwrap();
-            Ok(self.current)
-        } else if self.cycle {
-            self.current = if self.increment >= 0 {
-                self.min_val
-            } else {
-                self.max_val
-            };
-            Ok(self.current)
-        } else {
-            Err("The sequence object has reached its minimum or maximum value.".into())
         }
     }
 }

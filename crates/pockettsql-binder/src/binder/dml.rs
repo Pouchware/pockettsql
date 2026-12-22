@@ -221,9 +221,9 @@ pub(crate) fn bind_default_assignment(
 ) -> Result<String, SqlError> {
     let (sql_type, sql) = if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
         let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
-        let si = ctx.push_param(SqlValue::String(schema.to_owned()));
-        let ni = ctx.push_param(SqlValue::String(name.to_owned()));
-        (SqlType::BigInt, format!("tsql_next_seq(?{si}, ?{ni})"))
+        let name = ObjectName { parts: vec![schema.to_owned(), name.to_owned()] };
+        let value = crate::expr::next_value(&name, None, ctx, &[])?;
+        (value.sql_type, value.sql)
     } else if let Some(bound) = def.strip_prefix("__BOUND__:") {
         let (spec, sql) = bound.split_once(':').ok_or_else(|| SqlError::internal("Malformed column default."))?;
         let ty = SqlType::deserialize_spec(spec).ok_or_else(|| SqlError::internal("Invalid column default type."))?;
@@ -284,6 +284,10 @@ fn lower_insert_source(
     };
 
     let explicit_col_count = target_cols.len() - omitted_defaults.len();
+    let default_sequences = ctx.sequences.len();
+    if default_sequences > 0 && stmt.top.is_some() {
+        return Err(SqlError::new(11740, 15, 1, "NEXT VALUE FOR function cannot be used in a default constraint if ROWCOUNT option has been set, or the query contains TOP or OFFSET."));
+    }
 
     let empty_row = generated_default.then(|| InsertSource::Values(vec![Vec::new()]));
     let source = empty_row.as_ref().unwrap_or(&stmt.source);
@@ -302,7 +306,8 @@ fn lower_insert_source(
             let previous = ctx.parameterized_integers;
             ctx.parameterized_integers = rows.len() == 1;
             let mut fields = Vec::with_capacity(rows.len());
-            for row in rows {
+            for (index, row) in rows.iter().enumerate() {
+                ctx.value_row = if rows.len() > 1 { index as i64 + 1 } else { 0 };
                 if row.len() != explicit_col_count {
                     return Err(wrong_value_count(stmt, meta, row.len()));
                 }
@@ -330,6 +335,11 @@ fn lower_insert_source(
                     }
                 }
                 fields.push(vals);
+            }
+            ctx.value_row = 0;
+            let (defaults, written) = ctx.sequences.split_at(default_sequences);
+            if rows.len() > 1 && written.iter().any(|(key, _)| defaults.iter().any(|(other, _)| other == key)) {
+                return Err(SqlError::new(11731, 16, 1, "A column that uses a sequence object in the default constraint must be present in the target columns list, if the same sequence object appears in a row constructor."));
             }
             let mut row_sqls = Vec::with_capacity(rows.len());
             for row in fields {

@@ -511,10 +511,11 @@ impl<'a> Parser<'a> {
             let mut min_value: Option<i64> = None;
             let mut max_value: Option<i64> = None;
             let mut cycle = false;
-            let mut cache: Option<i64> = None;
+            let mut cache = SequenceCache::Default;
+            let mut sql_type = None;
             loop {
                 if self.eat_kw("AS") {
-                    let _ = self.parse_sql_type()?;
+                    sql_type = Some(self.parse_sql_type()?);
                 } else if self.eat_kw("START") {
                     self.expect_kw("WITH")?;
                     start_with = Some(self.parse_i64_lit()?);
@@ -532,9 +533,9 @@ impl<'a> Parser<'a> {
                         self.peek().map(|t| &t.kind),
                         Some(TokenKind::IntLit(_) | TokenKind::Minus)
                     ) {
-                        cache = Some(self.parse_i64_lit()?);
+                        cache = SequenceCache::Size(self.parse_i64_lit()?);
                     } else {
-                        cache = None;
+                        cache = SequenceCache::Default;
                     }
                 } else if self.eat_kw("NO") {
                     if self.eat_kw("CYCLE") {
@@ -544,7 +545,7 @@ impl<'a> Parser<'a> {
                     } else if self.eat_kw("MAXVALUE") {
                         max_value = None;
                     } else if self.eat_kw("CACHE") {
-                        cache = None;
+                        cache = SequenceCache::Off;
                     } else {
                         self.advance();
                     }
@@ -554,6 +555,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::CreateSequence {
                 name,
+                sql_type,
                 start_with,
                 increment_by,
                 min_value,

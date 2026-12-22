@@ -521,18 +521,9 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("FOR")?;
             let seq = self.parse_object_name()?;
-            if self.eat_kw("OVER") && self.eat_tok(&TokenKind::LParen) {
-                let mut depth = 1usize;
-                while depth > 0 && !self.is_eof() {
-                    if self.check_tok(&TokenKind::LParen) {
-                        depth += 1;
-                    } else if self.check_tok(&TokenKind::RParen) {
-                        depth -= 1;
-                    }
-                    self.advance();
-                }
-            }
-            return Ok(Expr::NextValueFor(seq));
+            let over = if self.eat_kw("OVER") { Some(self.parse_parenthesized_window_spec()?) } else { None };
+            self.sequences_used = true;
+            return Ok(Expr::NextValueFor { name: seq, over });
         }
         if self.eat_tok(&TokenKind::LParen) {
             if self.check_kw("SELECT") || self.check_kw("WITH") {

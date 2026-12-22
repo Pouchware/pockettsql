@@ -16,8 +16,9 @@ use uuid::Uuid;
 
 use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
+use crate::functions::sequences::{SequenceState, Sequences, sequence_key};
 use crate::functions::{
-    SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, register_sqlite_extensions,
+    ServerPrincipalsSnapshot, SessionRuntimeInfo, register_sqlite_extensions,
 };
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
@@ -102,8 +103,6 @@ pub struct LinkedServerConfig {
 pub trait LinkedServerClient: Send + Sync {
     fn execute_query(&self, cfg: &LinkedServerConfig, sql: &str) -> Result<ResultSet, SqlError>;
 }
-
-pub type SequenceRegistry = Arc<Mutex<HashMap<(String, String, String), SequenceState>>>;
 
 #[repr(align(64))]
 #[derive(Debug, Default)]
@@ -359,7 +358,7 @@ pub struct Instance {
     server_version: RwLock<SqlServerVersion>,
     storage_config: RwLock<StorageConfig>,
     file_io_policy: RwLock<FileIoPolicy>,
-    sequences: SequenceRegistry,
+    sequences: Arc<Sequences>,
     pub app_locks: Arc<AppLockRegistry>,
     pub broker: BrokerRegistry,
     pub write_coordinator: Arc<WriteCoordinator>,
@@ -416,7 +415,7 @@ impl Instance {
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
             file_io_policy: RwLock::new(FileIoPolicy::default()),
-            sequences: Arc::new(Mutex::new(HashMap::new())),
+            sequences: Arc::default(),
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
@@ -461,7 +460,7 @@ impl Instance {
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
             file_io_policy: RwLock::new(FileIoPolicy::default()),
-            sequences: Arc::new(Mutex::new(HashMap::new())),
+            sequences: Arc::default(),
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
@@ -714,6 +713,20 @@ impl Instance {
     }
 
     #[inline]
+    pub fn has_unsaved_sequences(&self) -> bool {
+        self.sequences.has_unsaved()
+    }
+
+    /// Keep the sequence values of a database on disk. A busy file keeps
+    /// them for the next statement.
+    pub fn save_sequences(&self, db: &str, conn: &Connection) {
+        if self.sequences.has_unsaved() && self.is_directory_mode() && conn.is_autocommit() {
+            let _ = conn.busy_timeout(Duration::from_millis(50));
+            let _ = self.sequences.save(&db.to_ascii_lowercase(), conn, false);
+            let _ = conn.busy_timeout(Duration::from_secs(15));
+        }
+    }
+
     pub fn is_directory_mode(&self) -> bool {
         matches!(self.mode, StorageMode::Directory(_))
     }
@@ -1148,30 +1161,8 @@ impl Instance {
         conn.set_prepared_statement_cache_capacity(32);
 
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
+            .and_then(|()| crate::functions::sequences::register(&conn, runtime, Arc::clone(&self.sequences)))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;
-        {
-            let seqs = Arc::clone(&self.sequences);
-            let rt_seq = runtime;
-            conn.create_scalar_function(
-                "tsql_next_seq",
-                2,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                move |ctx| {
-                    let schema: String = ctx.get(0)?;
-                    let name: String = ctx.get(1)?;
-                    let db = rt_seq.read().db_name.to_ascii_lowercase();
-                    let key = (db, schema.to_ascii_lowercase(), name.to_ascii_lowercase());
-                    let mut guard = seqs.lock();
-                    let Some(st) = guard.get_mut(&key) else {
-                        return Err(rusqlite::Error::UserFunctionError(
-                            format!("Invalid sequence object name '{schema}.{name}'.").into(),
-                        ));
-                    };
-                    st.next_val().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
-                },
-            )
-            .map_err(|e| SqlError::internal(format!("Failed to register tsql_next_seq: {e}")))?;
-        }
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
             .map_err(|e| SqlError::internal(e.to_string()))?;
         Ok(conn)

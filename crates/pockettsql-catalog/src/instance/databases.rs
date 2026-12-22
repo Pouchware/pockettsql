@@ -201,7 +201,7 @@ impl Instance {
         }
 
         phases.remove(&key);
-        self.sequences.lock().retain(|(db, _, _), _| db != &key);
+        self.sequences.forget_database(&key);
         self.snapshot_manager.retire_database(&key, None);
         self.log_backup_watermarks.write().remove(&key);
         self.write_coordinator.close_db(name);
@@ -320,19 +320,29 @@ impl Instance {
         keys.insert(new_key.clone(), storage);
         drop(keys);
         self.log_backup_watermarks.write().remove(&old_key);
-        let mut sequences = self.sequences.lock();
-        let moved: Vec<_> = sequences.keys().filter(|(db, _, _)| db == &old_key).cloned().collect();
-        for key in moved {
-            if let Some(state) = sequences.remove(&key) {
-                sequences.insert((new_key.clone(),key.1,key.2),state);
-            }
-        }
-        drop(sequences);
+        self.sequences.rename_database(&old_key, &new_key);
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
         self.db_catalog_version.fetch_add(1, Ordering::Release);
         self.snapshot_manager.retire_database(&old_key, Some(new_key));
         self.bump_db_schema_version(new_name);
+        Ok(())
+    }
+
+    /// Continue the counters of a database that this process has not opened.
+    fn load_sequences(&self, db: &str, conn: &Connection) -> Result<(), SqlError> {
+        let mut stmt = conn.prepare(
+            "SELECT s.name, q.name, q.current_value, q.increment_by, q.min_value, q.max_value, q.is_cycling, q.has_started,
+                iif(q.is_cached, coalesce(q.cache_size, 50), 1)
+             FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id").map_err(storage_error)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            SequenceState::new(r.get(2)?, r.get(3)?,
+                r.get::<_, Option<i64>>(4)?.unwrap_or(i64::MIN), r.get::<_, Option<i64>>(5)?.unwrap_or(i64::MAX))
+                .with(r.get(6)?, r.get(7)?, r.get(8)?)))).map_err(storage_error)?;
+        for row in rows {
+            let (schema, name, state) = row.map_err(storage_error)?;
+            self.sequences.insert(sequence_key(db, &schema, &name), state);
+        }
         Ok(())
     }
 
@@ -344,7 +354,8 @@ impl Instance {
         ).map_err(storage_error)? {
             self.attach_existing_filegroups(name, conn)?;
         }
-        initialize_db_catalog(conn)
+        initialize_db_catalog(conn)?;
+        self.load_sequences(name, conn)
     }
 
     fn ensure_db_initialized(&self, canonical: &str, conn: &Connection) -> Result<(), SqlError> {
@@ -365,34 +376,6 @@ impl Instance {
                     .map_err(storage_error)?;
             }
             self.initialize_storage_catalog(canonical, conn)?;
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT s.name, q.name, q.current_value, q.increment_by, q.min_value, q.max_value, q.is_cycling, q.has_started FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id",
-            ) && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    SequenceState {
-                        current: r.get(2)?,
-                        increment: r.get(3)?,
-                        min_val: r.get::<_, Option<i64>>(4)?.unwrap_or(i64::MIN),
-                        max_val: r.get::<_, Option<i64>>(5)?.unwrap_or(i64::MAX),
-                        cycle: r.get::<_, i64>(6)? != 0,
-                        started: r.get::<_, i64>(7)? != 0,
-                    },
-                ))
-            }) {
-                let mut guard = self.sequences.lock();
-                for (sname, qname, st) in rows.flatten() {
-                    guard.insert(
-                        (
-                            key.clone(),
-                            sname.to_ascii_lowercase(),
-                            qname.to_ascii_lowercase(),
-                        ),
-                        st,
-                    );
-                }
-            }
         }
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)?;

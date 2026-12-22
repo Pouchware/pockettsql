@@ -1011,7 +1011,7 @@ fn build_column_sql_with_scope_named(
         parts.push("UNIQUE".into());
     }
     if let Some(def_expr) = &col.default {
-        if !matches!(def_expr, Expr::NextValueFor(_)) {
+        if !matches!(def_expr, Expr::NextValueFor { .. }) {
             let default = bind_default_expr(def_expr, conn)?;
             default.sql_type.validate_assignment_pair(&eff_ty)?;
             parts.push(format!("DEFAULT ({})", default.sql));
@@ -1193,7 +1193,7 @@ fn replace_param_placeholder(sql: &str, needle: &str, replacement: &str) -> Stri
 fn catalog_default(expr: Option<&Expr>, conn: &Connection) -> Result<Option<String>, SqlError> {
     match expr {
         None => Ok(None),
-        Some(Expr::NextValueFor(obj)) => Ok(Some(format!("NEXT VALUE FOR {}.{}",
+        Some(Expr::NextValueFor { name: obj, .. }) => Ok(Some(format!("NEXT VALUE FOR {}.{}",
             obj.schema_name().unwrap_or("dbo"), obj.table_name()))),
         Some(expr) => {
             let bound = bind_default_expr(expr, conn)?;

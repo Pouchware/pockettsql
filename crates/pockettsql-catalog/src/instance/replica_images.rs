@@ -232,7 +232,7 @@ impl Instance {
             }
             self.initialized_dbs.lock().remove(key);
             self.db_catalog_caches.write().remove(key);
-            self.sequences.lock().retain(|(db, _, _), _| db != key);
+            self.sequences.forget_database(key);
             self.log_backup_watermarks.write().remove(key);
             self.clear_query_store(key);
             self.bump_db_schema_version(key);

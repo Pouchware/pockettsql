@@ -24,6 +24,7 @@ pub use cdc_ct::{
     encode_lsn, lookup_cdc_capture_instance, prune_expired_retention,
     set_database_change_tracking, set_database_change_tracking_options,
 };
+pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{
     ClockScope, SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, parse_datetime_any,
     register_sqlite_extensions,

@@ -232,7 +232,7 @@ impl Writer {
                 self.call(name, args)?,
             Expr::Collate { expr, collation } => format!("({}) collate {collation}", self.expr(expr)?),
             Expr::AtTimeZone { expr, tz } => format!("({} AT TIME ZONE {})", self.expr(expr)?, self.expr(tz)?),
-            Expr::NextValueFor(name) => format!("NEXT VALUE FOR {}", object(name)),
+            Expr::NextValueFor { name, over: None } => format!("NEXT VALUE FOR {}", object(name)),
             _ => return None,
         })
     }

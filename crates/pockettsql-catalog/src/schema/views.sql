@@ -622,21 +622,22 @@ SELECT
     0 AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published,
-    s.current_value AS start_value,
+    coalesce(s.start_value, s.current_value) AS start_value,
     s.increment_by AS increment,
     s.min_value AS minimum_value,
     s.max_value AS maximum_value,
     s.is_cycling AS is_cycling,
-    0 AS is_cached,
-    CAST(NULL AS INTEGER) AS cache_size,
-    127 AS system_type_id,
-    127 AS user_type_id,
-    19 AS precision,
+    s.is_cached AS is_cached,
+    s.cache_size AS cache_size,
+    s.system_type_id AS system_type_id,
+    s.system_type_id AS user_type_id,
+    s.precision AS precision,
     0 AS scale,
-    s.current_value AS current_value,
-    0 AS is_exhausted,
-    s.current_value AS last_used_value
-FROM __sys_sequences s;
+    coalesce(tsql_sequence(n.name, s.name, 'current'), s.current_value) AS current_value,
+    coalesce(tsql_sequence(n.name, s.name, 'exhausted'), 0) AS is_exhausted,
+    tsql_sequence(n.name, s.name, 'last') AS last_used_value
+FROM __sys_sequences s
+JOIN __sys_schemas n ON n.schema_id = s.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_sql_modules;
 CREATE VIEW __view_sys_sql_modules AS
@@ -1812,11 +1813,12 @@ SELECT
     tsql_db_name() AS SEQUENCE_CATALOG,
     s.name AS SEQUENCE_SCHEMA,
     seq.name AS SEQUENCE_NAME,
-    'bigint' AS DATA_TYPE,
-    19 AS NUMERIC_PRECISION,
+    CASE seq.system_type_id WHEN 56 THEN 'int' WHEN 52 THEN 'smallint' WHEN 48 THEN 'tinyint'
+        WHEN 106 THEN 'decimal' WHEN 108 THEN 'numeric' ELSE 'bigint' END AS DATA_TYPE,
+    seq.precision AS NUMERIC_PRECISION,
     10 AS NUMERIC_PRECISION_RADIX,
     0 AS NUMERIC_SCALE,
-    CAST(seq.current_value AS TEXT) AS START_VALUE,
+    CAST(coalesce(seq.start_value, seq.current_value) AS TEXT) AS START_VALUE,
     CAST(seq.min_value AS TEXT) AS MINIMUM_VALUE,
     CAST(seq.max_value AS TEXT) AS MAXIMUM_VALUE,
     CAST(seq.increment_by AS TEXT) AS INCREMENT,

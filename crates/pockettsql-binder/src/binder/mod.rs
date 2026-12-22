@@ -322,6 +322,10 @@ pub struct BindContext<'a> {
     pub table_aliases: Vec<(String, TableMeta)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
+    /// The row of a VALUES list with several rows, from 1.
+    pub(crate) value_row: i64,
+    /// The sequences that the statement has used, each with its OVER clause.
+    pub(crate) sequences: Vec<(String, Option<pockettsql_parser::WindowSpec>)>,
     repeated_params: Option<std::ops::Range<usize>>,
     pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
     pub order_by_consumed: bool,
@@ -371,6 +375,7 @@ impl<'a> BindContext<'a> {
             table_aliases: Vec::new(),
             active_rls_objects: Vec::new(),
             grouping: None,
+            value_row: 0,            sequences: Vec::new(),
             repeated_params: None,
             window_defs: HashMap::new(),
             order_by_consumed: false,

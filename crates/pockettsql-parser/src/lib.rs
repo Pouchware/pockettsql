@@ -3,10 +3,12 @@ pub mod definition;
 pub mod lexer;
 pub mod parser;
 mod relations;
+mod sequence_use;
 mod variables;
 
 pub use ast::*;
 pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};
+pub use sequence_use::sequence_error;
 pub use variables::Variables;
 pub use parser::{variables_before_error, parse_batch, parse_batches, parse_batches_with_options, parse_object_name};
 

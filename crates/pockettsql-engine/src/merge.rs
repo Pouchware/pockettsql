@@ -768,7 +768,7 @@ fn evaluate_merge_insert(
     columns: &[String],
     values: &[Expr],
 ) -> Result<MergeAssignment, SqlError> {
-    let target_cols: Vec<_> = if columns.is_empty() {
+    let mut target_cols: Vec<_> = if columns.is_empty() {
         tgt_meta
             .columns
             .iter()
@@ -794,6 +794,7 @@ fn evaluate_merge_insert(
     }
 
     let mut ctx = BindContext::new(sess.conn(), sess);
+    ctx.bind_single_row();
     let src_cte = source.row_cte(src_vals, &mut ctx.params);
     let mut eval_proj = Vec::with_capacity(values.len());
     for (v, &index) in values.iter().zip(&target_cols) {
@@ -809,6 +810,16 @@ fn evaluate_merge_insert(
         let be = lower_in(Clause::Values, v, &mut ctx, &source.columns)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, col.code_page(), &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
+    }
+
+    // The storage knows the other defaults.
+    for (index, col) in tgt_meta.columns.iter().enumerate() {
+        if col.default_expr.as_ref().is_some_and(|d| d.starts_with("NEXT VALUE FOR ")) && !target_cols.contains(&index)
+            && let Some(sql) = column_default(col, tgt_meta, &mut ctx)?
+        {
+            eval_proj.push(sql);
+            target_cols.push(index);
+        }
     }
 
     let eval_sql = format!(

@@ -246,12 +246,13 @@ pub enum Stmt {
     },
     CreateSequence {
         name: ObjectName,
+        sql_type: Option<SqlType>,
         start_with: Option<i64>,
         increment_by: i64,
         min_value: Option<i64>,
         max_value: Option<i64>,
         cycle: bool,
-        cache: Option<i64>,
+        cache: SequenceCache,
     },
     DropSequence {
         name: ObjectName,
@@ -508,6 +509,7 @@ pub enum Stmt {
         min_value: Option<Option<i64>>,
         max_value: Option<Option<i64>>,
         cycle: Option<bool>,
+        cache: Option<SequenceCache>,
     },
     AlterSchemaTransfer {
         target_schema: String,
@@ -1572,13 +1574,33 @@ pub enum Expr {
     },
     DollarAction,
     Default,
-    NextValueFor(ObjectName),
+    NextValueFor {
+        name: ObjectName,
+        over: Option<WindowSpec>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FunctionArg {
     Star,
     Expr(Expr),
+}
+
+/// CACHE without a size leaves the size to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceCache {
+    Default,
+    Size(i64),
+    Off,
+}
+
+impl SequenceCache {
+    pub fn size(self) -> Option<i64> {
+        match self {
+            Self::Size(size) => Some(size),
+            Self::Default | Self::Off => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

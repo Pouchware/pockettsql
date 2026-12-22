@@ -65,7 +65,7 @@ pub(super) fn children(e: &mut Expr) -> Vec<&mut Expr> {
 }
 
 fn has_window(e: &mut Expr) -> bool {
-    matches!(e, Expr::FunctionCall { over: Some(_), .. }) || children(e).into_iter().any(has_window)
+    matches!(e, Expr::FunctionCall { over: Some(_), .. } | Expr::NextValueFor { over: Some(_), .. }) || children(e).into_iter().any(has_window)
 }
 
 #[derive(Default)]

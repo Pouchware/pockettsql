@@ -670,9 +670,10 @@ impl Instance {
         &self,
         db_name: &str,
         conn: &Connection,
-        schema_name: &str,
-        name: &str,
+        (schema_name, name): (&str, &str),
         state: SequenceState,
+        ty: &pockettsql_types::SqlType,
+        cache_size: Option<i64>,
     ) -> Result<(), SqlError> {
         let schema_id = ensure_schema(conn, schema_name)?;
         let existing: Option<i64> = conn
@@ -686,26 +687,13 @@ impl Instance {
             return Err(SqlError::object_already_exists(&format!("{schema_name}.{name}")));
         }
         conn.execute(
-            "INSERT INTO __sys_sequences (schema_id, name, current_value, increment_by, min_value, max_value, is_cycling, has_started) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![
-                schema_id,
-                name,
-                state.current,
-                state.increment,
-                state.min_val,
-                state.max_val,
-                if state.cycle { 1 } else { 0 }
-            ],
+            "INSERT INTO __sys_sequences (schema_id, name, current_value, increment_by, min_value, max_value, is_cycling, has_started,
+                start_value, is_cached, cache_size, system_type_id, precision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?3, ?8, ?9, ?10, ?11)",
+            params![schema_id, name, state.current, state.increment, state.min_val, state.max_val, state.cycle,
+                state.cache > 1 || cache_size.is_some(), cache_size, ty.system_type_id(), ty.catalog_precision_scale().0],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
-        self.sequences.lock().insert(
-            (
-                db_name.to_ascii_lowercase(),
-                schema_name.to_ascii_lowercase(),
-                name.to_ascii_lowercase(),
-            ),
-            state,
-        );
+        self.sequences.insert(sequence_key(db_name, schema_name, name), state);
         Ok(())
     }
 
@@ -724,11 +712,7 @@ impl Instance {
                 params![schema_id, name],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
-        self.sequences.lock().remove(&(
-            db_name.to_ascii_lowercase(),
-            schema_name.to_ascii_lowercase(),
-            name.to_ascii_lowercase(),
-        ));
+        self.sequences.remove(&sequence_key(db_name, schema_name, name));
         if deleted == 0 && !if_exists {
             return Err(SqlError::invalid_object(&format!("{schema_name}.{name}")));
         }
@@ -737,11 +721,13 @@ impl Instance {
 
     /// Keep the old entry: a rollback restores the old name.
     pub fn rename_sequence(&self, db_name: &str, schema_name: &str, old: &str, new: &str) {
-        let key = |name: &str| (db_name.to_ascii_lowercase(), schema_name.to_ascii_lowercase(), name.to_ascii_lowercase());
-        let mut guard = self.sequences.lock();
-        if let Some(state) = guard.get(&key(old)).cloned() {
-            guard.insert(key(new), state);
+        if let Some(state) = self.sequences.get(&sequence_key(db_name, schema_name, old)) {
+            self.sequences.insert(sequence_key(db_name, schema_name, new), state);
         }
+    }
+
+    pub fn sequence(&self, db_name: &str, schema_name: &str, name: &str) -> Option<SequenceState> {
+        self.sequences.get(&sequence_key(db_name, schema_name, name))
     }
 
     pub fn update_sequence_cache(
@@ -751,16 +737,10 @@ impl Instance {
         name: &str,
         state: Option<SequenceState>,
     ) {
-        let key = (
-            db_name.to_ascii_lowercase(),
-            schema_name.to_ascii_lowercase(),
-            name.to_ascii_lowercase(),
-        );
-        let mut guard = self.sequences.lock();
-        if let Some(st) = state {
-            guard.insert(key, st);
-        } else {
-            guard.remove(&key);
+        let key = sequence_key(db_name, schema_name, name);
+        match state {
+            Some(state) => self.sequences.insert(key, state),
+            None => self.sequences.remove(&key),
         }
     }
 

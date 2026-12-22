@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 
@@ -13,6 +13,9 @@ const UNREAD: i64 = -1;
 #[derive(Debug, Default)]
 pub struct SessionClock {
     statement: AtomicI64,
+    /// Identifies the statement that runs, and the last number given.
+    id: AtomicU64,
+    last_id: AtomicU64,
     transaction: AtomicI64,
 }
 
@@ -20,11 +23,13 @@ pub struct SessionClock {
 pub struct ClockScope {
     clock: Arc<SessionClock>,
     previous: i64,
+    previous_id: u64,
 }
 
 impl Drop for ClockScope {
     fn drop(&mut self) {
         self.clock.statement.store(self.previous, Ordering::Relaxed);
+        self.clock.id.store(self.previous_id, Ordering::Relaxed);
     }
 }
 
@@ -42,7 +47,14 @@ impl SessionClock {
     /// not hold it, because their statements and loops read it again.
     pub fn enter(self: &Arc<Self>, hold: bool) -> ClockScope {
         let next = if hold { UNREAD } else { RUNNING };
-        ClockScope { previous: self.statement.swap(next, Ordering::Relaxed), clock: Arc::clone(self) }
+        let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
+        ClockScope { previous: self.statement.swap(next, Ordering::Relaxed),
+            previous_id: self.id.swap(id, Ordering::Relaxed), clock: Arc::clone(self) }
+    }
+
+    /// Differs between two executions, also of the same text.
+    pub fn statement_id(&self) -> u64 {
+        self.id.load(Ordering::Relaxed)
     }
 
     pub fn begin_transaction(&self) {

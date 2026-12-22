@@ -135,7 +135,7 @@ pub fn simplify_bool_expr(expr: &Expr, changed: &mut bool) -> Expr {
 
 fn contains_subquery_or_volatile(expr: &Expr) -> bool {
     match expr {
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. } | Expr::NextValueFor(_) => true,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. } | Expr::NextValueFor { .. } => true,
         Expr::FunctionCall { name, over, .. } => {
             if over.is_some() {
                 return true;

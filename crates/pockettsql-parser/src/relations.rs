@@ -3,9 +3,12 @@
 use crate::ast::*;
 
 #[derive(Default)]
-struct Relations<'a> {
+pub(crate) struct Relations<'a> {
     names: Vec<&'a ObjectName>,
     ctes: Vec<&'a str>,
+    /// The uses of NEXT VALUE FOR, each with the error of its place.
+    pub(crate) sequences: Vec<(&'a ObjectName, Option<&'a WindowSpec>, Option<i32>)>,
+    place: Option<i32>,
 }
 
 impl SelectStmt {
@@ -19,7 +22,23 @@ impl SelectStmt {
 impl Stmt {
     pub fn query_table_references(&self) -> Vec<&ObjectName> {
         let mut r = Relations::default();
-        match self {
+        r.statement(self);
+        r.names
+    }
+}
+
+impl<'a> Relations<'a> {
+    /// The outermost place decides the error.
+    pub(crate) fn within(&mut self, error: i32, read: impl FnOnce(&mut Self)) {
+        let outer = self.place;
+        self.place = outer.or(Some(error));
+        read(self);
+        self.place = outer;
+    }
+
+    pub(crate) fn statement(&mut self, stmt: &'a Stmt) {
+        let r = self;
+        match stmt {
             Stmt::Select(q) => r.select(q),
             Stmt::Insert(i) => {
                 r.names.push(&i.table);
@@ -38,14 +57,14 @@ impl Stmt {
                 r.output(&u.output);
                 r.exprs(u.assignments.iter().map(|(_, e)| e));
                 r.exprs(u.var_assignments.iter().map(|v| &v.value));
-                r.exprs(&u.where_clause);
+                r.clause(&u.where_clause);
             }
             Stmt::Delete(d) => {
                 r.with(&d.ctes);
                 r.target(&d.target, &d.from);
                 r.top(&d.top);
                 r.output(&d.output);
-                r.exprs(&d.where_clause);
+                r.clause(&d.where_clause);
             }
             Stmt::Merge(m) => {
                 r.with(&m.ctes);
@@ -74,11 +93,8 @@ impl Stmt {
             }
             _ => {}
         }
-        r.names
     }
-}
 
-impl<'a> Relations<'a> {
     fn table(&mut self, n: &'a ObjectName) {
         if n.parts.len() != 1
             || !self
@@ -99,16 +115,15 @@ impl<'a> Relations<'a> {
     fn with(&mut self, ctes: &'a [Cte]) {
         for cte in ctes {
             self.ctes.push(&cte.name);
-            self.select(&cte.query);
+            self.within(11719, |r| r.select(&cte.query));
         }
     }
-    fn select(&mut self, q: &'a SelectStmt) {
+    pub(crate) fn select(&mut self, q: &'a SelectStmt) {
         let depth = self.ctes.len();
         self.with(&q.ctes);
         self.set(&q.body);
         self.order(&q.order_by);
-        self.exprs(&q.offset);
-        self.exprs(&q.fetch);
+        self.clause(q.offset.iter().chain(&q.fetch));
         self.ctes.truncate(depth);
     }
     fn set(&mut self, set: &'a SetExpr) {
@@ -117,10 +132,8 @@ impl<'a> Relations<'a> {
                 self.top(&q.top);
                 self.items(&q.projection);
                 self.sources(&q.from);
-                self.exprs(&q.where_clause);
-                self.exprs(&q.group_by);
-                self.exprs(q.group_by_sets.iter().flatten().flatten());
-                self.exprs(&q.having);
+                self.clause(q.where_clause.iter().chain(&q.group_by)
+                    .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
                 for w in &q.window_defs {
                     self.window(&w.spec);
                 }
@@ -134,7 +147,7 @@ impl<'a> Relations<'a> {
     }
     fn top(&mut self, top: &'a Option<TopClause>) {
         if let Some(t) = top {
-            self.expr(&t.expr);
+            self.within(11720, |r| r.expr(&t.expr));
         }
     }
     fn output(&mut self, output: &'a Option<OutputClause>) {
@@ -142,7 +155,7 @@ impl<'a> Relations<'a> {
             if let Some((name, _)) = &o.into_table {
                 self.names.push(name);
             }
-            self.items(&o.items);
+            self.within(11720, |r| r.items(&o.items));
         }
     }
     fn items(&mut self, items: &'a [SelectItem]) {
@@ -161,7 +174,7 @@ impl<'a> Relations<'a> {
         self.factor(&t.factor);
         for j in &t.joins {
             self.factor(&j.right);
-            self.exprs(&j.on);
+            self.clause(&j.on);
         }
     }
     fn factor(&mut self, f: &'a TableFactor) {
@@ -185,8 +198,8 @@ impl<'a> Relations<'a> {
                     self.exprs(&t.repeatable);
                 }
             }
-            TableFactor::Derived { query, .. } => self.select(query),
-            TableFactor::Values { rows, .. } => self.exprs(rows.iter().flatten()),
+            TableFactor::Derived { query, .. } => self.within(11719, |r| r.select(query)),
+            TableFactor::Values { rows, .. } => self.within(11719, |r| r.exprs(rows.iter().flatten())),
             TableFactor::TableFunction { args, .. } => self.exprs(args),
             TableFactor::XmlNodes { source, xpath, .. } => self.exprs([source, xpath]),
             TableFactor::Pivot {
@@ -199,18 +212,21 @@ impl<'a> Relations<'a> {
         }
     }
     fn window(&mut self, w: &'a WindowSpec) {
-        self.exprs(&w.partition_by);
+        self.clause(&w.partition_by);
         self.order(&w.order_by);
     }
     fn order(&mut self, o: &'a [OrderByExpr]) {
-        self.exprs(o.iter().map(|i| &i.expr));
+        self.clause(o.iter().map(|i| &i.expr));
     }
-    fn exprs(&mut self, items: impl IntoIterator<Item = &'a Expr>) {
+    fn clause(&mut self, items: impl IntoIterator<Item = &'a Expr>) {
+        self.within(11720, |r| r.exprs(items));
+    }
+    pub(crate) fn exprs(&mut self, items: impl IntoIterator<Item = &'a Expr>) {
         for e in items {
             self.expr(e);
         }
     }
-    fn expr(&mut self, e: &'a Expr) {
+    pub(crate) fn expr(&mut self, e: &'a Expr) {
         use Expr::*;
         match e {
             Null
@@ -226,8 +242,13 @@ impl<'a> Relations<'a> {
             | QuotedIdent(_)
             | CompoundIdent(_)
             | DollarAction
-            | Default
-            | NextValueFor(_) => {}
+            | Default => {}
+            NextValueFor { name, over } => {
+                self.sequences.push((name, over.as_ref(), self.place));
+                if let Some(w) = over {
+                    self.window(w);
+                }
+            }
             Unary { expr, .. } | IsNull { expr, .. } | Cast { expr, .. } | Collate { expr, .. } => {
                 self.expr(expr)
             }
@@ -273,7 +294,7 @@ impl<'a> Relations<'a> {
                 ..
             } => {
                 self.expr(expr);
-                self.select(subquery);
+                self.within(11719, |r| r.select(subquery));
             }
             Between {
                 expr, low, high, ..
@@ -292,33 +313,39 @@ impl<'a> Relations<'a> {
                 self.expr(pattern);
                 self.exprs(escape.as_deref());
             }
-            Exists { subquery, .. } | Subquery(subquery) => self.select(subquery),
+            Exists { subquery, .. } | Subquery(subquery) => self.within(11719, |r| r.select(subquery)),
             Case {
                 operand,
                 when_clauses,
                 else_clause,
             } => {
-                self.exprs(operand.as_deref());
-                for (a, b) in when_clauses {
-                    self.exprs([a, b]);
-                }
-                self.exprs(else_clause.as_deref());
+                self.within(11741, |r| {
+                    r.exprs(operand.as_deref());
+                    for (a, b) in when_clauses {
+                        r.exprs([a, b]);
+                    }
+                    r.exprs(else_clause.as_deref());
+                });
             }
             Convert { expr, style, .. } => {
                 self.expr(expr);
                 self.exprs(style.as_deref());
             }
             FunctionCall {
+                name,
                 args,
                 within_group,
                 over,
                 ..
             } => {
+                let outer = self.place;
+                self.place = outer.or_else(|| crate::sequence_use::call_error(name.table_name(), over.is_some()));
                 for arg in args {
                     if let FunctionArg::Expr(e) = arg {
                         self.expr(e);
                     }
                 }
+                self.place = outer;
                 if let Some(order) = within_group {
                     self.order(order);
                 }

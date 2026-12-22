@@ -661,7 +661,7 @@ fn wave9_babelfish_tsql_compat() {
         1034
     );
 
-    // 5. Sequence validations (11700, 11701, 11703) & negative window frame bound (102)
+    // 5. Sequence validations (11700, 11705, 11703) & negative window frame bound (102)
     assert_eq!(
         sess.execute_batch("CREATE SEQUENCE dbo.w9_s0 INCREMENT BY 0;")
             .unwrap_err()
@@ -672,7 +672,7 @@ fn wave9_babelfish_tsql_compat() {
         sess.execute_batch("CREATE SEQUENCE dbo.w9_s1 MINVALUE 10 MAXVALUE 5;")
             .unwrap_err()
             .number,
-        11701
+        11705
     );
     assert_eq!(
         sess.execute_batch("CREATE SEQUENCE dbo.w9_s2 START WITH 20 MINVALUE 1 MAXVALUE 10;")

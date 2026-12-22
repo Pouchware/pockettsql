@@ -4,6 +4,11 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
     conn.execute_batch(include_str!("tables.sql"))
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog tables: {e}")))?;
     const MIGRATIONS: &[&str] = &[
+        "ALTER TABLE __sys_sequences ADD COLUMN start_value INTEGER NULL",
+        "ALTER TABLE __sys_sequences ADD COLUMN is_cached INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE __sys_sequences ADD COLUMN cache_size INTEGER NULL",
+        "ALTER TABLE __sys_sequences ADD COLUMN system_type_id INTEGER NOT NULL DEFAULT 127",
+        "ALTER TABLE __sys_sequences ADD COLUMN precision INTEGER NOT NULL DEFAULT 19",
         "ALTER TABLE __sys_triggers ADD COLUMN is_instead_of INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_columns ADD COLUMN masking_function TEXT NULL",
         "ALTER TABLE __sys_service_queues ADD COLUMN activation_status INTEGER NOT NULL DEFAULT 0",

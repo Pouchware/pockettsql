@@ -24,6 +24,8 @@ pub(super) struct Resources {
     staged_ops: Vec<StagedTxOp>,
     // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
     bulk_untrusted: Vec<(&'static str, i64, i64)>,
+    /// Sequences that DDL has changed, with their state before the change.
+    altered_sequences: Vec<(String, String, String, Option<SequenceState>)>,
 }
 
 // Savepoints use default case-insensitive identifier comparison. The
@@ -838,6 +840,7 @@ impl Session {
                 self.transaction.storage_ended();
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
+            self.tx_resources.altered_sequences.clear();
             self.record_transaction(transaction_events::Change::Commit);
             let completed = self.transaction.finish();
             if completed.writes || !self.tx_resources.touched_rows.is_empty() {
@@ -1101,6 +1104,15 @@ impl Session {
         self.rollback_transaction(savepoint, true)
     }
 
+    /// A rollback restores the definition of a sequence, but not its values.
+    pub(super) fn remember_sequence(&mut self, schema: &str, name: &str) {
+        if self.transaction.depth() > 0 {
+            let db = self.current_db();
+            let state = self.instance.sequence(&db, schema, name);
+            self.tx_resources.altered_sequences.push((db, schema.to_owned(), name.to_owned(), state));
+        }
+    }
+
     pub(super) fn rollback_after_error(&mut self) -> Result<(), SqlError> {
         // A failed replay attempt is not a SQL ROLLBACK in the source log.
         // Its counters must revert too so retries start at the same position.
@@ -1164,6 +1176,9 @@ impl Session {
             self.restore_table_vars(tv_snap);
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
+        }
+        for (db, schema, name, state) in std::mem::take(&mut self.tx_resources.altered_sequences).into_iter().rev() {
+            self.instance.update_sequence_cache(&db, &schema, &name, state);
         }
         self.record_transaction(transaction_events::Change::Rollback);
         let completed = self.transaction.finish();

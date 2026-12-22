@@ -246,6 +246,11 @@ CREATE TABLE IF NOT EXISTS __sys_sequences (
     max_value INTEGER NULL,
     is_cycling INTEGER NOT NULL DEFAULT 0,
     has_started INTEGER NOT NULL DEFAULT 0,
+    start_value INTEGER NULL,
+    is_cached INTEGER NOT NULL DEFAULT 1,
+    cache_size INTEGER NULL,
+    system_type_id INTEGER NOT NULL DEFAULT 127,
+    precision INTEGER NOT NULL DEFAULT 19,
     UNIQUE(schema_id, name)
 );
 INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_sequences', 2000000);

@@ -453,6 +453,33 @@ Differences that remain:
 - A failed insert in `MERGE` uses no value.
 - An explicit value of a failed insert with `IDENTITY_INSERT` does not move the counter.
 
+### Sequence objects
+
+Measured on SQL Server 2022 and 2025.
+
+- All `NEXT VALUE FOR` references to a sequence in one row have the same value, also those of default
+  constraints and of every row that `UPDATE` changes. Earlier versions gave each reference its own.
+- `OVER (ORDER BY ...)` gives the values in that order. Earlier versions ignored it.
+- A sequence has the type of its definition and starts at the minimum (or, descending, at the
+  maximum) of that type. Earlier versions returned bigint and started at 1 or -1.
+- The counter survives a restart. Earlier versions kept it only in memory, so a persistent database
+  repeated values, `ALTER SEQUENCE` without `RESTART` went back to the start, and a sequence in
+  `master` could not be used after a restart. The catalog now covers the values ahead, as many as
+  the cache size (50 without one). A clean stop saves the exact value. Any other stop can skip
+  values. A transaction that takes more than half of the cache saves after its commit.
+- `ALTER SEQUENCE ... RESTART` goes back to the start value, and a rollback restores the definition.
+- `MERGE` fills an omitted column from a sequence default. Earlier versions left it NULL.
+- The places that cannot use the function (11716 to 11742) stop the batch before its first statement.
+
+Differences that remain:
+
+- 11727 and 11731 come when the statement runs, after the results of the statements before it.
+- `sys.sequences` and `INFORMATION_SCHEMA.SEQUENCES` show bigint or text and not `sql_variant`.
+- An insert that fails while it converts a written value has not used the sequence of a default.
+- A default of a temporary table can use a sequence of the current database (208 on the server).
+- `EXEC` accepts `NEXT VALUE FOR` as an argument (102). The warning 11729 is missing.
+- `ROLLBACK` to a savepoint does not restore a changed definition.
+
 ### TOP and identity scope
 
 The complete serial workspace at 6d029c3 passed 249 tests. Subsequent

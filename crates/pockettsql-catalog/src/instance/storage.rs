@@ -334,6 +334,8 @@ impl Instance {
             let result = self.pin_database(&name).and_then(|_pin| {
                 let _guard = self.catalog_lock.lock();
                 let conn = self.open_raw_db(&name, rt)?;
+                let _ = conn.busy_timeout(Duration::from_secs(1));
+                let _ = self.sequences.save(&name.to_ascii_lowercase(), &conn, true);
                 let busy = conn.busy_timeout(Duration::ZERO)
                     .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)))
                     .map_err(|e| SqlError::internal(format!("Checkpoint failed for '{name}': {e}")))?;

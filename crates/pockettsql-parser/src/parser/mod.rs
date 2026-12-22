@@ -138,6 +138,8 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     marks: Marks,
+    /// The current statement contains NEXT VALUE FOR.
+    sequences_used: bool,
     batch_start: usize,
     place: Place,
     /// Whether the next statement list is a whole batch.
@@ -157,6 +159,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             marks: Marks::default(),
+            sequences_used: false,
             batch_start: 0,
             place: Place::Nested,
             batch_list: false,
@@ -405,7 +408,14 @@ impl<'a> Parser<'a> {
         if let Some((offset, name)) = self.module_definition() {
             return self.parse_module_definition(place, offset, name);
         }
-        self.parse_stmt_kind()
+        let outer = std::mem::take(&mut self.sequences_used);
+        let line = self.current_line();
+        let stmt = self.parse_stmt_kind()?;
+        if self.sequences_used {
+            stmt.check_sequence_use().map_err(|error| error.with_line(line))?;
+        }
+        self.sequences_used |= outer;
+        Ok(stmt)
     }
 
     /// The offset of the kind of module that a CREATE or ALTER defines, and

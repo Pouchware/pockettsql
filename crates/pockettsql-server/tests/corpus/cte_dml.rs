@@ -3,6 +3,71 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "a_row_gets_one_value_from_a_sequence",
+            setup: "CREATE SEQUENCE SeqRow START WITH 1; CREATE TABLE SeqRows (id INT, a INT, b INT DEFAULT (NEXT VALUE FOR SeqRow), c INT DEFAULT (NEXT VALUE FOR SeqRow)); CREATE TABLE SeqSrc (id INT); INSERT SeqSrc VALUES (1), (2), (3);",
+            query: "SELECT NEXT VALUE FOR SeqRow AS a, NEXT VALUE FOR dbo.SeqRow AS b;
+                    SELECT id, NEXT VALUE FOR SeqRow AS a, NEXT VALUE FOR SeqRow + 100 AS b FROM SeqSrc;
+                    SELECT id, NEXT VALUE FOR SeqRow OVER (ORDER BY id DESC) AS a, NEXT VALUE FOR SeqRow OVER (ORDER BY id DESC) AS b FROM SeqSrc ORDER BY id;
+                    INSERT SeqRows (id) VALUES (1); INSERT SeqRows (id) VALUES (2), (3); INSERT SeqRows (id, a) VALUES (4, NEXT VALUE FOR SeqRow);
+                    INSERT SeqRows (id, a, b, c) VALUES (5, NEXT VALUE FOR SeqRow, 0, 0), (6, NEXT VALUE FOR SeqRow, 0, 0);
+                    INSERT SeqRows (id) SELECT id + 6 FROM SeqSrc; UPDATE SeqRows SET b = NEXT VALUE FOR SeqRow, c = NEXT VALUE FOR SeqRow WHERE id = 1;
+                    SELECT id, a, b, c FROM SeqRows ORDER BY id;
+                    MERGE SeqRows AS t USING SeqSrc AS s ON t.id = s.id + 50 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id + 50);
+                    SELECT COUNT(DISTINCT b) AS d, SUM(c - b) AS e FROM SeqRows WHERE id > 50;",
+            expected_rows: vec![
+                vec!["1", "1"],
+                vec!["1", "2", "102"],
+                vec!["2", "3", "103"],
+                vec!["3", "4", "104"],
+                vec!["1", "7", "7"],
+                vec!["2", "6", "6"],
+                vec!["3", "5", "5"],
+                vec!["1", "NULL", "17", "17"],
+                vec!["2", "NULL", "9", "9"],
+                vec!["3", "NULL", "10", "10"],
+                vec!["4", "11", "11", "11"],
+                vec!["5", "12", "0", "0"],
+                vec!["6", "13", "0", "0"],
+                vec!["7", "NULL", "14", "14"],
+                vec!["8", "NULL", "15", "15"],
+                vec!["9", "NULL", "16", "16"],
+                vec!["3", "0"],
+            ],
+        },
+        Scenario {
+            name: "a_sequence_keeps_its_type_and_counter",
+            setup: "CREATE SEQUENCE SeqStep START WITH 5 INCREMENT BY 5; CREATE SEQUENCE SeqTiny AS TINYINT; CREATE SEQUENCE SeqDown AS INT INCREMENT BY -1; CREATE SEQUENCE SeqEnd AS INT START WITH 1 MINVALUE 1 MAXVALUE 2 CACHE 2; CREATE SEQUENCE SeqDec AS DECIMAL(10, 0) START WITH 7;",
+            query: "SELECT NEXT VALUE FOR SeqStep AS a, NEXT VALUE FOR SeqTiny AS b, NEXT VALUE FOR SeqDown AS c, NEXT VALUE FOR SeqDec AS d;
+                    SELECT NEXT VALUE FOR SeqStep AS a; SELECT CAST(current_value AS INT) AS c, CAST(last_used_value AS INT) AS l, CAST(start_value AS INT) AS s FROM sys.sequences WHERE name = 'SeqStep';
+                    ALTER SEQUENCE SeqStep INCREMENT BY 2; SELECT NEXT VALUE FOR SeqStep AS a; ALTER SEQUENCE SeqStep RESTART; SELECT NEXT VALUE FOR SeqStep AS a;
+                    BEGIN TRAN; ALTER SEQUENCE SeqStep RESTART WITH 900; ROLLBACK; SELECT NEXT VALUE FOR SeqStep AS a;
+                    SELECT NEXT VALUE FOR SeqEnd AS a; SELECT NEXT VALUE FOR SeqEnd AS a;
+                    BEGIN TRY SELECT NEXT VALUE FOR SeqEnd AS a END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n, ERROR_MESSAGE() AS m END CATCH;
+                    SELECT name, TYPE_NAME(system_type_id) AS t, precision, is_exhausted, is_cached, cache_size FROM sys.sequences WHERE name LIKE 'Seq%' AND name <> 'SeqRow' ORDER BY name;
+                    BEGIN TRY EXEC('SELECT DISTINCT NEXT VALUE FOR SeqStep') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n END CATCH;
+                    BEGIN TRY EXEC('SELECT 1 WHERE NEXT VALUE FOR SeqStep > 0') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n END CATCH;
+                    BEGIN TRY EXEC('SELECT NEXT VALUE FOR SeqStep FROM sys.objects ORDER BY name') END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS n END CATCH;",
+            expected_rows: vec![
+                vec!["5", "0", "2147483647", "7"],
+                vec!["10"],
+                vec!["10", "10", "5"],
+                vec!["12"],
+                vec!["5"],
+                vec!["7"],
+                vec!["1"],
+                vec!["2"],
+                vec!["11728", "The sequence object 'SeqEnd' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated."],
+                vec!["SeqDec", "decimal", "10", "0", "1", "NULL"],
+                vec!["SeqDown", "int", "10", "0", "1", "NULL"],
+                vec!["SeqEnd", "int", "10", "1", "1", "2"],
+                vec!["SeqStep", "bigint", "19", "0", "1", "NULL"],
+                vec!["SeqTiny", "tinyint", "3", "0", "1", "NULL"],
+                vec!["11721"],
+                vec!["11720"],
+                vec!["11723"],
+            ],
+        },
+        Scenario {
             name: "a_failed_insert_uses_its_identity_values",
             setup: "CREATE TABLE FailId (id INT IDENTITY PRIMARY KEY, a INT NOT NULL, b INT CHECK (b > 0), c INT UNIQUE, d VARCHAR(2)); CREATE TABLE FailPlain (id INT IDENTITY(100, -10), a INT NOT NULL);",
             query: "INSERT FailId (a, c) VALUES (1, 1);

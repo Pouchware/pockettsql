@@ -258,6 +258,19 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        let result = self.exec_stmt_or_wait(stmt, outputs);
+        if self.transaction.depth() == 0 && self.instance.has_unsaved_sequences() {
+            self.release_read_snapshot();
+            self.instance.save_sequences(&self.current_db(), &self.conn);
+        }
+        result
+    }
+
+    fn exec_stmt_or_wait(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
         let start = outputs.len();
         let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
@@ -1828,98 +1841,48 @@ impl Session {
 
     fn exec_sequence_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         match stmt {
-            Stmt::CreateSequence {
-                name,
-                start_with,
-                increment_by,
-                min_value,
-                max_value,
-                cycle,
-                cache,
-            } => {
-                if *increment_by == 0 {
-                    return Err(SqlError::new(
-                        11700,
-                        16,
-                        1,
-                        format!(
-                            "The increment value for sequence object '{}' cannot be zero.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                if cache.is_some_and(|c| c <= 0) {
-                    return Err(SqlError::new(
-                        11706,
-                        16,
-                        1,
-                        format!(
-                            "The cache size for sequence object '{}' must be greater than 0.",
-                            name.table_name()
-                        ),
-                    ));
-                }
+            Stmt::CreateSequence { name, sql_type, start_with, increment_by, min_value, max_value, cycle, cache } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                let min_v = min_value.unwrap_or(i64::MIN);
-                let max_v = max_value.unwrap_or(i64::MAX);
-                if min_v >= max_v {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        format!(
-                            "The minimum value for sequence object '{}' must be less than its maximum value.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let range = (max_v as i128 - min_v as i128) as u128;
-                if (*increment_by as i128).unsigned_abs() > range {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
-                    ));
-                }
-                let start = match start_with {
-                    Some(s) => *s,
-                    None => {
-                        if *increment_by > 0 {
-                            min_value.unwrap_or_else(|| if 1 <= max_v { 1 } else { min_v })
-                        } else {
-                            max_value.unwrap_or_else(|| if -1 >= min_v { -1 } else { max_v })
-                        }
+                let shown = format!("{schema}.{}", name.table_name());
+                let (ty, _) = match sql_type {
+                    Some(ty) => pockettsql_catalog::resolve_sql_type_alias(&self.conn, ty)?,
+                    None => (SqlType::BigInt, None),
+                };
+                let Some((low, high)) = sequence_bounds(&ty) else {
+                    return Err(SqlError::new(11702, 16, 2, format!(
+                        "The sequence object '{shown}' must be of data type int, bigint, smallint, tinyint, or decimal or numeric with a scale of 0, or any user-defined data type that is based on one of the above integer data types.")));
+                };
+                for (value, argument) in [(start_with, "START WITH"), (min_value, "MINVALUE"), (max_value, "MAXVALUE")] {
+                    if value.is_some_and(|v| !(low..=high).contains(&v)) {
+                        return Err(SqlError::new(11708, 16, 1, format!(
+                            "An invalid value was specified for argument '{argument}' for the given data type.")));
                     }
-                };
-                if start < min_v || start > max_v {
-                    return Err(SqlError::new(
-                        11703,
-                        16,
-                        1,
-                        format!(
-                            "The start value for sequence object '{}' must be between the minimum and maximum value of the sequence object.",
-                            name.table_name()
-                        ),
-                    ));
                 }
-                let state = SequenceState {
-                    current: start,
-                    increment: *increment_by,
-                    min_val: min_v,
-                    max_val: max_v,
-                    cycle: *cycle,
-                    started: false,
-                };
-                let db = self.current_db();
-                self.instance
-                    .create_sequence(&db, &self.conn, schema, name.table_name(), state)?;
+                let (min, max) = (min_value.unwrap_or(low), max_value.unwrap_or(high));
+                check_sequence(&shown, *increment_by, min, max, cache.size())?;
+                let start = start_with.unwrap_or(if *increment_by > 0 { min } else { max });
+                if !(min..=max).contains(&start) {
+                    return Err(SqlError::new(11703, 16, 1, format!(
+                        "The start value for sequence object '{shown}' must be between the minimum and maximum value of the sequence object.")));
+                }
+                let state = SequenceState::new(start, *increment_by, min, max).with(*cycle, false, covered_values(*cache));
+                self.remember_sequence(schema, name.table_name());
+                self.instance.create_sequence(&self.current_db(), &self.conn, (schema, name.table_name()), state, &ty, cache.size())?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropSequence { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let db = self.current_db();
+                let user: Option<String> = self.conn.query_row(
+                    "SELECT default_constraint_name FROM __sys_columns WHERE default_expr = ?1 COLLATE NOCASE AND object_id > 0 LIMIT 1",
+                    [format!("NEXT VALUE FOR {schema}.{}", name.table_name())], |row| row.get(0),
+                ).optional().map_err(|e| self.map_sqlite_err(e))?.flatten();
+                if let Some(user) = user {
+                    return Err(SqlError::new(3729, 16, 1, format!(
+                        "Cannot DROP SEQUENCE '{}' because it is being referenced by object '{user}'.", name.display())));
+                }
+                self.remember_sequence(schema, name.table_name());
                 self.instance.drop_sequence(
                     &db,
                     &self.conn,
@@ -1930,104 +1893,54 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterSequence {
-                name,
-                restart_with,
-                increment_by,
-                min_value,
-                max_value,
-                cycle,
-            } => {
+            Stmt::AlterSequence { name, restart_with, increment_by, min_value, max_value, cycle, cache } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let seq_name = name.table_name();
-                let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
-                    .conn
-                    .query_row(
-                        r#"
-                        SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
-                        FROM __sys_sequences sq
-                        JOIN __sys_schemas s ON s.schema_id = sq.schema_id
-                        WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-                          AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                        LIMIT 1
-                        "#,
-                        params![schema, seq_name],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let Some((oid, mut cur_v, mut inc_v, mut min_v, mut max_v, is_cyc, has_started)) = row else {
-                    return Err(SqlError::invalid_object(&name.display()));
-                };
-                let mut started_b = has_started != 0;
-                let mut cycle_b = is_cyc != 0;
-                if let Some(inc) = increment_by {
-                    if *inc == 0 {
-                        return Err(SqlError::new(
-                            11700,
-                            16,
-                            1,
-                            format!(
-                                "The increment value for sequence object '{}' cannot be zero.",
-                                name.table_name()
-                            ),
-                        ));
-                    }
-                    inc_v = *inc;
-                }
-                if let Some(min_opt) = min_value {
-                    min_v = min_opt.unwrap_or(i64::MIN);
-                }
-                if let Some(max_opt) = max_value {
-                    max_v = max_opt.unwrap_or(i64::MAX);
-                }
-                if min_v >= max_v {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        format!(
-                            "The minimum value for sequence object '{}' must be less than its maximum value.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let range = (max_v as i128 - min_v as i128) as u128;
-                if (inc_v as i128).unsigned_abs() > range {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
-                    ));
-                }
-                if let Some(c) = cycle {
-                    cycle_b = *c;
-                }
-                if let Some(rw_opt) = restart_with {
-                    cur_v = rw_opt.unwrap_or(min_v);
-                    started_b = false;
-                }
-                self.conn
-                    .execute(
-                        "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6 WHERE object_id = ?7",
-                        params![cur_v, inc_v, min_v, max_v, i32::from(cycle_b), i32::from(started_b), oid],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
+                let shown = name.display();
                 let db = self.current_db();
-                self.instance.update_sequence_cache(
-                    &db,
-                    schema,
-                    seq_name,
-                    Some(SequenceState {
-                        current: cur_v,
-                        increment: inc_v,
-                        min_val: min_v,
-                        max_val: max_v,
-                        cycle: cycle_b,
-                        started: started_b,
-                    }),
-                );
+                let row: Option<(i64, i64, SqlType)> = self.conn.query_row(
+                    "SELECT sq.object_id, coalesce(sq.start_value, sq.current_value), sq.system_type_id, sq.precision
+                     FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                     WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                       AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![schema, seq_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, match r.get::<_, u8>(2)? {
+                        48 => SqlType::TinyInt, 52 => SqlType::SmallInt, 56 => SqlType::Int,
+                        106 | 108 => SqlType::fixed_decimal(r.get(3)?, 0, false), _ => SqlType::BigInt,
+                    })),
+                ).optional().map_err(|e| self.map_sqlite_err(e))?;
+                let (Some((oid, start, ty)), Some(mut state)) = (row, self.instance.sequence(&db, schema, seq_name)) else {
+                    return Err(SqlError::invalid_object(&shown));
+                };
+                let (low, high) = sequence_bounds(&ty).unwrap_or((i64::MIN, i64::MAX));
+                if let Some(value) = increment_by { state.increment = *value; }
+                if let Some(value) = min_value { state.min_val = value.unwrap_or(low); }
+                if let Some(value) = max_value { state.max_val = value.unwrap_or(high); }
+                if let Some(value) = cycle { state.cycle = *value; }
+                if let Some(value) = cache { state.cache = covered_values(*value); }
+                check_sequence(&shown, state.increment, state.min_val, state.max_val, cache.and_then(|c| c.size()))?;
+                if let Some(value) = restart_with {
+                    state.current = value.unwrap_or(start);
+                    state.started = false;
+                }
+                if !(state.min_val..=state.max_val).contains(&state.current) {
+                    return Err(SqlError::new(11704, 16, 1, format!(
+                        "The current value '{}' for sequence object '{shown}' must be between the minimum and maximum value of the sequence object.", state.current)));
+                }
+                let state = SequenceState::new(state.current, state.increment, state.min_val, state.max_val)
+                    .with(state.cycle, state.started, state.cache);
+                self.conn.execute(
+                    "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6,
+                        start_value = ?7 WHERE object_id = ?8",
+                    params![state.current, state.increment, state.min_val, state.max_val, state.cycle, state.started,
+                        restart_with.flatten().unwrap_or(start), oid],
+                ).map_err(|e| self.map_sqlite_err(e))?;
+                if let Some(cache) = cache {
+                    self.conn.execute("UPDATE __sys_sequences SET is_cached = ?1, cache_size = ?2 WHERE object_id = ?3",
+                        params![*cache != pockettsql_parser::SequenceCache::Off, cache.size(), oid]).map_err(|e| self.map_sqlite_err(e))?;
+                }
+                self.remember_sequence(schema, seq_name);
+                self.instance.update_sequence_cache(&db, schema, seq_name, Some(state));
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -2094,23 +2007,13 @@ impl Session {
                         )
                         .map_err(|e| self.map_sqlite_err(e))?;
                 } else {
-                    let seq_row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
-                        .conn
-                        .query_row(
-                            r#"
-                            SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
-                            FROM __sys_sequences sq
-                            JOIN __sys_schemas s ON s.schema_id = sq.schema_id
-                            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-                              AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                            LIMIT 1
-                            "#,
-                            params![src_schema, obj_name],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                        )
-                        .optional()
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
+                    let oid: Option<i64> = self.conn.query_row(
+                        "SELECT sq.object_id FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                         WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                           AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![src_schema, obj_name], |r| r.get(0),
+                    ).optional().map_err(|e| self.map_sqlite_err(e))?;
+                    let Some(oid) = oid else {
                         return Err(SqlError::new(15151, 16, 1, format!(
                             "Cannot find the object '{obj_name}', because it does not exist or you do not have permission.")));
                     };
@@ -2121,21 +2024,11 @@ impl Session {
                         )
                         .map_err(|e| self.map_sqlite_err(e))?;
                     let db = self.current_db();
-                    self.instance
-                        .update_sequence_cache(&db, src_schema, obj_name, None);
-                    self.instance.update_sequence_cache(
-                        &db,
-                        target_schema,
-                        obj_name,
-                        Some(SequenceState {
-                            current: cur_v,
-                            increment: inc_v,
-                            min_val: min_v,
-                            max_val: max_v,
-                            cycle: is_cyc != 0,
-                            started: has_st != 0,
-                        }),
-                    );
+                    self.remember_sequence(src_schema, obj_name);
+                    self.remember_sequence(target_schema, obj_name);
+                    let state = self.instance.sequence(&db, src_schema, obj_name);
+                    self.instance.update_sequence_cache(&db, src_schema, obj_name, None);
+                    self.instance.update_sequence_cache(&db, target_schema, obj_name, state);
                 }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
@@ -2438,4 +2331,45 @@ pub(crate) fn view_columns(view: &pockettsql_parser::CreateViewStmt, mut columns
         column.name.clone_from(name);
     }
     columns
+}
+
+/// The values of a type that a sequence can have.
+fn sequence_bounds(ty: &SqlType) -> Option<(i64, i64)> {
+    Some(match ty {
+        SqlType::TinyInt => (0, 255),
+        SqlType::SmallInt => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        SqlType::Int => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        SqlType::BigInt => (i64::MIN, i64::MAX),
+        SqlType::Decimal { precision, scale: 0 } | SqlType::Numeric { precision, scale: 0 } => {
+            let high = 10_i64.checked_pow(u32::from(*precision)).map_or(i64::MAX, |v| v - 1);
+            (-high, high)
+        }
+        _ => return None,
+    })
+}
+
+fn covered_values(cache: pockettsql_parser::SequenceCache) -> i64 {
+    use pockettsql_parser::SequenceCache::*;
+    match cache {
+        Default => pockettsql_catalog::DEFAULT_SEQUENCE_CACHE,
+        Size(size) => size,
+        Off => 1,
+    }
+}
+
+fn check_sequence(shown: &str, increment: i64, min: i64, max: i64, cache: Option<i64>) -> Result<(), SqlError> {
+    let error = |number, text: String| Err(SqlError::new(number, 16, 1, text));
+    if increment == 0 {
+        return error(11700, format!("The increment for sequence object '{shown}' cannot be zero."));
+    }
+    if min >= max {
+        return error(11705, format!("The minimum value for sequence object '{shown}' must be less than its maximum value."));
+    }
+    if i128::from(increment).unsigned_abs() > (i128::from(max) - i128::from(min)).unsigned_abs() {
+        return error(11701, format!("The absolute value of the increment for sequence object '{shown}' must be less than or equal to the difference between the minimum and maximum value of the sequence object."));
+    }
+    if cache.is_some_and(|size| size <= 0) {
+        return error(11706, format!("The cache size for sequence object '{shown}' must be greater than 0."));
+    }
+    Ok(())
 }

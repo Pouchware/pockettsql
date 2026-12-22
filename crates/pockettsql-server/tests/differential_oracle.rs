@@ -358,6 +358,9 @@ fn check_scenario(
                     || l.starts_with("Warning: Null value is eliminated")
                     || l == "Duplicate key was ignored."
                     || l.starts_with("Caution: Changing any part of an object name")
+                    || l.starts_with("Changed language setting to ")
+                    || l.starts_with("Dil ayarı ")
+                    || l.starts_with("Die Spracheneinstellung wurde ")
                 {
                     return None;
                 }

@@ -795,26 +795,26 @@ pub(crate) fn split_two_part_name(raw: &str) -> (Option<&str>, &str) {
 }
 
 pub(super) fn format_resultset_as_json(
+    sel: &SelectStmt,
     rs: &ResultSet,
     fj: &ForJsonSpec,
-    json_flags: &[bool],
+    semantics: &[pockettsql_binder::binder::ProjectionSemantics],
 ) -> Result<String, SqlError> {
-    let mut row_strs = Vec::with_capacity(rs.rows.len());
-    for row in &rs.rows {
-        use pockettsql_catalog::functions::for_json::{Cell, Row};
+    use pockettsql_catalog::functions::for_json::{Cell, Document};
+    let rows = rs.rows.iter().map(|row| {
         if row.len() != rs.columns.len() {
             return Err(SqlError::internal("FOR JSON row width differs from projection."));
         }
-        let mut object = Row::default();
-        for (idx, (col, val)) in rs.columns.iter().zip(row.iter()).enumerate() {
-            if val.is_null() && !fj.include_null_values {
-                continue;
-            }
-            let cell = Cell::from_sql(val, &col.sql_type, json_flags.get(idx).copied().unwrap_or(false))?;
-            object.insert(&col.name, cell, fj.auto_mode)?;
-        }
-        row_strs.push(object.render());
-    }
+        rs.columns.iter().zip(row).enumerate().map(|(i, (column, value))| {
+            let raw = semantics.get(i).is_some_and(|info| info.raw_json);
+            (!value.is_null()).then(|| Cell::from_sql(value, &column.sql_type, raw)).transpose()
+        }).collect::<Result<Vec<_>, _>>()
+    }).collect::<Result<Vec<_>, _>>()?;
+    let row_strs = Document {
+        names: rs.columns.iter().map(|column| column.name.as_str()).collect(),
+        tables: if fj.auto_mode { pockettsql_binder::binder::auto_tables(sel, semantics) } else { Vec::new() },
+        include_nulls: fj.include_null_values,
+    }.objects(&rows)?;
     if fj.without_array_wrapper && fj.root.is_none() {
         if row_strs.is_empty() {
             return Ok(String::new());
@@ -835,8 +835,10 @@ pub(super) fn format_resultset_as_json(
 }
 
 /// `None` when the query produced no rows.
-pub(super) fn format_resultset_as_xml(sel: &SelectStmt, rs: &ResultSet, fx: &ForXmlSpec) -> Result<Option<String>, SqlError> {
-    let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns)?;
+pub(super) fn format_resultset_as_xml(
+    sel: &SelectStmt, rs: &ResultSet, fx: &ForXmlSpec, semantics: &[pockettsql_binder::binder::ProjectionSemantics],
+) -> Result<Option<String>, SqlError> {
+    let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns, semantics)?;
     let rows = rs.rows.iter().map(|row| {
         row.iter().zip(&rs.columns).map(|(value, column)| {
             Ok(match value {

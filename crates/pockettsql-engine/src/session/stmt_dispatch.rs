@@ -1208,9 +1208,9 @@ impl Session {
             None
         };
 
-        let (mut rs, bound_json_flags, read_error) = if let Some(planned_rs) = rs_opt.take() {
+        let (mut rs, semantics, read_error) = if let Some(planned_rs) = rs_opt.take() {
             self.drop_mstvf_temps(&mstvf_temps);
-            (planned_rs, None, None)
+            (planned_rs, Vec::new(), None)
         } else {
             let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
             let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
@@ -1235,13 +1235,10 @@ impl Session {
                 self.drop_mstvf_temps(&mstvf_temps);
                 return self.emit_showplan(&bound.sql, outputs);
             }
-            let b_json_flags = sel.for_json.as_ref().map(|_| {
-                bound.projection_semantics.iter().map(|info| info.raw_json).collect::<Vec<_>>()
-            });
             let rs_res = self.read_bound_query_on(&bound, committed.as_ref());
             self.drop_mstvf_temps(&mstvf_temps);
             let (rs, error) = rs_res?;
-            (rs, b_json_flags, error)
+            (rs, bound.projection_semantics, error)
         };
         if read_error.is_none() {
             self.return_committed_reader(committed);
@@ -1252,17 +1249,9 @@ impl Session {
         }
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {
-            let fallback_flags;
-            let json_flags = match bound_json_flags.as_deref() {
-                Some(flags) => flags,
-                None => {
-                    fallback_flags = pockettsql_binder::binder::select_json_col_flags(sel);
-                    &fallback_flags
-                }
-            };
             let mut rows = Vec::new();
             if count > 0 {
-                rows.push(vec![SqlValue::String(format_resultset_as_json(&rs, fj, json_flags)?)]);
+                rows.push(vec![SqlValue::String(format_resultset_as_json(sel, &rs, fj, &semantics)?)]);
             }
             rs = ResultSet {
                 columns: vec![ColumnMeta::new(
@@ -1276,7 +1265,7 @@ impl Session {
             // The completion counts source rows, not the single document.
             self.rowcount = count as i32;
         } else if let Some(fx) = &sel.for_xml {
-            let xml = format_resultset_as_xml(sel, &rs, fx)?;
+            let xml = format_resultset_as_xml(sel, &rs, fx, &semantics)?;
             let (name, sql_type) = if fx.type_directive {
                 ("", SqlType::Xml)
             } else {

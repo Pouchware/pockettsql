@@ -1728,7 +1728,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing cols in FOR JSON spec".to_string())?;
 
-    let mut row_strs = Vec::with_capacity(rows.len());
+    let mut cells_of_rows = Vec::with_capacity(rows.len());
     for row_val in rows {
         let cells: Vec<serde_json::Value> = if chunked {
             let chunks = row_val
@@ -1750,32 +1750,19 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         if cells.len() != cols.len() {
             return Err("FOR JSON row width differs from projection".into());
         }
-        let mut row = for_json::Row::default();
-        for (idx, (col_spec, cell)) in cols.iter().zip(cells).enumerate() {
-            if cell.is_null() && !include_nulls {
-                continue;
-            }
-            let raw_name = col_spec.get("name").and_then(|v| v.as_str());
-            let key = if auto_mode {
-                raw_name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("col_{}", idx + 1))
-            } else {
-                raw_name
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("col_{}", idx + 1))
-            };
-            let kind = col_spec
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("other");
-            let value = for_json::Cell::from_nested(cell, kind)?;
-            row.insert(&key, value, auto_mode)
-                .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message))?;
-        }
-        row_strs.push(row.render());
+        cells_of_rows.push(cols.iter().zip(cells).map(|(spec, cell)| {
+            let kind = spec.get("kind").and_then(|v| v.as_str()).unwrap_or("other");
+            (!cell.is_null()).then(|| for_json::Cell::from_nested(cell, kind)).transpose()
+        }).collect::<Result<Vec<_>, _>>()?);
     }
+    let text = |key: &'static str| cols.iter().map(move |spec| spec.get(key).and_then(|v| v.as_str()).unwrap_or_default());
+    let document = for_json::Document {
+        names: text("name").collect(),
+        tables: if auto_mode { text("table").map(str::to_owned).collect() } else { Vec::new() },
+        include_nulls,
+    };
+    let row_strs = document.objects(&cells_of_rows)
+        .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message))?;
 
     if let Some(root_key) = root_opt {
         let inner = if without_wrapper && row_strs.len() == 1 {

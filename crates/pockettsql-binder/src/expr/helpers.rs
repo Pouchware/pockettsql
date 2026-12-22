@@ -1038,6 +1038,7 @@ pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binde
         Expr::Collate { collation, .. } => crate::binder::ProjectionSemantics {
             collation: pockettsql_types::canonical_collation_name(collation),
             explicit_collation: true,
+            source: 0,
             raw_json: false,
         },
         Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id),

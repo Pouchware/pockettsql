@@ -346,9 +346,14 @@ fn lower_select(
     }
 
     if let Some(fj) = &stmt.for_json {
-        if fj.auto_mode && matches!(&stmt.body, SetExpr::Query(q) if q.from.is_empty()) {
+        if fj.auto_mode && !has_named_relation(&stmt.body) {
             return Err(SqlError::new(13600, 16, 1,
-                "FOR JSON AUTO requires at least one table for generating JSON objects."));
+                "FOR JSON AUTO requires at least one table for generating JSON objects. Use FOR JSON PATH or add a FROM clause with a table name."));
+        }
+        if fj.auto_mode && matches!(&stmt.body, SetExpr::Query(q) if q.projection.iter().zip(&columns).any(|(item, column)|
+            column.name.is_empty() && q.projection.len() == columns.len() && matches!(item, SelectItem::Expr { alias: None, .. })))
+        {
+            return Err(pockettsql_catalog::functions::for_json::unnamed_column());
         }
         pockettsql_catalog::functions::for_json::validate_projection(&columns, fj.auto_mode)?;
     }
@@ -1436,6 +1441,9 @@ fn lower_group_branch(
     if expanded || !keys.is_empty() {
         ctx.grouping = Some(Grouping::new(keys, &q.group_by));
     }
+    let relations: Vec<String> = q.from.iter().flat_map(TableRef::relations).map(|r| relation_name(r, false)).collect();
+    let source_of = |col: &ScopeColumn| col.qualifier.as_deref()
+        .and_then(|own| relations.iter().position(|name| name.same_name(own))).map_or(0, |i| i + 1);
     for item in &q.projection {
         match item {
             SelectItem::Wildcard => {
@@ -1455,7 +1463,10 @@ fn lower_group_branch(
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
-                    projected.push(ctx.column_semantics(col.qualifier.as_deref(), &col.display_name));
+                    projected.push(ProjectionSemantics {
+                        source: source_of(col),
+                        ..ctx.column_semantics(col.qualifier.as_deref(), &col.display_name)
+                    });
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1494,7 +1505,10 @@ fn lower_group_branch(
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
-                    projected.push(ctx.column_semantics(col.qualifier.as_deref(), &col.display_name));
+                    projected.push(ProjectionSemantics {
+                        source: source_of(col),
+                        ..ctx.column_semantics(col.qualifier.as_deref(), &col.display_name)
+                    });
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1522,7 +1536,17 @@ fn lower_group_branch(
                 } else {
                     ProjectionSemantics::default()
                 };
-                projected.push(ProjectionSemantics { raw_json: is_raw, ..info });
+                let named = match expr {
+                    Expr::Ident(id) => Some((None, id)),
+                    Expr::CompoundIdent(parts) if parts.len() > 1 =>
+                        Some((Some(&parts[parts.len() - 2]), &parts[parts.len() - 1])),
+                    _ => None,
+                };
+                let source = named.and_then(|(qualifier, name)| scope.iter().find(|c| {
+                    c.display_name.same_name(name)
+                        && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q)))
+                })).map_or(0, source_of);
+                projected.push(ProjectionSemantics { raw_json: is_raw, source, ..info });
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
@@ -1700,79 +1724,52 @@ fn lower_group_branch(
     Ok((sql, out_cols, top_spec, order, projected))
 }
 
-/// Element name of every column in AUTO mode.
-fn for_xml_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
-    let SetExpr::Query(q) = &sel.body else {
-        return vec!["row".into(); col_len];
+/// The name of a relation. AUTO mode shows a table as FROM has it, and a
+/// column refers to its last part.
+fn relation_name(relation: &TableFactor, shown: bool) -> String {
+    match relation {
+        // OPENJSON and the like are no tables here. A user function has a schema.
+        TableFactor::TableFunction { name, .. } if name.parts.len() == 1 => String::new(),
+        TableFactor::Table { name, alias, .. } | TableFactor::TableFunction { name, alias, .. } =>
+            alias.clone().unwrap_or_else(|| if shown { name.display() } else { name.table_name().to_owned() }),
+        TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } | TableFactor::XmlNodes { alias, .. } => alias.clone(),
+        TableFactor::Pivot { alias, .. } | TableFactor::Unpivot { alias, .. } => alias.clone().unwrap_or_default(),
+        TableFactor::Nested(_) => String::new(),
+    }
+}
+
+/// AUTO mode needs a table to name its objects.
+fn has_named_relation(body: &SetExpr) -> bool {
+    !matches!(body, SetExpr::Query(q)
+        if q.from.iter().flat_map(TableRef::relations).all(|r| relation_name(r, false).is_empty()))
+}
+
+/// The table of every column in AUTO mode. An expression belongs to the
+/// column before it, or to the first column of a table.
+pub fn auto_tables(sel: &SelectStmt, columns: &[ProjectionSemantics]) -> Vec<String> {
+    let mut body = &sel.body;
+    while let SetExpr::SetOp { left, .. } = body {
+        body = left;
+    }
+    let names: Vec<String> = match body {
+        SetExpr::Query(q) => q.from.iter().flat_map(TableRef::relations).map(|r| relation_name(r, true)).collect(),
+        _ => Vec::new(),
     };
-    let mut table_entries: Vec<(String, String)> = Vec::new();
-    let push_tf = |tf: &TableFactor, entries: &mut Vec<(String, String)>| {
-        match tf {
-            TableFactor::Table { name, alias, .. } => {
-                let table = name.table_name().to_string();
-                entries.push((alias.clone().unwrap_or_else(|| table.clone()), table));
-            }
-            TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } => {
-                entries.push((alias.clone(), alias.clone()));
-            }
-            TableFactor::TableFunction { name, alias, .. } => {
-                let table = name.table_name().to_string();
-                entries.push((alias.clone().unwrap_or_else(|| table.clone()), table));
-            }
-            _ => {}
+    let mut current = columns.iter().map(|c| c.source).find(|&source| source > 0)
+        .or_else(|| names.iter().position(|name| !name.is_empty()).map(|i| i + 1)).unwrap_or(1);
+    columns.iter().map(|column| {
+        if column.source > 0 {
+            current = column.source;
         }
-    };
-    for relation in q.from.iter().flat_map(TableRef::relations) {
-        push_tf(relation, &mut table_entries);
-    }
-    let default_tbl = table_entries
-        .first()
-        .map(|(k, _)| k.clone())
-        .unwrap_or_else(|| "row".into());
-    if table_entries.len() <= 1 && q.projection.len() != col_len {
-        return vec![default_tbl; col_len];
-    }
-    let mut out = Vec::with_capacity(col_len);
-    for item in &q.projection {
-        match item {
-            SelectItem::QualifiedWildcard(qual_name) => {
-                let qual = qual_name.table_name();
-                let tag = table_entries
-                    .iter()
-                    .find(|(k, t)| k.same_name(qual) || t.same_name(qual))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| qual.to_string());
-                out.push(tag);
-            }
-            SelectItem::Wildcard => out.push(default_tbl.clone()),
-            SelectItem::Expr { expr, .. } => {
-                let tag = match expr {
-                    Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-                        let q = &parts[parts.len() - 2];
-                        table_entries
-                            .iter()
-                            .find(|(k, t)| k.same_name(q) || t.same_name(q))
-                            .map(|(k, _)| k.clone())
-                            .unwrap_or_else(|| q.clone())
-                    }
-                    // Computed columns stay with the element before them.
-                    _ => out.last().cloned().unwrap_or_else(|| default_tbl.clone()),
-                };
-                out.push(tag);
-            }
-        }
-    }
-    while out.len() < col_len {
-        out.push(default_tbl.clone());
-    }
-    out.truncate(col_len);
-    out
+        names.get(current - 1).cloned().unwrap_or_else(|| "row".into())
+    }).collect()
 }
 
 pub fn for_xml_spec(
     sel: &SelectStmt,
     fx: &ForXmlSpec,
     columns: &[pockettsql_types::ColumnMeta],
+    semantics: &[ProjectionSemantics],
 ) -> Result<pockettsql_catalog::for_xml::Spec, SqlError> {
     use pockettsql_catalog::for_xml::{Column, Mode, Spec};
     let mode = match &fx.mode {
@@ -1780,13 +1777,13 @@ pub fn for_xml_spec(
         ForXmlMode::Path(tag) => Mode::Path(tag.clone().unwrap_or_else(|| "row".into())),
         ForXmlMode::Explicit => Mode::Explicit,
         ForXmlMode::Auto => {
-            if matches!(&sel.body, SetExpr::Query(q) if q.from.is_empty()) {
+            if !has_named_relation(&sel.body) {
                 return Err(SqlError::new(6800, 16, 1, "FOR XML AUTO requires at least one table for generating XML tags. Use FOR XML RAW or add a FROM clause with a table name."));
             }
             Mode::Auto
         }
     };
-    let tables = if mode == Mode::Auto { for_xml_tables(sel, columns.len()) } else { vec![String::new(); columns.len()] };
+    let tables = if mode == Mode::Auto { auto_tables(sel, semantics) } else { vec![String::new(); columns.len()] };
     Ok(Spec {
         mode,
         root: fx.root.clone(),
@@ -1812,7 +1809,7 @@ pub(crate) fn lower_for_xml_scalar(
     let mut inner = sq.clone();
     inner.for_xml = None;
     let sub = lower_correlated_subquery(&inner, ctx, outer_scope)?;
-    let spec = for_xml_spec(sq, fx, &sub.columns)?;
+    let spec = for_xml_spec(sq, fx, &sub.columns, &sub.projection_semantics)?;
     let spec = ctx.push_param(SqlValue::String(spec.encode()?));
     // Column names may repeat or be empty, so address them by position.
     let names: Vec<String> = (1..=sub.columns.len()).map(|i| format!("c{i}")).collect();
@@ -1908,6 +1905,7 @@ pub(crate) fn lower_for_json_scalar(
 ) -> Result<crate::expr::BoundExpr, SqlError> {
     let sub = lower_correlated_subquery(sq, ctx, outer_scope)?;
     let json_flags = &sub.projection_semantics;
+    let tables = if fj.auto_mode { auto_tables(sq, json_flags) } else { Vec::new() };
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
@@ -1945,7 +1943,7 @@ pub(crate) fn lower_for_json_scalar(
                     _ => "other",
                 }
             };
-            format!("{{\"name\":{},\"kind\":\"{kind}\"}}", json_esc(&c.name))
+            format!("{{\"name\":{},\"kind\":\"{kind}\",\"table\":{}}}", json_esc(&c.name), opt_str(tables.get(i).map(String::as_str)))
         })
         .collect();
     let arr_args: Vec<String> = sub

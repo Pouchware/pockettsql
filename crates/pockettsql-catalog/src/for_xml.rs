@@ -117,13 +117,7 @@ pub fn render(spec: &Spec, rows: &[Row]) -> Result<Option<String>, SqlError> {
     match &spec.mode {
         Mode::Explicit => explicit(spec, rows, inner, &mut out),
         Mode::Auto => {
-            let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-            for (i, column) in spec.columns.iter().enumerate() {
-                match groups.iter_mut().find(|(table, _)| table.eq_ignore_ascii_case(&column.table)) {
-                    Some((_, columns)) => columns.push(i),
-                    None => groups.push((&column.table, vec![i])),
-                }
-            }
+            let groups = auto_groups(spec.columns.iter().map(|column| column.table.as_str()));
             for (name, element) in auto_level(spec, &groups, rows) {
                 element.write(&name, inner, &mut out);
             }
@@ -324,6 +318,18 @@ fn path_column(spec: &Spec, column: &Column, value: Option<&str>, row: &mut Elem
 }
 
 /// Consecutive rows with equal columns share the element of their table.
+/// The columns of every table in AUTO mode. The first table is the outermost.
+pub(crate) fn auto_groups<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, Vec<usize>)> {
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (i, table) in tables.into_iter().enumerate() {
+        match groups.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(table)) {
+            Some((_, columns)) => columns.push(i),
+            None => groups.push((table, vec![i])),
+        }
+    }
+    groups
+}
+
 fn auto_level(spec: &Spec, groups: &[(&str, Vec<usize>)], rows: &[Row]) -> Vec<(String, Element)> {
     let Some(((table, columns), nested)) = groups.split_first() else { return Vec::new() };
     let mut out = Vec::new();

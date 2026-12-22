@@ -24,12 +24,7 @@ pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), Sql
             continue;
         }
         if col.name.is_empty() {
-            return Err(SqlError::new(
-                13605,
-                16,
-                1,
-                "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
-            ));
+            return Err(unnamed_column());
         }
         if col.name.split('.').any(str::is_empty) {
             return Err(SqlError::new(
@@ -42,12 +37,67 @@ pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), Sql
                 ),
             ));
         }
-        schema.insert(&col.name, Cell(String::new()), false)?;
+        schema.insert(&col.name, "")?;
     }
     Ok(())
 }
 
+pub fn unnamed_column() -> SqlError {
+    SqlError::new(13605, 16, 1,
+        "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.")
+}
+
+#[derive(PartialEq)]
 pub struct Cell(String);
+
+/// The rows of a FOR JSON query.
+pub struct Document<'a> {
+    pub names: Vec<&'a str>,
+    /// The table of every column in AUTO mode, and empty in PATH mode.
+    pub tables: Vec<String>,
+    pub include_nulls: bool,
+}
+
+impl Document<'_> {
+    /// One JSON object for every row, or for every row of the first table.
+    pub fn objects(&self, rows: &[Vec<Option<Cell>>]) -> Result<Vec<String>, SqlError> {
+        if !self.tables.is_empty() {
+            let groups = crate::for_xml::auto_groups(self.tables.iter().map(String::as_str));
+            return Ok(self.level(&groups, &rows.iter().collect::<Vec<_>>()));
+        }
+        rows.iter().map(|row| {
+            let mut object = Row::default();
+            for (name, cell) in self.names.iter().zip(row) {
+                if let Some(cell) = self.shown(cell.as_ref()) {
+                    object.insert(name, cell)?;
+                }
+            }
+            Ok(object.render())
+        }).collect()
+    }
+
+    fn shown<'c>(&self, cell: Option<&'c Cell>) -> Option<&'c str> {
+        cell.map(|cell| cell.0.as_str()).or(self.include_nulls.then_some("null"))
+    }
+
+    /// Consecutive rows with the same values of a table share its object.
+    fn level(&self, groups: &[(&str, Vec<usize>)], rows: &[&Vec<Option<Cell>>]) -> Vec<String> {
+        let Some(((_, columns), nested)) = groups.split_first() else { return Vec::new() };
+        let same = |a: &&Vec<Option<Cell>>, b: &&Vec<Option<Cell>>| {
+            !nested.is_empty() && columns.iter().all(|&c| a[c] == b[c])
+        };
+        rows.chunk_by(same).map(|rows| {
+            let mut fields: Vec<String> = columns.iter().filter_map(|&c| {
+                let cell = self.shown(rows[0][c].as_ref())?;
+                Some(format!("{}:{cell}", quoted(self.names[c])))
+            }).collect();
+            if let Some((table, _)) = nested.first() {
+                fields.push(format!("{}:[{}]", quoted(table), self.level(nested, rows).join(",")));
+            }
+            format!("{{{}}}", fields.join(","))
+        }).collect()
+    }
+}
 
 impl Cell {
     pub fn from_sql(value: &SqlValue, ty: &SqlType, raw: bool) -> Result<Self, SqlError> {
@@ -121,24 +171,17 @@ pub fn quoted(value: &str) -> String {
 // Write properties in SELECT order. Keep the still-open object path
 // instead of recursively rebuilding or alphabetizing arbitrary user keys.
 #[derive(Default)]
-pub struct Row {
+struct Row {
     output: String,
     path: Vec<String>,
     seen: Vec<HashSet<String>>,
 }
 
 impl Row {
-    pub fn insert(&mut self, key: &str, cell: Cell, auto: bool) -> Result<(), SqlError> {
+    fn insert(&mut self, key: &str, cell: &str) -> Result<(), SqlError> {
         if self.output.is_empty() {
             self.output.push('{');
             self.seen.push(HashSet::new());
-        }
-        if auto {
-            if !self.output.ends_with('{') {
-                self.output.push(',');
-            }
-            self.write_field(key, &cell.0);
-            return Ok(());
         }
         let mut parts = key.split('.').peekable();
         let mut shared = 0;
@@ -171,7 +214,7 @@ impl Row {
                 self.path.push(part.to_owned());
                 shared += 1;
             } else {
-                self.write_field(part, &cell.0);
+                self.write_field(part, cell);
             }
         }
         Ok(())
@@ -183,7 +226,7 @@ impl Row {
         self.output.push_str(value);
     }
 
-    pub fn render(mut self) -> String {
+    fn render(mut self) -> String {
         if self.output.is_empty() {
             return "{}".into();
         }

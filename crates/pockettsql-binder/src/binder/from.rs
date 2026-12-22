@@ -473,6 +473,7 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &mut BindContext<'_>)
             sql_type: sql_type.clone(),
             nullable: *nullable,
             is_identity: false,
+            hidden: false,
             computed_sql: Some(format!(
                 "tsql_convert(?{spec_idx}, tsql_apply_unpack(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
             )),
@@ -547,6 +548,7 @@ fn lower_mstvf_table_factor(
             sql_type: col.sql_type.clone(),
             nullable: col.nullable.unwrap_or(true),
             is_identity: col.identity.is_some(),
+            hidden: false,
             computed_sql: Some(format!(
                 "tsql_apply_unpack(json_extract({q_ident}.\"value\", '$[{i}]'))"
             )),
@@ -601,6 +603,7 @@ pub(super) fn lower_table_factor(
                     sql_type,
                     nullable,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 })
                 .collect();
@@ -633,6 +636,7 @@ pub(super) fn lower_table_factor(
                 sql_type: SqlType::Xml,
                 nullable: false,
                 is_identity: false,
+                hidden: false,
                 computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
             }];
             Ok((sql, scope))
@@ -678,6 +682,7 @@ fn lower_table_source(
                     sql_type: c.sql_type.clone(),
                     nullable: c.nullable,
                     is_identity: c.is_identity,
+                    hidden: c.hidden,
                     computed_sql: None,
                 })
                 .collect();
@@ -696,13 +701,22 @@ fn lower_table_source(
             let qual = alias
                 .clone()
                 .unwrap_or_else(|| name.table_name().to_string());
-            let temporal_opt = if system_time.is_some()
-                && let Some(meta) = &meta_opt
-            {
-                ctx.find_temporal_meta_cached(meta.object_id)?
-            } else {
-                None
+            // FOR SYSTEM_TIME on a view reads the versioned tables in it.
+            let viewed = ctx.view_time.clone().filter(|_| system_time.is_none());
+            let system_time = system_time.as_ref().or(viewed.as_ref());
+            let temporal_opt = match (system_time, &meta_opt) {
+                (Some(_), Some(meta)) => {
+                    let link = ctx.find_temporal_meta_cached(meta.object_id)?.filter(|t| t.enabled);
+                    if link.is_none() && viewed.is_none() {
+                        return Err(SqlError::new(13544, 16, 2, format!(
+                            "Temporal FOR SYSTEM_TIME clause can only be used with system-versioned tables. '{}' is not a system-versioned table.",
+                            meta.full_name(&ctx.vars.current_database()))));
+                    }
+                    link
+                }
+                _ => None,
             };
+            let versions = temporal_opt.is_some();
             if let Some(meta) = meta_opt {
                 ctx.mark_storage_statement();
                 ctx.table_aliases.push((qual.clone(), meta));
@@ -783,7 +797,8 @@ fn lower_table_source(
                     physical_name: c.name,
                     sql_type: c.sql_type,
                     nullable: c.nullable,
-                    is_identity: c.is_identity,
+                    is_identity: c.is_identity && !versions,
+                    hidden: c.hidden,
                     computed_sql: None,
                 })
                 .collect();
@@ -824,6 +839,7 @@ fn lower_table_source(
                             sql_type: c.sql_type,
                             nullable: c.nullable,
                             is_identity: c.is_identity,
+                            hidden: c.hidden,
                             computed_sql: None,
                         })
                         .collect();
@@ -835,9 +851,12 @@ fn lower_table_source(
             let Some(pockettsql_parser::Stmt::CreateView(cv)) = batch.statements.first() else {
                 return Err(orig_err);
             };
-            let sub = lower_select_with_ctx(&cv.query, ctx)?;
+            let time = system_time.clone().or_else(|| ctx.view_time.clone());
+            let outer = std::mem::replace(&mut ctx.view_time, time);
+            let sub = lower_select_with_ctx(&cv.query, ctx);
+            ctx.view_time = outer;
             let qual = alias.as_deref().unwrap_or(tbl);
-            expose_query(sub, qual, &cv.columns, ctx)
+            expose_query(sub?, qual, &cv.columns, ctx)
         }
     }
 }
@@ -867,6 +886,7 @@ fn lower_derived_table(
             sql_type: SqlType::NVarChar(None),
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         }];
         return Ok((sql, scope));
@@ -895,6 +915,7 @@ fn lower_derived_table(
             sql_type: SqlType::NVarChar(None),
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         }];
         return Ok((sql, scope));
@@ -930,6 +951,7 @@ fn expose_query(
         sql_type: c.sql_type,
         nullable: c.nullable,
         is_identity: c.is_identity,
+        hidden: c.hidden,
         computed_sql: None,
     }).collect();
     let sql = rename_by_position(sub.sql, columns);
@@ -988,6 +1010,7 @@ fn lower_table_function(
                     sql_type: SqlType::NVarChar(None),
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
                 },
                 ScopeColumn {
@@ -997,6 +1020,7 @@ fn lower_table_function(
                     sql_type: SqlType::BigInt,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("(CAST({q_ident}.\"key\" AS INTEGER) + 1)")),
                 },
             ];
@@ -1012,6 +1036,7 @@ fn lower_table_function(
                 sql_type: SqlType::Int,
                 nullable: false,
                 is_identity: false,
+                hidden: false,
                 computed_sql: None,
             }];
             Ok((sql, scope))
@@ -1040,6 +1065,7 @@ fn lower_table_function(
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.match_id') AS INTEGER)")),
                 },
                 ScopeColumn {
@@ -1049,6 +1075,7 @@ fn lower_table_function(
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.start_position') AS INTEGER)")),
                 },
                 ScopeColumn {
@@ -1058,6 +1085,7 @@ fn lower_table_function(
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.end_position') AS INTEGER)")),
                 },
                 ScopeColumn {
@@ -1067,6 +1095,7 @@ fn lower_table_function(
                     sql_type: SqlType::NVarChar(None),
                     nullable: true,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.match_value')")),
                 },
                 ScopeColumn {
@@ -1076,6 +1105,7 @@ fn lower_table_function(
                     sql_type: SqlType::NVarChar(None),
                     nullable: true,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.substring_matches')")),
                 },
             ];
@@ -1105,6 +1135,7 @@ fn lower_table_function(
                     sql_type: SqlType::NVarChar(None),
                     nullable: true,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.value')")),
                 },
                 ScopeColumn {
@@ -1114,6 +1145,7 @@ fn lower_table_function(
                     sql_type: SqlType::BigInt,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.ordinal') AS INTEGER)")),
                 },
             ];
@@ -1189,6 +1221,7 @@ fn lower_table_function(
                 sql_type: val_ty,
                 nullable: false,
                 is_identity: false,
+                hidden: false,
                 computed_sql: None,
             }];
             Ok((cte_sql, scope))
@@ -1266,6 +1299,7 @@ fn lower_table_function(
                     sql_type: pk_col.sql_type.clone(),
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 },
                 ScopeColumn {
@@ -1275,6 +1309,7 @@ fn lower_table_function(
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 },
             ];
@@ -1335,6 +1370,7 @@ fn lower_table_function(
                     sql_type: col.sql_type.clone(),
                     nullable: true,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: Some(format!(
                         "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
                     )),
@@ -1375,6 +1411,7 @@ fn lower_table_function(
                     sql_type: c.sql_type.clone(),
                     nullable: c.nullable,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 })
                 .collect();
@@ -1396,6 +1433,7 @@ fn lower_table_function(
                     sql_type,
                     nullable,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 })
                 .collect();
@@ -1434,6 +1472,7 @@ fn lower_table_function(
                     sql_type,
                     nullable: true,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 })
                 .collect();
@@ -1480,6 +1519,7 @@ fn lower_table_function(
                         sql_type: c.sql_type.clone(),
                         nullable: c.nullable,
                         is_identity: c.is_identity,
+                        hidden: c.hidden,
                         computed_sql: None,
                     })
                     .collect();
@@ -1561,6 +1601,7 @@ fn lower_pivot_factor(
             sql_type: gc.sql_type.clone(),
             nullable: gc.nullable,
             is_identity: gc.is_identity,
+            hidden: gc.hidden,
             computed_sql: None,
         });
     }
@@ -1580,6 +1621,7 @@ fn lower_pivot_factor(
             sql_type: agg_bound.sql_type.clone(),
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         });
     }
@@ -1645,6 +1687,7 @@ fn lower_unpivot_factor(
             sql_type: kc.sql_type.clone(),
             nullable: kc.nullable,
             is_identity: kc.is_identity,
+            hidden: kc.hidden,
             computed_sql: None,
         })
         .collect();
@@ -1655,6 +1698,7 @@ fn lower_unpivot_factor(
         sql_type: SqlType::NVarChar(Some(128)),
         nullable: false,
         is_identity: false,
+        hidden: false,
         computed_sql: None,
     });
     out_scope.push(ScopeColumn {
@@ -1664,6 +1708,7 @@ fn lower_unpivot_factor(
         sql_type: val_type,
         nullable: false,
         is_identity: false,
+        hidden: false,
         computed_sql: None,
     });
     let sql = format!("({}) AS {}", branches.join(" UNION ALL "), sqlite_ident(&qual));
@@ -1709,6 +1754,7 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
             sql_type,
             nullable,
             is_identity: false,
+            hidden: false,
             computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$[{i}]')")),
         }).collect();
         Ok((sql, scope))
@@ -1743,6 +1789,7 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
                 sql_type: col.sql_type.clone(),
                 nullable: true,
                 is_identity: false,
+                hidden: false,
                 computed_sql: Some(computed_sql),
             });
         }
@@ -1782,6 +1829,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: SqlType::BigInt,
             nullable: false,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         },
         ScopeColumn {
@@ -1791,6 +1839,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: SqlType::BigInt,
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         },
         ScopeColumn {
@@ -1800,6 +1849,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: SqlType::Char(1),
             nullable: false,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         },
         ScopeColumn {
@@ -1809,6 +1859,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: SqlType::VarBinary(Some(4100)),
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         },
         ScopeColumn {
@@ -1818,6 +1869,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: SqlType::VarBinary(Some(128)),
             nullable: true,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         },
     ];
@@ -1832,6 +1884,7 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
             sql_type: c.sql_type.clone(),
             nullable: false,
             is_identity: false,
+            hidden: false,
             computed_sql: None,
         });
     }

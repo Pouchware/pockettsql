@@ -704,6 +704,11 @@ impl Session {
                     ));
                 }
                 let tm = self.resolve_user_table(name)?;
+                if tm.versioning != Versioning::Off {
+                    return Err(SqlError::new(13545, 16, 1, format!(
+                        "Truncate failed on table '{}' because it is not a supported operation on system-versioned tables.",
+                        tm.full_name(&self.current_db()))));
+                }
                 let fk_ref: Option<i64> = self
                     .conn
                     .query_row(

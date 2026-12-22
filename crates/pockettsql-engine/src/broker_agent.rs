@@ -657,6 +657,7 @@ impl Session {
                             sql_type: c.sql_type.clone(),
                             nullable: c.nullable,
                             is_identity: c.is_identity,
+                            hidden: c.hidden,
                             computed_sql: None,
                         })
                         .collect();

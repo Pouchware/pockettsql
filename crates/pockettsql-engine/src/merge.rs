@@ -194,6 +194,7 @@ impl<'a> Target<'a> {
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
+                hidden: false,
                 computed_sql: computed.filter(|_| !one_row)
                     .and_then(|i| self.capture.as_ref().map(|capture| format!("{capture}.c{i}"))),
             }
@@ -245,6 +246,7 @@ pub fn execute_merge(
 ) -> Result<(), SqlError> {
     use pockettsql_binder::binder::validate_write_columns;
     let m = &on_base_table(m, tgt_meta, planned)?;
+    tgt_meta.accepts(pockettsql_catalog::schema::HistoryWrite::Merge, || sess.current_db())?;
     for clause in &m.when_clauses {
         match clause {
             MergeWhen::NotMatchedByTarget { columns, values, .. } => {
@@ -253,7 +255,7 @@ pub fn execute_merge(
                 for (name, expr) in columns.iter().zip(values) {
                     let col = tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
                         .ok_or_else(|| SqlError::invalid_column(name))?;
-                    col.validate_insert_value(matches!(expr, Expr::Default))?;
+                    col.validate_insert_value(matches!(expr, Expr::Default), || tgt_meta.full_name(&sess.current_db()))?;
                 }
             }
             MergeWhen::Matched { action, .. } | MergeWhen::NotMatchedBySource { action, .. } => {
@@ -261,7 +263,7 @@ pub fn execute_merge(
                     validate_write_columns(sets.iter().map(|(name, _)| name))?;
                     for (name, _) in sets {
                         tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
-                            .ok_or_else(|| SqlError::invalid_column(name))?.validate_update()?;
+                            .ok_or_else(|| SqlError::invalid_column(name))?.validate_update(|| tgt_meta.full_name(&sess.current_db()))?;
                     }
                 }
             }
@@ -595,6 +597,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         sql_type: c.sql_type,
         nullable: c.nullable,
         is_identity: c.is_identity,
+        hidden: c.hidden,
         computed_sql: Some(format!("{SOURCE_ROW}.s{i}")),
     }).collect();
     Ok(Source { columns, rows: result.rows })

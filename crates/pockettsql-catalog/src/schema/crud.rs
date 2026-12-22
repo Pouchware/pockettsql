@@ -393,6 +393,12 @@ pub fn find_table_in_catalog(
         .prepare_cached(&catalog_sql(alias, "SELECT EXISTS(SELECT 1 FROM main.__sys_identity_state WHERE object_id=?1)"))
         .and_then(|mut stmt| stmt.query_row([object_id], |r| r.get(0)))
         .map_err(|e| SqlError::internal(e.to_string()))?;
+    let versioning = conn
+        .prepare_cached(&catalog_sql(alias, "SELECT object_id=?1 FROM main.__sys_temporal_tables
+            WHERE (object_id=?1 OR history_object_id=?1) AND enabled=1"))
+        .and_then(|mut stmt| stmt.query_row([object_id], |r| r.get::<_, bool>(0)).optional())
+        .map_err(|e| SqlError::internal(e.to_string()))?
+        .map_or(Versioning::Off, |current| if current { Versioning::Current } else { Versioning::History });
     Ok(Some(TableMeta {
         object_id,
         schema_id,
@@ -402,6 +408,7 @@ pub fn find_table_in_catalog(
         filegroup,
         columns,
         counts_identity,
+        versioning,
     }))
 }
 
@@ -415,7 +422,8 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
             r#"
             SELECT column_id, name, type_spec, is_nullable, is_identity,
                    identity_seed, identity_increment, is_primary_key,
-                   is_computed, default_expr, collation_name, masking_function
+                   is_computed, default_expr, collation_name, masking_function,
+                   generated_always_type, is_hidden
             FROM main.__sys_columns
             WHERE object_id = ?1
             ORDER BY column_id ASC
@@ -443,6 +451,12 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
                 default_expr: r.get(9)?,
                 collation_name: r.get(10)?,
                 masking_function: r.get(11)?,
+                period: match r.get::<_, i64>(12)? {
+                    1 => Some(PeriodEnd::RowStart),
+                    2 => Some(PeriodEnd::RowEnd),
+                    _ => None,
+                },
+                hidden: r.get(13)?,
             })
         })
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1365,7 +1379,13 @@ pub fn find_temporal_meta(conn: &Connection, object_id: i64) -> Result<Option<Te
     }
     let mut stmt = conn
         .prepare_cached(
-            "SELECT start_col, end_col, history_object_id, history_physical_name, enabled FROM __sys_temporal_tables WHERE object_id = ?1",
+            // The names can change after versioning starts.
+            "SELECT COALESCE((SELECT c.name FROM __sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=1), start_col),
+                    COALESCE((SELECT c.name FROM __sys_columns c WHERE c.object_id=t.object_id AND c.generated_always_type=2), end_col),
+                    history_object_id,
+                    COALESCE((SELECT h.physical_name FROM __sys_tables h WHERE h.object_id=history_object_id), history_physical_name),
+                    enabled
+             FROM __sys_temporal_tables t WHERE object_id = ?1",
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
     stmt.query_row(params![object_id], |r| {
@@ -1380,15 +1400,6 @@ pub fn find_temporal_meta(conn: &Connection, object_id: i64) -> Result<Option<Te
     })
     .optional()
     .map_err(|e| SqlError::internal(e.to_string()))
-}
-
-pub fn set_temporal_enabled(conn: &Connection, object_id: i64, enabled: bool) -> Result<(), SqlError> {
-    conn.execute(
-        "UPDATE __sys_temporal_tables SET enabled = ?1 WHERE object_id = ?2",
-        params![if enabled { 1 } else { 0 }, object_id],
-    )
-    .map_err(|e| SqlError::internal(e.to_string()))?;
-    Ok(())
 }
 
 #[derive(Debug, Clone)]

@@ -900,6 +900,20 @@ impl<'a> Parser<'a> {
         Err(self.unexpected())
     }
 
+    /// PERIOD FOR SYSTEM_TIME (start, end)
+    pub(super) fn parse_period(&mut self) -> Result<Option<(String, String)>, SqlError> {
+        if !(self.check_kw("PERIOD") && self.check_kw_at(1, "FOR") && self.check_kw_at(2, "SYSTEM_TIME")) {
+            return Ok(None);
+        }
+        self.pos += 3;
+        self.expect_tok(&TokenKind::LParen)?;
+        let start = self.parse_identifier()?;
+        self.expect_tok(&TokenKind::Comma)?;
+        let end = self.parse_identifier()?;
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok(Some((start, end)))
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn parse_table_body(
         &mut self,
@@ -913,16 +927,8 @@ impl<'a> Parser<'a> {
             if self.check_tok(&TokenKind::RParen) {
                 break;
             }
-            if self.check_kw("PERIOD") && self.check_kw_at(1, "FOR") && self.check_kw_at(2, "SYSTEM_TIME") {
-                self.advance(); // PERIOD
-                self.advance(); // FOR
-                self.advance(); // SYSTEM_TIME
-                self.expect_tok(&TokenKind::LParen)?;
-                let start_col = self.parse_identifier()?;
-                self.expect_tok(&TokenKind::Comma)?;
-                let end_col = self.parse_identifier()?;
-                self.expect_tok(&TokenKind::RParen)?;
-                period_system_time = Some((start_col, end_col));
+            if let Some(period) = self.parse_period()? {
+                period_system_time = Some(period);
             } else if self.check_kw("CONSTRAINT")
                 || self.check_kw("PRIMARY")
                 || self.check_kw("UNIQUE")
@@ -1028,33 +1034,7 @@ impl<'a> Parser<'a> {
     }
 
     fn empty_column(name: String, sql_type: SqlType) -> ColumnDef {
-        ColumnDef {
-            name,
-            sql_type,
-            nullable: None,
-            identity: None,
-            default: None,
-            is_primary_key: false,
-            is_unique: false,
-            references: None,
-            collation: None,
-            computed_expr: None,
-            default_metadata: None,
-            computed_definition: None,
-            persisted: false,
-            check_expr: None,
-            is_row_start: false,
-            is_row_end: false,
-            masking_function: None,
-            encrypted_with: None,
-            fk_constraint_name: None,
-            check_constraint_name: None,
-            pk_clustered: None,
-            uq_clustered: false,
-            pk_constraint_name: None,
-            uq_constraint_name: None,
-            ignore_dup_key: false,
-        }
+        ColumnDef::new(name, sql_type)
     }
 
     /// The constraints and properties that follow the type or the expression.
@@ -1192,7 +1172,7 @@ impl<'a> Parser<'a> {
                     self.expect_kw("END")?;
                     col.is_row_end = true;
                 }
-                let _ = self.eat_kw("HIDDEN");
+                col.is_hidden = self.eat_kw("HIDDEN");
             } else if self.eat_kw("INDEX") {
                 let index = self.parse_inline_index(Some(&col.name))?;
                 self.column_indexes.push(index);

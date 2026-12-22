@@ -19,7 +19,7 @@ pub(super) fn expand_select_items(
                     return None;
                 }
                 for (i, r) in visible_rels.iter().enumerate() {
-                    for c in &r.table_meta.columns {
+                    for c in r.table_meta.columns.iter().filter(|c| !c.hidden) {
                         if !r.col_alias_map.is_empty() {
                             return None;
                         }
@@ -42,7 +42,7 @@ pub(super) fn expand_select_items(
                     .iter()
                     .enumerate()
                     .find(|(_, r)| r.alias_lower == q)?;
-                for c in &r.table_meta.columns {
+                for c in r.table_meta.columns.iter().filter(|c| !c.hidden) {
                     if !r.col_alias_map.is_empty() {
                         return None;
                     }

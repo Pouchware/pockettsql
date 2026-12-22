@@ -1269,6 +1269,7 @@ pub struct ColumnDef {
     pub check_expr: Option<Expr>,
     pub is_row_start: bool,
     pub is_row_end: bool,
+    pub is_hidden: bool,
     pub masking_function: Option<String>,
     pub encrypted_with: Option<(String, String, String)>,
     pub fk_constraint_name: Option<String>,
@@ -1279,6 +1280,40 @@ pub struct ColumnDef {
     pub uq_constraint_name: Option<String>,
     /// An INSERT skips the rows that repeat the key of this column.
     pub ignore_dup_key: bool,
+}
+
+impl ColumnDef {
+    /// A column without any property.
+    pub fn new(name: String, sql_type: SqlType) -> Self {
+        Self {
+            name,
+            sql_type,
+            nullable: None,
+            identity: None,
+            default: None,
+            is_primary_key: false,
+            is_unique: false,
+            references: None,
+            collation: None,
+            computed_expr: None,
+            default_metadata: None,
+            computed_definition: None,
+            persisted: false,
+            check_expr: None,
+            is_row_start: false,
+            is_row_end: false,
+            is_hidden: false,
+            masking_function: None,
+            encrypted_with: None,
+            fk_constraint_name: None,
+            check_constraint_name: None,
+            pk_clustered: None,
+            uq_clustered: false,
+            pk_constraint_name: None,
+            uq_constraint_name: None,
+            ignore_dup_key: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1366,7 +1401,11 @@ pub enum AlterTableAction {
     SetSystemVersioning {
         enabled: bool,
         history_table: Option<ObjectName>,
+        consistency_check: bool,
     },
+    AddPeriod { start: String, end: String },
+    DropPeriod,
+    SetColumnHidden { column: String, hidden: bool },
     AlterColumnMask {
         column: String,
         masking_function: Option<String>,

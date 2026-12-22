@@ -301,7 +301,7 @@ impl Session {
         pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
         for (name, _) in &upd.assignments {
             view.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| SqlError::invalid_column(name))?.validate_update()?;
+                .ok_or_else(|| SqlError::invalid_column(name))?.validate_update(|| view.full_name(&self.current_db()))?;
         }
         let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), view, TriggerEvent::Update, shown, None)?;
         let select = |assignments: Option<&[(String, Expr)]>| build_target_select(

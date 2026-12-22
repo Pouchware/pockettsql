@@ -79,6 +79,52 @@ pub struct TableMeta {
     pub columns: Vec<ColumnCatalogMeta>,
     /// The catalog counts the identity values, not SQLite.
     pub counts_identity: bool,
+    pub versioning: Versioning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Versioning {
+    #[default]
+    Off,
+    /// The table has a history table.
+    Current,
+    /// The table keeps the old rows of another table.
+    History,
+}
+
+impl TableMeta {
+    /// The start and end columns of the SYSTEM_TIME period.
+    pub fn period(&self) -> Option<(&ColumnCatalogMeta, &ColumnCatalogMeta)> {
+        let find = |end| self.columns.iter().find(|c| c.period == Some(end));
+        Some((find(PeriodEnd::RowStart)?, find(PeriodEnd::RowEnd)?))
+    }
+
+    pub fn full_name(&self, database: &str) -> String {
+        format!("{database}.{}.{}", self.schema_name, self.table_name)
+    }
+
+    /// A history table accepts no writes. `write` names the operation.
+    pub fn accepts(&self, write: HistoryWrite, database: impl FnOnce() -> String) -> Result<(), SqlError> {
+        if self.versioning != Versioning::History {
+            return Ok(());
+        }
+        let name = self.full_name(&database());
+        let (number, text) = match write {
+            HistoryWrite::Insert => (13559, format!("Cannot insert rows in a temporal history table '{name}'.")),
+            HistoryWrite::Delete => (13560, format!("Cannot delete rows from a temporal history table '{name}'.")),
+            HistoryWrite::Update => (13561, format!("Cannot update rows in a temporal history table '{name}'.")),
+            HistoryWrite::Merge => (13562, format!("Cannot perform MERGE operation on temporal history table '{name}'.")),
+        };
+        Err(SqlError::new(number, 16, 1, text))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryWrite {
+    Insert,
+    Update,
+    Delete,
+    Merge,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +151,15 @@ pub struct ColumnCatalogMeta {
     pub default_expr: Option<String>,
     pub collation_name: Option<String>,
     pub masking_function: Option<String>,
+    /// The end of the SYSTEM_TIME period that the column holds.
+    pub period: Option<PeriodEnd>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodEnd {
+    RowStart = 1,
+    RowEnd = 2,
 }
 
 impl ColumnCatalogMeta {
@@ -115,16 +170,25 @@ impl ColumnCatalogMeta {
         Ok(())
     }
 
-    pub fn validate_insert_value(&self, is_default: bool) -> Result<(), SqlError> {
+    /// `table` gives the three-part name of the table.
+    pub fn validate_insert_value(&self, is_default: bool, table: impl FnOnce() -> String) -> Result<(), SqlError> {
         self.writable()?;
+        if self.period.is_some() && !is_default {
+            return Err(SqlError::new(13536, 16, 1, format!(
+                "Cannot insert an explicit value into a GENERATED ALWAYS column in table '{}'. Use INSERT with a column list to exclude the GENERATED ALWAYS column, or insert a DEFAULT into GENERATED ALWAYS column.",
+                table())));
+        }
         if self.sql_type == SqlType::RowVersion && !is_default {
-            return Err(SqlError::new(273, 16, 1, "Cannot insert an explicit value into a timestamp column."));
+            return Err(SqlError::new(273, 16, 1, "Cannot insert an explicit value into a timestamp column. Use INSERT with a column list to exclude the timestamp column, or insert a DEFAULT into the timestamp column."));
         }
         Ok(())
     }
 
-    pub fn validate_update(&self) -> Result<(), SqlError> {
+    pub fn validate_update(&self, table: impl FnOnce() -> String) -> Result<(), SqlError> {
         self.writable()?;
+        if self.period.is_some() {
+            return Err(SqlError::new(13537, 16, 1, format!("Cannot update GENERATED ALWAYS columns in table '{}'.", table())));
+        }
         if self.sql_type == SqlType::RowVersion {
             return Err(SqlError::new(272, 16, 1, "Cannot update a timestamp column."));
         }

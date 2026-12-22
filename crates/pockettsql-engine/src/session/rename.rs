@@ -103,6 +103,13 @@ impl Session {
             return Err(error(15336, 16, 1, line, format!(
                 "Object '{written}' cannot be renamed because the object participates in enforced dependencies.")));
         }
+        if let Target::Column(meta, _) = &target && meta.versioning == Versioning::History {
+            let database = self.current_db();
+            let database = if latest { format!("[{database}]") } else { database };
+            return Err(error(13759, 16, 1, Line(300, 355), format!(
+                "Renaming a column failed on history table '{database}.[{}].[{}]' because it is not a supported operation on system-versioned tables. Consider setting SYSTEM_VERSIONING to OFF and trying again.",
+                meta.schema_name, meta.table_name)));
+        }
         outputs.push(ExecOutput::Message(Box::new(error(15477, 0, 1, CAUTION,
             "Caution: Changing any part of an object name could break scripts and stored procedures.".into()))));
         match target {

@@ -1059,6 +1059,7 @@ pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetyp
             WHEN 'TABLEHASIDENTITY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_columns c WHERE c.object_id = ({id_e}) AND c.is_identity = 1) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASFOREIGNKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_fks f WHERE f.parent_object_id = ({id_e})) THEN 1 ELSE 0 END \
             WHEN 'TABLEHASINDEX' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
+            WHEN 'TABLETEMPORALTYPE' THEN (SELECT t.temporal_type FROM __view_sys_tables t WHERE t.object_id = ({id_e})) \
             WHEN 'ISMSSHIPPED' THEN 0 \
             WHEN 'EXECISQUOTEDIDENTON' THEN 1 \
             WHEN 'EXECISANSINULLSON' THEN 1 \

@@ -40,7 +40,7 @@ impl TransitionOutput {
         ctx.output_object = Some(meta.object_id);
         let mut scope = Vec::new();
         let mut add =
-            |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity| {
+            |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity, hidden| {
                 let slot = ctx.push_param(SqlValue::Null);
                 // Keep slot offsets stable for the absent image without exposing it to name resolution.
                 if qualifier.is_empty() {
@@ -53,6 +53,7 @@ impl TransitionOutput {
                     sql_type: ty.clone(),
                     nullable,
                     is_identity,
+                    hidden,
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
@@ -73,11 +74,12 @@ impl TransitionOutput {
                     &c.sql_type,
                     actions.contains(&absent) || c.nullable,
                     c.is_identity,
+                    c.hidden,
                 );
             }
         }
         for c in joined.map(|plan| plan.source.as_slice()).unwrap_or_default() {
-            add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false);
+            add(c.qualifier.as_deref().unwrap_or_default(), &c.display_name, &c.sql_type, c.nullable, false, c.hidden);
         }
         if let Some((cols, merge)) = source {
             let missing = |clause: &pockettsql_parser::MergeWhen|
@@ -86,7 +88,7 @@ impl TransitionOutput {
             let absent = merge.when_clauses.iter().all(missing);
             for c in cols {
                 let qualifier = if absent { "" } else { c.qualifier.as_deref().unwrap_or_default() };
-                add(qualifier, &c.display_name, &c.sql_type, nullable || c.nullable, c.is_identity);
+                add(qualifier, &c.display_name, &c.sql_type, nullable || c.nullable, c.is_identity, c.hidden);
             }
             ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
         }
@@ -114,7 +116,7 @@ impl TransitionOutput {
                     };
                     ctx.check_output_column(Some(alias))?;
                     let before = columns.len();
-                    for c in scope.iter().filter(|c| {
+                    for c in scope.iter().filter(|c| !c.hidden && {
                         c.qualifier
                             .as_deref()
                             .is_some_and(|q| q.eq_ignore_ascii_case(alias))

@@ -1,11 +1,11 @@
 use chrono::{Datelike, Utc};
 use pockettsql_catalog::{
     ColumnCatalogMeta, TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
-    record_check_constraint, set_temporal_enabled, upsert_temporal_meta,
+    record_check_constraint, upsert_temporal_meta,
 };
 use pockettsql_parser::{definition,
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
-    ObjectName, ReferentialAction, TableConstraint,
+    ObjectName, OrderByExpr, ReferentialAction, TableConstraint,
 };
 use pockettsql_types::{SqlError, SqlType, SqlValue, canonical_collation_name};
 use rusqlite::{Connection, params};
@@ -27,6 +27,8 @@ mod keys;
 pub use keys::key_size_limit;
 mod nullable_keys;
 mod rename;
+mod system_versioning;
+pub use system_versioning::{period_default, refused};
 pub use ignored_keys::{declared_ignored_keys, install_ignored_keys, refresh_ignored_keys};
 pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
@@ -116,8 +118,11 @@ pub fn execute_drop_schema(conn: &Connection, name: &str, if_exists: bool) -> Re
     Ok(())
 }
 
-pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
-    create_table_with_initial_rows(conn, stmt, &[])
+pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt, database: &str) -> Result<(), SqlError> {
+    atomic_ddl(conn, || {
+        system_versioning::check_definition(stmt, database)?;
+        create_table_inner(conn, stmt, &[], database)
+    })
 }
 
 /// SELECT INTO copies stored column values before enabling generated
@@ -125,7 +130,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 pub fn create_table_with_initial_rows(
     conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<SqlValue>],
 ) -> Result<(), SqlError> {
-    atomic_ddl(conn, || create_table_inner(conn, stmt, rows))
+    atomic_ddl(conn, || create_table_inner(conn, stmt, rows, ""))
 }
 
 pub fn seed_copied_stamps(conn: &Connection, temporary: bool, rows: &[Vec<SqlValue>], index: usize) -> Result<(), SqlError> {
@@ -179,7 +184,9 @@ fn primary_key(
     Ok((names, name))
 }
 
-fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<SqlValue>]) -> Result<(), SqlError> {
+fn create_table_inner(
+    conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<SqlValue>], database: &str,
+) -> Result<(), SqlError> {
     let schema_name = stmt.name.schema_name().unwrap_or("dbo");
     let table_name = stmt.name.table_name();
 
@@ -375,7 +382,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         let nullable = if is_pk {
             false
         } else {
-            resolved[idx].nullable.unwrap_or(true)
+            resolved[idx].nullable.unwrap_or(true) && system_versioning::declared_end(col).is_none()
         };
         let (is_id, seed, inc) = match col.identity {
             Some((s, i)) => (1i64, s, i),
@@ -409,8 +416,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 object_id, column_id, name, type_spec, system_type_id, max_length,
                 precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                 is_primary_key, is_computed, default_expr, collation_name, masking_function,
-                encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
+                generated_always_type, is_hidden
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
             "#,
             params![
                 object_id,
@@ -437,6 +445,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 col.computed_definition,
                 col.default_metadata.as_ref().map(|m| &m.definition),
                 col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
+                system_versioning::declared_end(col).map_or(0, |end| end as i64),
+                col.is_hidden,
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -607,100 +617,12 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    if stmt.system_versioning {
-        let (start_col, end_col) = if let Some((s, e)) = &stmt.period_system_time {
-            (s.clone(), e.clone())
-        } else {
-            let s = stmt
-                .columns
-                .iter()
-                .find(|c| c.is_row_start)
-                .map(|c| c.name.clone())
-                .ok_or_else(|| {
-                    SqlError::invalid_syntax("Temporal table requires PERIOD FOR SYSTEM_TIME or GENERATED ALWAYS AS ROW START/END.")
-                })?;
-            let e = stmt
-                .columns
-                .iter()
-                .find(|c| c.is_row_end)
-                .map(|c| c.name.clone())
-                .ok_or_else(|| {
-                    SqlError::invalid_syntax("Temporal table requires GENERATED ALWAYS AS ROW END.")
-                })?;
-            (s, e)
-        };
-        let hist_obj = stmt.history_table.clone().unwrap_or_else(|| ObjectName {
-            parts: vec![schema_name.to_string(), format!("{table_name}_History")],
-        });
-        let hist_cols: Vec<ColumnDef> = stmt
-            .columns
-            .iter()
-            .filter(|c| c.computed_expr.is_none())
-            .map(|c| ColumnDef {
-                name: c.name.clone(),
-                sql_type: if matches!(c.sql_type, SqlType::RowVersion) {
-                    SqlType::Binary(8)
-                } else {
-                    c.sql_type.clone()
-                },
-                nullable: c.nullable,
-                identity: None,
-                default: None,
-                is_primary_key: false,
-                is_unique: false,
-                references: None,
-                collation: c.collation.clone(),
-                computed_expr: None,
-                default_metadata: None,
-                computed_definition: None,
-                persisted: false,
-                check_expr: None,
-                is_row_start: false,
-                is_row_end: false,
-                masking_function: None,
-                encrypted_with: None,
-                fk_constraint_name: None,
-                check_constraint_name: None,
-                pk_clustered: None,
-                uq_clustered: false,
-                pk_constraint_name: None,
-                uq_constraint_name: None,
-                ignore_dup_key: false,
-            })
-            .collect();
-        let hist_ct = CreateTableStmt {
-            name: hist_obj.clone(),
-            columns: hist_cols,
-            constraints: Vec::new(),
-            period_system_time: None,
-            system_versioning: false,
-            history_table: None,
-            filegroup: None,
-        };
-        let hist_schema = hist_obj.schema_name().unwrap_or(schema_name);
-        if find_table(conn, hist_schema, hist_obj.table_name())?.is_none() {
-            execute_create_table(conn, &hist_ct)?;
+    if stmt.period_system_time.is_some() {
+        let find = || find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name));
+        if stmt.system_versioning {
+            system_versioning::start(conn, database, &find()?, stmt.history_table.as_ref(), true)?;
         }
-        let hist_meta = find_table(conn, hist_schema, hist_obj.table_name())?
-            .ok_or_else(|| SqlError::invalid_object(&hist_obj.display()))?;
-        upsert_temporal_meta(
-            conn,
-            object_id,
-            &start_col,
-            &end_col,
-            hist_meta.object_id,
-            &hist_meta.physical_name,
-            true,
-        )?;
-        create_temporal_triggers(
-            conn,
-            object_id,
-            &phys,
-            &hist_meta.physical_name,
-            &stmt.columns,
-            &start_col,
-            &end_col,
-        )?;
+        system_versioning::install_triggers(conn, &find()?)?;
     }
 
     if stmt.columns.iter().any(|c| c.identity.is_some()) {
@@ -713,71 +635,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             .ok_or_else(|| SqlError::invalid_object(table_name))?;
         refresh_ignored_keys(conn, &table)?;
     }
-    Ok(())
-}
-
-fn period_scale(ty: &SqlType) -> u8 {
-    if let SqlType::DateTime2(scale) = ty { *scale } else { 7 }
-}
-
-fn period_start(ty: &SqlType) -> String {
-    format!("tsql_period_start({})", period_scale(ty))
-}
-
-pub(super) fn create_temporal_triggers(
-    conn: &Connection,
-    object_id: i64,
-    phys: &str,
-    hist_phys: &str,
-    cols: &[ColumnDef],
-    start_col: &str,
-    end_col: &str,
-) -> Result<(), SqlError> {
-    let t_q = sqlite_ident(phys);
-    let h_q = sqlite_ident(hist_phys);
-    let start_q = sqlite_ident(start_col);
-    let start = cols.iter().find(|c| c.name.eq_ignore_ascii_case(start_col))
-        .map_or_else(|| period_start(&SqlType::DateTime2(7)), |c| period_start(&c.sql_type));
-    let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
-    let col_names: Vec<String> = cols
-        .iter()
-        .filter(|c| c.computed_expr.is_none())
-        .map(|c| sqlite_ident(&c.name))
-        .collect();
-    let old_vals: Vec<String> = cols
-        .iter()
-        .filter(|c| c.computed_expr.is_none())
-        .map(|c| {
-            if c.name.eq_ignore_ascii_case(end_col) {
-                period_start(&c.sql_type)
-            } else {
-                format!("OLD.{}", sqlite_ident(&c.name))
-            }
-        })
-        .collect();
-    let cols_csv = col_names.join(", ");
-    let old_csv = old_vals.join(", ");
-    let trig_upd = sqlite_ident(&format!("__temporal_au_{phys}"));
-    let trig_del = sqlite_ident(&format!("__temporal_ad_{phys}"));
-
-    conn.execute_batch(&format!(
-        r#"
-        DROP TRIGGER IF EXISTS {trig_upd};
-        DROP TRIGGER IF EXISTS {trig_del};
-        CREATE TRIGGER {trig_upd} AFTER UPDATE ON {t_q}
-        WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
-        BEGIN
-            INSERT INTO {h_q} ({cols_csv}) VALUES ({old_csv});
-            UPDATE {t_q} SET {start_q} = {start} WHERE {key} = NEW.{key};
-        END;
-        CREATE TRIGGER {trig_del} AFTER DELETE ON {t_q}
-        WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
-        BEGIN
-            INSERT INTO {h_q} ({cols_csv}) VALUES ({old_csv});
-        END;
-        "#,
-    ))
-    .map_err(|e| SqlError::internal(format!("Failed to create temporal triggers: {e}")))?;
     Ok(())
 }
 
@@ -1113,7 +970,7 @@ fn build_column_sql_with_scope_named(
         }
         Some(false)
     } else {
-        col.nullable.or(alias_nullable)
+        col.nullable.or(alias_nullable).or((eff_ty == SqlType::RowVersion).then_some(false))
     };
 
     let mut parts = vec![sqlite_ident(&col.name)];
@@ -1142,7 +999,8 @@ fn build_column_sql_with_scope_named(
         parts.push(sql_type_to_sqlite_affinity(&eff_ty).into());
     }
 
-    if eff_nullable == Some(false) || is_pk {
+    let period = system_versioning::declared_end(col);
+    if eff_nullable == Some(false) || is_pk || period.is_some() {
         parts.push("NOT NULL".into());
     }
     if col.is_primary_key && is_single_pk {
@@ -1156,11 +1014,8 @@ fn build_column_sql_with_scope_named(
             default.sql_type.validate_assignment_pair(&eff_ty)?;
             parts.push(format!("DEFAULT ({})", default.sql));
         }
-    } else if col.is_row_start {
-        parts.push(format!("DEFAULT ({})", period_start(&eff_ty)));
-    } else if col.is_row_end {
-        let digits = usize::from(period_scale(&eff_ty));
-        parts.push(format!("DEFAULT ('9999-12-31 23:59:59.{:0<3}')", "9".repeat(digits)));
+    } else if let Some(end) = period {
+        parts.push(format!("DEFAULT ({})", period_default(end, &eff_ty)));
     } else if matches!(eff_ty, SqlType::RowVersion) {
         parts.push("DEFAULT X'0000000000000000'".into());
     }
@@ -1256,6 +1111,7 @@ impl DdlScope {
             sql_type: ty.clone(),
             nullable,
             is_identity,
+            hidden: false,
             computed_sql: None,
         });
         if let Some(collation) = ddl_collation(ty, label) {

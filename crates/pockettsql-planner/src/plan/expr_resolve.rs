@@ -278,7 +278,9 @@ pub(super) fn extract_rel_from_factor(
             let mut col_alias_map = HashMap::new();
             for item in &inner_q.projection {
                 match item {
-                    SelectItem::Wildcard if inner_q.projection.len() == 1 => {}
+                    // The outer query cannot name a column that the star leaves out.
+                    SelectItem::Wildcard if inner_q.projection.len() == 1
+                        && !inner_ext.table_meta.columns.iter().any(|c| c.hidden) => {}
                     SelectItem::Expr { expr, alias: out_a } => {
                         let (qual, orig_col) = extract_col_ref(expr)?;
                         if qual.is_some_and(|q| !q.eq_ignore_ascii_case(&inner_ext.alias))

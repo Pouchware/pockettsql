@@ -41,6 +41,8 @@ fn view(
             default_expr: None,
             collation_name: None,
             masking_function: None,
+            period: None,
+            hidden: false,
         })
         .collect();
     (physical, metas)
@@ -91,7 +93,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("generated_always_type", TINYINT, true), ("generated_always_type_desc", NV60, true),
             ("encryption_type", INT, true), ("encryption_type_desc", NV64, true),
             ("encryption_algorithm_name", NV128, true), ("column_encryption_key_id", INT, true),
-            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, false),
+            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, true),
             ("is_masked", BIT, false), ("graph_type", INT, true), ("graph_type_desc", NV60, true),
         ])),
         ("SYS", "TYPES") => Some(view("__view_sys_types", &[
@@ -402,7 +404,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("generated_always_type", TINYINT, true), ("generated_always_type_desc", NV60, true),
             ("encryption_type", INT, true), ("encryption_type_desc", NV64, true),
             ("encryption_algorithm_name", NV128, true), ("column_encryption_key_id", INT, true),
-            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, false),
+            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, true),
             ("is_masked", BIT, false), ("seed_value", BIGINT, true), ("increment_value", BIGINT, true),
             ("last_value", BIGINT, true), ("is_not_for_replication", BIT, true),
         ])),
@@ -420,7 +422,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("generated_always_type", TINYINT, true), ("generated_always_type_desc", NV60, true),
             ("encryption_type", INT, true), ("encryption_type_desc", NV64, true),
             ("encryption_algorithm_name", NV128, true), ("column_encryption_key_id", INT, true),
-            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, false),
+            ("column_encryption_key_database_name", NV128, true), ("is_hidden", BIT, true),
             ("is_masked", BIT, false), ("graph_type", INT, true), ("graph_type_desc", NV60, true),
             ("definition", NVMAX, true), ("uses_database_collation", BIT, false), ("is_persisted", BIT, false),
         ])),
@@ -1171,7 +1173,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("result", BIT, false),
         ])),
         ("SYS", "PERIODS") => Some(view("__view_sys_periods", &[
-            ("name", NV128, false), ("period_type", TINYINT, false), ("period_type_desc", NV60, true),
+            ("name", NV128, true), ("period_type", TINYINT, true), ("period_type_desc", NV60, true),
             ("object_id", INT, false), ("start_column_id", INT, false), ("end_column_id", INT, false),
         ])),
         ("SYS", "DATABASE_SCOPED_CONFIGURATIONS") => Some(view("__view_sys_database_scoped_configurations", &[

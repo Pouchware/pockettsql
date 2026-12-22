@@ -492,5 +492,91 @@ INSERT dbo.trg_t SELECT a + 20 FROM inserted WHERE a = 2');
                     ORDER BY Id;",
             expected_rows: vec![vec!["10", "A"], vec!["20", "B"]],
         },
+        Scenario {
+            name: "hidden_period_columns_stay_out_of_stars",
+            setup: "CREATE TABLE HpA (Id INT NOT NULL IDENTITY, Name NVARCHAR(20) NULL, PeriodEnd DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL, PeriodStart DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, CONSTRAINT PK_HpA PRIMARY KEY (Id), PERIOD FOR SYSTEM_TIME (PeriodStart, PeriodEnd)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.HpAHistory));
+                    INSERT HpA VALUES (N'a'), (N'b'); WAITFOR DELAY '00:00:00.020';",
+            query: "SELECT * FROM HpA ORDER BY Id; SELECT q.* FROM (SELECT Id, PeriodStart FROM HpA) q ORDER BY Id; UPDATE HpA SET Name = N'c' OUTPUT inserted.*, deleted.Name WHERE Id = 1; DELETE HpA OUTPUT deleted.* WHERE Id = 2; INSERT HpA (Name, PeriodStart) VALUES (N'd', DEFAULT);
+                    SELECT Id, Name FROM HpAHistory ORDER BY Id; SELECT * FROM HpA FOR SYSTEM_TIME ALL ORDER BY Id, Name;
+                    SELECT name, temporal_type, OBJECT_NAME(history_table_id) FROM sys.tables WHERE name LIKE 'HpA%' ORDER BY name; SELECT name, is_hidden, generated_always_type_desc FROM sys.columns WHERE object_id = OBJECT_ID('HpA') ORDER BY column_id;
+                    SELECT period_type_desc, start_column_id, end_column_id FROM sys.periods WHERE object_id = OBJECT_ID('HpA'); SELECT name, type_desc FROM sys.indexes WHERE object_id = OBJECT_ID('HpAHistory');",
+            expected_rows: vec![
+                vec!["1", "a"],
+                vec!["2", "b"],
+                vec!["1"],
+                vec!["2"],
+                vec!["1", "c", "a"],
+                vec!["2", "b"],
+                vec!["1", "a"],
+                vec!["2", "b"],
+                vec!["1", "a"],
+                vec!["1", "c"],
+                vec!["2", "b"],
+                vec!["3", "d"],
+                vec!["HpA", "2", "HpAHistory"],
+                vec!["HpAHistory", "1", "NULL"],
+                vec!["Id", "0", "NOT_APPLICABLE"],
+                vec!["Name", "0", "NOT_APPLICABLE"],
+                vec!["PeriodEnd", "1", "AS_ROW_END"],
+                vec!["PeriodStart", "1", "AS_ROW_START"],
+                vec!["SYSTEM_TIME_PERIOD", "4", "3"],
+                vec!["ix_HpAHistory", "CLUSTERED"],
+            ],
+        },
+        Scenario {
+            name: "alter_table_starts_system_versioning",
+            setup: "CREATE TABLE HpB (Id INT NOT NULL PRIMARY KEY, V INT NULL); INSERT HpB VALUES (1, 1), (2, 2); ALTER TABLE HpB ADD PeriodEnd DATETIME2 NOT NULL DEFAULT '9999-12-31T23:59:59.9999999', PeriodStart DATETIME2 NOT NULL DEFAULT '0001-01-01T00:00:00.0000000';",
+            query: "ALTER TABLE HpB ADD PERIOD FOR SYSTEM_TIME (PeriodStart, PeriodEnd); ALTER TABLE HpB ALTER COLUMN PeriodStart ADD HIDDEN; ALTER TABLE HpB ALTER COLUMN PeriodEnd ADD HIDDEN;
+                    ALTER TABLE HpB SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.HpBHistory)); EXEC ('UPDATE HpB SET V = 10 WHERE Id = 1; SELECT * FROM HpB ORDER BY Id; SELECT * FROM HpBHistory WHERE PeriodStart > ''0001-01-01''; SELECT Id, V FROM HpBHistory');
+                    ALTER TABLE HpB ADD N INT NOT NULL CONSTRAINT DF_HpB_N DEFAULT 7; EXEC sp_rename 'dbo.HpB.V', 'W', 'COLUMN'; EXEC ('UPDATE HpB SET W = 11 WHERE Id = 1; SELECT Id, W, N FROM HpBHistory ORDER BY W');
+                    ALTER TABLE HpB DROP CONSTRAINT DF_HpB_N; ALTER TABLE HpB DROP COLUMN N; SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('HpBHistory') ORDER BY column_id;
+                    ALTER TABLE HpB SET (SYSTEM_VERSIONING = OFF); ALTER TABLE HpB DROP PERIOD FOR SYSTEM_TIME; SELECT name, is_hidden, generated_always_type FROM sys.columns WHERE object_id = OBJECT_ID('HpB') ORDER BY column_id;",
+            expected_rows: vec![
+                vec!["1", "10"],
+                vec!["2", "2"],
+                vec!["1", "1"],
+                vec!["1", "1", "7"],
+                vec!["1", "10", "7"],
+                vec!["Id"],
+                vec!["W"],
+                vec!["PeriodEnd"],
+                vec!["PeriodStart"],
+                vec!["Id", "0", "0"],
+                vec!["W", "0", "0"],
+                vec!["PeriodEnd", "0", "0"],
+                vec!["PeriodStart", "0", "0"],
+            ],
+        },
+        Scenario {
+            name: "versioned_tables_refuse_unsupported_changes",
+            setup: "CREATE TABLE HpC (Id INT PRIMARY KEY, S DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, E DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME (S, E)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.HpCH)); INSERT HpC VALUES (1, DEFAULT, DEFAULT);",
+            query: "BEGIN TRY EXEC ('UPDATE HpC SET S = ''2020-01-01''') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('INSERT HpC (Id, E) VALUES (2, ''2020-01-01'')') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('INSERT HpCH VALUES (1, ''2020-01-01'', ''2020-01-01'')') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('UPDATE HpCH SET Id = 2') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('DELETE HpCH') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('TRUNCATE TABLE HpC') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('DROP TABLE HpC') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; BEGIN TRY EXEC ('ALTER TABLE HpCH ADD X INT') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    ALTER TABLE HpC SET (SYSTEM_VERSIONING = OFF); BEGIN TRY EXEC ('SELECT * FROM HpC FOR SYSTEM_TIME ALL') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["13537"],
+                vec!["13536"],
+                vec!["13559"],
+                vec!["13561"],
+                vec!["13560"],
+                vec!["13545"],
+                vec!["13552"],
+                vec!["13550"],
+                vec!["13544"],
+            ],
+        },
+        Scenario {
+            name: "generated_foreign_key_names_share_their_length",
+            setup: "CREATE TABLE FkP (Id INT PRIMARY KEY); CREATE TABLE FkO (CustomerIdentifier INT REFERENCES FkP (Id), Ab INT REFERENCES FkP (Id)); CREATE TABLE FkOrderDetailLines (ParentIdentifier INT REFERENCES FkP (Id), Ab INT REFERENCES FkP (Id)); CREATE TABLE FkOrders (ParentIdentifier INT REFERENCES FkP (Id));",
+            query: "SELECT LEFT(name, LEN(name) - 8) FROM sys.foreign_keys WHERE referenced_object_id = OBJECT_ID('FkP') ORDER BY 1;",
+            expected_rows: vec![
+                vec!["FK__FkO__Ab__"],
+                vec!["FK__FkO__CustomerIde__"],
+                vec!["FK__FkOrderDe__Paren__"],
+                vec!["FK__FkOrderDetai__Ab__"],
+                vec!["FK__FkOrders__Parent__"],
+            ],
+        },
     ]
 }

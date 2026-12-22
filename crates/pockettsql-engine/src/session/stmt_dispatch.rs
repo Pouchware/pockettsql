@@ -848,8 +848,12 @@ impl Session {
                         &self.runtime.read().login_name,
                     )));
                     let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
-                    execute_create_table(&tconn, ct)?;
+                    execute_create_table(&tconn, ct, "tempdb")?;
                 } else if ct.name.parts.len() == 1 && tbl.starts_with('#') {
+                    if ct.system_versioning {
+                        return Err(SqlError::new(13568, 16, 1, format!(
+                            "System-versioned temporal table '{tbl}' cannot be created in a 'tempdb' database.")));
+                    }
                     self.create_temp_table(tbl, &ct.columns, &ct.constraints, false)?;
                 } else {
                     let sch = ct.name.schema_name().unwrap_or("dbo").to_string();
@@ -867,7 +871,7 @@ impl Session {
                                 let cur_db = s.current_db();
                                 s.instance.ensure_filegroup_attached(&cur_db, &s.conn, fg)?;
                             }
-                            execute_create_table(&s.conn, ct)?;
+                            execute_create_table(&s.conn, ct, &s.current_db())?;
                             Ok(())
                         },
                     )?;
@@ -1474,7 +1478,19 @@ impl Session {
             }
             TriggerScope::Table(_) => {
                 let parent_oid = match self.resolve_user_table(&ct.table) {
-                    Ok(tm) => tm.object_id,
+                    Ok(tm) => {
+                        let state = match tm.versioning {
+                            Versioning::History => Some(1),
+                            Versioning::Current if ct.is_instead_of => Some(2),
+                            _ => None,
+                        };
+                        if let Some(state) = state {
+                            return Err(SqlError::new(13569, 16, state, format!(
+                                "Cannot create a trigger on a system-versioned temporal table '{}'.",
+                                tm.full_name(&self.current_db()))));
+                        }
+                        tm.object_id
+                    }
                     Err(e) => {
                         if ct.is_instead_of {
                             let vschema = ct.table.schema_name().unwrap_or("dbo");

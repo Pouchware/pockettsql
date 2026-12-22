@@ -1,6 +1,7 @@
 use super::from::select_body_has_into;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
+use pockettsql_catalog::schema::HistoryWrite;
 
 /// Only these operands can be projected for diagnostics without re-running
 /// user expressions. Schema-specific restrictions are checked during binding.
@@ -109,10 +110,10 @@ pub fn bind_insert_with_identity(
     let meta = meta_opt
         .as_ref()
         .ok_or_else(|| SqlError::invalid_object(&stmt.table.display()))?;
-    let temporal_opt = ctx.find_temporal_meta_cached(meta.object_id)?;
+    meta.accepts(HistoryWrite::Insert, || vars.current_database())?;
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id)?;
 
-    let (source, target_cols) = lower_insert_source(stmt, &cols, meta, temporal_opt.as_ref(), &enc_cols,
+    let (source, target_cols) = lower_insert_source(stmt, &cols, meta, &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
     // Only primitive operands are safe to project again on a failed write.
     // Assignment casts belong to this projection, not to the error formatter.
@@ -195,7 +196,7 @@ pub fn bind_insert_with_identity(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into: output_into.map(Box::new),
-        assignments_fit: enc_cols.is_empty() && temporal_opt.is_none() && stmt.columns.is_empty()
+        assignments_fit: enc_cols.is_empty() && meta.period().is_none() && stmt.columns.is_empty()
             && target_cols.len() == cols.len()
             && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
                 r.iter().zip(&target_cols).all(|(e,c)| fits_literal(e,c)))),
@@ -207,6 +208,9 @@ pub fn bind_insert_with_identity(
 // resolve the same expression. Older catalogs stored Debug text, which is
 // never executable. Recover the physical default or fail explicitly.
 pub fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
+    if let Some(end) = col.period {
+        return Ok(Some(crate::ddl::period_default(end, &col.sql_type)));
+    }
     let Some(def) = &col.default_expr else { return Ok(None) };
     bind_default_assignment(def, &col.name, &col.sql_type, meta, ctx).map(Some)
 }
@@ -242,7 +246,6 @@ fn lower_insert_source(
     stmt: &InsertStmt,
     cols: &[ColumnCatalogMeta],
     meta: &TableMeta,
-    temporal_opt: Option<&TemporalMeta>,
     enc_cols: &HashMap<String, ColumnCryptoMeta>,
     project_defaults: bool,
     ctx: &mut BindContext<'_>,
@@ -253,13 +256,7 @@ fn lower_insert_source(
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() && !generated_default {
         cols.iter()
             .filter(|c| {
-                !c.is_identity
-                    && c.sql_type != SqlType::RowVersion
-                    && !c.is_computed
-                    && temporal_opt.is_none_or(|tm| {
-                        !c.name.eq_ignore_ascii_case(&tm.start_col)
-                            && !c.name.eq_ignore_ascii_case(&tm.end_col)
-                    })
+                !c.is_identity && !c.is_computed && !c.hidden
             })
             .cloned()
             .collect()
@@ -310,7 +307,7 @@ fn lower_insert_source(
                 }
                 let mut vals = Vec::with_capacity(target_cols.len());
                 for (i, (expr, col)) in row.iter().zip(&target_cols).enumerate() {
-                    col.validate_insert_value(matches!(expr, Expr::Default))?;
+                    col.validate_insert_value(matches!(expr, Expr::Default), || meta.full_name(&ctx.vars.current_database()))?;
                     if col.sql_type == SqlType::RowVersion {
                         vals.push(Field::Ready("zeroblob(8)".into()));
                     } else if matches!(expr, Expr::Default) {
@@ -387,7 +384,7 @@ fn lower_insert_source(
             let aliases = (0..explicit_col_count).map(|i| format!("__src{i}")).collect::<Vec<_>>();
             let mut proj = Vec::with_capacity(target_cols.len());
             for ((src, tgt), name) in sub.columns.iter().zip(&target_cols).zip(&aliases) {
-                tgt.validate_insert_value(false)?;
+                tgt.validate_insert_value(false, || meta.full_name(&ctx.vars.current_database()))?;
                 if enc_cols.contains_key(&tgt.name.to_ascii_lowercase()) {
                     proj.push(name.clone());
                     continue;
@@ -436,9 +433,8 @@ pub fn bind_insert_transition(
     validate_write_columns(stmt.columns.iter())?;
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
-    let temporal = ctx.find_temporal_meta_cached(meta.object_id)?;
     let encrypted = ctx.table_crypto_map_cached(0, meta.object_id)?;
-    let (source, targets) = lower_insert_source(stmt, &meta.columns, meta, temporal.as_ref(), &encrypted, true, &mut ctx)?;
+    let (source, targets) = lower_insert_source(stmt, &meta.columns, meta, &encrypted, true, &mut ctx)?;
     let source = source.ok_or_else(|| SqlError::internal("Missing INSERT transition source."))?;
     let names = (0..targets.len().max(1)).map(|i| format!("c{i}")).collect::<Vec<_>>();
     let mut projection = Vec::new();
@@ -558,9 +554,10 @@ impl SetList {
         let mut list = Self {
             columns: Vec::new(), values: Vec::new(), steps: Vec::new(), variables: Vec::new(), shared: HashMap::new(),
         };
+        let database = ctx.vars.current_database();
         let resolve = |name: &str| {
             let meta = column(name).ok_or_else(|| SqlError::invalid_column(name))?;
-            meta.validate_update()?;
+            meta.validate_update(|| into.meta.full_name(&database))?;
             Ok::<_, SqlError>(meta)
         };
         let assign = |expr: &Expr, meta: &ColumnCatalogMeta, ctx: &mut BindContext<'_>| {
@@ -666,6 +663,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
 
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
     let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+    target_meta.accepts(HistoryWrite::Update, || vars.current_database())?;
     let enc_cols = ctx
         .table_crypto_map_cached(0, target_meta.object_id)
         .unwrap_or_default();
@@ -686,6 +684,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
             sql_type: c.sql_type.clone(),
             nullable: c.nullable,
             is_identity: c.is_identity,
+            hidden: c.hidden,
             computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
         })
         .collect();
@@ -773,6 +772,7 @@ pub fn bind_delete(
 
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
     let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+    target_meta.accepts(HistoryWrite::Delete, || vars.current_database())?;
 
     let target_qual = stmt
         .alias
@@ -790,6 +790,7 @@ pub fn bind_delete(
             sql_type: c.sql_type.clone(),
             nullable: c.nullable,
             is_identity: c.is_identity,
+            hidden: c.hidden,
             computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
         })
         .collect();
@@ -895,6 +896,7 @@ fn lower_output_clause(
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
+                hidden: c.hidden,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }
@@ -906,6 +908,7 @@ fn lower_output_clause(
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
+                hidden: c.hidden,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }
@@ -921,6 +924,7 @@ fn lower_output_clause(
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
+                hidden: c.hidden,
                 computed_sql: Some(sqlite_ident(&c.name)),
             });
         }
@@ -935,7 +939,7 @@ fn lower_output_clause(
                     return Err(SqlError::new(4104, 16, 1, format!("Cannot bind '{}.*'.", q.display())));
                 }
                 ctx.vars.check_output_read(target_oid)?;
-                for c in table_cols {
+                for c in table_cols.iter().filter(|c| !c.hidden) {
                     ret_parts.push(sqlite_ident(&c.name));
                     out_cols.push(ColumnMeta::new(
                         c.name.clone(),
@@ -1118,8 +1122,9 @@ enum RowSource {
 }
 
 fn wrong_value_count(stmt: &InsertStmt, meta: &TableMeta, count: usize) -> SqlError {
-    let writable = meta.columns.iter().filter(|c| !c.is_computed).count();
-    if stmt.columns.is_empty() && count == writable && meta.columns.iter().any(|c| c.is_identity) {
+    let writable = meta.columns.iter().filter(|c| !c.is_computed);
+    let expected = writable.clone().filter(|c| !c.is_identity && !c.hidden).count();
+    if stmt.columns.is_empty() && count > expected && count <= writable.count() && meta.columns.iter().any(|c| c.is_identity) {
         return SqlError::new(8101, 16, 1, format!(
             "An explicit value for the identity column in table '{}' can only be specified when a column list is used and IDENTITY_INSERT is ON.",
             stmt.table.display()));
@@ -1131,9 +1136,10 @@ fn bind_row_assignment(
     obj: &ObjectName, names: &[String], source: &[ColumnMeta], meta: &TableMeta,
     physical: Option<&str>, mut ctx: BindContext<'_>, origin: RowSource,
 ) -> Result<BoundOutputInto, SqlError> {
+    meta.accepts(HistoryWrite::Insert, || ctx.vars.current_database())?;
     let columns = &meta.columns;
     let targets: Vec<_> = if names.is_empty() && !matches!(origin, RowSource::Bulk { .. }) {
-        columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
+        columns.iter().filter(|c| !c.is_computed && !c.is_identity && !c.hidden).collect()
     } else {
         names.iter().map(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| SqlError::invalid_column(name))).collect::<Result<_, _>>()?
@@ -1147,7 +1153,7 @@ fn bind_row_assignment(
     let mut values = Vec::with_capacity(width);
     let mut fields = Vec::with_capacity(width);
     for (i, (col, src)) in targets.iter().zip(source).enumerate() {
-        col.validate_insert_value(false)?;
+        col.validate_insert_value(false, || meta.full_name(&ctx.vars.current_database()))?;
         fields.push(sqlite_ident(&col.name));
         let expr = crate::expr::BoundExpr {
             sql: format!("?{}", i + 1),

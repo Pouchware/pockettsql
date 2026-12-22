@@ -7,7 +7,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
 pub fn execute_alter_table_in_database(
     conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32,
 ) -> Result<(), SqlError> {
-    atomic_ddl(conn, || alter_table_inner(conn, stmt, database, compatibility))
+    atomic_ddl(conn, || alter_table_inner(conn, stmt, database, compatibility, false))
 }
 
 fn storage_error(e: rusqlite::Error) -> SqlError {
@@ -126,7 +126,9 @@ impl pockettsql_catalog::schema::TableCopy for DefaultBackfill<'_> {
     }
 }
 
-fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32) -> Result<(), SqlError> {
+fn alter_table_inner(
+    conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32, history: bool,
+) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
     let mut meta = find_table(conn, schema, table)?
@@ -143,7 +145,17 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
     declarations.check_schema(conn, meta.schema_id, table)?;
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
+    system_versioning::remove_triggers(conn, &meta)?;
+    if !stmt.actions.iter().any(|a| matches!(a, AlterTableAction::AddPeriod { .. }))
+        && stmt.actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn(c) if system_versioning::declared_end(c).is_some()))
+    {
+        return Err(system_versioning::period_missing());
+    }
+
     for action in &stmt.actions {
+        if !history {
+            system_versioning::check_action(conn, database, &meta, action)?;
+        }
         match action {
             AlterTableAction::AddColumn(col) => {
                 let mut col = col.clone();
@@ -177,6 +189,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 physical.default_metadata = None;
                 physical.is_unique = false;
                 physical.is_primary_key = false;
+                // The period action adds the default of the storage.
+                (physical.is_row_start, physical.is_row_end) = (false, false);
+                if system_versioning::declared_end(col).is_some() {
+                    physical.nullable = Some(false);
+                }
                 if col.is_primary_key && col.nullable.is_none() && col.computed_expr.is_none() {
                     physical.nullable = Some(false);
                 }
@@ -244,8 +261,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         object_id, column_id, name, type_spec, system_type_id, max_length,
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
-                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23)
+                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
+                        is_hidden
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23, ?24)
                     "#,
                     params![
                         meta.object_id,
@@ -271,6 +289,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         col.computed_definition,
                         col.default_metadata.as_ref().map(|m| &m.definition),
                         col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
+                        col.is_hidden,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -615,11 +634,26 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     meta = reload(conn, stmt)?;
                 }
             }
-            AlterTableAction::SetSystemVersioning {
-                enabled,
-                history_table: _,
-            } => {
-                set_temporal_enabled(conn, meta.object_id, *enabled)?;
+            AlterTableAction::SetSystemVersioning { enabled, history_table, consistency_check } => {
+                if *enabled {
+                    system_versioning::start(conn, database, &meta, history_table.as_ref(), *consistency_check)?;
+                } else {
+                    system_versioning::stop(conn, database, &meta)?;
+                }
+                meta = reload(conn, stmt)?;
+            }
+            AlterTableAction::AddPeriod { start, end } => {
+                system_versioning::add_period(conn, database, &meta, start, end)?;
+                meta = reload(conn, stmt)?;
+            }
+            AlterTableAction::DropPeriod => {
+                system_versioning::drop_period(conn, database, &meta)?;
+                meta = reload(conn, stmt)?;
+            }
+            AlterTableAction::SetColumnHidden { column, hidden } => {
+                let col = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| missing_column("ALTER", column, table))?;
+                system_versioning::set_hidden(conn, &meta, col, *hidden)?;
             }
             AlterTableAction::AlterColumnMask {
                 column,
@@ -645,6 +679,34 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 pockettsql_catalog::disable_table_change_tracking(conn, schema, table)?;
             }
         }
+        if meta.versioning == pockettsql_catalog::schema::Versioning::Current {
+            mirror_action(conn, database, compatibility, &meta, action)?;
+        }
+    }
+    system_versioning::install_triggers(conn, &reload(conn, stmt)?)
+}
+
+/// The history table follows the columns of its table.
+fn mirror_action(
+    conn: &Connection, database: &str, compatibility: i32, meta: &TableMeta, action: &AlterTableAction,
+) -> Result<(), SqlError> {
+    let Some(action) = system_versioning::mirrored(action, meta) else { return Ok(()) };
+    let history = system_versioning::history_of(conn, meta)?;
+    let name = ObjectName { parts: vec![history.schema_name.clone(), history.table_name.clone()] };
+    let added = match &action {
+        AlterTableAction::AddColumn(col) if col.default.is_some() => Some(col.name.clone()),
+        _ => None,
+    };
+    let stmt = AlterTableStmt { name, actions: vec![action] };
+    alter_table_inner(conn, &stmt, database, compatibility, true)?;
+    // The default fills the rows but does not stay on the history table.
+    if let Some(column) = added {
+        let history = reload(conn, &stmt)?;
+        let default: String = conn.query_row(
+            "SELECT default_constraint_name FROM __sys_columns WHERE object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![history.object_id, column], |r| r.get(0)).map_err(storage_error)?;
+        constraint_names::forget_generated_name(conn, history.object_id, &default)?;
+        drop_default(conn, &history, &default)?;
     }
     Ok(())
 }

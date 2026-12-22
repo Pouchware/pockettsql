@@ -4305,6 +4305,23 @@ an `UPDATE` or `DELETE` can be inside it. Measured on SQL Server 2022 and 2025.
 - When a CTE or another view leads to a view with an `INSTEAD OF` trigger, the server
   runs the trigger. PocketTSQL gives error 50000 and writes nothing, also for `MERGE`.
 
+### System-versioned tables
+
+Measured on SQL Server 2022 and 2025. The column catalog keeps the `SYSTEM_TIME` period and
+`HIDDEN`, with or without versioning. A star, `inserted.*`, `deleted.*` and an `INSERT` without
+a column list leave out a hidden column. This also holds for a derived table or CTE that names
+the column, as on the server. `ALTER TABLE` can add and drop the period, change `HIDDEN` and
+start versioning on an existing table. New, changed, dropped and renamed columns also change the
+history table. Earlier versions accepted these statements without effect and kept no history.
+
+A history table refuses writes, and versioned tables refuse `DROP`, `TRUNCATE` and explicit
+period values with the errors of the server. `FOR SYSTEM_TIME` on a view applies to the
+versioned tables that it reads.
+
+Known differences: the server checks `ADD PERIOD` and `FOR SYSTEM_TIME` when it compiles the
+batch, so it reports a missing column or table before the first statement runs. A `rowversion`
+column has the type `binary` in the history table here.
+
 ### @@ROWCOUNT
 
 Measured on SQL Server 2022 and 2025. Most statements that do not count rows set

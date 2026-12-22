@@ -161,6 +161,7 @@ pub(super) fn lower_ctes_into_prefix(
                         // Recursive CTE outputs are nullable even for literal anchors.
                         nullable: true,
                         is_identity: c.is_identity,
+                        hidden: c.hidden,
                         computed_sql: None,
                     }
                 })
@@ -178,6 +179,7 @@ pub(super) fn lower_ctes_into_prefix(
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     computed_sql: None,
                 });
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols_with_depth);
@@ -227,6 +229,7 @@ pub(super) fn lower_ctes_into_prefix(
                         sql_type: c.sql_type.clone(),
                         nullable: c.nullable,
                         is_identity: c.is_identity,
+                        hidden: c.hidden,
                         computed_sql: None,
                     }
                 })
@@ -638,6 +641,7 @@ fn lower_set_expr(
                     sql_type: c.sql_type.clone(),
                     nullable: c.nullable,
                     is_identity: c.is_identity,
+                    hidden: c.hidden,
                     computed_sql: None,
                 })
                 .collect();
@@ -738,6 +742,7 @@ fn lower_set_expr(
                         sql_type: c.sql_type.clone(),
                         nullable: c.nullable,
                         is_identity: c.is_identity,
+                        hidden: c.hidden,
                         computed_sql,
                     }
                 })
@@ -890,6 +895,7 @@ fn lower_query_spec(
                             sql_type: c.sql_type.clone(),
                             nullable: c.nullable,
                             is_identity: c.is_identity,
+                            hidden: c.hidden,
                             computed_sql: None,
                         }
                     })
@@ -945,6 +951,7 @@ fn lower_query_spec(
                 sql_type: hidden.sql_type,
                 nullable: hidden.nullable,
                 is_identity: false,
+                hidden: false,
                 computed_sql: None,
             });
         }
@@ -1297,7 +1304,7 @@ fn lower_group_branch(
                 if scope.is_empty() {
                     return Err(SqlError::invalid_syntax("Must specify table to select from."));
                 }
-                for col in &scope {
+                for col in scope.iter().filter(|c| !c.hidden) {
                     let ref_sql = apply_ddm_if_needed(
                         col.sql_ref(),
                         &local_aliases,
@@ -1316,6 +1323,7 @@ fn lower_group_branch(
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
+                        hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
                     });
                 }
@@ -1334,7 +1342,7 @@ fn lower_group_branch(
                 if matching.is_empty() {
                     return Err(SqlError::invalid_object(&obj.display()));
                 }
-                for col in matching {
+                for col in matching.into_iter().filter(|c| !c.hidden) {
                     let ref_sql = apply_ddm_if_needed(
                         col.sql_ref(),
                         &local_aliases,
@@ -1353,6 +1361,7 @@ fn lower_group_branch(
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
+                        hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
                     });
                 }
@@ -1428,6 +1437,7 @@ fn lower_group_branch(
                     sql_type: be.sql_type,
                     nullable: be.nullable,
                     is_identity,
+                    hidden: named_columns(expr, &expr_scope).any(|c| c.hidden),
                     crypto_meta: cm.map(Box::new),
                 });
             }
@@ -1528,6 +1538,7 @@ fn lower_group_branch(
                 sql_type: col.sql_type.clone(),
                 nullable: col.nullable,
                 is_identity: col.is_identity,
+                hidden: col.hidden,
                 computed_sql: None,
             });
         }

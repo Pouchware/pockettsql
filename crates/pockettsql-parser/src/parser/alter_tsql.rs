@@ -521,7 +521,9 @@ impl<'a> Parser<'a> {
             });
         } else if self.eat_kw("ADD") {
             loop {
-                if self.check_kw("CONSTRAINT")
+                if let Some((start, end)) = self.parse_period()? {
+                    actions.push(AlterTableAction::AddPeriod { start, end });
+                } else if self.check_kw("CONSTRAINT")
                     || self.check_kw("PRIMARY")
                     || self.check_kw("UNIQUE")
                     || self.check_kw("FOREIGN")
@@ -561,7 +563,11 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("ALTER") {
             self.expect_kw("COLUMN")?;
             let col_name = self.parse_identifier()?;
-            if self.eat_kw("ADD") && self.eat_kw("MASKED") {
+            let hidden = self.check_kw("ADD");
+            if (hidden || self.check_kw("DROP")) && self.check_kw_at(1, "HIDDEN") {
+                self.pos += 2;
+                actions.push(AlterTableAction::SetColumnHidden { column: col_name, hidden });
+            } else if self.eat_kw("ADD") && self.eat_kw("MASKED") {
                 self.expect_kw("WITH")?;
                 self.expect_tok(&TokenKind::LParen)?;
                 self.expect_kw("FUNCTION")?;
@@ -579,33 +585,7 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 // Re-parse full column def after putting back? Parse rest directly:
-                let mut col = ColumnDef {
-                    name: col_name,
-                    sql_type: self.parse_sql_type_or_alias()?,
-                    nullable: None,
-                    identity: None,
-                    default: None,
-                    is_primary_key: false,
-                    is_unique: false,
-                    references: None,
-                    collation: None,
-                    computed_expr: None,
-                    default_metadata: None,
-                    computed_definition: None,
-                    persisted: false,
-                    check_expr: None,
-                    is_row_start: false,
-                    is_row_end: false,
-                    masking_function: None,
-                    encrypted_with: None,
-                    fk_constraint_name: None,
-                    check_constraint_name: None,
-                    pk_clustered: None,
-                    uq_clustered: false,
-                    pk_constraint_name: None,
-                    uq_constraint_name: None,
-                    ignore_dup_key: false,
-                };
+                let mut col = ColumnDef::new(col_name, self.parse_sql_type_or_alias()?);
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);
                 }
@@ -641,6 +621,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("PERIOD") {
                 self.expect_kw("FOR")?;
                 self.expect_kw("SYSTEM_TIME")?;
+                actions.push(AlterTableAction::DropPeriod);
             } else {
                 return Err(self.unexpected());
             }
@@ -653,11 +634,15 @@ impl<'a> Parser<'a> {
                     self.expect_kw("OFF")?;
                 }
                 let mut history_table = None;
+                let mut consistency_check = true;
                 if self.eat_tok(&TokenKind::LParen) {
                     while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
                         if self.eat_kw("HISTORY_TABLE") {
                             self.expect_tok(&TokenKind::Eq)?;
                             history_table = Some(self.parse_object_name()?);
+                        } else if self.eat_kw("DATA_CONSISTENCY_CHECK") {
+                            self.expect_tok(&TokenKind::Eq)?;
+                            consistency_check = self.eat_kw("ON");
                         } else {
                             self.advance();
                         }
@@ -668,6 +653,7 @@ impl<'a> Parser<'a> {
                 actions.push(AlterTableAction::SetSystemVersioning {
                     enabled,
                     history_table,
+                    consistency_check,
                 });
             } else {
                 let mut depth = 1usize;

@@ -147,6 +147,9 @@ pub fn rename_column(conn: &Connection, meta: &TableMeta, old: &str, new: &str) 
         ("__sys_fks", "referenced_columns", "referenced_object_id"),
     ];
     atomic_ddl(conn, || {
+        if meta.versioning == pockettsql_catalog::schema::Versioning::Current {
+            rename_column(conn, &super::system_versioning::history_of(conn, meta)?, old, new)?;
+        }
         conn.execute_batch(&format!("ALTER TABLE {} RENAME COLUMN {} TO {}",
             sqlite_table_ref(&meta.physical_name), sqlite_ident(old), sqlite_ident(new))).map_err(storage)?;
         conn.execute("UPDATE __sys_columns SET name=?3 WHERE object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS",

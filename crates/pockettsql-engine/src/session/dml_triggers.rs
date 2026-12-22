@@ -110,31 +110,9 @@ impl Session {
             };
             let identity = copied.filter(|id| id.ordinal == i).map(|id| (id.seed, id.increment));
             col_defs.push(ColumnDef {
-                name: cname,
-                sql_type: c.sql_type.clone(),
                 nullable: Some(identity.is_none() && c.nullable),
                 identity,
-                default: None,
-                is_primary_key: false,
-                is_unique: false,
-                references: None,
-                fk_constraint_name: None,
-                collation: None,
-                computed_expr: None,
-                default_metadata: None,
-                computed_definition: None,
-                persisted: false,
-                check_expr: None,
-                check_constraint_name: None,
-                pk_clustered: None,
-                uq_clustered: false,
-                pk_constraint_name: None,
-                uq_constraint_name: None,
-                ignore_dup_key: false,
-                is_row_start: false,
-                is_row_end: false,
-                masking_function: None,
-                encrypted_with: None,
+                ..ColumnDef::new(cname, c.sql_type.clone())
             });
         }
 
@@ -554,6 +532,8 @@ impl Session {
                                 default_expr: None,
                                 collation_name: None,
                                 masking_function: None,
+                                period: None,
+                                hidden: false,
                             }
                         })
                         .collect();
@@ -566,6 +546,7 @@ impl Session {
                         filegroup: "PRIMARY".into(),
                         columns: cols,
                         counts_identity: false,
+                        versioning: Default::default(),
                     })
                 } else {
                     None
@@ -983,31 +964,9 @@ impl Session {
             .columns
             .iter()
             .map(|c| ColumnDef {
-                name: c.name.clone(),
-                sql_type: c.sql_type.clone(),
                 nullable: Some(true),
-                identity: None,
-                default: None,
-                is_primary_key: false,
-                is_unique: false,
-                references: None,
-                fk_constraint_name: None,
-                collation: None,
-                computed_expr: None,
-                default_metadata: None,
-                computed_definition: None,
-                persisted: false,
-                check_expr: None,
-                check_constraint_name: None,
-                pk_clustered: None,
-                uq_clustered: false,
-                pk_constraint_name: None,
-                uq_constraint_name: None,
-                ignore_dup_key: false,
-                is_row_start: false,
-                is_row_end: false,
-                masking_function: None,
-                encrypted_with: None,
+                is_hidden: c.hidden,
+                ..ColumnDef::new(c.name.clone(), c.sql_type.clone())
             })
             .collect();
         let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
@@ -1020,6 +979,14 @@ impl Session {
             let del_meta = self.create_temp_snapshot("deleted", &col_defs)?;
             self.insert_rows_into_physical(&ins_meta.physical_name, &col_names, inserted_rows)?;
             self.insert_rows_into_physical(&del_meta.physical_name, &col_names, deleted_rows)?;
+            // The storage takes any image, but the columns look like those of the table.
+            for name in ["inserted", "deleted"] {
+                if !is_instead_of && let Some(image) = self.temp_tables.get_mut(name) {
+                    for (shown, column) in image.columns.iter_mut().zip(&meta.columns) {
+                        (shown.nullable, shown.is_identity) = (column.nullable, column.is_identity);
+                    }
+                }
+            }
             self.execute_trigger_bodies(matching, is_instead_of, outputs)
         })();
         let cleanup_ins = self.drop_temp_table("inserted", true);

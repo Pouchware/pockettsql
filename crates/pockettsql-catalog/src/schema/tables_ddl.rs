@@ -57,6 +57,15 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         conn.execute("ALTER TABLE __sys_columns ADD COLUMN computed_definition TEXT", [])
             .map_err(storage)?;
     }
+    if !conn.column_exists(Some("main"), "__sys_columns", "generated_always_type").map_err(storage)? {
+        // Earlier versions kept the period only for versioned tables and
+        // did not keep HIDDEN.
+        conn.execute_batch("ALTER TABLE __sys_columns ADD COLUMN generated_always_type INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE __sys_columns ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;
+            UPDATE __sys_columns AS c SET generated_always_type = CASE WHEN c.name=t.start_col THEN 1 ELSE 2 END
+                FROM __sys_temporal_tables t WHERE t.object_id=c.object_id AND c.name IN (t.start_col, t.end_col);
+            DELETE FROM __sys_temporal_tables WHERE enabled=0;").map_err(storage)?;
+    }
     let has_binding: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__sys_fks') WHERE name='key_index_id')",
         [], |row| row.get(0),

@@ -167,21 +167,28 @@ pub struct ScopeColumn {
     pub sql_type: SqlType,
     pub nullable: bool,
     pub is_identity: bool,
+    /// A star leaves out this column.
+    pub hidden: bool,
     pub computed_sql: Option<String>,
+}
+
+/// The columns that match an expression that is only a column name.
+pub(crate) fn named_columns<'a>(expr: &'a Expr, scope: &'a [ScopeColumn]) -> impl Iterator<Item = &'a ScopeColumn> {
+    let named = match expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => Some((None, name)),
+        Expr::CompoundIdent(parts) => match parts.as_slice() {
+            [.., q, name] => Some((Some(q), name)),
+            _ => None,
+        },
+        _ => None,
+    };
+    scope.iter().filter(move |c| named.is_some_and(|(qualifier, name)| c.display_name.eq_ignore_ascii_case(name)
+        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.eq_ignore_ascii_case(q)))))
 }
 
 /// Whether an expression is only a reference to an identity column.
 pub fn names_identity(expr: &Expr, scope: &[ScopeColumn]) -> bool {
-    let (qualifier, name) = match expr {
-        Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
-        Expr::CompoundIdent(parts) => match parts.as_slice() {
-            [.., q, name] => (Some(q), name),
-            _ => return false,
-        },
-        _ => return false,
-    };
-    scope.iter().any(|c| c.is_identity && c.display_name.eq_ignore_ascii_case(name)
-        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.eq_ignore_ascii_case(q))))
+    named_columns(expr, scope).any(|c| c.is_identity)
 }
 
 impl ScopeColumn {
@@ -297,6 +304,8 @@ pub struct BindContext<'a> {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub ctes: HashMap<String, Vec<ScopeColumn>>,
+    /// FOR SYSTEM_TIME of the view that is being read.
+    pub(crate) view_time: Option<pockettsql_parser::SystemTimeClause>,
     pub outer_scope: Vec<ScopeColumn>,
     pub(crate) outer_widths: Vec<usize>,
     pub(crate) limit_levels: Vec<usize>,
@@ -342,6 +351,7 @@ impl<'a> BindContext<'a> {
             param_origins: Vec::new(),
             has_volatile_sysvar: false,
             ctes: HashMap::new(),
+            view_time: None,
             outer_scope: Vec::new(),
             outer_widths: Vec::new(),
             limit_levels: Vec::new(),

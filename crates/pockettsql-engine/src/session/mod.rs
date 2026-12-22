@@ -13,6 +13,7 @@ use pockettsql_binder::{
     execute_drop_statistics, execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_table_ref, sqlite_value_to_sql_value,
 };
+use pockettsql_catalog::schema::{PeriodEnd, Versioning};
 use pockettsql_catalog::{
     ColumnCatalogMeta, DbCatalogCache, DbQueryStore, Instance, IsolationLevel, LockKey, LockMode,
     LockOwner, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo,

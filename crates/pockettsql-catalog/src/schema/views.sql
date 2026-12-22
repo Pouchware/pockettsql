@@ -36,12 +36,14 @@ SELECT
     0 AS durability,
     'SCHEMA_AND_DATA' AS durability_desc,
     0 AS is_memory_optimized,
-    0 AS temporal_type,
-    'NON_TEMPORAL_TABLE' AS temporal_type_desc,
-    CAST(NULL AS INTEGER) AS history_table_id,
+    CASE v.object_id=t.object_id WHEN 1 THEN 2 WHEN 0 THEN 1 ELSE 0 END AS temporal_type,
+    CASE v.object_id=t.object_id WHEN 1 THEN 'SYSTEM_VERSIONED_TEMPORAL_TABLE' WHEN 0 THEN 'HISTORY_TABLE'
+        ELSE 'NON_TEMPORAL_TABLE' END AS temporal_type_desc,
+    CASE WHEN v.object_id=t.object_id THEN v.history_object_id END AS history_table_id,
     0 AS is_remote_data_archive_enabled,
     0 AS is_external
 FROM __sys_tables t
+LEFT JOIN __sys_temporal_tables v ON v.enabled = 1 AND (v.object_id = t.object_id OR v.history_object_id = t.object_id)
 WHERE t.is_user_table = 1;
 
 DROP VIEW IF EXISTS __view_sys_objects;
@@ -230,14 +232,14 @@ SELECT
     0 AS rule_object_id,
     0 AS is_sparse,
     0 AS is_column_set,
-    0 AS generated_always_type,
-    'NOT_APPLICABLE' AS generated_always_type_desc,
+    c.generated_always_type AS generated_always_type,
+    CASE c.generated_always_type WHEN 1 THEN 'AS_ROW_START' WHEN 2 THEN 'AS_ROW_END' ELSE 'NOT_APPLICABLE' END AS generated_always_type_desc,
     c.encryption_type AS encryption_type,
     c.encryption_type_desc AS encryption_type_desc,
     c.encryption_algorithm_name AS encryption_algorithm_name,
     c.column_encryption_key_id AS column_encryption_key_id,
     CAST(NULL AS TEXT) AS column_encryption_key_database_name,
-    0 AS is_hidden,
+    c.is_hidden AS is_hidden,
     CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
     CAST(NULL AS INTEGER) AS graph_type,
     CAST(NULL AS TEXT) AS graph_type_desc
@@ -2228,9 +2230,10 @@ WHERE 0 = 1;
 -- P2 High-Value Catalog Views, DMVs & Legacy Views (v0.82)
 DROP VIEW IF EXISTS __view_sys_periods;
 CREATE VIEW __view_sys_periods AS
-SELECT 'SYSTEM_TIME' AS name, 1 AS period_type, 'SYSTEM_TIME' AS period_type_desc,
-       0 AS object_id, 0 AS start_column_id, 0 AS end_column_id
-WHERE 0 = 1;
+SELECT 'SYSTEM_TIME' AS name, 1 AS period_type, 'SYSTEM_TIME_PERIOD' AS period_type_desc,
+       s.object_id AS object_id, s.column_id AS start_column_id, e.column_id AS end_column_id
+FROM __sys_columns s JOIN __sys_columns e ON e.object_id = s.object_id AND e.generated_always_type = 2
+WHERE s.generated_always_type = 1;
 
 DROP VIEW IF EXISTS __view_sys_database_scoped_configurations;
 CREATE VIEW __view_sys_database_scoped_configurations AS

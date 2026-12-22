@@ -1257,6 +1257,7 @@ impl Session {
                         ignore_dup_key: false,
                         is_row_start: false,
                         is_row_end: false,
+                        is_hidden: false,
                         masking_function: None,
                         encrypted_with: None,
                     })
@@ -1339,6 +1340,7 @@ impl Session {
                             ignore_dup_key: false,
                             is_row_start: false,
                             is_row_end: false,
+                            is_hidden: false,
                             masking_function: None,
                             encrypted_with: None,
                         })
@@ -1420,6 +1422,7 @@ impl Session {
                         ignore_dup_key: false,
                         is_row_start: false,
                         is_row_end: false,
+                        is_hidden: false,
                         masking_function: None,
                         encrypted_with: None,
                     };

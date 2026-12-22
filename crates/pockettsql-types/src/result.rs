@@ -22,6 +22,8 @@ pub struct ColumnMeta {
     pub sql_type: SqlType,
     pub nullable: bool,
     pub is_identity: bool,
+    /// A star over the query leaves out this column.
+    pub hidden: bool,
     pub crypto_meta: Option<Box<ColumnCryptoMeta>>,
 }
 
@@ -37,6 +39,7 @@ impl ColumnMeta {
             sql_type,
             nullable,
             is_identity,
+            hidden: false,
             crypto_meta: None,
         }
     }

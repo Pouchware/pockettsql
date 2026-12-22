@@ -558,6 +558,12 @@ impl Session {
                     default_expr: types[i].1.clone(),
                     collation_name: col_collation,
                     masking_function: col.masking_function.clone(),
+                    period: match (col.is_row_start, col.is_row_end) {
+                        (true, _) => Some(PeriodEnd::RowStart),
+                        (_, true) => Some(PeriodEnd::RowEnd),
+                        _ => None,
+                    },
+                    hidden: col.is_hidden,
                 }
             })
             .collect();
@@ -571,6 +577,7 @@ impl Session {
             filegroup: "PRIMARY".into(),
             columns: cols_meta,
             counts_identity: false,
+            versioning: Default::default(),
         };
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
@@ -651,7 +658,12 @@ impl Session {
                 "TABLE",
                 &cmd_txt,
                 outputs,
-                |s| execute_drop_table(&s.conn, name, if_exists),
+                |s| {
+                    if let Some(meta) = find_table(&s.conn, &sch, &obj)? && meta.versioning != Versioning::Off {
+                        return Err(pockettsql_binder::ddl::refused(13552, "Drop table", &meta.full_name(&s.current_db())));
+                    }
+                    execute_drop_table(&s.conn, name, if_exists)
+                },
             )
         }
     }

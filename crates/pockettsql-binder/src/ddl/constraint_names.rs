@@ -114,9 +114,9 @@ pub fn generated_name(kind: &str, table: &str, column: Option<&str>, hash: u64) 
     }
     let hash = hash as u32;
     match column {
-        // A short column name leaves more characters for the table name.
+        // The two names share 14 characters. A short one leaves more for the other.
         Some(column) => {
-            let column = start(column, 5);
+            let column = start(column, 14usize.saturating_sub(table.chars().count()).max(5));
             format!("{kind}__{}__{column}__{hash:08X}", start(table, 14 - column.chars().count()))
         }
         None => format!("{kind}__{}__{hash:08X}", start(table, 16)),

@@ -8,6 +8,7 @@ use super::from::lower_table_ref;
 use super::group_windows::children;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
+use pockettsql_catalog::schema::HistoryWrite;
 
 /// The rows of an UPDATE or DELETE. SQL Server evaluates each row in turn:
 /// first the variables in the order of the SET list, then the columns.
@@ -642,6 +643,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         check_new_columns(out, &rows.access)?;
     }
     let table = &rows.access.base.table;
+    table.accepts(HistoryWrite::Update, || vars.current_database())?;
     let set_target = SetTarget {
         meta: table, schema: &table.schema_name, name: &table.table_name,
         encrypted: ctx.table_crypto_map_cached(0, table.object_id).unwrap_or_default().keys().cloned().collect(),
@@ -671,6 +673,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
         filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
     };
     let rows = read.read(None, &mut ctx)?;
+    rows.access.base.table.accepts(HistoryWrite::Delete, || vars.current_database())?;
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
     Ok(RowPlan {
         sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),

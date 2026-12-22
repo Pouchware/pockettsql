@@ -223,6 +223,7 @@ mod tests {
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
+                    hidden: false,
                     crypto_meta: None,
                 }],
                 rows: vec![vec![SqlValue::Int(1)]],

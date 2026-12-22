@@ -1762,7 +1762,7 @@ impl Session {
                 fetch: sa.fetch.clone(),
                 for_json: None,
                 for_xml: None,
-                max_recursion: None,
+                max_recursion: sa.max_recursion,
                 query_hints: Default::default(),
             };
             let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
@@ -1826,7 +1826,7 @@ impl Session {
             fetch: sa.fetch.clone(),
             for_json: None,
             for_xml: None,
-            max_recursion: None,
+            max_recursion: sa.max_recursion,
             query_hints: Default::default(),
         };
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;

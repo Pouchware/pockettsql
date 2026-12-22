@@ -670,7 +670,8 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     }
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
-    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
+    ctx.limit_recursion(stmt.max_recursion);
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, &mut ctx)?;
 
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
     let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
@@ -780,7 +781,8 @@ pub fn bind_delete(
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
 
-    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
+    ctx.limit_recursion(stmt.max_recursion);
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, &mut ctx)?;
 
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
     let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;

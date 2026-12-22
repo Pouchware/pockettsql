@@ -822,7 +822,7 @@ impl ScalarUdfVm<'_> {
                         fetch: sa.fetch.clone(),
                         for_json: None,
                         for_xml: None,
-                        max_recursion: None,
+                        max_recursion: sa.max_recursion,
                         query_hints: Default::default(),
                     };
                     let rs = self.run_query(&sel)?;
@@ -881,7 +881,7 @@ impl ScalarUdfVm<'_> {
                     fetch: sa.fetch.clone(),
                     for_json: None,
                     for_xml: None,
-                    max_recursion: None,
+                    max_recursion: sa.max_recursion,
                     query_hints: Default::default(),
                 };
                 let rs = self.run_query(&sel)?;
@@ -1096,7 +1096,7 @@ impl ScalarUdfVm<'_> {
                     fetch: None,
                     for_json: None,
                     for_xml: None,
-                    max_recursion: None,
+                    max_recursion: upd.max_recursion,
                     query_hints: Default::default(),
                 };
                 let rw = rewrite_select_for_tv(&sel, &self.table_vars, Some(&tv_key));
@@ -1173,7 +1173,7 @@ impl ScalarUdfVm<'_> {
                     fetch: None,
                     for_json: None,
                     for_xml: None,
-                    max_recursion: None,
+                    max_recursion: del.max_recursion,
                     query_hints: Default::default(),
                 };
                 let rw = rewrite_select_for_tv(&sel, &self.table_vars, Some(&tv_key));

@@ -90,6 +90,7 @@ impl<'a> Parser<'a> {
                         "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
                     ));
                 }
+                let (max_recursion, _) = self.parse_query_options()?;
                 return Ok(Stmt::SelectAssign(SelectAssignStmt {
                     ctes,
                     distinct,
@@ -103,6 +104,7 @@ impl<'a> Parser<'a> {
                     order_by,
                     offset,
                     fetch,
+                    max_recursion,
                 }));
             }
         }
@@ -330,65 +332,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let mut query_hints = QueryHints::default();
-        let max_recursion = if self.eat_kw("OPTION") {
-            self.expect_tok(&TokenKind::LParen)?;
-            let mut max_rec = None;
-            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
-                if self.eat_kw("MAXRECURSION") {
-                    if let Some(Token {
-                        kind: TokenKind::IntLit(s),
-                        ..
-                    }) = self.peek().cloned()
-                    {
-                        self.advance();
-                        max_rec = s.parse::<u32>().ok();
-                    }
-                } else if self.eat_kw("MAXDOP") {
-                    if let Some(Token {
-                        kind: TokenKind::IntLit(s),
-                        ..
-                    }) = self.peek().cloned()
-                    {
-                        self.advance();
-                        query_hints.maxdop = s.parse::<u32>().ok();
-                    }
-                } else if self.check_kw("FORCE") && self.check_kw_at(1, "ORDER") {
-                    self.advance();
-                    self.advance();
-                    query_hints.force_order = true;
-                } else if self.check_kw("HASH") && self.check_kw_at(1, "JOIN") {
-                    self.advance();
-                    self.advance();
-                    query_hints.join_hint = Some(JoinHint::Hash);
-                } else if self.check_kw("MERGE") && self.check_kw_at(1, "JOIN") {
-                    self.advance();
-                    self.advance();
-                    query_hints.join_hint = Some(JoinHint::Merge);
-                } else if self.check_kw("LOOP") && self.check_kw_at(1, "JOIN") {
-                    self.advance();
-                    self.advance();
-                    query_hints.join_hint = Some(JoinHint::Loop);
-                } else if self.eat_tok(&TokenKind::LParen) {
-                    let mut depth = 1usize;
-                    while depth > 0 && !self.is_eof() {
-                        if self.check_tok(&TokenKind::LParen) {
-                            depth += 1;
-                        } else if self.check_tok(&TokenKind::RParen) {
-                            depth -= 1;
-                        }
-                        self.advance();
-                    }
-                } else {
-                    self.advance();
-                }
-                let _ = self.eat_tok(&TokenKind::Comma);
-            }
-            self.expect_tok(&TokenKind::RParen)?;
-            max_rec
-        } else {
-            None
-        };
+        let (max_recursion, query_hints) = self.parse_query_options()?;
 
         Ok(SelectStmt {
             ctes,
@@ -402,6 +346,60 @@ impl<'a> Parser<'a> {
             max_recursion,
             query_hints,
         })
+    }
+
+    /// Parse an OPTION clause, if there is one. Hints without an effect here
+    /// are read and dropped.
+    pub(super) fn parse_query_options(&mut self) -> Result<(Option<u32>, QueryHints), SqlError> {
+        let mut hints = QueryHints::default();
+        let mut max_recursion = None;
+        if !self.eat_kw("OPTION") {
+            return Ok((max_recursion, hints));
+        }
+        self.expect_tok(&TokenKind::LParen)?;
+        while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+            if self.eat_kw("MAXRECURSION") {
+                if let Some(value) = self.eat_hint_number() {
+                    max_recursion = Some(value.parse::<u32>().ok().filter(|n| *n <= 32767).ok_or_else(|| SqlError::new(310, 15, 1, format!(
+                        "The value {value} specified for the MAXRECURSION option exceeds the allowed maximum of 32767.")))?);
+                }
+            } else if self.eat_kw("MAXDOP") {
+                if let Some(value) = self.eat_hint_number() {
+                    hints.maxdop = value.parse().ok();
+                }
+            } else if self.check_kw("FORCE") && self.check_kw_at(1, "ORDER") {
+                self.advance();
+                self.advance();
+                hints.force_order = true;
+            } else if let Some((_, join)) = [("HASH", JoinHint::Hash), ("MERGE", JoinHint::Merge), ("LOOP", JoinHint::Loop)]
+                .into_iter().find(|(name, _)| self.check_kw(name) && self.check_kw_at(1, "JOIN"))
+            {
+                self.advance();
+                self.advance();
+                hints.join_hint = Some(join);
+            } else if self.eat_tok(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while depth > 0 && !self.is_eof() {
+                    if self.check_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.check_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    }
+                    self.advance();
+                }
+            } else {
+                self.advance();
+            }
+            let _ = self.eat_tok(&TokenKind::Comma);
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok((max_recursion, hints))
+    }
+
+    fn eat_hint_number(&mut self) -> Option<String> {
+        let Some(Token { kind: TokenKind::IntLit(value), .. }) = self.peek().cloned() else { return None };
+        self.advance();
+        Some(value)
     }
 
     #[allow(clippy::type_complexity)]

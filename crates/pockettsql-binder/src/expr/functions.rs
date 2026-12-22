@@ -520,6 +520,11 @@ fn lower_call_body(
                         _ => super::invalid_variant_argument(position, &fn_upper.to_ascii_lowercase()),
                     });
                 }
+                if fn_upper == "ISNUMERIC" && matches!(be.sql_type,
+                    SqlType::SqlVariant | SqlType::Date | SqlType::Time(_) | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_))
+                {
+                    return Err(super::invalid_argument(&be.sql_type, position, "isnumeric"));
+                }
                 if fn_upper == "STRING_AGG" && position == 0 && be.sql_type == SqlType::UniqueIdentifier {
                     return Err(super::invalid_argument(&be.sql_type, position, "string_agg"));
                 }
@@ -1087,6 +1092,26 @@ fn lower_call_body(
                 sql: format!("tsql_concat_typed({}, '{sql_type}', '{coll}', '{binary}', {})",
                     u8::from(separated), arg_sqls.join(", ")),
                 sql_type, nullable: false,
+            }
+        }
+        ".WRITE" => {
+            let [FunctionArg::Expr(Expr::Ident(column)), ..] = args else {
+                return Err(SqlError::internal("The column of a .WRITE clause is missing."));
+            };
+            let ty = arg_types[0].clone();
+            if !matches!(ty, SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None)) {
+                return Err(SqlError::new(258, 15, 1, format!("Cannot call methods on {}.", ty.sql_server_name())));
+            }
+            arg_types[1].validate_assignment_pair(&ty)?;
+            let value = if arg_types[1] == ty { arg_sqls[1].clone() } else {
+                let hint = super::conversion_source(&arg_types[1], &ty);
+                format!("tsql_convert('{}', {}, 0, 0{hint})", ty.serialize_spec(), arg_sqls[1])
+            };
+            let name = column.replace('\'', "''");
+            BoundExpr {
+                sql: format!("tsql_write_part({}, {value}, {}, {}, '{name}')", arg_sqls[0],
+                    string_position(&arg_sqls[2], &arg_types[2]), string_position(&arg_sqls[3], &arg_types[3])),
+                sql_type: ty, nullable: true,
             }
         }
         "STUFF" => {
@@ -2437,7 +2462,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("DATETIMEFROMPARTS", 0, false, "tsql_datetimefromparts", SqlType::DateTime, true),
         ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::SmallDateTime, true),
         ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, true),
-        ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, false),
+        ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, true),
         ("JSON_VALUE", 0, false, "tsql_json_value", SqlType::NVarChar(Some(4000)), true),
         ("JSON_QUERY", 0, false, "tsql_json_query", SqlType::NVarChar(None), true),
         ("JSON_PATH_EXISTS", 0, false, "tsql_json_path_exists", SqlType::Int, true),

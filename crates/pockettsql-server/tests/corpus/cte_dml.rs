@@ -311,6 +311,62 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "cte_recursion_stops_after_100_steps",
+            setup: "CREATE TABLE RcT (n INT); EXEC ('CREATE VIEW RcV AS WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 150) SELECT n FROM r');",
+            query: "WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 101) SELECT COUNT(*) FROM r;
+                    BEGIN TRY WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 102) INSERT RcT SELECT n FROM r; END TRY BEGIN CATCH SELECT CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE(), ' ', ERROR_MESSAGE()) END CATCH;
+                    BEGIN TRY INSERT RcT SELECT n FROM RcV; END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT COUNT(*) FROM RcT; SELECT COUNT(*) FROM RcV OPTION (MAXRECURSION 149);
+                    WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 300) INSERT RcT SELECT n FROM r OPTION (MAXRECURSION 0);
+                    WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 200) DELETE t FROM RcT t JOIN r ON r.n = t.n OPTION (MAXRECURSION 200);
+                    SELECT COUNT(*) FROM RcT;",
+            expected_rows: vec![
+                vec!["101"],
+                vec!["530 1 The statement terminated. The maximum recursion 100 has been exhausted before statement completion."],
+                vec!["530"],
+                vec!["0"],
+                vec!["150"],
+                vec!["100"],
+            ],
+        },
+        Scenario {
+            name: "cte_with_two_recursive_members",
+            setup: "",
+            query: "WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3 UNION ALL SELECT x.n + 10 FROM r AS x WHERE x.n < 3) SELECT n FROM r ORDER BY n;
+                    BEGIN TRY EXEC ('WITH r AS (SELECT 1 AS n UNION SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('WITH r AS (SELECT 1 AS n UNION ALL SELECT a.n + 1 FROM r a JOIN r b ON a.n = b.n) SELECT n FROM r') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC ('WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3 UNION ALL SELECT 5) SELECT n FROM r') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![vec!["1"], vec!["2"], vec!["3"], vec!["11"], vec!["12"], vec!["252"], vec!["253"], vec!["247"]],
+        },
+        Scenario {
+            name: "write_clause_changes_a_part_of_a_value",
+            setup: "CREATE TABLE WrT (id INT, a VARCHAR(MAX), b VARBINARY(MAX)); INSERT WrT VALUES (1, 'hello world', 0x0102030405), (2, NULL, NULL);",
+            query: "UPDATE WrT SET a.WRITE('XX', 0, 2), b.WRITE(0xFFFF, 1, 1) WHERE id = 1; SELECT a, CONVERT(VARCHAR(20), b, 2) FROM WrT WHERE id = 1;
+                    UPDATE WrT SET a.WRITE('!', 11, 0), b.WRITE(0xEE, NULL, 0) WHERE id = 1; SELECT a, CONVERT(VARCHAR(20), b, 2) FROM WrT WHERE id = 1;
+                    UPDATE WrT SET a.WRITE('zz', 3, NULL), b.WRITE(NULL, 1, 7) WHERE id = 1; SELECT a, CONVERT(VARCHAR(20), b, 2) FROM WrT WHERE id = 1;
+                    BEGIN TRY UPDATE WrT SET a.WRITE('q', 50, 0) WHERE id = 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY UPDATE WrT SET a.WRITE('q', 0, -1) WHERE id = 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY UPDATE WrT SET a.WRITE('q', 0, 0) WHERE id = 2 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_MESSAGE() END CATCH;",
+            expected_rows: vec![
+                vec!["XXllo world", "01FFFF030405"],
+                vec!["XXllo world!", "01FFFF030405EE"],
+                vec!["XXlzz", "01"],
+                vec!["582", "Offset is greater than the length of the column to be updated in write."],
+                vec!["583", "Negative offset or length in write."],
+                vec!["5302", "Mutator 'write()' on 'a' cannot be called on a null value."],
+            ],
+        },
+        Scenario {
+            name: "isnumeric_takes_the_parts_of_a_number",
+            setup: "",
+            query: "SELECT v, ISNUMERIC(v) FROM (VALUES (1, '1e5'), (2, '1d2'), (3, '-'), (4, '.'), (5, '$1,234.5'), (6, '1,2,3'), (7, '- 5'), (8, '1e'), (9, '--1'), (10, '$1e5'), (11, '1$'), (12, '0x1'), (13, ''), (14, '1e400'), (15, '$99999999999999999')) AS t(i, v) ORDER BY i;",
+            expected_rows: vec![
+                vec!["1e5", "1"], vec!["1d2", "1"], vec!["-", "1"], vec![".", "1"], vec!["$1,234.5", "1"], vec!["1,2,3", "1"], vec!["- 5", "1"],
+                vec!["1e", "0"], vec!["--1", "0"], vec!["$1e5", "0"], vec!["1$", "0"], vec!["0x1", "0"], vec!["", "0"], vec!["1e400", "0"],
+                vec!["$99999999999999999", "0"],
+            ],
+        },
+        Scenario {
             name: "dml_update_from_join_and_delete_from_join",
             setup: "CREATE TABLE Inv (Id INT PRIMARY KEY, Qty INT); CREATE TABLE Adj (Id INT PRIMARY KEY, Delta INT, RemoveFlag BIT); INSERT INTO Inv VALUES (1, 10), (2, 20), (3, 30); INSERT INTO Adj VALUES (1, 5, 0), (2, 0, 1);",
             query: "UPDATE i SET i.Qty = i.Qty + a.Delta FROM Inv i JOIN Adj a ON i.Id = a.Id WHERE a.RemoveFlag = 0; DELETE i FROM Inv i JOIN Adj a ON i.Id = a.Id WHERE a.RemoveFlag = 1; SELECT Id, Qty FROM Inv ORDER BY Id;",

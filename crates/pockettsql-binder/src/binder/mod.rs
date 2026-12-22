@@ -337,6 +337,8 @@ pub struct BindContext<'a> {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub ctes: HashMap<String, Vec<ScopeColumn>>,
+    /// The number of steps after which a recursive CTE fails.
+    max_recursion: Option<u32>,
     /// FOR SYSTEM_TIME of the view that is being read.
     pub(crate) view_time: Option<pockettsql_parser::SystemTimeClause>,
     pub outer_scope: Vec<ScopeColumn>,
@@ -374,6 +376,14 @@ pub struct BindContext<'a> {
 }
 
 impl<'a> BindContext<'a> {
+    /// Apply the MAXRECURSION hint of the statement. It also covers the views
+    /// and inline functions that the statement reads.
+    pub(super) fn limit_recursion(&mut self, hint: Option<u32>) {
+        if let Some(limit) = hint {
+            self.max_recursion = Some(limit).filter(|n| *n > 0);
+        }
+    }
+
     pub fn new(conn: &'a Connection, vars: &'a dyn SessionVarsView) -> Self {
         Self {
             conn,
@@ -392,6 +402,7 @@ impl<'a> BindContext<'a> {
             param_origins: Vec::new(),
             has_volatile_sysvar: false,
             ctes: HashMap::new(),
+            max_recursion: Some(100),
             view_time: None,
             outer_scope: Vec::new(),
             outer_widths: Vec::new(),

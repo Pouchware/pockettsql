@@ -610,6 +610,38 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Integer(depth + 1))
     })?;
+    // SET column.WRITE(value, offset, length). Text counts UTF-16 units.
+    reg_det(conn, "tsql_write_part", 5, |ctx| {
+        fn splice<T: Clone>(old: &[T], new: Option<&[T]>, offset: Option<i64>, length: Option<i64>) -> Option<Vec<T>> {
+            let at = offset.map_or(Some(old.len()), |n| usize::try_from(n).ok().filter(|n| *n <= old.len()))?;
+            let mut out = old[..at].to_vec();
+            let Some(new) = new else { return Some(out) };
+            out.extend_from_slice(new);
+            if let Some(length) = length.filter(|_| offset.is_some()) {
+                let end = at.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)).min(old.len());
+                out.extend_from_slice(&old[end..]);
+            }
+            Some(out)
+        }
+        let (offset, length) = (ctx.get::<Option<i64>>(2)?, ctx.get::<Option<i64>>(3)?);
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            let column = value_ref_to_string(ctx.get_raw(4));
+            return Err(tsql_udf_err(5302, 16, 1, &format!("Mutator 'write()' on '{column}' cannot be called on a null value.")));
+        }
+        if offset.is_some_and(|n| n < 0) || length.is_some_and(|n| n < 0) {
+            return Err(tsql_udf_err(583, 16, 0, "Negative offset or length in write."));
+        }
+        let missing = matches!(ctx.get_raw(1), ValueRef::Null);
+        let written = if let ValueRef::Blob(old) = ctx.get_raw(0) {
+            let new = if missing { None } else { Some(ctx.get_raw(1).as_bytes()?) };
+            splice(old, new, offset, length).map(Value::Blob)
+        } else {
+            let old: Vec<u16> = value_ref_to_string(ctx.get_raw(0)).encode_utf16().collect();
+            let new: Option<Vec<u16>> = (!missing).then(|| value_ref_to_string(ctx.get_raw(1)).encode_utf16().collect());
+            splice(&old, new.as_deref(), offset, length).map(|units| Value::Text(String::from_utf16_lossy(&units)))
+        };
+        written.ok_or_else(|| tsql_udf_err(582, 16, 0, "Offset is greater than the length of the column to be updated in write."))
+    })?;
     for (name, right) in [("tsql_left", false), ("tsql_right", true)] {
         for arity in [2, 4] {
             reg_det(conn, name, arity, move |ctx| {

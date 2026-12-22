@@ -418,7 +418,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let probe = DeleteStmt {
             ctes: upd.ctes.clone(), top: upd.top.clone(), target: upd.target.clone(), alias: upd.alias.clone(),
-            output: None, from: upd.from.clone(), where_clause: upd.where_clause.clone(),
+            output: None, from: upd.from.clone(), where_clause: upd.where_clause.clone(), max_recursion: upd.max_recursion,
         };
         let plan = plan_delete(&probe, &self.conn, self)?;
         let (tm, key) = (&plan.target, plan.key);

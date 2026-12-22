@@ -126,9 +126,62 @@ pub(super) fn relation_names(
     Ok(names)
 }
 
+/// The hidden column with the depth of a row of a recursive CTE.
+const DEPTH: &str = "__pockettsql_depth";
+
+/// Split a CTE into its anchor and the members of the UNION ALL that read the
+/// CTE itself.
+fn recursive_parts(cte: &Cte) -> Result<(&SetExpr, Vec<&SetExpr>), SqlError> {
+    let mut anchor = &cte.query.body;
+    let mut steps = Vec::new();
+    let mut distinct = false;
+    while let SetExpr::SetOp { op: SetOp::Union, all, left, right } = anchor
+        && set_expr_references_name(right, &cte.name)
+    {
+        distinct |= !*all;
+        steps.push(without_parentheses(right));
+        anchor = left;
+    }
+    let name = &cte.name;
+    if steps.is_empty() && !matches!(anchor, SetExpr::SetOp { op: SetOp::Union, .. }) {
+        return Ok((anchor, steps));
+    }
+    if distinct {
+        return Err(SqlError::new(252, 16, 1, format!(
+            "Recursive common table expression '{name}' does not contain a top-level UNION ALL operator.")));
+    }
+    if set_expr_references_name(anchor, name) {
+        return Err(SqlError::new(247, 16, 1, format!(
+            "An anchor member was found in the recursive part of recursive query \"{name}\".")));
+    }
+    if steps.iter().any(|step| recursion_sources(step, name).len() > 1) {
+        return Err(SqlError::new(253, 16, 1, format!(
+            "Recursive member of a common table expression '{name}' has multiple recursive references.")));
+    }
+    steps.reverse();
+    Ok((anchor, steps))
+}
+
+fn without_parentheses(body: &SetExpr) -> &SetExpr {
+    match body {
+        SetExpr::Parenthesized(inner) if inner.ctes.is_empty() && inner.order_by.is_empty() && inner.offset.is_none() =>
+            without_parentheses(&inner.body),
+        _ => body,
+    }
+}
+
+/// The names that a recursive member gives to the CTE.
+fn recursion_sources<'a>(step: &'a SetExpr, cte: &str) -> Vec<&'a str> {
+    let SetExpr::Query(query) = step else { return Vec::new() };
+    query.from.iter().flat_map(TableRef::relations).filter_map(|relation| match relation {
+        TableFactor::Table { name, alias, .. } if name.parts.len() == 1 && name.table_name().same_name(cte) =>
+            Some(alias.as_deref().unwrap_or(name.table_name())),
+        _ => None,
+    }).collect()
+}
+
 pub(super) fn lower_ctes_into_prefix(
     ctes: &[Cte],
-    max_recursion: Option<u32>,
     ctx: &mut BindContext<'_>,
 ) -> Result<(String, bool), SqlError> {
     if ctes.is_empty() {
@@ -138,16 +191,10 @@ pub(super) fn lower_ctes_into_prefix(
     let mut any_recursive = false;
     for cte in ctes {
         let mut hidden_depth_col = false;
-        let sub_sql = if let SetExpr::SetOp {
-            op: SetOp::Union,
-            all,
-            left,
-            right,
-        } = &cte.query.body
-            && set_expr_references_name(right, &cte.name)
-        {
+        let (anchor, steps) = recursive_parts(cte)?;
+        let sub_sql = if !steps.is_empty() {
             any_recursive = true;
-            let (mut lsql, lcols, _, _, left_info) = lower_set_expr(left, ctx, &[])?;
+            let (mut lsql, lcols, _, _, left_info) = lower_set_expr(anchor, ctx, &[])?;
             let names = relation_names(&cte.name, &cte.columns, &lcols)?;
             let cols: Vec<ScopeColumn> = lcols
                 .iter()
@@ -168,54 +215,55 @@ pub(super) fn lower_ctes_into_prefix(
                     }
                 })
                 .collect();
-            let max_rec_opt = max_recursion.filter(|&n| n > 0);
-            if let Some(max_rec) = max_rec_opt
-                && let SetExpr::Query(rq) = right.as_ref()
-            {
+            // Each row carries its depth in a hidden column. A step that reads
+            // the CTE in a derived table cannot see it.
+            let sources: Option<Vec<&str>> = steps.iter().map(|step| recursion_sources(step, &cte.name).first().copied()).collect();
+            let limit = ctx.max_recursion.zip(sources);
+            ctx.ctes.insert(cte.name.name_key(), cols.clone());
+            ctx.cte_semantics.insert(cte.name.name_key(), left_info);
+            let mut arms = Vec::with_capacity(steps.len());
+            if let Some((max, sources)) = limit {
                 hidden_depth_col = true;
                 let mut cols_with_depth = cols.clone();
                 cols_with_depth.push(ScopeColumn {
                     qualifier: None,
-                    display_name: "__pockettsql_depth".into(),
-                    physical_name: "__pockettsql_depth".into(),
+                    display_name: DEPTH.into(),
+                    physical_name: DEPTH.into(),
                     sql_type: SqlType::Int,
                     nullable: false,
                     is_identity: false,
-                    hidden: false,
+                    hidden: true,
                     rowguid: false,
                     computed_sql: None,
                 });
                 ctx.ctes.insert(cte.name.name_key(), cols_with_depth);
-                let mut rq_mod = rq.clone();
-                rq_mod.projection.push(SelectItem::Expr {
-                    expr: Expr::FunctionCall {
-                        name: ObjectName {
-                            parts: vec!["tsql_maxrec_step".into()],
+                lsql = format!("SELECT __rec_anc.*, 0 AS \"{DEPTH}\" FROM ({lsql}) AS __rec_anc");
+                for (step, source) in steps.iter().zip(sources) {
+                    let SetExpr::Query(step) = step else { unreachable!("a member with a source is a query") };
+                    let mut step = step.clone();
+                    step.projection.push(SelectItem::Expr {
+                        expr: Expr::FunctionCall {
+                            name: ObjectName { parts: vec!["tsql_maxrec_step".into()] },
+                            distinct: false,
+                            args: vec![
+                                FunctionArg::Expr(Expr::CompoundIdent(vec![source.to_owned(), DEPTH.into()])),
+                                FunctionArg::Expr(Expr::Int(max.to_string())),
+                            ],
+                            within_group: None,
+                            over: None,
+                            ignore_nulls: false,
                         },
-                        distinct: false,
-                        args: vec![
-                            FunctionArg::Expr(Expr::Ident("__pockettsql_depth".into())),
-                            FunctionArg::Expr(Expr::Int(max_rec.to_string())),
-                        ],
-                        within_group: None,
-                        over: None,
-                        ignore_nulls: false,
-                    },
-                    alias: Some("__pockettsql_depth".into()),
-                });
-                let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[], false)?;
-                lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
+                        alias: Some(DEPTH.into()),
+                    });
+                    arms.push(lower_query_spec(&step, ctx, &[], false)?.0);
+                }
                 ctx.ctes.insert(cte.name.name_key(), cols);
-                ctx.cte_semantics.insert(cte.name.name_key(), left_info);
-                let kw = if *all { "UNION ALL" } else { "UNION" };
-                format!("{lsql} {kw} {rsql}")
             } else {
-                ctx.ctes.insert(cte.name.name_key(), cols);
-                ctx.cte_semantics.insert(cte.name.name_key(), left_info);
-                let (rsql, _, _, _, _) = lower_set_expr(right, ctx, &[])?;
-                let kw = if *all { "UNION ALL" } else { "UNION" };
-                format!("{lsql} {kw} {rsql}")
+                for step in &steps {
+                    arms.push(lower_set_expr(step, ctx, &[])?.0);
+                }
             }
+            arms.into_iter().fold(lsql, |sql, arm| format!("{sql} UNION ALL {arm}"))
         } else {
             let sub = lower_select_with_ctx(&cte.query, ctx)?;
             let names = relation_names(&cte.name, &cte.columns, &sub.columns)?;
@@ -247,7 +295,7 @@ pub(super) fn lower_ctes_into_prefix(
         } else {
             let mut quoted: Vec<String> = cte.columns.iter().map(|c| sqlite_ident(c)).collect();
             if hidden_depth_col {
-                quoted.push(sqlite_ident("__pockettsql_depth"));
+                quoted.push(sqlite_ident(DEPTH));
             }
             format!(" ({})", quoted.join(", "))
         };
@@ -289,6 +337,7 @@ fn lower_select(
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
+    ctx.limit_recursion(stmt.max_recursion);
     let mut rewritten;
     // ORDER BY is owned by SelectStmt. Rewrite its window inputs along
     // with the projection before handing the body to the set binder.
@@ -303,7 +352,7 @@ fn lower_select(
     } else {
         stmt
     };
-    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, ctx)?;
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;

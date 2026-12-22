@@ -563,19 +563,67 @@ pub(super) fn register_datetime_udfs(
         ctx.get::<Value>(0)
     })?;
     reg_det(conn, "tsql_isnumeric", 1, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Integer(0));
-        }
-        let s = value_ref_to_string(ctx.get_raw(0)).trim().to_string();
-        if s.is_empty() {
-            return Ok(Value::Integer(0));
-        }
-        let ok = s.parse::<f64>().is_ok() && !s.eq_ignore_ascii_case("nan") && !s.eq_ignore_ascii_case("inf") && !s.eq_ignore_ascii_case("-inf") && !s.eq_ignore_ascii_case("infinity");
-        Ok(Value::Integer(if ok { 1 } else { 0 }))
+        let numeric = match ctx.get_raw(0) {
+            ValueRef::Null => false,
+            // Binary is read as text, a uniqueidentifier is never a number.
+            ValueRef::Blob(bytes) => bytes.len() != 16 && is_numeric(&bytes.iter().map(|b| *b as char).collect::<String>()),
+            value => is_numeric(&value_ref_to_string(value)),
+        };
+        Ok(Value::Integer(i64::from(numeric)))
     })?;
 
 
     Ok(())
+}
+
+/// The text converts to int, float, decimal or money, or is one of the parts of
+/// a number that ISNUMERIC takes, such as a lone sign or point.
+fn is_numeric(text: &str) -> bool {
+    let mut chars = text.chars();
+    if let (Some('\t'..='\r' | '\u{a0}'), None) = (chars.next(), chars.next()) {
+        return true;
+    }
+    let plain: String = text.chars().map(|c| match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    }).collect();
+    let number = plain.trim_start_matches([' ', '\t', '\n', '\r']).trim_end_matches([' ', '\u{b}', '\u{c}', '\u{a0}']);
+    let (mut negative, mut currency, mut signed) = (false, false, false);
+    let digits = number.trim_start_matches(|c| match c {
+        ' ' => true,
+        '+' | '-' if !signed => {
+            (signed, negative) = (true, c == '-');
+            true
+        }
+        '$' | '£' | '¤' | '¥' | '€' | '¢' | '\\' if !currency => {
+            currency = true;
+            true
+        }
+        _ => false,
+    });
+    if number.is_empty() {
+        return false;
+    }
+    let whole = digits.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
+    let rest = whole.strip_prefix('.').map_or(whole, |r| r.trim_start_matches(|c: char| c.is_ascii_digit() || c == ','));
+    let mantissa = &digits[..digits.len() - rest.len()];
+    let has_comma = mantissa.contains(',');
+    if let Some(exponent) = rest.strip_prefix(['e', 'E', 'd', 'D']) {
+        let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        return !currency && !has_comma && mantissa.contains(|c: char| c.is_ascii_digit())
+            && !power.is_empty() && power.bytes().all(|b| b.is_ascii_digit())
+            && format!("{mantissa}e{exponent}").parse::<f64>().is_ok_and(f64::is_finite);
+    }
+    if !rest.is_empty() {
+        return false;
+    }
+    let value: f64 = mantissa.replace(',', "").parse().unwrap_or(0.0);
+    if currency || has_comma {
+        // Only money takes these.
+        let limit = if negative { 922_337_203_685_477.580_8 } else { 922_337_203_685_477.580_7 };
+        return value <= limit;
+    }
+    value.is_finite()
 }
 
 pub use pockettsql_types::temporal::{round_sql_datetime, round_smalldatetime};

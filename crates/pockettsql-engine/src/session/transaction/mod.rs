@@ -1936,7 +1936,7 @@ impl Session {
                         fetch: None,
                         for_json: None,
                         for_xml: None,
-                        max_recursion: None,
+                        max_recursion: sel.max_recursion,
                         query_hints: Default::default(),
                     };
                     if let Ok(key) = tm.storage_rowid()

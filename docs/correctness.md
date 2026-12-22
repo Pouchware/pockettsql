@@ -4026,7 +4026,7 @@ The rules were read from SQL Server 2022 and 2025 with a typed SqlClient probe
 that compares column types, values, errors and completion counts. The scenarios
 in `corpus/text_conversion.rs` are part of the live differential run.
 
-Known differences: money arithmetic is typed as decimal, and ISNUMERIC rejects currency symbols. `GETDATE()` is evaluated for each row, not once per statement.
+Known differences: money arithmetic is typed as decimal. `GETDATE()` is evaluated for each row, not once per statement.
 
 ## FOR XML documents
 
@@ -4702,6 +4702,21 @@ Known differences:
 - A module that an earlier version created binds nothing until `ALTER` stores it again.
 - The rows that a cascade of a foreign key changes are not checked.
 - `NOEXPAND` on a view without an index is ignored (8171).
+
+### Recursive CTEs, .WRITE and ISNUMERIC
+
+Measured on SQL Server 2022. A recursive CTE stops with error 530 after 100 steps, also in a view, an
+inline function, an INSERT, UPDATE, DELETE or MERGE, unless `OPTION (MAXRECURSION n)` gives another
+limit. Earlier versions had no limit without the hint and ignored the hint of an UPDATE, DELETE or
+MERGE. A CTE can have several recursive members. `SET column.WRITE(...)` works on `varbinary(max)`.
+Earlier versions set the column to NULL when the offset was the length of the value. `ISNUMERIC` takes
+signs, points, commas and currency symbols like the server.
+
+Known differences:
+
+- A recursive member that reads the CTE in a derived table fails with 50000.
+- `GROUP BY ALL` with a WHERE clause is refused (102).
+- `CREATE RULE`, numbered procedures (`p;2`), `READTEXT`, `UPDATETEXT`, `WRITETEXT` and `COLUMN_SET` are refused.
 
 ### Columnstore and XML indexes, DROP_EXISTING
 

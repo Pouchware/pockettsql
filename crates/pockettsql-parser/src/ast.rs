@@ -798,6 +798,8 @@ pub struct SelectAssignStmt {
     pub order_by: Vec<OrderByExpr>,
     pub offset: Option<Expr>,
     pub fetch: Option<Expr>,
+    /// OPTION (MAXRECURSION n), where 0 is no limit.
+    pub max_recursion: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,6 +998,8 @@ pub struct MergeStmt {
     pub on: Expr,
     pub when_clauses: Vec<MergeWhen>,
     pub output: Option<OutputClause>,
+    /// OPTION (MAXRECURSION n), where 0 is no limit.
+    pub max_recursion: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1252,6 +1256,8 @@ pub struct UpdateStmt {
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,
     pub where_clause: Option<Expr>,
+    /// OPTION (MAXRECURSION n), where 0 is no limit.
+    pub max_recursion: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1263,6 +1269,8 @@ pub struct DeleteStmt {
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,
     pub where_clause: Option<Expr>,
+    /// OPTION (MAXRECURSION n), where 0 is no limit.
+    pub max_recursion: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -282,7 +282,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.skip_dml_option_clause();
+        let (max_recursion, _) = self.parse_query_options()?;
 
         Ok(UpdateStmt {
             ctes: Vec::new(),
@@ -295,6 +295,7 @@ impl<'a> Parser<'a> {
             output,
             from,
             where_clause,
+            max_recursion,
         })
     }
 
@@ -320,7 +321,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.skip_dml_option_clause();
+        let (max_recursion, _) = self.parse_query_options()?;
 
         Ok(DeleteStmt {
             ctes: Vec::new(),
@@ -330,6 +331,7 @@ impl<'a> Parser<'a> {
             output,
             from,
             where_clause,
+            max_recursion,
         })
     }
 
@@ -414,7 +416,7 @@ impl<'a> Parser<'a> {
         }
 
         let output = self.parse_output_clause()?;
-        self.skip_dml_option_clause();
+        let (max_recursion, _) = self.parse_query_options()?;
         Ok(MergeStmt {
             ctes: Vec::new(),
             top,
@@ -424,21 +426,8 @@ impl<'a> Parser<'a> {
             on,
             when_clauses,
             output,
+            max_recursion,
         })
-    }
-
-    pub(super) fn skip_dml_option_clause(&mut self) {
-        if self.eat_kw("OPTION") && self.eat_tok(&TokenKind::LParen) {
-            let mut depth = 1usize;
-            while depth > 0 && !self.is_eof() {
-                if self.check_tok(&TokenKind::LParen) {
-                    depth += 1;
-                } else if self.check_tok(&TokenKind::RParen) {
-                    depth -= 1;
-                }
-                self.advance();
-            }
-        }
     }
 
     pub(super) fn parse_merge_matched_action(&mut self, target: &str) -> Result<MergeMatchedAction, SqlError> {
@@ -543,67 +532,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn desugar_col_write(col: &str, expr_val: Expr, offset_val: Expr, len_val: Expr) -> Expr {
-        let col_ident = Expr::Ident(col.to_string());
-        let empty_str = Expr::String {
-            value: String::new(),
-            is_unicode: true,
-        };
-        let fn_call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
-            name: ObjectName {
-                parts: vec![name.to_string()],
-            },
+    /// `SET column.WRITE(value, offset, length)`. The function name cannot be
+    /// written in a statement.
+    fn desugar_col_write(col: &str, value: Expr, offset: Expr, length: Expr) -> Expr {
+        Expr::FunctionCall {
+            name: ObjectName { parts: vec![".WRITE".into()] },
             distinct: false,
-            args: args.into_iter().map(FunctionArg::Expr).collect(),
+            args: [Expr::Ident(col.to_string()), value, offset, length].map(FunctionArg::Expr).into(),
             over: None,
             within_group: None,
             ignore_nulls: false,
-        };
-        let append_expr = Expr::BinaryOp {
-            left: Box::new(fn_call("COALESCE", vec![col_ident.clone(), empty_str.clone()])),
-            op: BinaryOp::Add,
-            right: Box::new(fn_call("COALESCE", vec![expr_val.clone(), empty_str])),
-        };
-        let trunc_expr = fn_call("LEFT", vec![col_ident.clone(), offset_val.clone()]);
-        let one_based_offset = Expr::BinaryOp {
-            left: Box::new(offset_val.clone()),
-            op: BinaryOp::Add,
-            right: Box::new(Expr::Int("1".into())),
-        };
-        let effective_len = fn_call(
-            "COALESCE",
-            vec![
-                len_val,
-                Expr::BinaryOp {
-                    left: Box::new(fn_call("LEN", vec![col_ident.clone()])),
-                    op: BinaryOp::Sub,
-                    right: Box::new(offset_val.clone()),
-                },
-            ],
-        );
-        let stuff_expr = fn_call(
-            "STUFF",
-            vec![col_ident, one_based_offset, effective_len, expr_val.clone()],
-        );
-        Expr::Case {
-            operand: None,
-            when_clauses: vec![
-                (
-                    Expr::IsNull {
-                        expr: Box::new(offset_val),
-                        negated: false,
-                    },
-                    append_expr,
-                ),
-                (
-                    Expr::IsNull {
-                        expr: Box::new(expr_val),
-                        negated: false,
-                    },
-                    trunc_expr,
-                ),
-            ],
-            else_clause: Some(Box::new(stuff_expr)),
         }
     }
 }

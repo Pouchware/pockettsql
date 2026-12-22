@@ -661,7 +661,7 @@ impl Statement<'_> {
             Some(column) => format!("{row}.{}", sqlite_ident(column)),
             None => format!("{row}.{}", access.base.table.storage_rowid()?),
         };
-        let (prefix, _) = lower_ctes_into_prefix(&ctes, None, ctx)?;
+        let (prefix, _) = lower_ctes_into_prefix(&ctes, ctx)?;
         let first = ctx.table_aliases.len();
         let (mut parts, mut scope) = (Vec::new(), Vec::new());
         for entry in &from {
@@ -751,6 +751,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
+    ctx.limit_recursion(stmt.max_recursion);
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
         filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
@@ -785,6 +786,7 @@ pub fn updated_columns(stmt: &UpdateStmt) -> Vec<String> {
 pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<RowPlan, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
+    ctx.limit_recursion(stmt.max_recursion);
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
         filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),

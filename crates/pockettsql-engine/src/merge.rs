@@ -585,7 +585,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         fetch: None,
         for_json: None,
         for_xml: None,
-        max_recursion: None,
+        max_recursion: m.max_recursion,
         query_hints: Default::default(),
     };
     let sel = select(vec![SelectItem::Wildcard]);

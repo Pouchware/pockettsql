@@ -404,10 +404,25 @@ fn lower_select(
                 continue;
             }
             let dir = if o.asc { "ASC" } else { "DESC" };
+            // A name means the output column before a column of the source.
+            let computed = computed_output(&stmt.body, &o.expr, ctx.vars.quoted_identifier());
+            if let Some((name, expr)) = computed {
+                let mut named = columns.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(name));
+                let at = named.next().map(|(i, _)| i);
+                if named.next().is_some() {
+                    return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
+                }
+                if let Some(at) = at && (columns[at].sql_type != SqlType::UniqueIdentifier || matches!(expr, Expr::Subquery(_))) {
+                    obs.push(projected_order(at, dir)?);
+                    continue;
+                }
+            }
+            // The key of a GUID is an expression, in which SQLite reads the source column.
+            let order_expr = computed.map_or(&o.expr, |(_, expr)| expr);
             std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
             std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
-            let bound = lower_expr(&o.expr, ctx, &scope_for_order.columns);
-            let order_collation = crate::expr::projected_collation(&o.expr, ctx);
+            let bound = lower_expr(order_expr, ctx, &scope_for_order.columns);
+            let order_collation = crate::expr::projected_collation(order_expr, ctx);
             std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
             std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
             let be = match bound {
@@ -1191,6 +1206,27 @@ fn renamed_column(body: &SetExpr, name: &str) -> Option<usize> {
         SetExpr::SetOp { left, .. } => renamed_column(left, name),
         SetExpr::Parenthesized(inner) => renamed_column(&inner.body, name),
     }
+}
+
+/// The expression of an output column whose alias hides a source column.
+fn computed_output<'a>(body: &'a SetExpr, key: &'a Expr, quoted_identifier: bool) -> Option<(&'a str, &'a Expr)> {
+    let name = match key {
+        Expr::Ident(name) => name,
+        Expr::QuotedIdent(name) if quoted_identifier => name,
+        _ => return None,
+    };
+    let SetExpr::Query(q) = body else { return None };
+    q.projection.iter().find_map(|item| match item {
+        SelectItem::Expr { expr, alias: Some(alias) } if alias.eq_ignore_ascii_case(name) => {
+            let source = match expr {
+                Expr::Ident(column) | Expr::QuotedIdent(column) => Some(column),
+                Expr::CompoundIdent(parts) => parts.last(),
+                _ => None,
+            };
+            (!source.is_some_and(|column| column.eq_ignore_ascii_case(name))).then_some((name.as_str(), expr))
+        }
+        _ => None,
+    })
 }
 
 fn projected_index(expr: &Expr, cols: &[ColumnMeta]) -> Result<Option<usize>, SqlError> {

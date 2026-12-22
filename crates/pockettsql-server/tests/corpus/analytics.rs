@@ -155,14 +155,14 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "split_and_translate_keep_the_string_type",
             setup: "",
             query: "SELECT value, SQL_VARIANT_PROPERTY(value, 'BaseType'), SQL_VARIANT_PROPERTY(value, 'MaxLength') FROM STRING_SPLIT('a,bc', ','); SELECT SQL_VARIANT_PROPERTY(value, 'BaseType'), SQL_VARIANT_PROPERTY(value, 'MaxLength') FROM STRING_SPLIT('a,bc', N',');
-                    DECLARE @c CHAR(6) = 'a,b'; SELECT value, DATALENGTH(value) FROM STRING_SPLIT(@c, ','); SELECT SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'BaseType'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'MaxLength'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', N'a', 'b'), 'BaseType');",
+                    DECLARE @c CHAR(6) = 'a,b'; SELECT '[' + value + ']', DATALENGTH(value) FROM STRING_SPLIT(@c, ','); SELECT SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'BaseType'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', 'a', 'b'), 'MaxLength'), SQL_VARIANT_PROPERTY(TRANSLATE('abc', N'a', 'b'), 'BaseType');",
             expected_rows: vec![
                 vec!["a", "varchar", "4"],
                 vec!["bc", "varchar", "4"],
                 vec!["nvarchar", "8"],
                 vec!["nvarchar", "8"],
-                vec!["a", "1"],
-                vec!["b   ", "4"],
+                vec!["[a]", "1"],
+                vec!["[b   ]", "4"],
                 vec!["varchar", "8000", "nvarchar"],
             ],
         },
@@ -222,9 +222,9 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["30"],
                 vec!["20"],
                 vec!["10"],
+                vec!["-2", "3"],
                 vec!["-1", "1"],
                 vec!["-1", "2"],
-                vec!["-2", "3"],
                 vec!["30"],
                 vec!["20"],
                 vec!["10"],
@@ -233,6 +233,23 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["yes"],
                 vec!["1", "30"],
                 vec!["2", "60"],
+            ],
+        },
+        Scenario {
+            name: "order_by_reads_the_output_column_first",
+            setup: "CREATE TABLE OrdT (Id INT PRIMARY KEY, A INT, S VARCHAR(5)); INSERT OrdT VALUES (1, 1, 'b'), (2, 2, 'A'), (3, 3, 'c');",
+            query: "SELECT -A AS A, Id FROM OrdT ORDER BY A; SELECT TOP 1 -A AS A FROM OrdT ORDER BY A; SELECT -A AS A, Id FROM OrdT ORDER BY A OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY; SELECT -A AS A FROM OrdT ORDER BY -A;
+                    SELECT S AS A, A AS S FROM OrdT ORDER BY A; SELECT -a.A AS A, COUNT(*) FROM OrdT a JOIN OrdT b ON a.Id <= b.Id GROUP BY a.A ORDER BY A; SELECT CASE WHEN A = 3 THEN 0 ELSE A END AS A FROM OrdT ORDER BY OrdT.A;
+                    SELECT Id, -A AS A, ROW_NUMBER() OVER (ORDER BY A) FROM OrdT ORDER BY A;",
+            expected_rows: vec![
+                vec!["-3", "3"], vec!["-2", "2"], vec!["-1", "1"],
+                vec!["-3"],
+                vec!["-2", "2"],
+                vec!["-3"], vec!["-2"], vec!["-1"],
+                vec!["A", "2"], vec!["b", "1"], vec!["c", "3"],
+                vec!["-3", "1"], vec!["-2", "2"], vec!["-1", "3"],
+                vec!["1"], vec!["2"], vec!["0"],
+                vec!["3", "-3", "3"], vec!["2", "-2", "2"], vec!["1", "-1", "1"],
             ],
         },
     ]

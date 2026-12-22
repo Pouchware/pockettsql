@@ -634,7 +634,7 @@ pub(super) fn build_plan_internal(
             && ord <= project_items.len()
         {
             project_items[ord - 1].0.clone()
-        } else if let Expr::Ident(name) = &ob.expr
+        } else if let Expr::Ident(name) | Expr::QuotedIdent(name) = &ob.expr
             && let Some(mapped) = proj_alias_map.get(&name.to_ascii_lowercase())
         {
             mapped.clone()

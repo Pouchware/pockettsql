@@ -128,6 +128,17 @@ fn as_constraint(error: SqlError) -> SqlError {
     }
 }
 
+/// The statement that creates the separate index of a key.
+pub(super) fn storage_index_sql(meta: &TableMeta, name: &str, columns: &[String]) -> String {
+    let list = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let storage = index_storage_name(meta, name);
+    let (index, table) = match meta.physical_name.split_once('.') {
+        Some((alias, bare)) => (format!("{}.{}", sqlite_ident(alias), sqlite_ident(&storage)), sqlite_ident(bare)),
+        None => (sqlite_ident(&storage), sqlite_ident(&meta.physical_name)),
+    };
+    format!("CREATE UNIQUE INDEX {index} ON {table} ({list})")
+}
+
 pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> Result<(), SqlError> {
     if key.primary {
         require_no_primary_key(conn, meta)?;
@@ -145,13 +156,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
     let id = allocate_index_id(conn, meta, clustered).map_err(as_constraint)?;
     check_key_size(&key.name, key.columns.iter().filter_map(|name|
         meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.sql_type.clone())), clustered)?;
-    let list = key.columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
-    let storage = index_storage_name(meta, &key.name);
-    let (index, table) = match meta.physical_name.split_once('.') {
-        Some((alias, bare)) => (format!("{}.{}", sqlite_ident(alias), sqlite_ident(&storage)), sqlite_ident(bare)),
-        None => (sqlite_ident(&storage), sqlite_ident(&meta.physical_name)),
-    };
-    conn.execute_batch(&format!("CREATE UNIQUE INDEX {index} ON {table} ({list})")).map_err(|e| {
+    conn.execute_batch(&storage_index_sql(meta, &key.name, key.columns)).map_err(|e| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
             as_constraint(duplicate_key(conn, meta, &key.name, key.columns, None))
         } else {

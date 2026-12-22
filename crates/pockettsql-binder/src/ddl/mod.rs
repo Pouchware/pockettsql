@@ -231,6 +231,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
 
     let (table_pk_cols, pk_custom_name) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
     let table_col_scope = DdlScope::definitions(&stmt.columns);
+    let constraint_scope = DdlScope::complete(&stmt.columns, conn, &table_col_scope)?;
+    // SQLite accepts no generated column in a PRIMARY KEY clause.
+    let separate_pk = table_pk_cols.iter().any(|name| is_computed(&stmt.columns, name));
     let explicit_unique = stmt.columns.iter().filter(|c| c.uq_clustered).count()
         + stmt.constraints.iter().filter(|c| matches!(c, TableConstraint::Unique { clustered: Some(true), .. })).count()
         + declaration::inline_indexes(&stmt.constraints).filter(|c| c.index.clustered).count();
@@ -292,7 +295,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
         if let Some(check) = &col.check_expr {
             let name = constraint_name(&col.check_constraint_name)?;
-            let sql = lower_ddl_expr(check, conn, &table_col_scope)?;
+            let sql = lower_ddl_expr(check, conn, &constraint_scope)?;
             col_defs_sql.push(format!("CONSTRAINT {} CHECK ({sql})", sqlite_ident(&name)));
         }
         if col.is_unique && !col.is_primary_key {
@@ -302,7 +305,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     }
 
     // Add composite PK or non-inline constraints
-    if table_pk_cols.len() > 1 {
+    if separate_pk {
+        // The key becomes an index after the table exists.
+    } else if table_pk_cols.len() > 1 {
         let cols: Vec<String> = table_pk_cols.iter().map(|c| sqlite_ident(c)).collect();
         if let Some(pkn) = &pk_custom_name {
             col_defs_sql.push(format!("CONSTRAINT {} PRIMARY KEY ({})", sqlite_ident(pkn), cols.join(", ")));
@@ -342,7 +347,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             }
             TableConstraint::Check { name, expr } => {
                 let ck_name = constraint_name(name)?;
-                let check_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
+                let check_sql = lower_ddl_expr(expr, conn, &constraint_scope)?;
                 col_defs_sql.push(format!("CONSTRAINT {} CHECK ({check_sql})", sqlite_ident(&ck_name)));
             }
             TableConstraint::Default { .. } | TableConstraint::Index(_) => {}
@@ -504,6 +509,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     );
     conn.execute_batch(&create_sql)
         .map_err(|e| SqlError::internal(format!("CREATE TABLE failed: {e}")))?;
+    if separate_pk {
+        let meta = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
+        conn.execute_batch(&keys::storage_index_sql(&meta, &constraint_name(&pk_custom_name)?, &table_pk_cols))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
 
     for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
@@ -557,16 +567,16 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     // Record Check constraints in __sys_check_constraints
     for (idx, col) in stmt.columns.iter().enumerate() {
         if let Some(ck) = &col.check_expr {
-            let ck_sql = lower_ddl_expr(ck, conn, &table_col_scope)?;
+            let ck_sql = lower_ddl_expr(ck, conn, &constraint_scope)?;
             let ck_name = constraint_name(&col.check_constraint_name)?;
             record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
         }
     }
     for constraint in &stmt.constraints {
         if let TableConstraint::Check { name, expr } = constraint {
-            let ck_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
+            let ck_sql = lower_ddl_expr(expr, conn, &constraint_scope)?;
             let ck_name = constraint_name(name)?;
-            let used = constraint_names::single_column(expr, conn, &table_col_scope, stmt.columns.iter().map(|c| c.name.as_str()))?;
+            let used = constraint_names::single_column(expr, conn, &constraint_scope, stmt.columns.iter().map(|c| c.name.as_str()))?;
             let column = used.and_then(|name| stmt.columns.iter().position(|c| c.name == name)).map_or(0, |i| i as i32 + 1);
             record_check_constraint(conn, object_id, column, &ck_name, &format!("({ck_sql})"))?;
         }
@@ -775,7 +785,9 @@ pub fn build_temp_table_ddl(
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(&ObjectName::single(table), columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
+    check_computed(table, columns, constraints)?;
     let scope = DdlScope::definitions(columns);
+    let constraint_scope = DdlScope::complete(columns, conn, &scope)?;
     let mut parts = Vec::with_capacity(columns.len() + 1);
     let mut types = Vec::with_capacity(columns.len());
     for col in columns {
@@ -796,12 +808,14 @@ pub fn build_temp_table_ddl(
         }
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
-        c.name.eq_ignore_ascii_case(&table_pk_cols[0])
+        c.computed_expr.is_none() && c.name.eq_ignore_ascii_case(&table_pk_cols[0])
             && (c.is_primary_key || (c.identity.is_some() && c.sql_type.is_integer()))
     });
     if !table_pk_cols.is_empty() && !inline_pk {
         let cols: Vec<String> = table_pk_cols.iter().map(|c| sqlite_ident(c)).collect();
-        parts.push(format!("PRIMARY KEY ({})", cols.join(", ")));
+        // SQLite accepts no generated column in a PRIMARY KEY clause.
+        let kind = if table_pk_cols.iter().any(|name| is_computed(columns, name)) { "UNIQUE" } else { "PRIMARY KEY" };
+        parts.push(format!("{kind} ({})", cols.join(", ")));
     }
     for constraint in constraints {
         if let TableConstraint::Unique { columns, .. } = constraint {
@@ -810,7 +824,7 @@ pub fn build_temp_table_ddl(
         }
         if let TableConstraint::Check { name, expr } = constraint {
             let name = name.as_deref().map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
-            parts.push(format!("{name}CHECK ({})", lower_ddl_expr(expr, conn, &scope)?));
+            parts.push(format!("{name}CHECK ({})", lower_ddl_expr(expr, conn, &constraint_scope)?));
         }
     }
     Ok((format!(
@@ -868,7 +882,43 @@ pub fn temp_copy_sql(
 /// The storage form of an expression over the columns of a temporary table.
 /// Fails when the expression names a column that is not in the list.
 pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection) -> Result<String, SqlError> {
-    lower_ddl_expr(expr, conn, &DdlScope::definitions(columns))
+    lower_ddl_expr(expr, conn, &DdlScope::complete(columns, conn, &DdlScope::definitions(columns))?)
+}
+
+fn is_computed(columns: &[ColumnDef], name: &str) -> bool {
+    columns.iter().any(|c| c.computed_expr.is_some() && c.name.eq_ignore_ascii_case(name))
+}
+
+/// The constraints that a computed column accepts depend on PERSISTED.
+fn check_computed(table: &str, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Result<(), SqlError> {
+    let indexed = |name: &str| declaration::inline_indexes(constraints)
+        .any(|i| i.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name)));
+    for column in columns.iter().filter(|c| c.computed_expr.is_some()) {
+        let stored = column.check_expr.is_some() || column.references.is_some() || column.nullable == Some(false);
+        if column.default.is_some() || column.identity.is_some() || column.nullable == Some(true)
+            || stored && !column.persisted || indexed(&column.name)
+        {
+            return Err(SqlError::new(8183, 16, 1,
+                "Only UNIQUE or PRIMARY KEY constraints can be created on computed columns, while CHECK, FOREIGN KEY, and NOT NULL constraints require that computed columns be persisted."));
+        }
+    }
+    for constraint in constraints {
+        if let TableConstraint::ForeignKey { columns: names, .. } = constraint
+            && let Some(name) = names.iter().find(|name| columns.iter()
+                .any(|c| c.computed_expr.is_some() && !c.persisted && c.name.eq_ignore_ascii_case(name)))
+        {
+            return Err(not_persisted(name, table, "FOREIGN KEY CONSTRAINT"));
+        }
+    }
+    Ok(())
+}
+
+fn not_persisted(column: &str, table: &str, kind: &str) -> SqlError {
+    SqlError::new(1764, 16, 1, format!(
+        "Computed Column '{column}' in table '{table}' is invalid for use in '{kind}' because it is not persisted."))
+        .with_origin(pockettsql_types::error::ErrorOrigin::ConstraintCreation {
+            summary_state: u8::from(kind.starts_with("FOREIGN")), local_binding: true,
+        })
 }
 
 /// `name_constraints` gave every constraint a name.
@@ -887,10 +937,21 @@ fn name_constraints<'a>(
     for column in &mut stmt.columns {
         generator.column(column)?;
     }
-    let scope = DdlScope::definitions(&stmt.columns);
+    check_computed(stmt.name.table_name(), &stmt.columns, &stmt.constraints)?;
+    let scope = DdlScope::complete(&stmt.columns, conn, &DdlScope::definitions(&stmt.columns))?;
     for column in &stmt.columns {
         constraint_names::check_own_column(column, stmt.name.table_name(), conn, &scope,
             stmt.columns.iter().map(|c| c.name.as_str()))?;
+    }
+    for constraint in &stmt.constraints {
+        if let TableConstraint::Check { expr, .. } = constraint {
+            let sql = lower_ddl_expr(expr, conn, &scope)?;
+            for column in stmt.columns.iter().filter(|c| c.computed_expr.is_some() && !c.persisted) {
+                if dependents::uses(&sql, &column.name)? {
+                    return Err(not_persisted(&column.name, stmt.name.table_name(), "CHECK CONSTRAINT"));
+                }
+            }
+        }
     }
     for constraint in &mut stmt.constraints {
         generator.constraint(constraint, |expr| constraint_names::single_column(
@@ -1003,10 +1064,29 @@ fn build_column_sql_with_scope_named(
             None => sql_type_to_sqlite_affinity(&be.sql_type).to_owned(),
         };
         let storage = if col.persisted { "STORED" } else { "VIRTUAL" };
-        let col_sql = format!(
+        let mut col_sql = format!(
             "{} {sqlite_ty} GENERATED ALWAYS AS ({expr_sql}) {storage}",
             sqlite_ident(&col.name)
         );
+        if is_pk && !col.persisted && be.nullable {
+            return Err(SqlError::constraint_creation(1711, 1, format!(
+                "Cannot define PRIMARY KEY constraint on column '{}' in table '{}'. The computed column has to be persisted and not nullable.",
+                col.name, table_name_opt.unwrap_or_default())));
+        }
+        if is_pk || col.nullable == Some(false) {
+            col_sql.push_str(" NOT NULL");
+        }
+        if table_name_opt.is_none() {
+            if col.is_unique && !is_pk {
+                col_sql.push_str(" UNIQUE");
+            }
+            if let Some(check) = &col.check_expr {
+                let check = lower_ddl_expr(check, conn, &DdlScope::complete(std::slice::from_ref(col), conn, table_scope)?)?;
+                let name = col.check_constraint_name.as_deref()
+                    .map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
+                col_sql.push_str(&format!(" {name}CHECK ({check})"));
+            }
+        }
         return Ok(BoundColumn { sql: col_sql, ty: be.sql_type, nullable: col.nullable, collation });
     }
 
@@ -1130,6 +1210,19 @@ impl DdlScope {
             scope.add(&c.name, &c.sql_type, c.nullable.unwrap_or(true), c.identity.is_some(), c.collation.as_deref());
         }
         scope
+    }
+
+    /// The scope of a constraint, which can also read computed columns.
+    fn complete(columns: &[ColumnDef], conn: &Connection, inputs: &DdlScope) -> Result<Self, SqlError> {
+        let mut scope = Self { columns: inputs.columns.clone(), semantics: inputs.semantics.clone() };
+        for column in columns {
+            let Some(expr) = &column.computed_expr else { continue };
+            let mut ctx = inputs.context(conn);
+            let bound = lower_expr(expr, &mut ctx, &inputs.columns)?;
+            let collation = crate::expr::projected_collation(expr, &ctx);
+            scope.add(&column.name, &bound.sql_type, bound.nullable, false, collation);
+        }
+        Ok(scope)
     }
 
     fn catalog(meta: &TableMeta) -> Self {

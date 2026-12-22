@@ -147,6 +147,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
         match action {
             AlterTableAction::AddColumn(col) => {
                 let mut col = col.clone();
+                check_computed(table, std::slice::from_ref(&col), &[])?;
                 let mut generator = constraint_names::Generator::new(conn, meta.schema_id, &meta.table_name, meta.object_id);
                 generator.column(&mut col)?;
                 generator.record(meta.object_id)?;
@@ -176,16 +177,16 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 physical.default_metadata = None;
                 physical.is_unique = false;
                 physical.is_primary_key = false;
-                if col.is_primary_key && col.nullable.is_none() {
+                if col.is_primary_key && col.nullable.is_none() && col.computed_expr.is_none() {
                     physical.nullable = Some(false);
                 }
                 let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
                     &physical,
-                    false,
+                    col.is_primary_key && col.computed_expr.is_some(),
                     false,
                     conn,
                     &DdlScope::catalog(&meta),
-                    Some(&meta.physical_name),
+                    Some(table),
                 )?;
                 if resolved_nullable == Some(false) && col.default.is_none() && col.identity.is_none()
                     && col.computed_expr.is_none() && resolved_ty != SqlType::RowVersion && has_rows(conn, &meta)?
@@ -208,6 +209,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                     let literal_integer = resolved_ty.is_integer() && matches!(col.default, Some(Expr::Int(_)));
                     copy.apply(conn, &meta, col_sql, literal_integer)
                         .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))?;
+                } else if col.persisted {
+                    // SQLite adds a stored column only with a new table.
+                    let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
+                    clauses.insert(meta.columns.len(), col_sql);
+                    pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, None)?;
                 } else {
                     conn.execute_batch(&format!(
                         "ALTER TABLE {} ADD COLUMN {col_sql}",

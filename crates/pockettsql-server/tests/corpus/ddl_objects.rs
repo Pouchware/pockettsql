@@ -370,5 +370,47 @@ pub fn scenarios() -> Vec<Scenario> {
                 vec!["RnNew"],
             ],
         },
+        Scenario {
+            name: "computed_columns_accept_constraints",
+            setup: "CREATE TABLE CcParent (a INT NOT NULL, b AS (a + 1) * 2 PERSISTED NOT NULL CONSTRAINT cc_pk PRIMARY KEY,
+                      c AS a % 10 CONSTRAINT cc_uq UNIQUE NONCLUSTERED, d AS a * 3 PERSISTED CONSTRAINT cc_ck CHECK (d < 90));
+                    INSERT CcParent (a) VALUES (1), (2);
+                    CREATE TABLE CcChild (x INT, y AS x * 2 PERSISTED CONSTRAINT cc_fk REFERENCES CcParent (b));
+                    ALTER TABLE CcChild ADD z AS x + 1 PERSISTED CONSTRAINT cc_ck2 CHECK (z > 0), w AS x + 2 CONSTRAINT cc_uq2 UNIQUE;",
+            query: "INSERT CcChild (x) VALUES (2); SELECT * FROM CcParent ORDER BY a; SELECT * FROM CcChild;
+                    BEGIN TRY INSERT CcParent (a) VALUES (1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT CcParent (a) VALUES (12) END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY INSERT CcParent (a) VALUES (30) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT CcChild (x) VALUES (4) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT CcChild (x) VALUES (2) END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH;
+                    BEGIN TRY DELETE CcParent WHERE a = 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT name, is_primary_key, is_unique_constraint, type_desc FROM sys.indexes WHERE name LIKE 'cc[_]%' ORDER BY name;
+                    CREATE TABLE #cc (a INT, b AS (a + 1) * 2 PERSISTED NOT NULL PRIMARY KEY, c AS a + 1 UNIQUE, d AS a PERSISTED CHECK (d > 0));
+                    INSERT #cc (a) VALUES (1); SELECT * FROM #cc;
+                    DECLARE @cc TABLE (a INT, b AS a * 2 UNIQUE); INSERT @cc (a) VALUES (1); SELECT * FROM @cc;
+                    BEGIN TRY INSERT #cc (a) VALUES (1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY INSERT #cc (a) VALUES (-1) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    ALTER TABLE CcChild DROP CONSTRAINT cc_fk; ALTER TABLE CcParent DROP CONSTRAINT cc_pk;
+                    BEGIN TRY EXEC ('CREATE TABLE CcBad (a INT, b AS a * 2 CHECK (b > 0))') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["1", "4", "1", "3"],
+                vec!["2", "6", "2", "6"],
+                vec!["2", "4", "3", "4"],
+                vec!["2627"],
+                vec!["Violation of UNIQUE KEY constraint 'cc_uq'. Cannot insert duplicate key in object 'dbo.CcParent'. The duplicate key value is (2)."],
+                vec!["547"],
+                vec!["547"],
+                vec!["Violation of UNIQUE KEY constraint 'cc_uq2'. Cannot insert duplicate key in object 'dbo.CcChild'. The duplicate key value is (4)."],
+                vec!["547"],
+                vec!["cc_pk", "1", "0", "CLUSTERED"],
+                vec!["cc_uq", "0", "1", "NONCLUSTERED"],
+                vec!["cc_uq2", "0", "1", "NONCLUSTERED"],
+                vec!["1", "4", "2", "1"],
+                vec!["1", "2"],
+                vec!["2627"],
+                vec!["547"],
+                vec!["8183"],
+            ],
+        },
     ]
 }

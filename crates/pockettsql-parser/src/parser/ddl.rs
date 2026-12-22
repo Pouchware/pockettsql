@@ -1011,49 +1011,13 @@ impl<'a> Parser<'a> {
         let name = self.parse_new_name()?;
         if self.eat_kw("AS") {
             let start = self.pos;
-            let computed = if self.eat_tok(&TokenKind::LParen) {
-                let expr = self.parse_expr()?;
-                self.expect_tok(&TokenKind::RParen)?;
-                expr
-            } else {
-                self.parse_expr()?
-            };
+            let computed = self.parse_expr()?;
             let definition = self.slice_raw(start, self.pos);
-            let persisted = self.eat_kw("PERSISTED");
-            let nullable = if self.eat_kw("NOT") {
-                self.expect_kw("NULL")?;
-                Some(false)
-            } else if self.eat_kw("NULL") {
-                Some(true)
-            } else {
-                None
-            };
-            return Ok(ColumnDef {
-                name,
-                sql_type: SqlType::NVarChar(None),
-                nullable,
-                identity: None,
-                default: None,
-                is_primary_key: false,
-                is_unique: false,
-                references: None,
-                collation: None,
-                computed_expr: Some(computed),
-                default_metadata: None,
-                computed_definition: Some(definition),
-                persisted,
-                check_expr: None,
-                is_row_start: false,
-                is_row_end: false,
-                masking_function: None,
-                encrypted_with: None,
-                fk_constraint_name: None,
-                check_constraint_name: None,
-                pk_clustered: None,
-                uq_clustered: false,
-                pk_constraint_name: None,
-                uq_constraint_name: None,
-            });
+            let mut col = Self::empty_column(name, SqlType::NVarChar(None));
+            col.computed_expr = Some(computed);
+            col.computed_definition = Some(definition);
+            col.persisted = self.eat_kw("PERSISTED");
+            return self.parse_column_options(col);
         }
         let sql_type = if name.eq_ignore_ascii_case("TIMESTAMP")
             && (matches!(
@@ -1066,7 +1030,11 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_sql_type_or_alias()?
         };
-        let mut col = ColumnDef {
+        self.parse_column_options(Self::empty_column(name, sql_type))
+    }
+
+    fn empty_column(name: String, sql_type: SqlType) -> ColumnDef {
+        ColumnDef {
             name,
             sql_type,
             nullable: None,
@@ -1091,8 +1059,11 @@ impl<'a> Parser<'a> {
             uq_clustered: false,
             pk_constraint_name: None,
             uq_constraint_name: None,
-        };
+        }
+    }
 
+    /// The constraints and properties that follow the type or the expression.
+    fn parse_column_options(&mut self, mut col: ColumnDef) -> Result<ColumnDef, SqlError> {
         loop {
             if self.eat_kw("MASKED") {
                 self.expect_kw("WITH")?;

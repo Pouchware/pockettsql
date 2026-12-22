@@ -4162,8 +4162,16 @@ name also blocks the change.
 
 Known differences: `tempdb..sp_rename` cannot rename a temporary table or its
 columns; when a row breaks several unique keys, the error can name another key
-than the server does; a computed column cannot declare a UNIQUE or PRIMARY KEY
-constraint of its own.
+than the server does.
+
+### Computed columns
+
+An expression that only starts with a parenthesis, such as `AS (a + 1) * 2`, gave
+error 102. Computed columns now accept PRIMARY KEY and UNIQUE, and with PERSISTED
+also NOT NULL, CHECK and REFERENCES, in the column, in the table and in ALTER
+TABLE ADD. CHECK constraints of a table can read them. Errors 1711, 1764 and 8183
+reject the other combinations. Known difference: `sys.computed_columns` shows the
+expression as it was written, not in the normalized form of the server.
 
 ### Indexes in a table declaration
 

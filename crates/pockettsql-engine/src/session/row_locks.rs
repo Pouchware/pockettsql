@@ -234,7 +234,18 @@ impl Session {
     /// The rows are locked, and the statement is going to write them.
     fn start_writing(&mut self) -> Result<(), SqlError> {
         // Without storage the transaction keeps the writes for now.
-        if self.transaction.depth() == 0 || self.transaction.storage_active() { self.take_writer() } else { Ok(()) }
+        if self.transaction.depth() > 0 && !self.transaction.storage_active() {
+            return Ok(());
+        }
+        self.take_writer()?;
+        // What the transaction has read can be too old to write. Find out
+        // before the statement makes temporary objects: SQLite loads the whole
+        // schema again after it has rolled back one of them.
+        if matches!(self.conn.transaction_state(Some("main")), Ok(rusqlite::TransactionState::Read)) {
+            self.conn.prepare_cached("DELETE FROM main.__sys_schemas WHERE 0").and_then(|mut probe| probe.execute([]))
+                .map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
     }
 
     /// What the hints and the isolation level ask for, or None for a read

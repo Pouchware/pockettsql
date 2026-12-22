@@ -71,6 +71,7 @@ mod schema_binding;
 mod replay;
 mod execution_mode;
 pub mod mars;
+mod compile_check;
 mod object_names;
 mod key_warnings;
 pub use transaction::events as transaction_events;
@@ -322,6 +323,9 @@ pub struct Session {
     // A shared plan cannot depend on a connection-local ATTACH alias.
     attachment_epoch: std::cell::Cell<u64>,
     attached_dbs: RefCell<HashMap<String, (String, Arc<()>)>>,
+    /// The batch that `compile_check` reads now.
+    compiled: RefCell<Option<compile_check::Compiled>>,
+    known_texts: RefCell<compile_check::KnownTexts>,
     trigger_depth: u8,
     nestlevel: i32,
     active_instead_of: Vec<i64>,
@@ -868,6 +872,8 @@ impl Session {
             identity_insert_table: None,
             attachment_epoch: std::cell::Cell::new(0),
             attached_dbs: RefCell::new(HashMap::new()),
+            compiled: RefCell::new(None),
+            known_texts: RefCell::default(),
             trigger_depth: 0,
             nestlevel: 0,
             active_instead_of: Vec::new(),
@@ -1185,6 +1191,7 @@ impl Session {
         if let [batch] = parsed.batches.as_slice() {
             batch.variables.check([])?;
             self.check_batch(batch)?;
+            self.check_text(sql, &batch.statements, [])?;
         }
         Ok(parsed)
     }
@@ -1715,7 +1722,8 @@ impl SessionVarsView for Session {
     }
 
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
-        self.vars.get(&name.name_key()).cloned()
+        let name = name.name_key();
+        self.compiled_variable(&name).unwrap_or_else(|| self.vars.get(&name).cloned())
     }
 
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {

@@ -1575,7 +1575,7 @@ impl Session {
         self.eval_bound_scalar(&bound, expected)
     }
 
-    fn bind_scalar_expression(&self, expr: &Expr) -> Result<pockettsql_binder::BoundQuery, SqlError> {
+    pub(super) fn bind_scalar_expression(&self, expr: &Expr) -> Result<pockettsql_binder::BoundQuery, SqlError> {
         let sel = SelectStmt {
             ctes: Vec::new(),
             xml_namespaces: Vec::new(),
@@ -1803,37 +1803,7 @@ impl Session {
             return Ok(FlowSignal::None);
         }
 
-        let projection: Vec<SelectItem> = sa
-            .assignments
-            .iter()
-            .map(|(_, e)| SelectItem::Expr {
-                expr: e.clone(),
-                alias: None,
-            })
-            .collect();
-        let sel = SelectStmt {
-            ctes: sa.ctes.clone(),
-            xml_namespaces: Vec::new(),
-            body: SetExpr::Query(QuerySpec {
-                distinct: sa.distinct,
-                top: sa.top.clone(),
-                projection,
-                into: None,
-                from: sa.from.clone(),
-                where_clause: sa.where_clause.clone(),
-                group_by: sa.group_by.clone(),
-                group_by_sets: sa.group_by_sets.clone(),
-                having: sa.having.clone(),
-                window_defs: Vec::new(),
-            }),
-            order_by: sa.order_by.clone(),
-            offset: sa.offset.clone(),
-            fetch: sa.fetch.clone(),
-            for_json: None,
-            for_xml: None,
-            max_recursion: sa.max_recursion,
-            query_hints: Default::default(),
-        };
+        let sel = super::compile_check::assigned_select(sa);
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
         let bound = bind_select(eff_sel, &self.conn, self);

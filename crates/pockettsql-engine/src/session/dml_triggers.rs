@@ -387,7 +387,10 @@ impl Session {
         let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.transaction.depth();
         let caller = self.module_name.replace(called.into());
-        let exec_res = self.with_module_options(|session| session.exec_stmt_list(&cp.body, outputs));
+        let exec_res = self.with_module_options(|session| {
+            session.check_procedure(definition, cp, called)?;
+            session.exec_stmt_list(&cp.body, outputs)
+        });
         self.ownership_chain_schema = prev_chain;
         self.module_name = caller;
         self.proc_id_stack.pop();

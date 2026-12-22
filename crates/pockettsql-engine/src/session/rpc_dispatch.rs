@@ -1440,6 +1440,9 @@ impl Session {
         if let [batch] = parsed.batches.as_slice() {
             batch.variables.check_with_tables(names())?;
             self.check_batch(batch)?;
+            let parameters = declared.iter().flat_map(|list| list.iter())
+                .filter(|d| !d.is_table).map(|d| (d.orig_name.to_string(), d.sql_type.clone()));
+            self.check_text(&stmt_sql, &batch.statements, parameters)?;
         }
         if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
             let start = outputs.len();

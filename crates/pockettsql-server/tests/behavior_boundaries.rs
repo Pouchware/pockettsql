@@ -738,8 +738,8 @@ fn added_column_constraints_bind_after_column_creation_and_rollback_together() {
     assert!(s.execute_batch("ALTER TABLE Leaves ADD x INT CONSTRAINT good_x CHECK(x>0)
         CONSTRAINT bad_parent REFERENCES MissingKeys(id)").is_err());
     s.execute_batch("ALTER TABLE Leaves ADD x INT CONSTRAINT good_x CHECK(x>0)
-        CONSTRAINT parent_x REFERENCES RootKeys(id);
-        UPDATE Leaves SET x=1;").unwrap();
+        CONSTRAINT parent_x REFERENCES RootKeys(id);").unwrap();
+    s.execute_batch("UPDATE Leaves SET x=1").unwrap();
     for value in [-1, 2] {
         assert_eq!(s.execute_batch(&format!("UPDATE Leaves SET x={value}")).unwrap_err().number, 547);
     }
@@ -1896,8 +1896,11 @@ fn identity_schema_rules_apply_before_create_and_alter() {
         INSERT Populated VALUES(9,1),(9,2),(9,3);
         DELETE Populated WHERE v=2").unwrap();
     assert_eq!(s.execute_batch("ALTER TABLE Populated ADD k TINYINT IDENTITY(255,1)").unwrap_err().number,8115);
-    let out = s.execute_batch("ALTER TABLE Populated ADD k INT IDENTITY(30,-3);
-        INSERT Populated(v) OUTPUT inserted.k VALUES(4);
+    // The server binds the whole batch before it adds the column.
+    let add = "ALTER TABLE Populated ADD k INT IDENTITY(30,-3)";
+    assert_eq!(s.execute_batch(&format!("{add}; SELECT k FROM Populated")).unwrap_err().number, 207);
+    s.execute_batch(add).unwrap();
+    let out = s.execute_batch("INSERT Populated(v) OUTPUT inserted.k VALUES(4);
         SELECT k FROM Populated ORDER BY k;
         SELECT k AS a,k AS b INTO PlainIds FROM Populated").unwrap();
     let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
@@ -1915,8 +1918,9 @@ fn identity_schema_rules_apply_before_create_and_alter() {
         assert_eq!(s.execute_batch(sql).expect_err(sql).number,code,"{sql}");
     }
     let out=s.execute_batch("ALTER TABLE Populated DROP COLUMN k;
-        ALTER TABLE Populated ADD n BIGINT IDENTITY(5,4);
-        INSERT Populated(v) OUTPUT inserted.n VALUES(9)").unwrap();
+        ALTER TABLE Populated ADD n BIGINT IDENTITY(5,4)").unwrap();
+    assert!(!out.iter().any(|o| matches!(o, ExecOutput::ResultSet(_))));
+    let out = s.execute_batch("INSERT Populated(v) OUTPUT inserted.n VALUES(9)").unwrap();
     assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows == [vec![SqlValue::BigInt(17)]])));
 }
 

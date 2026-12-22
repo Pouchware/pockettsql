@@ -1,0 +1,325 @@
+//! Errors that the server finds when it compiles a batch. It resolves the
+//! columns of every table that exists before the first statement runs, also in
+//! branches that do not run. A statement on a missing table waits until then.
+use super::object_names::Kind;
+use super::*;
+use pockettsql_parser::{CreateProcedureStmt, InsertSource, Join, JoinType, MergeMatchedAction, MergeStmt, MergeWhen, ProcParam, SelectAssignStmt, StmtList};
+use pockettsql_types::collation::Name;
+
+/// The errors of a name, a type, an aggregate or a number of columns. Every
+/// other error can come from the state of the session, which the batch can
+/// still change.
+const COMPILE_ERRORS: &[i32] = &[
+    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 162, 174, 195, 205, 206, 207, 209, 213, 257,
+    264, 306, 313, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
+    8121, 8127, 8144, 8155, 8156,
+];
+
+/// What the check of one batch or module knows and finds out.
+pub(super) struct Compiled {
+    variables: HashMap<String, SqlType>,
+    /// A module that runs again can make its own temporary tables.
+    temps: bool,
+    /// The result depends on tables that only this session has.
+    private: std::cell::Cell<bool>,
+}
+
+/// The texts without a compile error, for one state of the catalog.
+#[derive(Default)]
+pub(super) struct KnownTexts {
+    epoch: u64,
+    keys: HashSet<u64>,
+}
+
+/// Brings the variables of an outer check back.
+struct Scope<'a>(&'a RefCell<Option<Compiled>>, Option<Compiled>);
+
+impl Drop for Scope<'_> {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = self.1.take();
+    }
+}
+
+impl Session {
+    /// Check a text of the client. One statement reports the same error itself.
+    pub(super) fn check_text(
+        &self, sql: &str, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>,
+    ) -> Result<(), SqlError> {
+        if !has_several_statements(statements) || self.parseonly || self.fmtonly {
+            return Ok(());
+        }
+        self.check_once(sql, statements, parameters, true)
+    }
+
+    /// Check a procedure before its first statement. Its tables can have
+    /// changed since its creation.
+    pub(super) fn check_procedure(&self, definition: &str, procedure: &CreateProcedureStmt, called: &str) -> Result<(), SqlError> {
+        self.check_once(definition, &procedure.body, parameter_types(&procedure.params), false)
+            .map_err(|error| error.in_module(Some(called.into())))
+    }
+
+    /// Check the body of a module that a statement creates.
+    pub(super) fn check_new_module(&self, stmt: &Stmt) -> Result<(), SqlError> {
+        let (name, body, parameters) = match stmt {
+            Stmt::CreateProcedure(procedure) => (&procedure.name, &procedure.body, procedure.params.as_slice()),
+            Stmt::CreateTrigger(trigger) => (&trigger.name, &trigger.body, [].as_slice()),
+            Stmt::CreateFunction(function) => match &function.kind {
+                FunctionKind::Scalar { body, .. } | FunctionKind::MultiStatementTable { body, .. } =>
+                    (&function.name, body, function.params.as_slice()),
+                FunctionKind::InlineTable { .. } => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        self.check_compiled(body, parameter_types(parameters), true).map(drop)
+            .map_err(|error| error.in_module(Some(name.table_name().into())))
+    }
+
+    fn check_once(
+        &self, text: &str, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>, temps: bool,
+    ) -> Result<(), SqlError> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        (text, self.current_db_cached.as_str(), temps).hash(&mut hasher);
+        let key = hasher.finish();
+        let epoch = self.parse_cache.epoch();
+        {
+            let mut known = self.known_texts.borrow_mut();
+            if known.epoch != epoch || known.keys.len() >= 4096 {
+                *known = KnownTexts { epoch, keys: HashSet::new() };
+            } else if known.keys.contains(&key) {
+                return Ok(());
+            }
+        }
+        if !self.check_compiled(statements, parameters, temps)? {
+            self.known_texts.borrow_mut().keys.insert(key);
+        }
+        Ok(())
+    }
+
+    /// Check the names in the statements of a batch or a module. Returns true
+    /// where the result depends on temporary tables.
+    fn check_compiled(
+        &self, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>, temps: bool,
+    ) -> Result<bool, SqlError> {
+        // A log only has statements that ran.
+        if self.archiving_suppressed && self.replication_suppressed {
+            return Ok(false);
+        }
+        let mut variables = HashMap::new();
+        for (name, ty) in parameters {
+            if let Ok((ty, _)) = resolve_sql_type_alias(&self.conn, &ty) {
+                variables.insert(name.trim_start_matches('@').name_key(), ty);
+            }
+        }
+        let compiled = Compiled { variables, temps, private: std::cell::Cell::new(false) };
+        let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
+        let mut errors = Vec::new();
+        self.check_statements(statements, &mut errors);
+        let mut errors = errors.into_iter().rev();
+        let Some(last) = errors.next() else {
+            return Ok(self.compiled.borrow().as_ref().is_some_and(|c| c.private.get()));
+        };
+        Err(errors.fold(last, |next, error| error.followed_by(next)))
+    }
+
+    /// The variables of the batch that is checked have a type and no value.
+    pub(super) fn compiled_variable(&self, name: &str) -> Option<Option<(SqlType, SqlValue)>> {
+        self.compiled.borrow().as_ref().map(|c| c.variables.get(name).map(|ty| (ty.clone(), SqlValue::Null)))
+    }
+
+    /// Returns false where the rest of the batch uses another database.
+    fn check_statements(&self, statements: &StmtList, errors: &mut Vec<SqlError>) -> bool {
+        for (i, stmt) in statements.iter().enumerate() {
+            let start = errors.len();
+            let same_database = match stmt {
+                Stmt::UseDatabase { .. } => return false,
+                Stmt::If { condition, then_branch, else_branch } => {
+                    self.check(stmt, || self.bind_scalar_expression(condition).map(drop), errors);
+                    self.locate_errors(statements, i, &mut errors[start..]);
+                    self.check_statements(then_branch, errors)
+                        && else_branch.as_ref().is_none_or(|list| self.check_statements(list, errors))
+                }
+                Stmt::While { condition, body } => {
+                    self.check(stmt, || self.bind_scalar_expression(condition).map(drop), errors);
+                    self.locate_errors(statements, i, &mut errors[start..]);
+                    self.check_statements(body, errors)
+                }
+                Stmt::BeginEnd(body) => self.check_statements(body, errors),
+                Stmt::TryCatch { try_body, catch_body } =>
+                    self.check_statements(try_body, errors) && self.check_statements(catch_body, errors),
+                Stmt::Declare(variables) => {
+                    for variable in variables {
+                        if let Some(value) = &variable.init {
+                            self.check(stmt, || self.bind_scalar_expression(value).map(drop), errors);
+                        }
+                        if variable.table_type.is_none()
+                            && let Ok((ty, _)) = resolve_sql_type_alias(&self.conn, &variable.sql_type)
+                            && let Some(compiled) = self.compiled.borrow_mut().as_mut()
+                        {
+                            compiled.variables.insert(variable.name.trim_start_matches('@').name_key(), ty);
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    self.check(stmt, || self.bind_statement(stmt), errors);
+                    true
+                }
+            };
+            self.locate_errors(statements, i, &mut errors[start..]);
+            if !same_database {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn locate_errors(&self, statements: &StmtList, at: usize, errors: &mut [SqlError]) {
+        if let Some(line) = statements.line(at) {
+            errors.iter_mut().for_each(|error| error.locate(line, None));
+        }
+    }
+
+    /// Bind a statement when all its tables exist.
+    fn check(&self, stmt: &Stmt, bind: impl FnOnce() -> Result<(), SqlError>, errors: &mut Vec<SqlError>) {
+        let reads = stmt.reads();
+        if reads.scopes.iter().flat_map(|scope| &scope.tables).all(|table| self.resolves(table.name))
+            && let Err(mut error) = bind()
+            && COMPILE_ERRORS.contains(&error.number)
+        {
+            self.adapt_to_version(&mut error);
+            errors.push(error);
+        }
+    }
+
+    /// Whether the table is there before the batch runs. Another database
+    /// stays closed until a statement needs it. The catalog views here can
+    /// have fewer columns than those of the server, so they wait as well.
+    fn resolves(&self, name: &ObjectName) -> bool {
+        let table = name.table_name();
+        if table.starts_with('#') {
+            let compiled = self.compiled.borrow();
+            let Some(compiled) = compiled.as_ref() else { return false };
+            compiled.private.set(true);
+            return compiled.temps && self.find_temp_table(table).is_some();
+        }
+        !table.starts_with('@')
+            && name.db_name().is_none_or(|db| db.is_empty() || db.same_name(&self.current_db_cached))
+            && matches!(self.object_kind(name), Ok(Some(Kind::Table | Kind::View | Kind::Synonym)))
+    }
+
+    /// Only the storage engine knows whether a built-in function exists.
+    fn bind_query(&self, select: &SelectStmt) -> Result<(), SqlError> {
+        let bound = bind_select(select, &self.conn, self)?;
+        self.conn.prepare(&bound.sql).map(drop).map_err(|e| self.map_sqlite_err(e))
+    }
+
+    fn bind_statement(&self, stmt: &Stmt) -> Result<(), SqlError> {
+        match stmt {
+            Stmt::Select(select) => self.bind_query(select),
+            Stmt::SelectAssign(assign) => self.bind_query(&assigned_select(assign)),
+            Stmt::DeclareCursor { cursor, .. } => bind_select(&cursor.query, &self.conn, self).map(drop),
+            Stmt::SetVar { value, .. } | Stmt::Return(Some(value)) => self.bind_scalar_expression(value).map(drop),
+            Stmt::Insert(insert) if !matches!(insert.source, InsertSource::Exec(_)) && self.resolves(&insert.table) => {
+                if self.resolve_instead_of_target(&insert.table, TriggerEvent::Insert)?.is_some() {
+                    return Ok(());
+                }
+                let through = self.insert_through(insert)?;
+                bind_insert(through.as_ref().map_or(insert, |t| &t.stmt), &self.conn, self).map(drop)
+            }
+            Stmt::Update(update) => self.update_plan_sql(update).map(drop),
+            Stmt::Delete(delete) => self.delete_plan_sql(delete).map(drop),
+            Stmt::Merge(merge) => merged_rows(merge).iter()
+                .try_for_each(|query| bind_select(query, &self.conn, self).map(drop)),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn parameter_types(parameters: &[ProcParam]) -> impl Iterator<Item = (String, SqlType)> {
+    parameters.iter().filter(|p| p.table_type.is_none() && !p.is_cursor).map(|p| (p.name.clone(), p.sql_type.clone()))
+}
+
+/// Whether statements can run before one with an error.
+fn has_several_statements(statements: &StmtList) -> bool {
+    match statements.first() {
+        _ if statements.len() > 1 => true,
+        Some(Stmt::If { .. } | Stmt::While { .. } | Stmt::BeginEnd(_) | Stmt::TryCatch { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Queries that read the columns and expressions of a MERGE. Each clause sees
+/// the target, the source or both.
+fn merged_rows(merge: &MergeStmt) -> [SelectStmt; 3] {
+    let qualifier = merge.target_alias.clone().unwrap_or_else(|| merge.target.table_name().to_owned());
+    let column = |name: &String| Expr::CompoundIdent(vec![qualifier.clone(), name.clone()]);
+    let one = || Expr::Int("1".into());
+    let tested = |condition: &Expr| Expr::Case {
+        operand: None, when_clauses: vec![(condition.clone(), one())], else_clause: None,
+    };
+    let (mut both, mut of_target, mut of_source) = (vec![one()], vec![one()], vec![one()]);
+    for clause in &merge.when_clauses {
+        let (read, condition, action) = match clause {
+            MergeWhen::Matched { condition, action } => (&mut both, condition, Some(action)),
+            MergeWhen::NotMatchedBySource { condition, action } => (&mut of_target, condition, Some(action)),
+            MergeWhen::NotMatchedByTarget { condition, columns, values } => {
+                of_target.extend(columns.iter().map(column));
+                of_source.extend(values.iter().cloned());
+                (&mut of_source, condition, None)
+            }
+        };
+        read.extend(condition.iter().map(tested));
+        if let Some(MergeMatchedAction::Update(sets)) = action {
+            read.extend(sets.iter().flat_map(|(name, value)| [column(name), value.clone()]));
+        }
+    }
+    let target = TableFactor::Table {
+        name: merge.target.clone(), system_time: None, tablesample: None, hints: Vec::new(), alias: merge.target_alias.clone(),
+    };
+    let source = Join { join_type: JoinType::Inner, hint: None, right: merge.source.clone(), on: Some(merge.on.clone()) };
+    let query = |read: Vec<Expr>, factor: TableFactor, joins: Vec<Join>| assigned_select(&SelectAssignStmt {
+        ctes: merge.ctes.clone(),
+        distinct: false,
+        top: None,
+        assignments: read.into_iter().filter(|e| !matches!(e, Expr::Default)).map(|e| (String::new(), e)).collect(),
+        from: vec![TableRef { factor, joins }],
+        where_clause: None,
+        group_by: Vec::new(),
+        group_by_sets: None,
+        having: None,
+        order_by: Vec::new(),
+        offset: None,
+        fetch: None,
+        max_recursion: merge.max_recursion,
+    });
+    [query(both, target.clone(), vec![source]), query(of_target, target, Vec::new()), query(of_source, merge.source.clone(), Vec::new())]
+}
+
+/// The query of `SELECT @a = …`.
+pub(super) fn assigned_select(assign: &SelectAssignStmt) -> SelectStmt {
+    SelectStmt {
+        ctes: assign.ctes.clone(),
+        xml_namespaces: Vec::new(),
+        body: SetExpr::Query(QuerySpec {
+            distinct: assign.distinct,
+            top: assign.top.clone(),
+            projection: assign.assignments.iter()
+                .map(|(_, e)| SelectItem::Expr { expr: e.clone(), alias: None }).collect(),
+            into: None,
+            from: assign.from.clone(),
+            where_clause: assign.where_clause.clone(),
+            group_by: assign.group_by.clone(),
+            group_by_sets: assign.group_by_sets.clone(),
+            having: assign.having.clone(),
+            window_defs: Vec::new(),
+        }),
+        order_by: assign.order_by.clone(),
+        offset: assign.offset.clone(),
+        fetch: assign.fetch.clone(),
+        for_json: None,
+        for_xml: None,
+        max_recursion: assign.max_recursion,
+        query_hints: Default::default(),
+    }
+}

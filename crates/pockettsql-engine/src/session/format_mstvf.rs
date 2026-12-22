@@ -1478,9 +1478,9 @@ impl Session {
                     return Ok((tf.clone(), false));
                 }
                 let mut tf_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
-                for (i, p) in cf.params.iter().enumerate() {
+                let values = pockettsql_binder::binder::function_arguments(name, &cf.params, args, 3)?;
+                for (p, arg_expr) in cf.params.iter().zip(values) {
                     let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &p.sql_type)?;
-                    let arg_expr = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
                     let val = self.eval_expr_typed(&arg_expr, Some(&eff_ty))?;
                     tf_vars.insert(p.name.name_key(), (eff_ty, val));
                 }

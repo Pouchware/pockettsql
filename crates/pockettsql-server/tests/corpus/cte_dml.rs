@@ -449,6 +449,17 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["105", "1", "ß", "7838", "Ÿ", "181", "64257", "536", "537"]],
         },
         Scenario {
+            name: "merge_clauses_see_only_their_rows",
+            setup: "CREATE TABLE McT (id INT PRIMARY KEY, v INT, w INT DEFAULT 3); CREATE TABLE McS (id INT, v INT); INSERT McT (id, v) VALUES (1, 1), (8, 8), (9, 9); INSERT McS VALUES (1, 5), (2, 6), (3, 0)",
+            query: "MERGE McT t USING McS s ON t.id = s.id
+                    WHEN MATCHED AND s.v > 1 THEN UPDATE SET v = s.v, w = DEFAULT
+                    WHEN NOT MATCHED AND v > 0 THEN INSERT (id, v) VALUES (id + 10, v)
+                    WHEN NOT MATCHED BY SOURCE AND v = 9 THEN UPDATE SET v = v + 1
+                    WHEN NOT MATCHED BY SOURCE AND id = 8 THEN DELETE;
+                    SELECT id, v, w FROM McT ORDER BY id;",
+            expected_rows: vec![vec!["1", "5", "3"], vec!["9", "10", "3"], vec!["12", "6", "3"]],
+        },
+        Scenario {
             name: "translate_follows_the_collation",
             setup: "",
             query: "SELECT TRANSLATE('Alpha', 'abc', 'xyz'), TRANSLATE('Alpha', 'aA', '12'), TRANSLATE('ABC' COLLATE Latin1_General_CS_AS, 'abc', 'xyz'), TRANSLATE('[a]', '[]', '()');

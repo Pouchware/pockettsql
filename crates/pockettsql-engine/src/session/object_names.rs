@@ -59,7 +59,7 @@ fn duplicate_column(state: u8, column: &str, table: &str) -> SqlError {
 }
 
 impl Session {
-    fn object_kind(&self, name: &ObjectName) -> Result<Option<Kind>, SqlError> {
+    pub(super) fn object_kind(&self, name: &ObjectName) -> Result<Option<Kind>, SqlError> {
         let found: Option<String> = self.conn.prepare_cached(
             "SELECT o.kind FROM (
                  SELECT 'U' AS kind, schema_id, name FROM __sys_tables
@@ -135,8 +135,15 @@ impl Session {
         if (error.number, error.state) == (208, 1)
             && let Some(name) = error.message.strip_prefix("Invalid object name '").and_then(|m| m.strip_suffix("'."))
             && let Ok(name) = pockettsql_parser::parse_object_name(name)
-            && let Ok(Some(Kind::Procedure | Kind::Function | Kind::Sequence | Kind::Trigger)) = self.object_kind(&name)
+            && let Ok(Some(kind @ (Kind::Procedure | Kind::Function | Kind::Sequence | Kind::Trigger))) = self.object_kind(&name)
         {
+            let function = |ty| find_module(&self.conn, name.schema_name().unwrap_or("dbo"), name.table_name(), Some(ty));
+            if kind == Kind::Function && ["IF", "TF"].into_iter().any(|ty| matches!(function(ty), Ok(Some(_)))) {
+                error.number = 216;
+                error.state = 1;
+                error.message = format!("Parameters were not supplied for the function '{}'.", name.display());
+                return;
+            }
             error.state = 3;
         }
     }

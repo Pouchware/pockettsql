@@ -329,7 +329,8 @@ enum PendingMerge<'a> {
         rowid: i64,
         old: Vec<SqlValue>,
         action: &'a MergeMatchedAction,
-        source: &'a [SqlValue],
+        /// None for WHEN NOT MATCHED BY SOURCE.
+        source: Option<&'a [SqlValue]>,
     },
     Insert {
         columns: &'a [String],
@@ -395,7 +396,7 @@ fn execute_merge_inner(
                 for clause in &m.when_clauses {
                     if let MergeWhen::Matched { condition, action } = clause {
                         if let Some(cond) = condition
-                            && !eval_merge_condition(sess, cond, target, &old_vals, source, srow)?
+                            && !eval_merge_condition(sess, cond, target, Some(&old_vals), source, Some(srow))?
                         {
                             continue;
                         }
@@ -409,7 +410,7 @@ fn execute_merge_inner(
                                     "or use the GROUP BY clause to group the source rows."
                                 )));
                         }
-                        pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: srow });
+                        pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: Some(srow) });
                         break;
                     }
                 }
@@ -424,7 +425,7 @@ fn execute_merge_inner(
                 {
                     if let Some(cond) = condition
                         && !eval_merge_condition(
-                            sess, cond, target, &vec![SqlValue::Null; target.types().len()], source, srow)?
+                            sess, cond, target, None, source, Some(srow))?
                     {
                         continue;
                     }
@@ -452,11 +453,11 @@ fn execute_merge_inner(
             for clause in &m.when_clauses {
                 if let MergeWhen::NotMatchedBySource { condition, action } = clause {
                     if let Some(cond) = condition
-                        && !eval_merge_condition(sess, cond, target, &old_vals, source, &empty_src)?
+                        && !eval_merge_condition(sess, cond, target, Some(&old_vals), source, None)?
                     {
                         continue;
                     }
-                    pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: &empty_src });
+                    pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: None });
                     break;
                 }
             }
@@ -477,7 +478,7 @@ fn execute_merge_inner(
                     MergeMatchedAction::Delete => None,
                 };
                 old.truncate(tgt_meta.columns.len());
-                (MergeWrite::Existing { rowid, old, update }, row)
+                (MergeWrite::Existing { rowid, old, update }, row.unwrap_or(&empty_src))
             }
             PendingMerge::Insert { columns, values, source: row } => {
                 let assignment = evaluate_merge_insert(sess, tgt_meta, source, row, columns, values)?;
@@ -641,17 +642,33 @@ fn query_target_rows(
     query_rows(sess, sql, params, &tgt_meta.columns.iter().map(|c| &c.sql_type).collect::<Vec<_>>())
 }
 
+/// The rows that an expression of a clause sees, as common table expressions.
+/// WHEN NOT MATCHED has no target row, and BY SOURCE has no source row. Their
+/// columns are not in scope, so a plain name cannot be ambiguous.
+fn visible_rows(
+    target: &Target<'_>, tgt_vals: Option<&[SqlValue]>, source: &Source, src_vals: Option<&[SqlValue]>, params: &mut Vec<SqlValue>,
+) -> (Vec<ScopeColumn>, String, String) {
+    let (mut scope, mut ctes, mut from) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(values) = src_vals {
+        scope.extend(source.columns.iter().cloned());
+        ctes.push(source.row_cte(values, params));
+        from.push(SOURCE_ROW.to_owned());
+    }
+    if let Some(values) = tgt_vals {
+        scope.extend(target.scope(true));
+        ctes.push(target.row_cte(values, params));
+        from.push(sqlite_ident(target.alias));
+    }
+    (scope, ctes.join(", "), from.join(", "))
+}
+
 fn eval_merge_condition(
-    sess: &Session, cond: &Expr, target: &Target<'_>, tgt_vals: &[SqlValue], source: &Source, src_vals: &[SqlValue],
+    sess: &Session, cond: &Expr, target: &Target<'_>, tgt_vals: Option<&[SqlValue]>, source: &Source, src_vals: Option<&[SqlValue]>,
 ) -> Result<bool, SqlError> {
     let mut ctx = BindContext::new(sess.conn(), sess);
-    let source_cte = source.row_cte(src_vals, &mut ctx.params);
-    let target_cte = target.row_cte(tgt_vals, &mut ctx.params);
-    let mut scope = source.columns.clone();
-    scope.extend(target.scope(true));
+    let (scope, ctes, from) = visible_rows(target, tgt_vals, source, src_vals, &mut ctx.params);
     let b = lower_expr(cond, &mut ctx, &scope)?;
-    let sql = format!("WITH {source_cte}, {target_cte} SELECT CASE WHEN ({}) THEN 1 ELSE 0 END FROM {SOURCE_ROW}, {}",
-        b.sql, sqlite_ident(target.alias));
+    let sql = format!("WITH {ctes} SELECT CASE WHEN ({}) THEN 1 ELSE 0 END FROM {from}", b.sql);
     let flag: i64 = sess.conn()
         .query_row(&sql, rusqlite::params_from_iter(ctx.params.iter().map(sql_value_to_sqlite_param)), |r| r.get(0))
         .map_err(|e| sess.map_err(e))?;
@@ -659,14 +676,11 @@ fn eval_merge_condition(
 }
 
 fn evaluate_merge_update(
-    sess: &Session, target: &Target<'_>, old_vals: &[SqlValue], source: &Source, src_vals: &[SqlValue], sets: &[(String, Expr)],
+    sess: &Session, target: &Target<'_>, old_vals: &[SqlValue], source: &Source, src_vals: Option<&[SqlValue]>, sets: &[(String, Expr)],
 ) -> Result<MergeAssignment, SqlError> {
     let tgt_meta = target.table;
     let mut ctx = BindContext::new(sess.conn(), sess);
-    let src_cte = source.row_cte(src_vals, &mut ctx.params);
-    let tgt_cte = target.row_cte(old_vals, &mut ctx.params);
-    let mut scope = source.columns.clone();
-    scope.extend(target.scope(true));
+    let (scope, ctes, from) = visible_rows(target, Some(old_vals), source, src_vals, &mut ctx.params);
 
     let mut eval_proj = Vec::with_capacity(sets.len());
     let mut target_col_indices = Vec::with_capacity(sets.len());
@@ -688,12 +702,7 @@ fn evaluate_merge_update(
         target_col_indices.push(cidx);
     }
 
-    let eval_sql = format!(
-        "WITH {src_cte}, {tgt_cte} SELECT {} FROM {}, {}",
-        eval_proj.join(", "),
-        SOURCE_ROW,
-        sqlite_ident(target.alias)
-    );
+    let eval_sql = format!("WITH {ctes} SELECT {} FROM {from}", eval_proj.join(", "));
     evaluate_assignment(sess, tgt_meta, &eval_sql, &ctx.params, target_col_indices)
 }
 

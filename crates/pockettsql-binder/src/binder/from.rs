@@ -1,5 +1,5 @@
 use pockettsql_types::collation::Name;
-use pockettsql_parser::{SystemTimeClause, TableFuncCol, TableSample};
+use pockettsql_parser::{ProcParam, SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
 use super::select::{relation_names, validate_relation_names};
 use crate::expr::is_unicode;
@@ -85,24 +85,7 @@ pub(super) fn lower_table_ref(
                             && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                             && let FunctionKind::InlineTable { query } = &cf.kind
                         {
-                            let mut subst = HashMap::new();
-                            for (i, p) in cf.params.iter().enumerate() {
-                                let arg_e = args
-                                    .get(i)
-                                    .cloned()
-                                    .or_else(|| p.default.clone())
-                                    .unwrap_or(Expr::Null);
-                                let bound_arg = if matches!(arg_e, Expr::Null) {
-                                    arg_e
-                                } else {
-                                    Expr::Cast {
-                                        expr: Box::new(arg_e),
-                                        sql_type: p.sql_type.clone(),
-                                        is_try: false,
-                                    }
-                                };
-                                subst.insert(p.name.name_key(), bound_arg);
-                            }
+                            let subst = inline_arguments(name, &cf.params, args)?;
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) =
@@ -125,6 +108,7 @@ pub(super) fn lower_table_ref(
                         {
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) = lower_mstvf_table_factor(
+                                name,
                                 &m,
                                 cf,
                                 args,
@@ -515,7 +499,37 @@ fn lower_apply_values(
     Ok((sql, scope))
 }
 
+/// The arguments of a call, with the declared defaults for DEFAULT. A call of
+/// a function names every parameter. The state of an error tells the place.
+pub fn function_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr], state: u8) -> Result<Vec<Expr>, SqlError> {
+    let shown = name.display();
+    match args.len().cmp(&params.len()) {
+        std::cmp::Ordering::Less => return Err(SqlError::new(313, 16, state, format!(
+            "An insufficient number of arguments were supplied for the procedure or function {shown}."))),
+        std::cmp::Ordering::Greater => return Err(SqlError::new(8144, 16, state, format!(
+            "Procedure or function {shown} has too many arguments specified."))),
+        std::cmp::Ordering::Equal => {}
+    }
+    Ok(params.iter().zip(args).map(|(param, arg)| match arg {
+        Expr::Default => param.default.clone().unwrap_or(Expr::Null),
+        Expr::Ident(word) if word.eq_ignore_ascii_case("DEFAULT") => param.default.clone().unwrap_or(Expr::Null),
+        _ => arg.clone(),
+    }).collect())
+}
+
+/// The arguments of an inline function in place of its parameters.
+fn inline_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr]) -> Result<HashMap<String, Expr>, SqlError> {
+    Ok(params.iter().zip(function_arguments(name, params, args, 3)?).map(|(param, arg)| {
+        let value = match arg {
+            Expr::Null => arg,
+            _ => Expr::Cast { expr: Box::new(arg), sql_type: param.sql_type.clone(), is_try: false },
+        };
+        (param.name.name_key(), value)
+    }).collect())
+}
+
 fn lower_mstvf_table_factor(
+    name: &ObjectName,
     m: &ModuleMeta,
     cf: &pockettsql_parser::CreateFunctionStmt,
     args: &[Expr],
@@ -531,19 +545,8 @@ fn lower_mstvf_table_factor(
     let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
     sql_args.push(format!("?{s_idx}"));
     sql_args.push(format!("?{n_idx}"));
-    for (i, p) in cf.params.iter().enumerate() {
-        let explicit = args.get(i).and_then(|e| match e {
-            Expr::Default => None,
-            Expr::Ident(s) if s.eq_ignore_ascii_case("DEFAULT") => None,
-            other => Some(other),
-        });
-        if let Some(arg_e) = explicit {
-            sql_args.push(lower_expr(arg_e, ctx, arg_scope)?.sql);
-        } else if let Some(def_e) = &p.default {
-            sql_args.push(lower_expr(def_e, ctx, arg_scope)?.sql);
-        } else {
-            sql_args.push("NULL".into());
-        }
+    for arg in function_arguments(name, &cf.params, args, 3)? {
+        sql_args.push(lower_expr(&arg, ctx, arg_scope)?.sql);
     }
     let q_ident = sqlite_ident(qual);
     let sql = format!(
@@ -1552,20 +1555,7 @@ fn lower_table_function(
                 && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                 && let FunctionKind::InlineTable { query } = &cf.kind
             {
-                let mut subst = HashMap::new();
-                for (i, p) in cf.params.iter().enumerate() {
-                    let arg_e = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
-                    let bound_arg = if matches!(arg_e, Expr::Null) {
-                        arg_e
-                    } else {
-                        Expr::Cast {
-                            expr: Box::new(arg_e),
-                            sql_type: p.sql_type.clone(),
-                            is_try: false,
-                        }
-                    };
-                    subst.insert(p.name.name_key(), bound_arg);
-                }
+                let subst = inline_arguments(name, &cf.params, args)?;
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
                 let scope = sub
@@ -1599,6 +1589,7 @@ fn lower_table_function(
                 && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
             {
                 return lower_mstvf_table_factor(
+                    name,
                     &m,
                     cf,
                     args,

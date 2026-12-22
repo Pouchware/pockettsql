@@ -410,6 +410,7 @@ impl Session {
         }
         self.validate_catalog_scope(stmt)?;
         self.check_object_names(stmt)?;
+        self.check_new_module(stmt)?;
         if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
                 Stmt::CreateTable(_) | Stmt::Select(_) => Some("CREATE TABLE"),

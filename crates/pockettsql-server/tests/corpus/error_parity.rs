@@ -24,6 +24,47 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["147", "15", "1"], vec!["147", "15", "1"], vec!["1015", "15", "1"], vec!["144", "15", "1"], vec!["130", "15", "1"], vec!["157", "15", "1"], vec!["5310", "15", "1"], vec!["4108", "15", "1"], vec!["4109", "15", "1"], vec!["162", "15", "1"], vec!["7"], vec!["5", "11"], vec!["5", "20"]],
         },
         Scenario {
+            name: "a_batch_finds_wrong_names_before_it_runs",
+            setup: "CREATE TABLE CcT (a INT); CREATE TABLE CcU (a INT, b INT)",
+            query: "BEGIN TRY EXEC('INSERT CcT VALUES (1); SELECT nope FROM CcT') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (2); IF 1 = 0 SELECT nope FROM CcT') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (3); SELECT x.a FROM CcT x JOIN CcT y ON y.nope = x.a') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (4); UPDATE CcT SET a = 1 WHERE nope = 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (5); DELETE x FROM CcT x WHERE x.nope = 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (6); INSERT CcT VALUES (1, 2)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (7); DECLARE @i INT = (SELECT nope FROM CcT)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (8); ALTER TABLE CcT ADD c INT; SELECT c FROM CcT') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (9); BEGIN TRY SELECT nope FROM CcT END TRY BEGIN CATCH SELECT 0 END CATCH') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT COUNT(*), COL_LENGTH('CcT', 'c') FROM CcT;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (10); SELECT nope FROM CcMissing') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('INSERT CcT VALUES (11); CREATE TABLE CcNew (a INT); SELECT nope FROM CcNew') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT a FROM CcT ORDER BY a;
+                    BEGIN TRY EXEC('CREATE PROCEDURE CcP AS SELECT nope FROM CcT') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    EXEC('CREATE PROCEDURE CcQ AS INSERT CcT VALUES (12); SELECT b FROM CcU'); EXEC('ALTER TABLE CcU DROP COLUMN b');
+                    BEGIN TRY EXEC CcQ END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    SELECT OBJECT_ID('CcP'), COUNT(*) FROM CcT;",
+            expected_rows: vec![
+                vec!["207"], vec!["207"], vec!["207"], vec!["207"], vec!["207"], vec!["213"], vec!["207"], vec!["207"], vec!["207"],
+                vec!["0", "NULL"], vec!["208"], vec!["207"], vec!["10"], vec!["11"], vec!["207"], vec!["207"], vec!["NULL", "2"],
+            ],
+        },
+        Scenario {
+            name: "a_function_call_names_every_argument",
+            setup: "EXEC('CREATE FUNCTION dbo.CcI(@a INT, @b INT = 5) RETURNS TABLE AS RETURN SELECT @a AS a, @b AS b');
+                    EXEC('CREATE FUNCTION dbo.CcM(@a INT, @b INT = 6) RETURNS @r TABLE (a INT, b INT) AS BEGIN INSERT @r VALUES (@a, @b); RETURN END');
+                    EXEC('CREATE FUNCTION dbo.CcS(@a INT, @b INT = 7) RETURNS INT AS BEGIN RETURN @a + @b END')",
+            query: "SELECT a, b FROM dbo.CcI(1, DEFAULT); SELECT a, b FROM dbo.CcM(1, DEFAULT); SELECT dbo.CcS(1, DEFAULT);
+                    SELECT f.b, g.b FROM (VALUES (1)) v (x) CROSS APPLY dbo.CcI(v.x, DEFAULT) f CROSS APPLY dbo.CcM(v.x, DEFAULT) g;
+                    BEGIN TRY EXEC('SELECT * FROM dbo.CcI(1)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('SELECT * FROM dbo.CcM(1)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('SELECT dbo.CcS(1)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('SELECT * FROM dbo.CcI(1, 2, 3)') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+                    BEGIN TRY EXEC('SELECT * FROM dbo.CcI') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;",
+            expected_rows: vec![
+                vec!["1", "5"], vec!["1", "6"], vec!["8"], vec!["5", "6"], vec!["313"], vec!["313"], vec!["313"], vec!["8144"], vec!["216"],
+            ],
+        },
+        Scenario {
             name: "err_parity_divide_by_zero",
             setup: "",
             query: "BEGIN TRY SELECT 1 / 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",

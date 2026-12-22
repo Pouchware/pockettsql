@@ -26,7 +26,7 @@ pub use cursor::{CursorShape, CursorSource, cursor_shape};
 mod describe;
 mod dml;
 mod from;
-pub use from::is_value_rowset;
+pub use from::{function_arguments, is_value_rowset};
 mod group_windows;
 mod indexed_views;
 pub use indexed_views::IndexedView;

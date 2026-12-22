@@ -351,19 +351,12 @@ fn lower_call_body(
             && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
             && let FunctionKind::Scalar { return_type, body } = &cf.kind
         {
-            let mut subst: HashMap<String, Expr> = HashMap::new();
-            for (i, p) in cf.params.iter().enumerate() {
-                let explicit = args.get(i).and_then(|a| match a {
-                    FunctionArg::Expr(Expr::Default) => None,
-                    FunctionArg::Expr(Expr::Ident(s)) if s.eq_ignore_ascii_case("DEFAULT") => None,
-                    FunctionArg::Expr(e) => Some(e.clone()),
-                    FunctionArg::Star => None,
-                });
-                let arg_expr = explicit
-                    .or_else(|| p.default.clone())
-                    .unwrap_or(Expr::Null);
-                subst.insert(p.name.name_key(), arg_expr);
-            }
+            let given: Vec<Expr> = args.iter().map(|arg| match arg {
+                FunctionArg::Expr(e) => e.clone(),
+                FunctionArg::Star => Expr::Null,
+            }).collect();
+            let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
+            let mut subst: HashMap<String, Expr> = cf.params.iter().map(|p| p.name.name_key()).zip(values.iter().cloned()).collect();
             if let Some(ret_e) = extract_scalar_udf_return(body, &mut subst) {
                 let mut be = lower_expr(&ret_e, ctx, scope)?;
                 be.sql_type = return_type.clone();
@@ -374,20 +367,8 @@ fn lower_call_body(
             let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
             sql_args.push(format!("?{s_idx}"));
             sql_args.push(format!("?{n_idx}"));
-            for (i, p) in cf.params.iter().enumerate() {
-                let explicit = args.get(i).and_then(|a| match a {
-                    FunctionArg::Expr(Expr::Default) => None,
-                    FunctionArg::Expr(Expr::Ident(s)) if s.eq_ignore_ascii_case("DEFAULT") => None,
-                    FunctionArg::Expr(e) => Some(e.clone()),
-                    FunctionArg::Star => None,
-                });
-                if let Some(arg_e) = explicit {
-                    sql_args.push(lower_expr(&arg_e, ctx, scope)?.sql);
-                } else if let Some(def_e) = &p.default {
-                    sql_args.push(lower_expr(def_e, ctx, scope)?.sql);
-                } else {
-                    sql_args.push("NULL".into());
-                }
+            for value in &values {
+                sql_args.push(lower_expr(value, ctx, scope)?.sql);
             }
             return Ok(BoundExpr {
                 sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),

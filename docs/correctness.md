@@ -4727,6 +4727,32 @@ Known differences: error and information messages stay in English in every langu
 Which one of several equal values `DISTINCT`, `GROUP BY`, `MIN` and `MAX` return can differ, the
 server does not define it.
 
+### Errors before a batch runs
+
+Measured on SQL Server 2022. The server binds every statement of a batch whose tables exist before it
+runs the first one, also in a branch that does not run and inside `TRY`. A wrong column, a wrong number
+of columns, a type clash or a misplaced aggregate then stops the whole batch. The same holds for the
+text of `EXEC('...')` and `sp_executesql`, for `CREATE PROCEDURE`, `CREATE FUNCTION` and
+`CREATE TRIGGER`, and for a procedure whose tables changed since its creation. Earlier versions ran the
+statements before the wrong one and kept their changes. A statement on a table that does not exist yet
+still waits until it runs, so the statements before it take effect.
+
+`ALTER TABLE t ADD c INT; SELECT c FROM t` in one batch therefore gives 207 and does not change the
+table, as on the server.
+
+A call of a function has to name every parameter (313, 8144), and `DEFAULT` uses the declared value.
+Earlier versions gave NULL to a table function for `DEFAULT`. A table function without parentheses gives 216.
+
+Known differences: these statements report their errors only when they run:
+
+- a statement that uses a table variable, an `OUTPUT` clause of `MERGE`, `inserted` or `deleted`, a catalog view, or a table of another database;
+- statements after `USE`.
+
+A statement with several wrong names reports the first one only.
+
+`WHEN NOT MATCHED` of `MERGE` sees only the columns of the source, and `BY SOURCE` only those of the
+target. Earlier versions gave 209 for a column name that both have.
+
 ### Message texts, default arguments and @@IDENTITY
 
 Measured on SQL Server 2022.

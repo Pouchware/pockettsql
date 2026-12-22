@@ -3,6 +3,28 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "text_functions_do_not_keep_a_fixed_length",
+            setup: "CREATE TABLE FixedText (a CHAR(5), b NCHAR(5)); INSERT FixedText VALUES ('ab', N'cd');",
+            query: "SELECT RTRIM(a) AS a, LTRIM(b) AS b, UPPER(a) AS c, REVERSE(a) AS d, REVERSE(b) AS e, TRIM(b) AS f, COALESCE(b, 'q') AS g INTO LooseText FROM FixedText;
+                    SELECT DATALENGTH(a) AS a, DATALENGTH(b) AS b, DATALENGTH(c) AS c, DATALENGTH(d) AS d, DATALENGTH(e) AS e, DATALENGTH(f) AS f, DATALENGTH(g) AS g FROM LooseText;
+                    SELECT name, TYPE_NAME(system_type_id) AS t, max_length FROM sys.columns WHERE object_id = OBJECT_ID('LooseText') ORDER BY column_id;
+                    SELECT DATALENGTH(q) AS n FROM (SELECT CAST('a' AS CHAR(3)) AS q UNION ALL SELECT CAST('b' AS CHAR(6))) x;
+                    SELECT REVERSE('abc') AS a, REVERSE(123) AS b, UPPER(NULL) AS c;",
+            expected_rows: vec![
+                vec!["2", "10", "5", "5", "10", "4", "10"],
+                vec!["a", "varchar", "5"],
+                vec!["b", "nvarchar", "10"],
+                vec!["c", "varchar", "5"],
+                vec!["d", "varchar", "5"],
+                vec!["e", "nvarchar", "10"],
+                vec!["f", "nvarchar", "10"],
+                vec!["g", "nvarchar", "10"],
+                vec!["6"],
+                vec!["6"],
+                vec!["cba", "321", "NULL"],
+            ],
+        },
+        Scenario {
             name: "a_row_gets_one_value_from_a_sequence",
             setup: "CREATE SEQUENCE SeqRow START WITH 1; CREATE TABLE SeqRows (id INT, a INT, b INT DEFAULT (NEXT VALUE FOR SeqRow), c INT DEFAULT (NEXT VALUE FOR SeqRow)); CREATE TABLE SeqSrc (id INT); INSERT SeqSrc VALUES (1), (2), (3);",
             query: "SELECT NEXT VALUE FOR SeqRow AS a, NEXT VALUE FOR dbo.SeqRow AS b;

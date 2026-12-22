@@ -659,6 +659,7 @@ fn normalize_set_operand(
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
         src.sql_type != dst.sql_type && (
             dst.sql_type == SqlType::Xml
+                || (matches!(dst.sql_type, SqlType::Char(_) | SqlType::NChar(_)) && src.sql_type.is_string())
                 || dst.sql_type.common_temporal(&src.sql_type).is_some()
             || (crate::expr::is_binary_value(&src.sql_type) && !crate::expr::is_binary_value(&dst.sql_type))
             || (dst.sql_type.is_numeric()

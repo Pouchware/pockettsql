@@ -480,6 +480,16 @@ Differences that remain:
 - `EXEC` accepts `NEXT VALUE FOR` as an argument (102). The warning 11729 is missing.
 - `ROLLBACK` to a savepoint does not restore a changed definition.
 
+### Text functions on char and nchar
+
+Measured on SQL Server 2022 and 2025. `RTRIM`, `LTRIM`, `TRIM`, `UPPER`, `LOWER` and `REVERSE` return
+varchar or nvarchar with the length of their input. Earlier versions kept char, so `SELECT ... INTO`
+stored the trailing spaces again, and gave `REVERSE` nvarchar(max). A set operation pads a value to
+the longer char. `COALESCE` of an nchar and a longer char does not pad yet.
+
+`HOST_NAME()`, `APP_NAME()` and `PROGRAM_NAME()` show the names that the client has sent. Earlier
+versions returned a constant.
+
 ### TOP and identity scope
 
 The complete serial workspace at 6d029c3 passed 249 tests. Subsequent

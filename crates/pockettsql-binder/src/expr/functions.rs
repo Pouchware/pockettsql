@@ -1242,16 +1242,18 @@ fn lower_call_body(
             let input = arg_sqls.first().map(String::as_str).unwrap_or("NULL");
             BoundExpr {
                 sql: format!("{udf}({input}, {locale})"),
-                sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
+                sql_type: varying_text(arg_types.first()),
                 nullable: true,
             }
         }
         "LTRIM" | "RTRIM" | "TRIM" => BoundExpr {
             sql: format!("{fn_upper}({})", arg_sqls.join(", ")),
-            sql_type: arg_types
-                .first()
-                .cloned()
-                .unwrap_or(SqlType::NVarChar(None)),
+            sql_type: varying_text(arg_types.first()),
+            nullable: true,
+        },
+        "REVERSE" if arg_sqls.len() == 1 => BoundExpr {
+            sql: format!("tsql_reverse({})", arg_sqls[0]),
+            sql_type: varying_text(arg_types.first()),
             nullable: true,
         },
         "YEAR" => BoundExpr {
@@ -1795,10 +1797,10 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "HOST_NAME" | "APP_NAME" => BoundExpr {
-            sql: "'pockettsql-client'".into(),
+        "HOST_NAME" | "APP_NAME" | "PROGRAM_NAME" => BoundExpr {
+            sql: if fn_upper == "HOST_NAME" { "tsql_host_name()" } else { "tsql_app_name()" }.into(),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
+            nullable: true,
         },
         "USER_NAME" => {
             if arg_sqls.is_empty() {
@@ -2314,6 +2316,17 @@ fn check_large_argument(function: &str, position: usize, ty: &SqlType, text: boo
     }
 }
 
+/// The result of a function that can change the length of its text. A result
+/// of fixed length would get its trailing spaces back.
+fn varying_text(input: Option<&SqlType>) -> SqlType {
+    match input.map(SqlType::implicit_text_input) {
+        Some(SqlType::Char(n)) => SqlType::VarChar(Some(n)),
+        Some(SqlType::NChar(n)) => SqlType::NVarChar(Some(n)),
+        None | Some(SqlType::Null) => SqlType::VarChar(Some(1)),
+        Some(ty) => ty,
+    }
+}
+
 // Argument positions that SQL Server converts to character data.
 fn takes_text(function: &str, position: usize) -> bool {
     match function {
@@ -2387,7 +2400,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
-        ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
         ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(4)), true),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
         ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),

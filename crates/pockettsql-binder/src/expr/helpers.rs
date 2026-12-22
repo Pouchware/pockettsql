@@ -696,7 +696,8 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
         };
         let width = width(&cur).zip(width(next)).map(|(a, b)| a.max(b));
         return match (&cur, next) {
-            (SqlType::NVarChar(_), _) | (_, SqlType::NVarChar(_)) =>
+            (SqlType::NVarChar(_), _) | (_, SqlType::NVarChar(_))
+            | (SqlType::NChar(_), SqlType::VarChar(_)) | (SqlType::VarChar(_), SqlType::NChar(_)) =>
                 SqlType::NVarChar(width.map(|n| n.min(4000))),
             (SqlType::NChar(_), _) | (_, SqlType::NChar(_)) =>
                 width.map_or(SqlType::NVarChar(None), |n| SqlType::NChar(n.min(4000))),

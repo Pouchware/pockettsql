@@ -514,6 +514,9 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
     if source == target || *source == SqlType::Null {
         return sql;
     }
+    if matches!(target, SqlType::Char(_) | SqlType::NChar(_)) && source.is_string() {
+        return format!("tsql_convert('{}', {sql}, 0, 0{})", target.serialize_spec(), conversion_source(source, target));
+    }
     if *target == SqlType::Xml && source.is_string() {
         return format!("tsql_convert('XML', {sql}, 0, 0{})", conversion_source(source, target));
     }

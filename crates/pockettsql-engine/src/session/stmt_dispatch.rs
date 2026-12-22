@@ -2366,7 +2366,7 @@ fn check_sequence(shown: &str, increment: i64, min: i64, max: i64, cache: Option
         return error(11705, format!("The minimum value for sequence object '{shown}' must be less than its maximum value."));
     }
     if i128::from(increment).unsigned_abs() > (i128::from(max) - i128::from(min)).unsigned_abs() {
-        return error(11701, format!("The absolute value of the increment for sequence object '{shown}' must be less than or equal to the difference between the minimum and maximum value of the sequence object."));
+        return Err(SqlError::new(11701, 16, 2, format!("The absolute value of the increment for sequence object '{shown}' must be less than or equal to the difference between the minimum and maximum value of the sequence object.")));
     }
     if cache.is_some_and(|size| size <= 0) {
         return error(11706, format!("The cache size for sequence object '{shown}' must be greater than 0."));

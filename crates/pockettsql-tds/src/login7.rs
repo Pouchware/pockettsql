@@ -4,6 +4,7 @@ pub struct Login7Request {
     pub username: String,
     pub password: String,
     pub database: String,
+    pub host_name: String,
     pub app_name: String,
     pub feature_ext: bool,
     pub column_encryption: bool,
@@ -29,6 +30,7 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
 
     let username = read_utf16_pair(payload, 40);
     let password = read_obf_password_pair(payload, 44);
+    let host_name = read_utf16_pair(payload, 36);
     let app_name = read_utf16_pair(payload, 48);
     let database = read_utf16_pair(payload, 68);
 
@@ -44,6 +46,7 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
         username,
         password,
         database,
+        host_name,
         app_name,
         feature_ext,
         column_encryption,

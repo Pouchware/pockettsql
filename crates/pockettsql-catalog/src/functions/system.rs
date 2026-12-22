@@ -97,6 +97,10 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_hid = Arc::clone(&runtime);
+    let names = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_host_name", 0, move |_ctx| Ok(names.read().host_name.clone()))?;
+    let names = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_app_name", 0, move |_ctx| Ok(names.read().app_name.clone()))?;
     reg_fn(conn, "tsql_host_id", 0, move |_ctx| {
         Ok(Value::Text(rt_hid.read().host_id.clone()))
     })?;

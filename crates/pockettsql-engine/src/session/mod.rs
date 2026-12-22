@@ -1088,6 +1088,13 @@ impl Session {
         });
     }
 
+    /// HOST_NAME() and APP_NAME() as the client has sent them.
+    pub fn set_client_names(&self, host: &str, app: &str) {
+        let mut rt = self.runtime.write();
+        rt.host_name = host.to_owned();
+        rt.app_name = app.to_owned();
+    }
+
     pub fn set_network_endpoints(&self, local_ip: String, local_port: i32, client_ip: String) {
         let mut rt = self.runtime.write();
         rt.local_net_address = local_ip;

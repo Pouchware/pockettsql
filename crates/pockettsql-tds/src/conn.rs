@@ -591,6 +591,7 @@ pub async fn handle_connection_with_limits(
         };
         let session = match auth_res {
             Ok(s) => {
+                s.set_client_names(&req.host_name, &req.app_name);
                 if let Some(lsa) = local_sa {
                     let c_ip = peer_ip
                         .map(|ip| ip.to_string())

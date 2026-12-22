@@ -323,7 +323,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Text(util::replace_text(&text, &from, &to, coll, &ty)))
         })?;
     }
-    reg_det(conn, "tsql_translate", 3, |ctx| {
+    reg_det(conn, "tsql_translate", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -331,11 +331,15 @@ pub(super) fn register_string_and_convert_udfs(
         let from_chars: Vec<char> = value_ref_to_string(ctx.get_raw(1)).chars().collect();
         let to_chars: Vec<char> = value_ref_to_string(ctx.get_raw(2)).chars().collect();
         if from_chars.len() != to_chars.len() {
-            return Err(rusqlite::Error::UserFunctionError("The second and third arguments of the TRANSLATE built-in function must contain an equal number of characters.".into()));
+            return Err(tsql_udf_err(9828, 16, 1, "The second and third arguments of the TRANSLATE built-in function must contain an equal number of characters."));
         }
+        let coll = ctx.get_raw(3).as_str().ok().and_then(pockettsql_types::Collation::from_name)
+            .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid TRANSLATE collation."))?;
+        let same = |a: char, b: char| a == b
+            || coll.compare(a.encode_utf8(&mut [0; 4]), b.encode_utf8(&mut [0; 4])) == std::cmp::Ordering::Equal;
         let mut out = String::with_capacity(s.len());
         for ch in s.chars() {
-            if let Some(pos) = from_chars.iter().position(|c| *c == ch) {
+            if let Some(pos) = from_chars.iter().position(|c| same(*c, ch)) {
                 out.push(to_chars[pos]);
             } else {
                 out.push(ch);

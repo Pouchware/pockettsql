@@ -4716,6 +4716,11 @@ Known differences:
 
 - A recursive member that reads the CTE in a derived table fails with 50000.
 - `GROUP BY ALL` with a WHERE clause is refused (102).
+- An integer literal in a set operation beside a decimal counts ten digits: `SELECT d UNION ALL SELECT 0`
+  gives `decimal(13,3)` for a `decimal(10,3)`, not `decimal(10,3)`. `COALESCE`, `IIF`, `CASE`,
+  `CHOOSE`, `GREATEST`, `LEAST` and `VALUES` count the digits of the literal.
+- Full-width characters differ from the plain ones (`N'ａ' <> N'a'`) in the `SQL_` collations. SQL Server
+  compares nvarchar by the Windows rules there.
 - `CREATE RULE`, numbered procedures (`p;2`), `READTEXT`, `UPDATETEXT`, `WRITETEXT` and `COLUMN_SET` are refused.
 
 ### Columnstore and XML indexes, DROP_EXISTING

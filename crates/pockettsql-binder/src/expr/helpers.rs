@@ -759,16 +759,37 @@ pub(super) fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
 /// Literal integers contribute their own precision when combined with a
 /// decimal. Explicitly typed INT expressions contribute all ten digits.
 fn decimal_operand(expr: &Expr, ty: &SqlType, parameterized: bool) -> (i32, i32) {
-    if !parameterized && *ty == SqlType::Int {
-        let literal = match expr {
-            Expr::Unary { op: UnaryOp::Plus | UnaryOp::Minus, expr } => expr.as_ref(),
-            other => other,
-        };
-        if let Expr::Int(text) = literal {
-            return (i32::try_from(text.trim_start_matches('0').len()).unwrap_or(10).max(1), 0);
-        }
+    if !parameterized && *ty == SqlType::Int
+        && let Some(digits) = literal_digits(expr)
+    {
+        return (digits, 0);
     }
     ty.precision_and_scale()
+}
+
+fn literal_digits(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::Unary { op: UnaryOp::Plus | UnaryOp::Minus, expr } => literal_digits(expr),
+        Expr::Int(text) => Some(i32::try_from(text.trim_start_matches('0').len()).unwrap_or(10).max(1)),
+        _ => None,
+    }
+}
+
+/// An integer literal is as wide as its digits when the common type of the
+/// values is a decimal. True if there is one: its conversion makes the result
+/// nullable.
+pub(crate) fn fit_integer_literals<'a>(values: impl IntoIterator<Item = &'a Expr>, types: &mut [SqlType]) -> bool {
+    let mut fitted = false;
+    if !types.iter().any(|ty| matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. })) {
+        return fitted;
+    }
+    for (value, ty) in values.into_iter().zip(types) {
+        if *ty == SqlType::Int && let Some(digits) = literal_digits(value) {
+            *ty = SqlType::Numeric { precision: u8::try_from(digits).unwrap_or(38), scale: 0 };
+            fitted = true;
+        }
+    }
+    fitted
 }
 
 /// Money keeps its scale unless a decimal operand widens the result.

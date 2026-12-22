@@ -969,8 +969,9 @@ fn lower_call_body(
                     "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
             }
             super::convert_binary_branches(&mut arg_sqls, &mut arg_types)?;
+            let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
             let result = conditional_result(
-                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, coalesce_nullable.unwrap_or(true),
+                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, fitted || coalesce_nullable.unwrap_or(true),
             );
             let values = args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None,
@@ -983,23 +984,17 @@ fn lower_call_body(
                 return Err(super::null_case_error());
             }
             super::convert_binary_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
+            let fitted = super::fit_integer_literals(plain_arguments(&args[1..3]), &mut arg_types[1..3]);
             conditional_result(
                 ctx,
                 format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
                 &arg_types[1..3],
-                nullable_iif_branch,
+                fitted || nullable_iif_branch,
             )
         }
         "CHOOSE" => {
             super::convert_binary_branches(&mut arg_sqls[1..], &mut arg_types[1..])?;
-            // An integer literal is as wide as its digits beside a decimal.
-            if arg_types[1..].iter().any(SqlType::is_decimal) {
-                for (arg, ty) in args[1..].iter().zip(&mut arg_types[1..]) {
-                    if let FunctionArg::Expr(Expr::Int(n)) = arg {
-                        *ty = SqlType::Numeric { precision: u8::try_from(n.len()).unwrap_or(38), scale: 0 };
-                    }
-                }
-            }
+            super::fit_integer_literals(plain_arguments(&args[1..]), &mut arg_types[1..]);
             let index = string_position(&arg_sqls[0], &arg_types[0]);
             let branches: String = arg_sqls[1..].iter().enumerate()
                 .map(|(i, sql)| format!(" WHEN {} THEN ({sql})", i + 1)).collect();
@@ -1220,15 +1215,18 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "TRANSLATE" => BoundExpr {
-            sql: format!("tsql_translate({})", arg_sqls.join(", ")),
-            sql_type: match arg_types.first() {
-                Some(large @ (SqlType::VarChar(None) | SqlType::NVarChar(None))) => large.clone(),
-                _ if arg_types.iter().any(is_unicode) => SqlType::NVarChar(Some(4000)),
-                _ => SqlType::VarChar(Some(8000)),
-            },
-            nullable: true,
-        },
+        "TRANSLATE" => {
+            let coll = helpers::comparison_collation(plain_arguments(args), "translate", ctx)?;
+            BoundExpr {
+                sql: format!("tsql_translate({}, '{coll}')", arg_sqls.join(", ")),
+                sql_type: match arg_types.first() {
+                    Some(large @ (SqlType::VarChar(None) | SqlType::NVarChar(None))) => large.clone(),
+                    _ if arg_types.iter().any(is_unicode) => SqlType::NVarChar(Some(4000)),
+                    _ => SqlType::VarChar(Some(8000)),
+                },
+                nullable: true,
+            }
+        }
         "CHANGE_TRACKING_MIN_VALID_VERSION" => {
             let oid_sql = arg_sqls.first().map(String::as_str).unwrap_or("0");
             BoundExpr {
@@ -1761,6 +1759,7 @@ fn lower_call_body(
             if arg_types.is_empty() {
                 return Err(SqlError::new(174, 15, 1, format!("{fn_upper} requires at least one argument.")));
             }
+            let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
             let ret_ty = extrema_type(&arg_types)?;
             let mode = if ret_ty.is_string() {
                 let coll = args.iter().find_map(|arg| match arg {
@@ -1793,7 +1792,7 @@ fn lower_call_body(
             BoundExpr {
                 sql: if ret_ty == SqlType::UniqueIdentifier { format!("tsql_guid_value({sql})") } else { sql },
                 sql_type: ret_ty,
-                nullable: nullable_argument,
+                nullable: fitted || nullable_argument,
             }
         }
         "OBJECTPROPERTY" => {
@@ -2176,7 +2175,7 @@ fn lower_call_body(
         "APPROX_COUNT_DISTINCT" => BoundExpr {
             sql: format!("COUNT(DISTINCT {})", arg_sqls.join(", ")),
             sql_type: SqlType::BigInt,
-            nullable: false,
+            nullable: true,
         },
         "VECTOR_NORM" => {
             if ctx.vars.compat_level() < 170 {
@@ -2380,6 +2379,13 @@ fn takes_text(function: &str, position: usize) -> bool {
     }
 }
 
+fn plain_arguments(args: &[FunctionArg]) -> impl Iterator<Item = &Expr> + Clone {
+    args.iter().map(|arg| match arg {
+        FunctionArg::Expr(e) => e,
+        FunctionArg::Star => &Expr::Null,
+    })
+}
+
 fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
     let mut ty = SqlType::Null;
     for next in types.iter().filter(|t| **t != SqlType::Null) {
@@ -2440,7 +2446,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
-        ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(4)), true),
+        ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(5)), true),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
         ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),
         ("PWDENCRYPT", 0, false, "tsql_pwdencrypt", SqlType::VarBinary(Some(128)), true),

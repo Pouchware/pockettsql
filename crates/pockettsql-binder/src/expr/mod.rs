@@ -23,7 +23,7 @@ pub(crate) use helpers::{collation_conflict, unresolved_collation, text_semantic
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
-pub(crate) use helpers::{widen_branch_type, widen_set_type};
+pub(crate) use helpers::{fit_integer_literals, widen_branch_type, widen_set_type};
 use helpers::*;
 
 #[derive(Debug, Clone)]
@@ -1594,8 +1594,9 @@ fn lower_value(
                 parts.push(format!("ELSE {value}"));
             }
             parts.push("END".into());
-            let result = conditional_result(ctx, parts.join(" "), &branch_types, nullable);
             let values = when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref());
+            nullable |= fit_integer_literals(values.clone(), &mut branch_types);
+            let result = conditional_result(ctx, parts.join(" "), &branch_types, nullable);
             helpers::check_common_collation(values, &result.sql_type, "CASE", ctx)?;
             Ok(result)
         }

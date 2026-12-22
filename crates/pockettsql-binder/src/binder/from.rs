@@ -436,6 +436,11 @@ fn bind_values(
         }
         bound.push(fields);
     }
+    for (i, (_, ty, _)) in columns.iter_mut().enumerate().filter(|(_, (_, ty, _))| ty.is_decimal()) {
+        let mut types: Vec<SqlType> = bound.iter().map(|row| row[i].sql_type.clone()).collect();
+        crate::expr::fit_integer_literals(rows.iter().map(|row| &row[i]), &mut types);
+        *ty = types.iter().fold(SqlType::Null, crate::expr::widen_branch_type);
+    }
     let rows = bound.into_iter().map(|row| {
         row.into_iter().zip(&columns).map(|(be, (_, ty, _))|
             crate::expr::branch_sql(be.sql, &be.sql_type, ty)

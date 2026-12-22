@@ -357,6 +357,27 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         },
         Scenario {
+            name: "translate_follows_the_collation",
+            setup: "",
+            query: "SELECT TRANSLATE('Alpha', 'abc', 'xyz'), TRANSLATE('Alpha', 'aA', '12'), TRANSLATE('ABC' COLLATE Latin1_General_CS_AS, 'abc', 'xyz'), TRANSLATE('[a]', '[]', '()');
+                    BEGIN TRY SELECT TRANSLATE('ABC', 'ab', 'xyz') END TRY BEGIN CATCH SELECT CONCAT(ERROR_NUMBER(), ' ', ERROR_STATE()) END CATCH;",
+            expected_rows: vec![vec!["xlphx", "1lph1", "ABC", "(a)"], vec!["9828 1"]],
+        },
+        Scenario {
+            name: "integer_literal_beside_a_decimal_counts_its_digits",
+            setup: "CREATE TABLE LdT (d DECIMAL(10, 3) NOT NULL, i INT NOT NULL); INSERT LdT VALUES (1.5, 4);",
+            query: "SELECT COALESCE(d, 0) AS a, IIF(i = 4, d, 100) AS b, CASE i WHEN 4 THEN d ELSE -1 END AS c, COALESCE(d, i) AS e, GREATEST(d, 12345678) AS f, IIF(i = 4, CAST(d AS MONEY), 0) AS g INTO LdU FROM LdT;
+                    SELECT name, TYPE_NAME(system_type_id), precision, scale FROM sys.columns WHERE object_id = OBJECT_ID('LdU') ORDER BY column_id;",
+            expected_rows: vec![
+                vec!["a", "decimal", "10", "3"],
+                vec!["b", "decimal", "10", "3"],
+                vec!["c", "decimal", "10", "3"],
+                vec!["e", "decimal", "13", "3"],
+                vec!["f", "decimal", "11", "3"],
+                vec!["g", "money", "19", "4"],
+            ],
+        },
+        Scenario {
             name: "isnumeric_takes_the_parts_of_a_number",
             setup: "",
             query: "SELECT v, ISNUMERIC(v) FROM (VALUES (1, '1e5'), (2, '1d2'), (3, '-'), (4, '.'), (5, '$1,234.5'), (6, '1,2,3'), (7, '- 5'), (8, '1e'), (9, '--1'), (10, '$1e5'), (11, '1$'), (12, '0x1'), (13, ''), (14, '1e400'), (15, '$99999999999999999')) AS t(i, v) ORDER BY i;",

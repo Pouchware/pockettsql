@@ -68,7 +68,7 @@ fn insert_limit(
 ) -> Result<Option<String>, SqlError> {
     let rc = ctx.vars.rowcount_limit();
     let Some(top) = &stmt.top else { return Ok((rc > 0).then(|| rc.to_string())); };
-    let raw = lower_expr(&top.expr, ctx, &[])?.sql;
+    let raw = RowLimit::from(top).check(&top.expr, lower_expr(&top.expr, ctx, &[])?)?;
     let count = if top.percent {
         match source_rows {
             InsertCardinality::Known(n) => format!("tsql_top_limit({raw}, {n})"),
@@ -857,7 +857,7 @@ pub(super) fn limit_targets(source: String, top: Option<&TopClause>, ctx: &mut B
     let Some(top) = top else {
         return Ok(if rc > 0 { format!("{source} LIMIT {rc}") } else { source });
     };
-    let raw = lower_in(Clause::Top, &top.expr, ctx, &[])?.sql;
+    let raw = RowLimit::from(top).check(&top.expr, lower_in(Clause::Top, &top.expr, ctx, &[])?)?;
     let (source, limit) = if top.percent {
         let name = private_cte_name("__pql_keys", &source);
         (format!("WITH {name}(k) AS MATERIALIZED ({source}) SELECT k FROM {name}"),
@@ -999,7 +999,7 @@ fn assignment_sql(
     }
     source.validate_assignment_pair(col_type)?;
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
-        || (*col_type == SqlType::UniqueIdentifier && source != col_type)
+        || (matches!(col_type, SqlType::UniqueIdentifier | SqlType::Xml) && source != col_type)
         || (col_type.is_string() && source.renders_as_text())
         || (matches!(col_type, SqlType::Binary(_) | SqlType::VarBinary(_))
             && pockettsql_types::convert::applies(source, col_type))
@@ -1123,8 +1123,8 @@ enum RowSource {
 
 fn wrong_value_count(stmt: &InsertStmt, meta: &TableMeta, count: usize) -> SqlError {
     let writable = meta.columns.iter().filter(|c| !c.is_computed);
-    let expected = writable.clone().filter(|c| !c.is_identity && !c.hidden).count();
-    if stmt.columns.is_empty() && count > expected && count <= writable.count() && meta.columns.iter().any(|c| c.is_identity) {
+    let expected = writable.filter(|c| !c.is_identity && !c.hidden).count();
+    if stmt.columns.is_empty() && count > expected && meta.columns.iter().any(|c| c.is_identity) {
         return SqlError::new(8101, 16, 1, format!(
             "An explicit value for the identity column in table '{}' can only be specified when a column list is used and IDENTITY_INSERT is ON.",
             stmt.table.display()));

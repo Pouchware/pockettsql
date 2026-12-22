@@ -1,6 +1,7 @@
 use super::json_vector::{format_rows_as_json_udf, parse_vector_f32};
 use super::datetime::*;
 use super::*;
+use pockettsql_types::culture::{Culture, at_utc};
 
 const MAX_SCALAR_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -186,8 +187,7 @@ pub(super) fn register_string_and_convert_udfs(
                 true
             } else {
                 match ctx.get_raw(0) {
-                    ValueRef::Integer(0) => false,
-                    ValueRef::Integer(1) => true,
+                    ValueRef::Integer(flags) => flags & 1 == 1,
                     // Stored expressions may still pass the collation name.
                     name => name.as_str().ok().and_then(Collation::from_name)
                         .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid SUBSTRING collation."))?
@@ -199,7 +199,8 @@ pub(super) fn register_string_and_convert_udfs(
             let end = if ctx.len() == offset + 3 {
                 let len = ctx.get::<i64>(offset + 2)?;
                 if len < 0 {
-                    return Err(tsql_udf_err(537, 16, 3, "Invalid length parameter passed to the LEFT or SUBSTRING function."));
+                    let narrow = offset == 1 && matches!(ctx.get_raw(0), ValueRef::Integer(flags) if flags & 2 != 0);
+                    return Err(tsql_udf_err(537, 16, if narrow { 2 } else { 3 }, "Invalid length parameter passed to the LEFT or SUBSTRING function."));
                 }
                 start + i128::from(len)
             } else {
@@ -239,7 +240,13 @@ pub(super) fn register_string_and_convert_udfs(
             let esc = if matches!(ctx.get_raw(2), ValueRef::Null) {
                 None
             } else {
-                value_ref_to_string(ctx.get_raw(2)).chars().next()
+                let escape = value_ref_to_string(ctx.get_raw(2));
+                let mut chars = escape.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    return Err(tsql_udf_err(506, 16, if ignore_blanks { 1 } else { 2 }, format!(
+                        "The invalid escape character \"{escape}\" was specified in a LIKE predicate.")));
+                };
+                Some(c)
             };
             use pockettsql_types::Collation;
             let collation = match ctx.get_raw(3) {
@@ -411,7 +418,7 @@ pub(super) fn register_string_and_convert_udfs(
         let Some(code) = value_ref_to_codepoint(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
-        match u32::try_from(code).ok().and_then(char::from_u32) {
+        match u16::try_from(code).ok().and_then(|code| char::from_u32(u32::from(code))) {
             Some(c) => Ok(Value::Text(c.to_string())),
             None => Ok(Value::Null),
         }
@@ -592,14 +599,17 @@ pub(super) fn register_string_and_convert_udfs(
                     return Ok(Value::Null);
                 }
                 let n = ctx.get::<i64>(1)?;
+                // Bit 0: supplementary characters, 1: not Unicode, 2: (max).
+                let flags = if arity == 4 { ctx.get::<i64>(2)? } else { 1 };
                 if n < 0 {
+                    let narrow = flags & 2 != 0;
                     return Err(if right {
-                        tsql_udf_err(536, 16, 4, "Invalid length parameter passed to the RIGHT function.")
+                        tsql_udf_err(536, 16, if narrow { 2 } else if flags & 4 != 0 { 5 } else { 4 }, "Invalid length parameter passed to the RIGHT function.")
                     } else {
-                        tsql_udf_err(537, 16, 3, "Invalid length parameter passed to the LEFT or SUBSTRING function.")
+                        tsql_udf_err(537, 16, if narrow { 2 } else { 3 }, "Invalid length parameter passed to the LEFT or SUBSTRING function.")
                     });
                 }
-                let sc = arity == 2 || ctx.get::<bool>(2)?;
+                let sc = flags & 1 == 1;
                 let binary = arity == 4 && ctx.get::<bool>(3)?;
                 let value = implicit_text(input, binary)?;
                 let text = value.as_ref();
@@ -833,6 +843,80 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Blob(b) => !b.is_empty(),
         };
         ctx.get::<Value>(if cond { 1 } else { 2 })
+    })?;
+    let rt_parse = Arc::clone(&runtime);
+    reg_det(conn, "tsql_parse", -1, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let given = match ctx.len() {
+            3 => None,
+            _ if matches!(ctx.get_raw(3), ValueRef::Null) => Some("NULL".to_owned()),
+            _ => Some(value_ref_to_string(ctx.get_raw(3))),
+        };
+        let runtime = rt_parse.read();
+        let culture = Culture::named(given.as_deref().unwrap_or_else(|| Culture::of_language(&runtime.language)), runtime.server_version)
+            .ok_or_else(|| tsql_udf_err(9818, 16, 1, format!(
+                "The culture parameter '{}' provided in the function call is not supported.", given.as_deref().unwrap_or_default())))?;
+        let text = value_ref_to_string(ctx.get_raw(0));
+        let spec = ctx.get_raw(1).as_str()?;
+        let ty = SqlType::deserialize_spec(spec)
+            .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid PARSE type.".into()))?;
+        let plain = if ty.is_datetime() {
+            culture.date(&text, runtime.clock.statement_time().date(), if runtime.server_version == pockettsql_types::version::SqlServerVersion::Sql2025 { 2049 } else { 2029 }).and_then(|(value, offset)| {
+                if matches!(ty, SqlType::DateTimeOffset(_)) {
+                    return super::datetime::typed_date_text(&ty, value, i16::try_from(offset.unwrap_or(0)).ok()?);
+                }
+                super::datetime::typed_date_text(&ty, at_utc(value, offset)?, 0)
+            })
+        } else {
+            let approximate = matches!(ty, SqlType::Float | SqlType::Real);
+            culture.number(&text, approximate, matches!(ty, SqlType::Money | SqlType::SmallMoney)).and_then(|number| {
+                match number.split_once('.') {
+                    Some((whole, fraction)) if ty.is_integer() =>
+                        fraction.bytes().all(|b| b == b'0').then(|| whole.to_owned()),
+                    _ => Some(number),
+                }
+            })
+        };
+        let dateformat = runtime.dateformat.clone();
+        drop(runtime);
+        let value = plain.and_then(|plain| convert_value_with_style_fmt(
+            spec, ValueRef::Text(plain.as_bytes()), 0, &dateformat, false, "text").ok());
+        match value {
+            Some(value) => Ok(value),
+            None if ctx.get::<bool>(2)? => Ok(Value::Null),
+            None => Err(tsql_udf_err(9819, 16, 1, format!(
+                "Error converting string value '{text}' into data type {} using culture '{}'.",
+                if matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. }) { "numeric" } else { ty.sql_server_name() }, given.unwrap_or_default()))),
+        }
+    })?;
+    // The value, the format, the type of the value and an optional culture.
+    // Computed columns of older files have no type.
+    let rt_format = Arc::clone(&runtime);
+    reg_det(conn, "tsql_format", -1, move |ctx| {
+        let given = match ctx.len() {
+            ..=3 => None,
+            _ => Some(match ctx.get_raw(3) { ValueRef::Null => "NULL".to_owned(), text => value_ref_to_string(text) }),
+        };
+        let culture = {
+            let runtime = rt_format.read();
+            Culture::named(given.as_deref().unwrap_or_else(|| Culture::of_language(&runtime.language)), runtime.server_version)
+        }
+        .ok_or_else(|| tsql_udf_err(9818, 16, 1, format!(
+            "The culture parameter '{}' provided in the function call is not supported.", given.unwrap_or_default())))?;
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let spec = match ctx.get_raw(0) {
+            _ if ctx.len() > 2 => ctx.get_raw(2).as_str()?,
+            ValueRef::Integer(_) => "BIGINT",
+            ValueRef::Real(_) => "FLOAT",
+            _ => "DATETIME2(7)",
+        };
+        let shown = format_value(ctx.get_raw(0), spec, &value_ref_to_string(ctx.get_raw(1)), culture)
+            .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))?;
+        Ok(shown.map_or(Value::Null, Value::Text))
     })?;
     let rt_conv = Arc::clone(&runtime);
     reg_det(conn, "tsql_convert", -1, move |ctx| {
@@ -1122,6 +1206,36 @@ fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Result<pocket
         (_, ValueRef::Integer(i)) => SqlValue::BigInt(i),
         (SqlType::Binary(_) | SqlType::VarBinary(_), ValueRef::Blob(b)) => SqlValue::Binary(b.to_vec()),
         _ => SqlValue::String(value_ref_to_string(val)),
+    })
+}
+
+/// FORMAT of a value whose T-SQL type is `spec`.
+fn format_value(val: ValueRef<'_>, spec: &str, format: &str, culture: &Culture) -> Result<Option<String>, pockettsql_types::SqlError> {
+    use pockettsql_types::{SqlError, SqlValue, net_format::{self, Number}};
+    let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
+    let ty = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
+    Ok(match typed_value(val, &ty, spec)? {
+        SqlValue::DateTime2(dt) if matches!(ty, SqlType::Time(_)) => net_format::time(dt.time(), format, culture),
+        SqlValue::DateTime2(dt) if ty == SqlType::DateTime =>
+            net_format::date(pockettsql_types::convert::datetime_instant(dt), None, format, culture),
+        SqlValue::DateTime2(dt) => net_format::date(dt, None, format, culture),
+        SqlValue::DateTimeOffset { dt, offset_minutes } => net_format::date(dt, Some(offset_minutes.into()), format, culture),
+        SqlValue::Decimal(value) => {
+            let value = if matches!(ty, SqlType::Money | SqlType::SmallMoney) { value.rescale(4)? } else { value };
+            Number::Decimal(&value.to_string()).format(format, culture)
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        SqlValue::Float(f) if ty == SqlType::Real => Number::Single(f as f32).format(format, culture),
+        SqlValue::Float(f) => Number::Double(f).format(format, culture),
+        value => {
+            let bytes = match ty {
+                SqlType::TinyInt => 1,
+                SqlType::SmallInt => 2,
+                SqlType::Int => 4,
+                _ => 8,
+            };
+            Number::Integer(value.as_i64()?.ok_or_else(invalid)?, bytes).format(format, culture)
+        }
     })
 }
 
@@ -1617,12 +1731,31 @@ pub(super) fn convert_value_with_style_fmt(
             {
                 let cur_len = s.chars().count();
                 if cur_len > n {
+                    if source == "xml" {
+                        return Err("TSQL_ERR_6354_16_10:Target string size is too small to represent the XML instance".into());
+                    }
                     s = s.chars().take(n).collect();
                 } else if matches!(base, "CHAR" | "NCHAR") && n <= 8000 {
                     s.extend(std::iter::repeat_n(' ', n - cur_len));
                 }
             }
             Ok(Value::Text(s))
+        }
+        "XML" => {
+            use pockettsql_types::xml_text::{Source, canonical};
+            let form = match source {
+                "unicode" => Source::Unicode,
+                "ansi" => Source::Ansi,
+                _ => Source::Unknown,
+            };
+            let text = match val {
+                ValueRef::Blob([0xff, 0xfe, rest @ ..]) => String::from_utf16_lossy(
+                    &rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect::<Vec<_>>()),
+                ValueRef::Blob(bytes) => String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).into_owned(),
+                other => value_ref_to_string(other),
+            };
+            canonical(&text, form, style).map(Value::Text)
+                .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message))
         }
         "UNIQUEIDENTIFIER" => match val {
             ValueRef::Blob(b) if b.len() == 16 => Ok(Value::Blob(b.to_vec())),
@@ -2062,77 +2195,6 @@ fn add_thousands_commas(num_str: &str) -> String {
         Some(f) => format!("{sign}{grouped}.{f}"),
         None => format!("{sign}{grouped}"),
     }
-}
-
-pub(super) fn format_numeric_dotnet(val: ValueRef<'_>, val_s: &str, fmt: &str) -> Option<String> {
-    let f = match val {
-        ValueRef::Integer(i) => i as f64,
-        ValueRef::Real(r) => r,
-        ValueRef::Text(_) => val_s.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    let ft = fmt.trim();
-    if ft.is_empty() {
-        return None;
-    }
-    let up = ft.to_ascii_uppercase();
-    let kind = up.as_bytes()[0] as char;
-    let prec_opt: Option<usize> = if up.len() == 1 {
-        None
-    } else {
-        up[1..].parse::<usize>().ok()
-    };
-    if matches!(kind, 'N' | 'F' | 'C' | 'D') && (up.len() == 1 || prec_opt.is_some()) {
-        return match kind {
-            'N' => {
-                let p = prec_opt.unwrap_or(2);
-                Some(add_thousands_commas(&format!("{f:.p$}")))
-            }
-            'F' => {
-                let p = prec_opt.unwrap_or(2);
-                Some(format!("{f:.p$}"))
-            }
-            'C' => {
-                let p = prec_opt.unwrap_or(2);
-                if f < 0.0 {
-                    Some(format!("-${}", add_thousands_commas(&format!("{:.p$}", f.abs()))))
-                } else {
-                    Some(format!("${}", add_thousands_commas(&format!("{f:.p$}"))))
-                }
-            }
-            'D' => {
-                let w = prec_opt.unwrap_or(1);
-                let i = f.round() as i64;
-                if i < 0 {
-                    Some(format!("-{:0>w$}", i.unsigned_abs()))
-                } else {
-                    Some(format!("{i:0>w$}"))
-                }
-            }
-            _ => None,
-        };
-    }
-    if ft.bytes().all(|b| b == b'0') {
-        let w = ft.len();
-        let i = f.round() as i64;
-        if i < 0 {
-            return Some(format!("-{:0>w$}", i.unsigned_abs()));
-        }
-        return Some(format!("{i:0>w$}"));
-    }
-    if ft.chars().all(|c| matches!(c, '0' | '#' | ',' | '.')) && (ft.contains('0') || ft.contains('#')) {
-        let (int_pat, dec_places) = match ft.split_once('.') {
-            Some((ip, fp)) => (ip, fp.len()),
-            None => (ft, 0),
-        };
-        let raw = format!("{f:.dec_places$}");
-        return Some(if int_pat.contains(',') {
-            add_thousands_commas(&raw)
-        } else {
-            raw
-        });
-    }
-    None
 }
 
 fn soundex_code_char(c: char) -> char {

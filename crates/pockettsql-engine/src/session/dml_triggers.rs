@@ -688,6 +688,18 @@ impl Session {
     ) -> Result<(), SqlError> {
         let target = pockettsql_binder::binder::BindContext::new(&self.conn, self)
             .resolve_insert_target(&ins.table)?;
+        if let Some(at) = target.table.columns.iter().find(|c| c.is_identity)
+            .and_then(|id| ins.columns.iter().position(|name| name.eq_ignore_ascii_case(&id.name)))
+        {
+            if ins.table.table_name().starts_with('@') {
+                return Err(SqlError::new(1077, 16, 1, "INSERT into an identity column not allowed on table variables."));
+            }
+            if let pockettsql_parser::InsertSource::Values(rows) = &ins.source
+                && rows.iter().any(|row| matches!(row.get(at), Some(Expr::Default | Expr::Null)))
+            {
+                return Err(SqlError::new(339, 16, 1, "DEFAULT or NULL are not allowed as explicit identity values."));
+            }
+        }
         self.validate_identity_in(&target.table, &ins.columns, target.attached_catalog.as_deref())?;
         let meta_opt = self.has_active_triggers(&ins.table, TriggerEvent::Insert)?;
 

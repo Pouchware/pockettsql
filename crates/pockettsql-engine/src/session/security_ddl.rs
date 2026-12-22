@@ -152,7 +152,8 @@ impl Session {
             if f.code == rusqlite::ErrorCode::ConstraintViolation {
                 let d = detail.as_deref().unwrap_or(&msg);
                 let db_now = self.current_db();
-                let verb = self.current_dml_verb;
+                // MERGE names its insertions UPDATE as well.
+                let verb = if self.current_dml_verb == "MERGE" { "UPDATE" } else { self.current_dml_verb };
                 if let Some(after) = d.strip_prefix("NOT NULL constraint failed:") {
                     let col_ref = after.trim();
                     let (phys, raw_col) = col_ref.split_once('.').unwrap_or(("", col_ref));
@@ -713,6 +714,7 @@ impl Session {
         let mut rt = self.runtime.write();
         rt.datefirst = self.datefirst;
         rt.dateformat = self.dateformat.clone();
+        rt.language = self.language.clone();
         rt.arithabort = self.arithabort;
         rt.arithignore = self.arithignore;
         rt.ansi_warnings = self.ansi_warnings;

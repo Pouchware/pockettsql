@@ -26,6 +26,8 @@ mod from;
 pub use from::is_value_rowset;
 mod group_windows;
 pub(crate) mod grouping;
+mod row_limit;
+pub use row_limit::RowLimit;
 mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;

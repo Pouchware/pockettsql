@@ -1046,6 +1046,16 @@ fn create_index_inner(
         // creation must still validate the comparison key of the catalog type.
         let key = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&name))
             .ok_or_else(|| SqlError::invalid_column(&name))?;
+        if key.sql_type == SqlType::Xml {
+            return Err(SqlError::new(1977, 16, 1, format!(
+                "Could not create index '{}' on table '{}'. Only XML Index can be created on XML column '{}'.",
+                stmt.name, stmt.table.display(), key.name)));
+        }
+        if !keys::is_key_type(&key.sql_type) {
+            return Err(SqlError::new(1919, 16, 1, format!(
+                "Column '{}' in table '{}' is of a type that is invalid for use as a key column in an index.",
+                key.name, stmt.table.display())));
+        }
         let expr = crate::expr::BoundExpr {
             sql: sqlite_ident(&name),
             sql_type: key.sql_type.clone(),
@@ -1058,8 +1068,13 @@ fn create_index_inner(
     let used = col_names.iter().chain(&stmt.included_columns).map(String::as_str);
     determinism::check_indexed(conn, meta, &stmt.name, used)?;
     for key in &stmt.included_columns {
-        if !meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
+        let Some(column) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(key)) else {
             return Err(SqlError::invalid_column(key));
+        };
+        if matches!(column.sql_type, SqlType::Text | SqlType::NText | SqlType::Image) {
+            return Err(SqlError::new(1999, 16, 1, format!(
+                "Column '{}' in table '{}' is of a type that is invalid for use as included column in an index.",
+                column.name, stmt.table.display())));
         }
     }
     let mut sqlite_cols = cols.clone();

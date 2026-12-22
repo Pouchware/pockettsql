@@ -289,6 +289,14 @@ impl Writer {
             ("year" | "month" | "day", [date]) => format!("datepart({function},{})", self.expr(date)?),
             ("iif", [when, then, other]) => format!("case when {} then {} else {} end",
                 self.expr(when)?, self.expr(then)?, self.expr(other)?),
+            ("parse" | "try_parse", [value, Expr::String { value: spec, .. }, culture @ ..]) => {
+                let ty = type_name(&pockettsql_types::SqlType::deserialize_spec(spec)?);
+                let culture = match culture {
+                    [culture] => format!(" USING {}", self.expr(culture)?),
+                    _ => String::new(),
+                };
+                format!("{function}({} AS {ty}{culture})", self.expr(value)?)
+            }
             ("trim", [text]) => format!("Trim({})", self.expr(text)?),
             ("trim", [text, characters]) => format!("Trim({} FROM {})", self.expr(characters)?, self.expr(text)?),
             ("current_timestamp", []) => "getdate()".into(),

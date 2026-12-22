@@ -472,8 +472,21 @@ impl<'a> Parser<'a> {
             let expr = Box::new(self.parse_value()?);
             self.expect_kw("AS")?;
             let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
-            if is_parse && self.eat_kw("USING") {
-                let _ = self.parse_expr()?;
+            if is_parse {
+                let ty = Expr::String { value: sql_type.serialize_spec(), is_unicode: false };
+                let mut args = vec![FunctionArg::Expr(*expr), FunctionArg::Expr(ty)];
+                if self.eat_kw("USING") {
+                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Expr::FunctionCall {
+                    name: ObjectName::single(if is_try { "TRY_PARSE" } else { "PARSE" }),
+                    distinct: false,
+                    args,
+                    within_group: None,
+                    over: None,
+                    ignore_nulls: false,
+                });
             }
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(Expr::Cast {

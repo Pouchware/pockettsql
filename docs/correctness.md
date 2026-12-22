@@ -3961,8 +3961,7 @@ The rules were read from SQL Server 2022 and 2025 with a typed SqlClient probe
 that compares column types, values, errors and completion counts. The scenarios
 in `corpus/text_conversion.rs` are part of the live differential run.
 
-Known differences: money arithmetic is typed as decimal, FORMAT covers only
-part of the .NET patterns, and ISNUMERIC rejects currency symbols. `GETDATE()` is evaluated for each row, not once per statement.
+Known differences: money arithmetic is typed as decimal, and ISNUMERIC rejects currency symbols. `GETDATE()` is evaluated for each row, not once per statement.
 
 ## FOR XML documents
 
@@ -4431,3 +4430,52 @@ Measured on SQL Server 2022 and 2025. The server reports the repeated key with t
 lowest index id, so a primary key comes before the other keys. An `INSERT` does the
 same. Difference: `UPDATE`, `MERGE`, temporary tables and filtered indexes report the
 newest index, so the error can be 2601 instead of 2627.
+
+### XML values and types without a comparison
+
+Measured on SQL Server 2022 and 2025. A conversion to `xml` checks that the text is well
+formed and stores the canonical form of the server: blanks between elements go, empty
+elements become `<a/>`, and entities are resolved. Errors name the line and character.
+`xml`, `text`, `ntext` and `image` are refused in comparisons (402), `ORDER BY` (305, 306),
+`DISTINCT` (421), index keys (1919, 1977) and most functions (8116). Differences that remain:
+`DATALENGTH` of an `xml` value, and the information message 6338.
+
+### Names in ORDER BY
+
+A name in `ORDER BY` means the output column first and the source column second. Earlier
+versions sorted `SELECT -A AS A ... ORDER BY A` by the source column.
+
+### Explicit identity values and value counts
+
+An `INSERT` that gives a value for an identity column needs `IDENTITY_INSERT` (544). Earlier
+versions accepted such a value for a permanent table when the batch held one statement.
+A wrong number of values gives 109, 110 or 213, and `MERGE` or `INSERT ... SELECT` 8101.
+
+### Arguments of functions
+
+Measured on SQL Server 2022 and 2025. The number of arguments is checked first (174, 189,
+1076). Numeric functions convert text to `float`, and `CHOOSE` has the type of all its
+branches. A date part that a type does not have gives 9810 or 9806 for each row. `DATEADD`
+takes `weekday`, and `DATENAME` takes `tzoffset`. `DATE_BUCKET` keeps the type of its input
+and counts a `datetimeoffset` at UTC.
+
+`PARSE` and `TRY_PARSE` read numbers and dates in the culture of `USING` or of `SET LANGUAGE`.
+Earlier versions ignored the culture, so `PARSE('01/02/2024' AS date USING 'en-GB')` gave
+January 2.
+
+`FORMAT` follows the standard and custom format strings of the .NET Framework for numbers,
+dates and `time`, in the culture of its third argument or of `SET LANGUAGE`. Earlier versions
+ignored the culture, and gave a wrong text for formats such as `d`, `D`, `t`, `G`, `P` and
+`E`. A format that .NET refuses gives NULL. For `decimal` and `money` the server copies the
+rest of a custom format as plain text after a quoted text; this is reproduced.
+
+The 47 cultures in `crates/pockettsql-types/src/cultures.tsv` hold what SQL Server 2022 and
+2025 return. Another culture gives 9818, also where the server knows it. The server accepts
+unknown names of a valid form, such as `xx-YY`.
+
+`TOP`, `OFFSET` and `FETCH` need a whole number: another type gives 1060 or 10743, NULL 1014,
+a negative value 127 or 10742, and a percentage outside 0 to 100 gives 1031. A `FETCH` of a
+variable that is 0 or negative gives 10744, but after the constant `OFFSET 0` it follows the
+rules of `TOP`. Differences: the server reports a wrong constant before the first statement
+of the batch runs, and also in `CREATE PROCEDURE`; and it does not check a variable when the
+query has a constant false condition such as `WHERE 1 = 0`.

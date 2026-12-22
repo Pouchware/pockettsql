@@ -16,7 +16,7 @@ fn storage_error(e: rusqlite::Error) -> SqlError {
     SqlError::from_storage_function(&message).unwrap_or_else(|| SqlError::internal(message))
 }
 
-fn is_key_type(ty: &SqlType) -> bool {
+pub(super) fn is_key_type(ty: &SqlType) -> bool {
     !matches!(ty, SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None)
         | SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml | SqlType::Json
         | SqlType::Geometry | SqlType::Geography | SqlType::Vector(_))

@@ -13,18 +13,19 @@ pub fn guid_from_bytes_le(le: [u8; 16]) -> [u8; 16] {
 }
 
 pub fn parse_guid_str(s: &str) -> Result<[u8; 16], SqlError> {
-    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
-    let candidate = if inner.len() > 36 {
-        if inner.is_char_boundary(36) {
-            &inner[..36]
-        } else {
-            return Err(SqlError::conversion_failed(s, "uniqueidentifier"));
-        }
-    } else {
-        inner
+    // Text after the value is ignored. An opening brace needs a closing one.
+    let failed = || SqlError::conversion_failed(s, "uniqueidentifier");
+    let (inner, braced) = match s.strip_prefix('{') {
+        Some(rest) => (rest, true),
+        None => (s, false),
     };
-    let parsed = Uuid::parse_str(candidate)
-        .map_err(|_| SqlError::conversion_failed(s, "uniqueidentifier"))?;
+    let candidate = inner.get(..36).ok_or_else(failed)?;
+    if (braced && !inner[36..].starts_with('}'))
+        || [8, 13, 18, 23].iter().any(|i| candidate.as_bytes()[*i] != b'-')
+    {
+        return Err(failed());
+    }
+    let parsed = Uuid::try_parse(candidate).map_err(|_| failed())?;
     Ok(*parsed.as_bytes())
 }
 

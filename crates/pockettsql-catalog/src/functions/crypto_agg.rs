@@ -864,13 +864,14 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
                 ValueRef::Blob(_) => return Err(tsql_udf_err(1060, 15, 1, "Invalid TOP row count.")),
             };
             let total = if arity == 2 { Some(ctx.get(1)?) } else { None };
+            let no_rows = || tsql_udf_err(10744, 15, 1, "The number of rows provided for a FETCH clause must be greater then zero.");
             match (name, value.top_count(total)) {
-                ("tsql_offset", Err(e)) if e.number == 1014 => Err(tsql_udf_err(
+                ("tsql_offset", Err(e)) if e.number == 127 => Err(tsql_udf_err(
                     10742, 15, 1, "The offset specified in a OFFSET clause may not be negative.")),
-                ("tsql_offset", Err(e)) if e.number == 1060 => Err(tsql_udf_err(
+                ("tsql_offset", Err(e)) if matches!(e.number, 1014 | 1060) => Err(tsql_udf_err(
                     10743, 15, 1, "The number of rows provided for a OFFSET clause must be an integer.")),
-                ("tsql_fetch", Ok(0) | Err(pockettsql_types::SqlError { number: 1014, .. })) =>
-                    Err(tsql_udf_err(10744, 15, 1, "The number of rows provided for a FETCH clause must be greater then zero.")),
+                ("tsql_fetch", Ok(0)) => Err(no_rows()),
+                ("tsql_fetch", Err(e)) if e.number == 127 => Err(no_rows()),
                 (_, result) => result.map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message)),
             }
         })?;

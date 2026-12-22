@@ -754,12 +754,19 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
         | SqlType::VarChar(_)
         | SqlType::NChar(_)
         | SqlType::NVarChar(_)
-        | SqlType::Xml
         | SqlType::HierarchyId
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
         | SqlType::Vector(_) => Ok(SqlValue::String(val.to_display_string())),
+        SqlType::Xml => {
+            use pockettsql_types::xml_text::{Source, canonical};
+            let text = match &val {
+                SqlValue::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                other => other.to_display_string(),
+            };
+            canonical(&text, Source::Unknown, 0).map(SqlValue::String)
+        }
         SqlType::SqlVariant => match val {
             v @ SqlValue::Variant { .. } => Ok(v),
             other => Ok(SqlValue::Variant {

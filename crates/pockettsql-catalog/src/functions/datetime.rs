@@ -53,20 +53,44 @@ pub(super) fn register_datetime_udfs(
             n
         };
         let out = apply_dateadd(&part, n, dt).ok_or_else(overflow)?;
-        let text = match ty {
-            SqlType::Date => out.format("%Y-%m-%d").to_string(),
-            SqlType::Time(scale) => {
-                let (rounded, fraction) = crate::tz::format_subsec_fraction(out, scale.into());
-                format!("{}{fraction}", rounded.format("%H:%M:%S"))
-            }
-            SqlType::DateTime => round_sql_datetime(out).map_err(|_| overflow())?
-                .format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
-            SqlType::SmallDateTime => datetime2_text(round_smalldatetime(out).map_err(|_| overflow())?),
-            SqlType::DateTimeOffset(_) => format!("{} {}{:02}:{:02}", datetime2_text(out),
-                if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60),
-            _ => datetime2_text(out),
-        };
+        let text = typed_date_text(&ty, out, offset).ok_or_else(overflow)?;
         Ok(Value::Text(text))
+    })?;
+    let rt_bucket = Arc::clone(&runtime);
+    reg_det(conn, "tsql_date_bucket", 5, move |ctx| {
+        let (width, value, origin) = (ctx.get_raw(1), ctx.get_raw(2), ctx.get_raw(3));
+        if matches!(width, ValueRef::Null) || matches!(value, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let width: i64 = ctx.get(1)?;
+        if width <= 0 {
+            return Err(tsql_udf_err(9834, 16, 1,
+                "Invalid bucket width value passed to date_bucket function. Only positive values are allowed."));
+        }
+        let ty = SqlType::deserialize_spec(ctx.get_raw(4).as_str()?)
+            .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid DATE_BUCKET type.".into()))?;
+        let format = rt_bucket.read().dateformat.clone();
+        // An offset only decides how the result is written.
+        let read = |v| parse_datetime_val_fmt(v, &format)
+            .map(|(local, offset, ..)| (local - Duration::minutes(offset.into()), offset))
+            .ok_or_else(|| tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
+        let (instant, offset) = read(value)?;
+        let start = if matches!(origin, ValueRef::Null) {
+            NaiveDate::from_ymd_opt(1900, 1, 1).unwrap_or_default().and_time(chrono::NaiveTime::MIN)
+        } else {
+            read(origin)?.0
+        };
+        let overflow = || tsql_udf_err(517, 16, 3, format!("Adding a value to a '{}' column caused an overflow.", ty.sql_server_name()));
+        let bucket = date_bucket(ctx.get_raw(0).as_str()?, width, instant, start).ok_or_else(overflow)?;
+        let local = bucket.checked_add_signed(Duration::minutes(offset.into())).ok_or_else(overflow)?;
+        Ok(Value::Text(typed_date_text(&ty, local, offset).ok_or_else(overflow)?))
+    })?;
+    // Not deterministic, so that SQLite does not call it for an empty input.
+    conn.create_scalar_function("tsql_datepart_error", -1, rusqlite::functions::FunctionFlags::SQLITE_UTF8, |ctx| {
+        if (3..ctx.len()).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
+            return Ok(Value::Null);
+        }
+        Err::<Value, _>(tsql_udf_err(ctx.get(0)?, 16, ctx.get(1)?, ctx.get::<String>(2)?))
     })?;
     let rt_dateadd = Arc::clone(&runtime);
     reg_det(conn, "tsql_dateadd", 3, move |ctx| {
@@ -86,7 +110,7 @@ pub(super) fn register_datetime_udfs(
             "year" | "yy" | "yyyy"
                 | "quarter" | "qq" | "q"
                 | "month" | "mm" | "m"
-                | "day" | "dd" | "d" | "dayofyear" | "dy" | "y"
+                | "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "dw" | "w"
                 | "week" | "wk" | "ww"
                 | "hour" | "hh"
                 | "minute" | "mi" | "n"
@@ -112,7 +136,7 @@ pub(super) fn register_datetime_udfs(
         })?;
         let date_unit = matches!(
             p_low.as_str(),
-            "year" | "yy" | "yyyy" | "quarter" | "qq" | "q" | "month" | "mm" | "m" | "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "week" | "wk" | "ww"
+            "year" | "yy" | "yyyy" | "quarter" | "qq" | "q" | "month" | "mm" | "m" | "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "dw" | "w" | "week" | "wk" | "ww"
         );
         if has_off {
             Ok(Value::Text(crate::tz::format_datetimeoffset(out, off)))
@@ -227,9 +251,13 @@ pub(super) fn register_datetime_udfs(
             return Ok(Value::Null);
         }
         let dfmt = rt_dn.read().dateformat.clone();
-        let (dt, _, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
+        let (dt, offset, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
+        if matches!(part.trim().to_ascii_lowercase().as_str(), "tzoffset" | "tz") {
+            let sign = if offset < 0 { '-' } else { '+' };
+            return Ok(Value::Text(format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60)));
+        }
         let val = apply_datename(&part, dt).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datename option."))
         })?;
@@ -1372,7 +1400,7 @@ pub(super) fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<Nai
             let new_d = NaiveDate::from_ymd_opt(new_y, new_m, d.day().min(days_in_month(new_y, new_m)))?;
             NaiveDateTime::new(new_d, dt.time())
         }
-        "day" | "dd" | "d" | "dayofyear" | "dy" | "y" => {
+        "day" | "dd" | "d" | "dayofyear" | "dy" | "y" | "weekday" | "dw" | "w" => {
             dt.checked_add_signed(Duration::try_days(n)?)?
         }
         "week" | "wk" | "ww" => dt.checked_add_signed(Duration::try_weeks(n)?)?,
@@ -1533,6 +1561,53 @@ pub(super) fn days_in_month(year: i32, month: u32) -> u32 {
         }
         _ => 30,
     }
+}
+
+/// The storage text of a date or time value of type `ty`.
+pub(super) fn typed_date_text(ty: &SqlType, value: NaiveDateTime, offset: i16) -> Option<String> {
+    Some(match ty {
+        SqlType::Date => value.format("%Y-%m-%d").to_string(),
+        SqlType::Time(scale) => {
+            let (rounded, fraction) = crate::tz::format_subsec_fraction(value, (*scale).into());
+            format!("{}{fraction}", rounded.format("%H:%M:%S"))
+        }
+        SqlType::DateTime => round_sql_datetime(value).ok()?.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        SqlType::SmallDateTime => datetime2_text(round_smalldatetime(value).ok()?),
+        SqlType::DateTimeOffset(_) => format!("{} {}{:02}:{:02}", datetime2_text(value),
+            if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60),
+        _ => datetime2_text(value),
+    })
+}
+
+/// The start of the bucket of `width` parts, counted from `origin`, that
+/// holds `value`.
+fn date_bucket(part: &str, width: i64, value: NaiveDateTime, origin: NaiveDateTime) -> Option<NaiveDateTime> {
+    let months = match part { "year" => 12, "quarter" => 3, "month" => 1, _ => 0 };
+    if months > 0 {
+        let mut whole = i64::from(value.year() - origin.year()) * 12 + i64::from(value.month()) - i64::from(origin.month());
+        // The last day of a short month completes the month.
+        if apply_dateadd("month", whole, origin)? > value {
+            whole -= 1;
+        }
+        let step = width.checked_mul(months)?;
+        return apply_dateadd("month", whole.div_euclid(step) * step, origin);
+    }
+    let unit: i128 = match part {
+        "week" => 604_800_000_000_000,
+        "day" => 86_400_000_000_000,
+        "hour" => 3_600_000_000_000,
+        "minute" => 60_000_000_000,
+        "second" => 1_000_000_000,
+        "millisecond" => 1_000_000,
+        _ => return None,
+    };
+    let span = value - origin;
+    let nanos = i128::from(span.num_seconds()) * 1_000_000_000 + i128::from(span.subsec_nanos());
+    let step = unit * i128::from(width);
+    let start = nanos.div_euclid(step) * step;
+    let seconds = i64::try_from(start.div_euclid(1_000_000_000)).ok()?;
+    let rest = i64::try_from(start.rem_euclid(1_000_000_000)).ok()?;
+    origin.checked_add_signed(Duration::try_seconds(seconds)?)?.checked_add_signed(Duration::nanoseconds(rest))
 }
 
 #[cfg(test)]

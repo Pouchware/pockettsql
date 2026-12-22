@@ -10,11 +10,12 @@ use crate::binder::{BindContext, ScopeColumn};
 use crate::lower::{sql_value_to_sqlite_param, sqlite_ident};
 use crate::subst::subst_expr;
 
+mod arity;
 mod functions;
 mod helpers;
 
 use functions::*;
-pub(crate) use functions::{canonical_datepart, group_by_expression_error, nested_aggregate_error};
+pub(crate) use functions::{canonical_datepart, known_int, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
 pub(crate) use helpers::{collation_conflict, text_semantics, projected_collation, text_input};
 pub use helpers::{
@@ -46,6 +47,12 @@ impl BoundExpr {
         let mut sql = self.into_order_sql();
         sql.push_str(suffix);
         sql
+    }
+
+    /// The key of GROUP BY, ORDER BY or PARTITION BY.
+    pub(crate) fn sort_key(self) -> Result<Self, SqlError> {
+        check_sortable(&self.sql_type)?;
+        Ok(self.with_key_collation())
     }
 
     /// Computed keys cannot inherit comparison semantics from a declaration.
@@ -130,6 +137,45 @@ fn incompatible_types(l: &SqlType, r: &SqlType, operator: &str) -> SqlError {
         l.sql_server_name(), r.sql_server_name()))
 }
 
+pub(crate) fn check_sortable(ty: &SqlType) -> Result<(), SqlError> {
+    if ty.is_comparable() { Ok(()) } else { Err(not_comparable(ty, 2)) }
+}
+
+fn not_comparable(ty: &SqlType, state: u8) -> SqlError {
+    if *ty == SqlType::Xml {
+        SqlError::new(305, 16, 1, "The XML data type cannot be compared or sorted, except when using the IS NULL operator.")
+    } else {
+        SqlError::new(306, 16, state, "The text, ntext, and image data types cannot be compared or sorted, except when using IS NULL or LIKE operator.")
+    }
+}
+
+/// The large types and xml have no comparison operators.
+fn check_comparable(l: &SqlType, r: &SqlType, operator: &str) -> Result<(), SqlError> {
+    let large = match (l.is_comparable(), r.is_comparable()) {
+        (true, true) => return Ok(()),
+        (false, _) => l,
+        _ => r,
+    };
+    if *l == SqlType::Null || *r == SqlType::Null || (*l == SqlType::Xml && l == r) {
+        return Err(not_comparable(large, 1));
+    }
+    if [l, r].iter().all(|ty| ty.is_string() || !ty.is_comparable() || is_binary_value(ty)) {
+        return Err(incompatible_types(l, r, operator));
+    }
+    Err(SqlError::new(206, 16, 2, format!("Operand type clash: {} is incompatible with {}", l.sql_server_name(), r.sql_server_name())))
+}
+
+fn operator_name(op: &BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Neq => "not equal to",
+        BinaryOp::Lt => "less than",
+        BinaryOp::Le => "less than or equal to",
+        BinaryOp::Gt => "greater than",
+        BinaryOp::Ge => "greater than or equal to",
+        _ => "equal to",
+    }
+}
+
 fn is_modern_temporal(ty: &SqlType) -> bool {
     ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime)
 }
@@ -207,6 +253,9 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
 }
 
 fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mut BindContext<'_>) -> Result<(), SqlError> {
+    if let Some((first, others)) = values.split_first() {
+        for other in others { check_comparable(&first.sql_type, &other.sql_type, "equal to")?; }
+    }
     normalize_typed_operands(ctx, values)?;
     if let Some(first) = values.first_mut() && matches!(first.sql_type, SqlType::DateTimeOffset(_)) {
         first.sql = format!("({}) COLLATE DateTimeOffset_UTC", first.sql);
@@ -240,8 +289,12 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
 }
 
 pub(crate) fn invalid_variant_argument(position: usize, function: &str) -> SqlError {
-    SqlError::new(8116, 16, 1, format!(
-        "Argument data type sql_variant is invalid for argument {} of {function} function.", position + 1))
+    invalid_argument(&SqlType::SqlVariant, position, function)
+}
+
+pub(crate) fn invalid_argument(ty: &SqlType, position: usize, function: &str) -> SqlError {
+    let name = if *ty == SqlType::Null { "NULL" } else { ty.sql_server_name() };
+    SqlError::new(8116, 16, 1, format!("Argument data type {name} is invalid for argument {} of {function} function.", position + 1))
 }
 
 fn is_bitwise(ty: &SqlType) -> bool {
@@ -422,6 +475,16 @@ fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
     if *source == SqlType::Date && matches!(target, SqlType::DateTime2(_)) {
         return ", 'date'";
     }
+    if *source == SqlType::Xml && target.is_string() {
+        return ", 'xml'";
+    }
+    if *target == SqlType::Xml {
+        return match source {
+            SqlType::Char(_) | SqlType::VarChar(_) | SqlType::Text => ", 'ansi'",
+            ty if ty.is_string() => ", 'unicode'",
+            _ => "",
+        };
+    }
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return match source {
             SqlType::NChar(_) | SqlType::NVarChar(_) => ", 'unicode'",
@@ -448,6 +511,9 @@ fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
 pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> String {
     if source == target || *source == SqlType::Null {
         return sql;
+    }
+    if *target == SqlType::Xml && source.is_string() {
+        return format!("tsql_convert('XML', {sql}, 0, 0{})", conversion_source(source, target));
     }
     if is_binary_value(source) && !is_binary_value(target)
         && (target.is_string() || pockettsql_types::convert::applies(source, target))
@@ -493,16 +559,20 @@ fn conditional_result(
     // The selected value must inhabit the common domain before a parent
     // consumes it. In particular, a decimal scale reduction can change
     // arithmetic even when both projections display the same value.
+    let converted = ty.is_integer() && types.iter().any(SqlType::is_string);
     let sql = if (ty.is_datetime() || ty.is_decimal() || matches!(ty, SqlType::Real | SqlType::Float))
         && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
         format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
-    } else if ty.is_integer() && types.iter().any(SqlType::is_string) {
+    } else if ty == SqlType::Xml && types.iter().any(SqlType::is_string) {
+        format!("tsql_convert('XML', {sql}, 0, 0)")
+    } else if converted {
         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
-        format!("tsql_convert(?{idx}, {sql}, 0, 0, 'text')")
+        let kind = if types.iter().any(is_unicode) { "text" } else { "varchar" };
+        format!("tsql_convert(?{idx}, {sql}, 0, 0, '{kind}')")
     } else {
         sql
     };
-    BoundExpr { sql, sql_type: ty, nullable }
+    BoundExpr { sql, sql_type: ty, nullable: nullable || converted }
 }
 
 pub fn lower_expr(
@@ -763,6 +833,7 @@ fn lower_value(
             // The metadata is independent of the current ARITHABORT mode.
             bitwise_operands(*op, &mut l, &mut r)?;
             let nullable = l.nullable || r.nullable ||
+                (l.sql_type.is_string() && r.sql_type.is_numeric()) || (l.sql_type.is_numeric() && r.sql_type.is_string()) ||
                 (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
                     && l.sql_type.is_numeric() && r.sql_type.is_numeric());
 
@@ -1000,15 +1071,9 @@ fn lower_value(
                     if (is_binary_value(&l.sql_type) && is_modern_temporal(&r.sql_type))
                         || (is_modern_temporal(&l.sql_type) && is_binary_value(&r.sql_type))
                     {
-                        return Err(incompatible_types(&l.sql_type, &r.sql_type, match op {
-                            BinaryOp::Eq => "equal to",
-                            BinaryOp::Neq => "not equal to",
-                            BinaryOp::Lt => "less than",
-                            BinaryOp::Le => "less than or equal to",
-                            BinaryOp::Gt => "greater than",
-                            _ => "greater than or equal to",
-                        }));
+                        return Err(incompatible_types(&l.sql_type, &r.sql_type, operator_name(op)));
                     }
+                    check_comparable(&l.sql_type, &r.sql_type, operator_name(op))?;
                     let mut operands = [l, r];
                     compare_ciphertext(ctx, [left.as_ref(), right.as_ref()], &mut operands)?;
                     normalize_typed_operands(ctx, &mut operands)?;
@@ -1120,6 +1185,7 @@ fn lower_value(
                 return Err(SqlError::invalid_syntax("Incorrect syntax near 'DISTINCT'."));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
+            check_comparable(&operands[0].sql_type, &operands[1].sql_type, "equal to")?;
             normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
@@ -1316,6 +1382,7 @@ fn lower_value(
                 {
                     return Err(incompatible_types(&v.sql_type, &bound.sql_type, operator));
                 }
+                check_comparable(&v.sql_type, &bound.sql_type, operator)?;
             }
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
@@ -1339,9 +1406,12 @@ fn lower_value(
             let lhs = lower_expr(expr, ctx, scope)?.text_argument();
             let pat = lower_expr(pattern, ctx, scope)?.text_argument();
             for (position, side) in [&lhs, &pat].into_iter().enumerate() {
-                if side.sql_type == SqlType::SqlVariant {
-                    return Err(invalid_variant_argument(position, "like"));
+                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml) {
+                    return Err(invalid_argument(&side.sql_type, position, "like"));
                 }
+            }
+            if lhs.sql_type == SqlType::Image {
+                return Err(invalid_argument(&pat.sql_type, 1, "like"));
             }
             let eq_val = if *negated { "0" } else { "1" };
             let collation = helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?;
@@ -1387,6 +1457,7 @@ fn lower_value(
                 sql_type: column.sql_type.clone(),
                 nullable: column.nullable,
             };
+            check_comparable(&lhs.sql_type, &rhs.sql_type, operator_name(op))?;
             let mut keys = [lhs, rhs];
             comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?, ctx)?;
             let [a, b] = keys;

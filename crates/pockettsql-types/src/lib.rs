@@ -4,9 +4,11 @@ pub use numeric::{IdentityRange, arithmetic_returns_null, integer_div_rem};
 pub mod collation;
 mod binary;
 pub mod convert;
+pub mod culture;
 pub mod decimal;
 pub mod error;
 pub mod guid;
+pub mod net_format;
 pub mod result;
 pub mod text;
 pub mod types;
@@ -14,6 +16,7 @@ pub mod util;
 pub mod value;
 pub mod variant;
 pub mod version;
+pub mod xml_text;
 
 pub use collation::{
     Collation, canonical_collation_name, compare_bin2, compare_ci_ai, compare_ci_as, compare_cs_as,

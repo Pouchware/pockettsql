@@ -165,13 +165,22 @@ impl SqlType {
         Ok(())
     }
 
+    /// False for the types without comparison and sorting.
+    pub fn is_comparable(&self) -> bool {
+        !matches!(self, SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml)
+    }
+
     /// CAST and CONVERT reject forbidden type pairs before evaluating
     /// the operand, including in TRY variants and for typed nulls.
     pub fn validate_explicit_conversion(&self, target: &Self) -> Result<(), crate::SqlError> {
         use SqlType::*;
         if self.numeric_temporal_clash(target)
             || (self.is_numeric() && matches!(target, UniqueIdentifier | Xml))
-            || (matches!(self, UniqueIdentifier | Xml) && target.is_numeric())
+            || (*self == UniqueIdentifier && target.is_numeric())
+            || (*self == Xml && !(*target == Xml || target.is_binary()
+                || matches!(target, Char(_) | VarChar(_) | NChar(_) | NVarChar(_))))
+            || (matches!(self, Text | NText) && !(target.is_string() || *target == Xml))
+            || (*self == Image && !target.is_binary())
             || (self.is_binary() && matches!(target, Float | Real))
         {
             return Err(crate::SqlError::new(529, 16, 1, format!(
@@ -307,7 +316,7 @@ impl SqlType {
         else { 1 }
     }
 
-    pub fn stuff_result(&self, replacement: &Self, start: Option<u64>, len: Option<u64>, coll: crate::Collation) -> Self {
+    pub fn stuff_result(&self, replacement: &Self, start: Option<i64>, len: Option<i64>, coll: crate::Collation) -> Self {
         let source = self.implicit_text_input();
         let insert = replacement.implicit_text_input();
         let width = |ty: &Self| match ty {
@@ -320,11 +329,11 @@ impl SqlType {
         let limit = if unicode { 4000 } else { 8000 };
         let capacity = width(&source).zip(width(&insert)).map(|(n, m)| {
             let (Some(start), Some(len)) = (start, len) else { return limit };
-            let n = u64::from(n);
+            let n = i64::from(n);
             if start > n || matches!(self, Self::Null) { return limit; }
-            let factor = Self::position_capacity(coll, unicode);
+            let factor = if Self::position_capacity(coll, unicode) == 1 { 1 } else { 2 };
             let prefix = start.saturating_mul(factor).saturating_sub(1).min(n);
-            let units = prefix.max(n.saturating_sub(len)) + u64::from(m);
+            let units = prefix.max(n.saturating_sub(len)).saturating_add(i64::from(m)).max(0);
             u16::try_from(units).unwrap_or(limit).clamp(1, limit)
         });
         if unicode { Self::NVarChar(capacity) } else { Self::VarChar(capacity) }

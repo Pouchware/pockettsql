@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use pockettsql_binder::binder::{MergeTarget, give_ctes, plan_merge};
 use pockettsql_binder::{
-    BindContext, Clause, ScopeColumn, column_default, lower_in, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
+    BindContext, Clause, RowLimit, ScopeColumn, column_default, lower_in, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::TableMeta;
@@ -251,6 +251,12 @@ pub fn execute_merge(
         match clause {
             MergeWhen::NotMatchedByTarget { columns, values, .. } => {
                 validate_write_columns(columns.iter())?;
+                let expected = tgt_meta.columns.iter().filter(|c| !c.is_identity && !c.is_computed && !c.hidden).count();
+                if columns.is_empty() && values.len() > expected && tgt_meta.columns.iter().any(|c| c.is_identity) {
+                    return Err(SqlError::new(8101, 16, 1, format!(
+                        "An explicit value for the identity column in table '{}' can only be specified when a column list is used and IDENTITY_INSERT is ON.",
+                        m.target_alias.clone().unwrap_or_else(|| m.target.display()))));
+                }
                 sess.validate_identity_insert(tgt_meta, columns)?;
                 for (name, expr) in columns.iter().zip(values) {
                     let col = tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
@@ -286,7 +292,7 @@ fn limit_changes(sess: &Session, top: Option<&TopClause>, count: usize) -> Resul
     let mut limit = count;
     if let Some(top) = top {
         let mut ctx = BindContext::new(sess.conn(), sess);
-        let value = lower_in(Clause::Top, &top.expr, &mut ctx, &[])?.sql;
+        let value = RowLimit::from(top).check(&top.expr, lower_in(Clause::Top, &top.expr, &mut ctx, &[])?)?;
         let sql = if top.percent { format!("SELECT tsql_top_limit({value}, {count})") } else { format!("SELECT tsql_top_limit({value})") };
         let rows: i64 = sess.conn().query_row(&sql, rusqlite::params_from_iter(ctx.params.iter().map(sql_value_to_sqlite_param)), |r| r.get(0))
             .map_err(|e| sess.map_err(e))?;

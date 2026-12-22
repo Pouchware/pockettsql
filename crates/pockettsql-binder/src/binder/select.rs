@@ -366,6 +366,7 @@ fn lower_select(
             let Some(column) = columns.get(idx) else {
                 return Err(SqlError::internal("Invalid projected order key."));
             };
+            crate::expr::check_sortable(&column.sql_type)?;
             if column.sql_type != SqlType::UniqueIdentifier {
                 let name = projection_semantics.get(idx).and_then(|info| info.collation);
                 let suffix = crate::expr::unicode_order_suffix(&column.sql_type, name);
@@ -492,6 +493,7 @@ fn lower_select(
                     continue;
                 }
             }
+            crate::expr::check_sortable(&be.sql_type)?;
             let word = crate::expr::unicode_order_suffix(&be.sql_type, order_collation);
             let coll = if !word.is_empty() {
                 word
@@ -550,20 +552,22 @@ fn lower_select(
 
     if let Some(off) = &stmt.offset {
         scope_for_order.columns.extend_from_slice(&ctx.outer_scope);
-        let offset = lower_limit_expr(off, ctx, &scope_for_order.columns)?;
-        let fetch = stmt.fetch.as_ref().map(|fet| lower_limit_expr(fet, ctx, &scope_for_order.columns)).transpose()?;
+        // After a constant OFFSET 0 the server treats FETCH as TOP.
+        let count = if crate::expr::known_int(off) == Some(0) { "tsql_top_limit" } else { "tsql_fetch" };
+        let offset = lower_limit_expr(RowLimit::Offset, off, ctx, &scope_for_order.columns)?;
+        let fetch = stmt.fetch.as_ref().map(|fet| lower_limit_expr(RowLimit::Fetch, fet, ctx, &scope_for_order.columns)).transpose()?;
         if rank_page {
             let rn = "__top.__pockettsql_top_rn";
             let mut predicate = format!("{rn} > tsql_offset({offset})");
             if let Some(fetch) = fetch {
-                predicate.push_str(&format!(" AND {rn} - tsql_offset({offset}) <= tsql_fetch({fetch})"));
+                predicate.push_str(&format!(" AND {rn} - tsql_offset({offset}) <= {count}({fetch})"));
             }
             sql = format!("SELECT {} FROM ({sql}) AS __top WHERE {predicate} ORDER BY {rn}", ranked_columns().join(", "));
             if rc > 0 { sql.push_str(&format!(" LIMIT {rc}")); }
         } else {
             let limit = match (fetch, rc > 0) {
-                (Some(value), true) => format!("MIN(tsql_fetch({value}), {rc})"),
-                (Some(value), false) => format!("tsql_fetch({value})"),
+                (Some(value), true) => format!("MIN({count}({value}), {rc})"),
+                (Some(value), false) => format!("{count}({value})"),
                 (None, true) => rc.to_string(),
                 (None, false) => "-1".to_string(),
             };
@@ -645,7 +649,8 @@ fn normalize_set_operand(
 ) -> String {
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
         src.sql_type != dst.sql_type && (
-            dst.sql_type.common_temporal(&src.sql_type).is_some()
+            dst.sql_type == SqlType::Xml
+                || dst.sql_type.common_temporal(&src.sql_type).is_some()
             || (crate::expr::is_binary_value(&src.sql_type) && !crate::expr::is_binary_value(&dst.sql_type))
             || (dst.sql_type.is_numeric()
                 && (src.sql_type.is_string() || src.sql_type.is_numeric())
@@ -727,6 +732,13 @@ fn lower_set_expr(
             let (rsql, rcols, _, _, right_info) = lower_set_operand(right, ctx)?;
             if left_cols.len() != rcols.len() {
                 return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
+            }
+            if !(*op == SetOp::Union && *all)
+                && let Some(ty) = left_cols.iter().zip(&rcols).flat_map(|(l, r)| [&l.sql_type, &r.sql_type]).find(|ty| !ty.is_comparable())
+            {
+                return Err(SqlError::new(5335, 16, 1, format!(
+                    "The data type {} cannot be used as an operand to the UNION, INTERSECT or EXCEPT operators because it is not comparable.",
+                    ty.sql_server_name())));
             }
             let mut lcols = left_cols.clone();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
@@ -1040,7 +1052,7 @@ fn lower_query_spec(
                     projected_index(&o.expr, &first_cols)?
                         .ok_or_else(|| SqlError::internal("Unresolved grouping sort key"))?
                 };
-                rank.push(index, &full_scope[index].sql_type, o.asc);
+                rank.push(index, &full_scope[index].sql_type, o.asc)?;
             }
             ctx.order_by_consumed = true;
             let sql = rank.apply(relation, q.top.as_ref())?;
@@ -1062,7 +1074,7 @@ fn lower_query_spec(
                         obs.push(format!("{ordinal} {dir}"));
                     }
                 } else {
-                    let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
+                    let be = lower_expr(&o.expr, ctx, &full_scope)?.sort_key()?;
                     obs.push(format!("{} {dir}", be.ordered(crate::expr::projected_collation(&o.expr, ctx))));
                 }
             }
@@ -1259,12 +1271,14 @@ impl RankStage {
         Self { visible, width: visible, order: Vec::new() }
     }
 
-    fn push(&mut self, index: usize, ty: &SqlType, asc: bool) {
+    fn push(&mut self, index: usize, ty: &SqlType, asc: bool) -> Result<(), SqlError> {
+        crate::expr::check_sortable(ty)?;
         let key = crate::expr::BoundExpr {
             sql: format!("p{index}"), sql_type: ty.clone(), nullable: true,
         }.with_key_collation().into_order_sql();
         let dir = if asc { "ASC" } else { "DESC" };
         self.order.push(format!("{key} {dir}"));
+        Ok(())
     }
 
     fn apply(self, input: String, top: Option<&TopClause>) -> Result<String, SqlError> {
@@ -1287,11 +1301,11 @@ impl RankStage {
     }
 }
 
-fn lower_limit_expr(expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<String, SqlError> {
+fn lower_limit_expr(kind: RowLimit, expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<String, SqlError> {
     ctx.limit_levels.push(ctx.outer_widths.len());
     let result = lower_in(Clause::Top, expr, ctx, scope);
     ctx.limit_levels.pop();
-    Ok(result?.sql)
+    kind.check(expr, result?)
 }
 
 fn lower_top(
@@ -1300,7 +1314,7 @@ fn lower_top(
     expr_scope: &[ScopeColumn],
 ) -> Result<Option<TopSpec>, SqlError> {
     let top_spec = if let Some(top) = top {
-        let value = lower_limit_expr(&top.expr, ctx, expr_scope)?;
+        let value = lower_limit_expr(top.into(), &top.expr, ctx, expr_scope)?;
         Some(if needs_rank(top, ctx) {
             TopSpec::Ranked { value, percent: top.percent, ties: top.with_ties }
         } else if matches!(&*top.expr, Expr::Int(_)) {
@@ -1412,7 +1426,7 @@ fn lower_group_branch(
         match item {
             SelectItem::Wildcard => {
                 if scope.is_empty() {
-                    return Err(SqlError::invalid_syntax("Must specify table to select from."));
+                    return Err(SqlError::new(263, 16, 1, "Must specify table to select from."));
                 }
                 for col in scope.iter().filter(|c| !c.hidden) {
                     let ref_sql = apply_ddm_if_needed(
@@ -1569,14 +1583,14 @@ fn lower_group_branch(
                 })
             });
             if let Some(i) = index {
-                rank.push(i, &out_cols[i].sql_type, o.asc);
+                rank.push(i, &out_cols[i].sql_type, o.asc)?;
             } else {
                 if q.distinct {
                     return Err(SqlError::new(145, 15, 1,
                         "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
                 }
                 let key = lower_expr(&o.expr, ctx, &expr_scope)?;
-                rank.push(rank.width, &key.sql_type, o.asc);
+                rank.push(rank.width, &key.sql_type, o.asc)?;
                 rank.width += 1;
                 proj_sqls.push(key.sql);
             }
@@ -1593,6 +1607,9 @@ fn lower_group_branch(
 
     let mut sql = String::from("SELECT ");
     if q.distinct {
+        let errors = out_cols.iter().filter(|c| !c.sql_type.is_comparable()).map(|c| SqlError::new(421, 16, 1, format!(
+            "The {} data type cannot be selected as DISTINCT because it is not comparable.", c.sql_type.sql_server_name())));
+        if let Some(error) = errors.reduce(SqlError::followed_by) { return Err(error); }
         sql.push_str("DISTINCT ");
     }
     sql.push_str(&proj_sqls.join(", "));
@@ -1620,7 +1637,7 @@ fn lower_group_branch(
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
-            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.with_key_collation().sql);
+            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.sort_key()?.sql);
         }
         sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
     }

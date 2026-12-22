@@ -37,6 +37,8 @@ pub fn check_statement(stmt: &Stmt, exists: Exists<'_>) -> Result<(), SqlError> 
     match stmt {
         Stmt::CreateTable(table) => check_table(table),
         Stmt::DeclareTable { name, columns, constraints } => check_indexes(&ObjectName::single(name.as_str()), columns, constraints),
+        Stmt::Declare(variables) if variables.iter().any(|v| matches!(v.sql_type, SqlType::Text | SqlType::NText | SqlType::Image)) =>
+            Err(SqlError::new(2739, 16, 1, "The text, ntext, and image data types are invalid for local variables.")),
         Stmt::CreateIndex(index) => check_index(index),
         Stmt::Insert(insert) => check_insert(insert, exists),
         Stmt::Merge(merge) => merge.when_clauses.iter().try_for_each(|clause| match clause {

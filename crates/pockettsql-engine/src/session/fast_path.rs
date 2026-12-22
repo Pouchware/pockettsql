@@ -814,6 +814,19 @@ impl Session {
                 let Some(target) = self.simple_write_target(tm.object_id)? else {
                     return Ok(None);
                 };
+                // The dispatcher reports a wrong number of values and an explicit identity.
+                if let Stmt::Insert(ins) = &batches[0].statements[0] {
+                    let width = if ins.columns.is_empty() {
+                        tm.columns.iter().filter(|c| !c.is_computed && !c.is_identity && !c.hidden).count()
+                    } else {
+                        ins.columns.len()
+                    };
+                    if tm.columns.iter().any(|c| c.is_identity && ins.columns.iter().any(|name| name.eq_ignore_ascii_case(&c.name)))
+                        || matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.iter().any(|row| row.len() != width))
+                    {
+                        return Ok(None);
+                    }
+                }
                 let filegroup = target.filegroup;
                 let allow_coordinator = !target.has_foreign_keys;
 
@@ -1164,7 +1177,9 @@ impl Session {
                 }
                 Some((input.as_ref(), values.as_slice()))
             } else { None };
+            let verb = std::mem::replace(&mut self.current_dml_verb, dml_verb(plan.tds_cur_cmd));
             let error = self.map_sqlite_err_inner(error, input);
+            self.current_dml_verb = verb;
             return Err(self.statement_failure(&error, true).diagnostic(error));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
@@ -1272,7 +1287,9 @@ impl Session {
                 self.release_read_snapshot();
                 let params = op.take_failed_params();
                 let row = single_input.as_deref().zip(params.as_ref().map(|p| p.as_slice()));
+                let verb = std::mem::replace(&mut self.current_dml_verb, dml_verb(cur_cmd));
                 let error = self.map_sqlite_err_inner(sqlite_err, row);
+                self.current_dml_verb = verb;
                 Err(self.statement_failure(&error, true).diagnostic(error))
             }
             Err(sql_err) => Err(sql_err),
@@ -2201,6 +2218,14 @@ fn is_safe_dml_value_terminator(b: &[u8], i: usize) -> bool {
                 || match_kw_ci(b, j, b"OR").is_some()
                 || match_kw_ci(b, j, b"OPTION").is_some()
         }
+    }
+}
+
+fn dml_verb(tds_cur_cmd: u16) -> &'static str {
+    match tds_cur_cmd {
+        0x00C4 => "UPDATE",
+        0x00C5 => "DELETE",
+        _ => "INSERT",
     }
 }
 

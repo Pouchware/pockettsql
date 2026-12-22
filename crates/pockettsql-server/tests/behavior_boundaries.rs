@@ -215,7 +215,7 @@ fn integer_results_never_wrap_before_an_outer_expression() {
         ("CAST(30000 AS SMALLINT) * CAST(2 AS SMALLINT)", 220),
         ("-CAST(-32768 AS SMALLINT)", 220),
         ("ABS(CAST(-2147483648 AS INT))", 8115),
-        ("POWER(2,31)", 8115),
+        ("POWER(2,31)", 232),
         ("ROUND(748.58,-3)", 8115),
         ("ROUND(CAST(9223372036854775807 AS BIGINT),-1)", 8115),
     ] {
@@ -884,15 +884,15 @@ fn invalid_top_never_turns_into_an_unbounded_write() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
     s.execute_batch("CREATE TABLE LimitTarget(v INT); INSERT LimitTarget VALUES(1),(2),(3)").unwrap();
-    for sql in [
-        "UPDATE TOP (-1) LimitTarget SET v=0",
-        "DECLARE @n INT=-1; DELETE TOP (@n) FROM LimitTarget",
-        "DELETE TOP (101) PERCENT FROM LimitTarget",
-        "UPDATE TOP (-0.1) PERCENT LimitTarget SET v=0",
-        "INSERT TOP (101) PERCENT LimitTarget(v) VALUES(4)",
-        "SELECT TOP (-1) PERCENT v FROM LimitTarget",
+    for (expected, sql) in [
+        (127, "UPDATE TOP (-1) LimitTarget SET v=0"),
+        (127, "DECLARE @n INT=-1; DELETE TOP (@n) FROM LimitTarget"),
+        (1031, "DELETE TOP (101) PERCENT FROM LimitTarget"),
+        (1031, "UPDATE TOP (-0.1) PERCENT LimitTarget SET v=0"),
+        (1031, "INSERT TOP (101) PERCENT LimitTarget(v) VALUES(4)"),
+        (1031, "SELECT TOP (-1) PERCENT v FROM LimitTarget"),
     ] {
-        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 1014, "{sql}");
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, expected, "{sql}");
     }
     let out = s.execute_batch("SELECT v FROM LimitTarget ORDER BY v").unwrap();
     let expected: Vec<_> = (1..=3).map(|i| vec![SqlValue::Int(i)]).collect();

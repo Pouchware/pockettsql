@@ -206,7 +206,7 @@ fn wave5_babelfish_tsql_compat() {
         .unwrap();
     let rs = first_rs(
         sess.execute_batch(
-            "SELECT NCHAR(0x43), CHAR(0x41), DATENAME(dow, '2020-01-01'),
+            "SELECT NCHAR(0x43), CHAR(0x41), DATENAME(dw, '2020-01-01'),
                     (SELECT TOP 1 uses_ansi_nulls FROM sys.all_sql_modules),
                     (SELECT TOP 1 uses_quoted_identifier FROM sys.all_sql_modules);",
         )
@@ -2558,7 +2558,7 @@ GO
         )
         .unwrap(),
     );
-    assert_eq!(rs_fmt.rows[0][0], SqlValue::String("03/09/2025".into()));
+    assert_eq!(rs_fmt.rows[0][0], SqlValue::String("3/9/2025".into()));
     assert_eq!(rs_fmt.rows[0][1], SqlValue::String("2025-03-09T14:05:07".into()));
     assert_eq!(rs_fmt.rows[0][2], SqlValue::String("2025-Mar-09".into()));
     assert_eq!(rs_fmt.rows[0][3], SqlValue::SmallInt(1));

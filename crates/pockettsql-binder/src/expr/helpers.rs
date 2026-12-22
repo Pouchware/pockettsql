@@ -665,6 +665,9 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
     if *next == SqlType::Null || cur == *next {
         return cur;
     }
+    if (cur == SqlType::Xml && next.is_string()) || (cur.is_string() && *next == SqlType::Xml) {
+        return SqlType::Xml;
+    }
     // A binary value has the lowest precedence.
     let binary = |ty: &SqlType| match ty {
         SqlType::Binary(n) => Some(Some(*n)),

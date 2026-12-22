@@ -428,8 +428,13 @@ impl Session {
                 req_perm,
             ).map_err(|e| crate::security::denied_ddl(stmt).unwrap_or(e))?;
         }
-        if self.transaction.depth() == 0 {
-            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
+        {
+            let depth = self.transaction.depth();
+            let mut runtime = self.runtime.write();
+            runtime.open_transactions = depth;
+            if depth == 0 {
+                runtime.current_tx_id = self.instance.allocate_tx_id();
+            }
         }
         let target = match stmt {
             Stmt::AlterTable(t) => Some(&t.name),

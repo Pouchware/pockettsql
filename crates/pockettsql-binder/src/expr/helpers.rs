@@ -454,9 +454,13 @@ pub(super) fn lower_fulltext_predicate(
         ctx.table_aliases.first().cloned()
     };
 
-    if let Some((alias_name, tmeta)) = matched_alias
-        && let Some(ft_meta) = find_fulltext_index(ctx.conn, tmeta.object_id)?
-    {
+    if let Some((alias_name, tmeta)) = matched_alias {
+        let Some(ft_meta) = find_fulltext_index(ctx.conn, tmeta.object_id)? else {
+            let state = if matches!(args[0], FunctionArg::Star) { 4 } else { 2 };
+            return Err(SqlError::new(7601, 16, state, format!(
+                "Cannot use a CONTAINS or FREETEXT predicate on table or indexed view '{}.{}' because it is not full-text indexed.",
+                tmeta.schema_name, tmeta.table_name)));
+        };
         let match_udf = if fn_upper == "FREETEXT" {
             "tsql_freetext_match_expr"
         } else {
@@ -1148,46 +1152,6 @@ pub(super) fn comparison_collation<'a>(
         }
     }
     Ok(database_collation().name.into())
-}
-
-pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetype: bool) -> String {
-    let base_type_branch = if include_basetype {
-        format!(
-            "WHEN 'BASETYPE' THEN COALESCE(\
-                (SELECT 'U' FROM __sys_tables t WHERE t.object_id = ({id_e}) LIMIT 1), \
-                (SELECT m.object_type FROM __sys_modules m WHERE m.object_id = ({id_e}) LIMIT 1)\
-            ) "
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "(CASE WHEN NOT (EXISTS(SELECT 1 FROM __sys_tables t WHERE t.object_id = ({id_e})) OR EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}))) THEN NULL \
-          ELSE (CASE UPPER(TRIM(({prop_e}))) \
-            {base_type_branch}\
-            WHEN 'ISUSERTABLE' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_tables t WHERE t.object_id = ({id_e}) AND t.is_user_table = 1) THEN 1 ELSE 0 END \
-            WHEN 'ISTABLE' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_tables t WHERE t.object_id = ({id_e})) THEN 1 ELSE 0 END \
-            WHEN 'ISVIEW' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'V') THEN 1 ELSE 0 END \
-            WHEN 'ISPROCEDURE' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'P') THEN 1 ELSE 0 END \
-            WHEN 'ISSCALARFUNCTION' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'FN') THEN 1 ELSE 0 END \
-            WHEN 'ISINLINEFUNCTION' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'IF') THEN 1 ELSE 0 END \
-            WHEN 'ISTABLEFUNCTION' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type IN ('TF', 'IF')) THEN 1 ELSE 0 END \
-            WHEN 'ISTRIGGER' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_modules m WHERE m.object_id = ({id_e}) AND m.object_type = 'TR') THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASPRIMARYKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e}) AND i.is_primary_key = 1) THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASIDENTITY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_columns c WHERE c.object_id = ({id_e}) AND c.is_identity = 1) THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASROWGUIDCOL' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_columns c WHERE c.object_id = ({id_e}) AND c.is_rowguidcol = 1) THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASFOREIGNKEY' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_fks f WHERE f.parent_object_id = ({id_e})) THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASINDEX' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
-            WHEN 'TABLEHASCLUSTINDEX' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e}) AND i.index_id = 1) THEN 1 ELSE 0 END \
-            WHEN 'TABLETEMPORALTYPE' THEN (SELECT t.temporal_type FROM __view_sys_tables t WHERE t.object_id = ({id_e})) \
-            WHEN 'ISSCHEMABOUND' THEN (SELECT tsql_module_option(m.definition, 'SCHEMABINDING') FROM __sys_modules m WHERE m.object_id = ({id_e})) \
-            WHEN 'ISINDEXED' THEN CASE WHEN EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ({id_e})) THEN 1 ELSE 0 END \
-            WHEN 'ISMSSHIPPED' THEN 0 \
-            WHEN 'EXECISQUOTEDIDENTON' THEN 1 \
-            WHEN 'EXECISANSINULLSON' THEN 1 \
-            ELSE NULL END) \
-          END)"
-    )
 }
 
 pub(super) fn lower_ident_expr(

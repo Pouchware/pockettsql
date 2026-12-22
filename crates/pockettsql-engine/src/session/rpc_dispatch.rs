@@ -81,6 +81,7 @@ impl Session {
     }
 
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        self.record_input(&requested_text(&call));
         let (outputs, result) = self.execute_rpc_core(call);
         result?;
         finalize_outputs_or_error(outputs)
@@ -117,8 +118,6 @@ impl Session {
         let started = std::time::Instant::now();
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
-        self.last_input_sql.clear();
-        self.last_input_sql.push_str(&call.proc_name);
         let name_upper = match call.proc_id {
             Some(1) => "SP_CURSOR".to_string(),
             Some(2) => "SP_CURSOROPEN".to_string(),
@@ -1809,4 +1808,17 @@ fn check_statement_types(params: &[RpcParam]) -> Result<(), SqlError> {
         }
     }
     Ok(())
+}
+
+/// What a request shows as its text: the statement of `sp_executesql` after its
+/// declarations, and the name of any other procedure.
+fn requested_text(call: &RpcCall) -> String {
+    let dynamic = call.proc_id == Some(10) || call.proc_name.eq_ignore_ascii_case("sp_executesql");
+    match call.params.as_slice() {
+        [statement, rest @ ..] if dynamic => {
+            let declared = rest.first().map(|p| format!("({})", p.value.to_display_string())).unwrap_or_default();
+            declared + &statement.value.to_display_string()
+        }
+        _ => call.proc_name.clone(),
+    }
 }

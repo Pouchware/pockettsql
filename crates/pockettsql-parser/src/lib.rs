@@ -8,6 +8,7 @@ mod variables;
 
 pub use ast::*;
 pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};
+pub mod dependencies;
 pub use relations::{ReadScope, ReadTable, Reads};
 pub use sequence_use::sequence_error;
 pub use variables::Variables;

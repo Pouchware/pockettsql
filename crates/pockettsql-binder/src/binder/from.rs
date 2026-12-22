@@ -65,6 +65,17 @@ pub(super) fn lower_table_ref(
                 }
                 TableFactor::TableFunction { name, args, alias, .. } => {
                     let fn_upper = name.table_name().to_ascii_uppercase();
+                    let system = name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case("sys"));
+                    if system
+                        && let Some((inner_sql, cols)) =
+                            super::management_functions::lower(&fn_upper, args, ctx, &combined_outer)?
+                    {
+                        let qual = alias.clone().unwrap_or_else(|| name.table_name().to_string());
+                        let (rsql, rscope) = wrap_inner_subquery_apply(&inner_sql, &cols, &qual, ctx);
+                        extend_join_scope(&mut scope, rscope, &j.join_type);
+                        sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                        continue;
+                    }
                     if !is_value_rowset(&fn_upper)
                         && !fn_upper.starts_with("CHANGETABLE")
                         && !fn_upper.starts_with("FN_CDC_")
@@ -180,7 +191,7 @@ pub(super) fn lower_table_ref(
     Ok((sql, scope))
 }
 
-type TvfColSpec = (String, SqlType, bool);
+pub(super) type TvfColSpec = (String, SqlType, bool);
 
 fn lower_apply_derived(
     query: &SelectStmt,
@@ -298,7 +309,7 @@ fn lower_builtin_catalog_tvf(
             ];
             Ok(Some((union_parts.join(" UNION ALL "), cols)))
         }
-        _ => Ok(None),
+        _ => super::management_functions::lower(fn_upper, args, ctx, outer_scope),
     }
 }
 
@@ -786,7 +797,18 @@ fn lower_table_source(
     }
 
     match ctx.resolve_table_or_view(name) {
-        Ok((phys, cols, meta_opt)) => {
+        Ok((mut phys, cols, meta_opt)) => {
+            let in_tempdb = name.db_name().map_or_else(|| ctx.vars.current_database(), str::to_owned).eq_ignore_ascii_case("tempdb");
+            if meta_opt.is_none() && in_tempdb && name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case("sys")) {
+                // A later statement can see other temporary tables.
+                ctx.has_volatile_sysvar = true;
+                let tables = ctx.vars.temp_tables();
+                if !tables.is_empty()
+                    && let Some(source) = super::temp_catalog::with_temp_tables(&phys, name.table_name(), &cols, &tables)
+                {
+                    phys = source;
+                }
+            }
             let qual = alias
                 .clone()
                 .unwrap_or_else(|| name.table_name().to_string());
@@ -1536,7 +1558,13 @@ fn lower_table_function(
         }
         "FN_LISTEXTENDEDPROPERTY"
         | "FN_HELPCOLLATIONS"
-        | "FN_MAPPED_SYSTEM_ERROR_LIST" => {
+        | "FN_MAPPED_SYSTEM_ERROR_LIST"
+        | "DM_EXEC_SQL_TEXT"
+        | "DM_EXEC_QUERY_PLAN"
+        | "DM_EXEC_INPUT_BUFFER"
+        | "DM_DB_STATS_PROPERTIES"
+        | "DM_DB_MISSING_INDEX_COLUMNS"
+        | "DM_SQL_REFERENCING_ENTITIES" => {
             let (inner_sql, cols) =
                 lower_builtin_catalog_tvf(&fn_upper, args, ctx, outer_scope)?.unwrap();
             let q_ident = sqlite_ident(&qual);

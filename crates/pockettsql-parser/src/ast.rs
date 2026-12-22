@@ -571,8 +571,13 @@ pub enum Stmt {
     },
     DbccCheckIdent {
         table: ObjectName,
-        reseed: Option<i64>,
+        /// A number or a variable.
+        reseed: Option<Expr>,
         noreseed: bool,
+        no_infomsgs: bool,
+        /// Written by the engine for replay: the number is the last value in
+        /// use, even in a table that has not used any.
+        last_value: bool,
     },
     Dbcc(DbccStmt),
     BulkInsert {

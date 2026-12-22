@@ -102,6 +102,9 @@ pub struct SessionRuntimeInfo {
     pub deadlock_priority: i8,
     pub row_count: i64,
     pub prev_error: i32,
+    pub open_transactions: i32,
+    /// The text that the client sent, or the procedure that it called.
+    pub input: String,
     pub ansi_null_dflt_on: bool,
     pub ansi_defaults: bool,
     pub language: String,
@@ -189,6 +192,8 @@ impl Default for SessionRuntimeInfo {
             deadlock_priority: 0,
             row_count: 0,
             prev_error: 0,
+            open_transactions: 0,
+            input: String::new(),
             ansi_null_dflt_on: true,
             ansi_defaults: false,
             language: "us_english".into(),

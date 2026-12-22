@@ -297,50 +297,13 @@ fn lower_call_body(
         return lower_datepart_fn(&fn_upper, args, ctx, scope);
     }
 
-    // Special OBJECT_ID(N'dbo.Users' [, N'U'])
-    if fn_upper == "OBJECT_ID" && (args.len() == 1 || args.len() == 2)
-        && let FunctionArg::Expr(e) = &args[0] {
-            ctx.mark_storage_statement();
-            let name = lower_expr(e, ctx, scope)?.sql;
-            let filter = if let Some(FunctionArg::Expr(te)) = args.get(1) {
-                lower_expr(te, ctx, scope)?.sql
-            } else {
-                "NULL".to_string()
-            };
-            let default_schema = ctx.push_param(SqlValue::String(ctx.default_schema.to_owned()));
-            // Evaluate arguments once, outside the catalog aliases. The lookup
-            // must never capture an outer column named t.name or m.name.
-            let sql = format!("(WITH __pql_oid_arg AS MATERIALIZED (
-                SELECT ({name}) AS raw_name, ({filter}) AS kind
-            ), __pql_oid_parts AS MATERIALIZED (
-                SELECT tsql_parsename(raw_name, 1) AS obj,
-                       tsql_parsename(raw_name, 2) AS sch,
-                       tsql_parsename(raw_name, 3) AS db,
-                       tsql_parsename(raw_name, 4) AS srv, kind FROM __pql_oid_arg
-            )
-            SELECT CASE
-              WHEN srv IS NOT NULL OR obj IS NULL THEN NULL
-              WHEN substr(obj,1,1) = '#' THEN
-                CASE WHEN (db IS NULL OR db = 'tempdb' COLLATE NOCASE)
-                       AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)
-                     THEN tsql_temp_object_id(obj) END
-              WHEN db IS NULL OR db = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS THEN
-                COALESCE(
-                 (SELECT t.object_id FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id=t.schema_id
-                   WHERE t.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
-                     AND s.name = COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS
-                     AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)),
-                 (SELECT m.object_id FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id=m.schema_id
-                   WHERE m.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
-                     AND s.name = COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS
-                     AND (kind IS NULL OR m.object_type = kind COLLATE NOCASE)))
-            END FROM __pql_oid_parts)");
-            return Ok(BoundExpr {
-                sql,
-                sql_type: SqlType::Int,
-                nullable: true,
-            });
-        }
+    if fn_upper == "OBJECT_ID" && let [FunctionArg::Expr(name), rest @ ..] = args && rest.len() < 2 {
+        let kind = match rest {
+            [FunctionArg::Expr(kind)] => Some(kind),
+            _ => None,
+        };
+        return super::object_names::object_id(name, kind, ctx, scope);
+    }
 
     // T-SQL scalar UDF calls require a schema. An unqualified built-in
     // must not depend on a same-named UDF in the default schema.
@@ -756,13 +719,13 @@ fn lower_call_body(
                     sql: format!(
                         "(SELECT database_id FROM __sys_databases_cache WHERE name = ({arg0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)"
                     ),
-                    sql_type: SqlType::Int,
+                    sql_type: SqlType::SmallInt,
                     nullable: true,
                 }
             } else {
                 BoundExpr {
                     sql: "(SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)".into(),
-                    sql_type: SqlType::Int,
+                    sql_type: SqlType::SmallInt,
                     nullable: true,
                 }
             }
@@ -1587,14 +1550,8 @@ fn lower_call_body(
             sql_type: SqlType::NVarChar(None),
             nullable: true,
         },
-        "OBJECT_NAME" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "COALESCE((SELECT t.name FROM __sys_tables t WHERE t.object_id = ({0}) LIMIT 1), (SELECT m.name FROM __sys_modules m WHERE m.object_id = ({0}) LIMIT 1))",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
+        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" if !arg_sqls.is_empty() =>
+            super::object_names::object_name(fn_upper == "OBJECT_SCHEMA_NAME", args, &arg_sqls, ctx),
         "DATABASE_PRINCIPAL_ID" => {
             let sql = if let Some(arg) = arg_sqls.first() {
                 format!(
@@ -1857,7 +1814,7 @@ fn lower_call_body(
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
             BoundExpr {
-                sql: lower_objectproperty_sql(id_e, prop_e, false),
+                sql: super::object_names::object_property(id_e, prop_e, false),
                 sql_type: SqlType::Int,
                 nullable: true,
             }
@@ -1866,7 +1823,7 @@ fn lower_call_body(
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
             BoundExpr {
-                sql: lower_objectproperty_sql(id_e, prop_e, true),
+                sql: super::object_names::object_property(id_e, prop_e, true),
                 sql_type: SqlType::NVarChar(Some(128)),
                 nullable: true,
             }
@@ -2131,14 +2088,6 @@ fn lower_call_body(
         "SQL_VARIANT_PROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0], false)?, arg_sqls[1]),
             sql_type: SqlType::SqlVariant,
-            nullable: true,
-        },
-        "OBJECT_SCHEMA_NAME" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "COALESCE((SELECT s.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ({0}) LIMIT 1), (SELECT s.name FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id WHERE m.object_id = ({0}) LIMIT 1))",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
         },
         "HASHBYTES" if arg_sqls.len() >= 2 => {

@@ -11,6 +11,10 @@ pub(crate) struct Relations<'a> {
     place: Option<i32>,
     reads: Reads<'a>,
     scope: Option<usize>,
+    /// The query that is being read has a FROM clause.
+    has_source: bool,
+    /// For each call, whether it stands in a query with a FROM clause.
+    beside_table: Vec<bool>,
 }
 
 /// What a statement reads, for the check of its permissions.
@@ -54,28 +58,7 @@ impl SelectStmt {
 impl Stmt {
     /// What this statement reads, without the statements that it contains.
     pub fn reads(&self) -> Reads<'_> {
-        let mut r = Relations::default();
-        match self {
-            Stmt::Print(e) | Stmt::Return(Some(e)) | Stmt::SetVar { value: e, .. }
-            | Stmt::If { condition: e, .. } | Stmt::While { condition: e, .. } => r.expr(e),
-            Stmt::Declare(items) => r.exprs(items.iter().filter_map(|d| d.init.as_ref())),
-            Stmt::DeclareCursor { cursor, .. } => r.select(&cursor.query),
-            Stmt::SelectAssign(q) => {
-                r.with(&q.ctes);
-                r.enter(|r| {
-                    r.top(&q.top);
-                    r.exprs(q.assignments.iter().map(|(_, e)| e));
-                    r.sources(&q.from);
-                    r.clause(q.where_clause.iter().chain(&q.group_by)
-                        .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
-                    r.order(&q.order_by);
-                    r.clause(q.offset.iter().chain(&q.fetch));
-                });
-            }
-            Stmt::Insert(_) => r.statement(self),
-            _ => r.enter(|r| r.statement(self)),
-        }
-        r.reads
+        Relations::of(self).reads
     }
 
     /// What a view or function reads, one entry for each of its statements.
@@ -122,6 +105,43 @@ impl Stmt {
 }
 
 impl<'a> Relations<'a> {
+    /// What a statement names, without the statements that it contains.
+    pub(crate) fn of(stmt: &'a Stmt) -> Self {
+        let mut r = Relations::default();
+        match stmt {
+            Stmt::Print(e) | Stmt::Return(Some(e)) | Stmt::SetVar { value: e, .. }
+            | Stmt::If { condition: e, .. } | Stmt::While { condition: e, .. } => r.expr(e),
+            Stmt::Declare(items) => r.exprs(items.iter().filter_map(|d| d.init.as_ref())),
+            Stmt::DeclareCursor { cursor, .. } => r.select(&cursor.query),
+            Stmt::SelectAssign(q) => {
+                r.with(&q.ctes);
+                r.has_source = !q.from.is_empty();
+                r.enter(|r| {
+                    r.top(&q.top);
+                    r.exprs(q.assignments.iter().map(|(_, e)| e));
+                    r.sources(&q.from);
+                    r.clause(q.where_clause.iter().chain(&q.group_by)
+                        .chain(q.group_by_sets.iter().flatten().flatten()).chain(&q.having));
+                    r.order(&q.order_by);
+                    r.clause(q.offset.iter().chain(&q.fetch));
+                });
+            }
+            Stmt::Insert(_) => r.statement(stmt),
+            _ => r.enter(|r| r.statement(stmt)),
+        }
+        r
+    }
+
+    pub(crate) fn names(&self) -> &[&'a ObjectName] {
+        &self.names
+    }
+
+    /// The name of each call, whether it is a source of rows, and whether its
+    /// query has a FROM clause.
+    pub(crate) fn functions(&self) -> impl Iterator<Item = (&'a ObjectName, bool, bool)> {
+        self.reads.calls.iter().zip(&self.beside_table).map(|((name, in_from), beside)| (*name, *in_from, *beside))
+    }
+
     /// The outermost place decides the error.
     pub(crate) fn within(&mut self, error: i32, read: impl FnOnce(&mut Self)) {
         let outer = self.place;
@@ -164,6 +184,7 @@ impl<'a> Relations<'a> {
 
     pub(crate) fn statement(&mut self, stmt: &'a Stmt) {
         let r = self;
+        r.has_source = matches!(stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_));
         match stmt {
             Stmt::Select(q) => r.select(q),
             Stmt::Insert(i) => {
@@ -252,12 +273,15 @@ impl<'a> Relations<'a> {
         let first = self.reads.scopes.len();
         self.set(&q.body);
         // The order of a single query sees its tables.
+        let source = self.has_source;
+        self.has_source |= matches!(&q.body, SetExpr::Query(spec) if !spec.from.is_empty());
         let outer = self.scope;
         if self.reads.scopes.len() > first {
             self.scope = Some(first);
         }
         self.order(&q.order_by);
         self.scope = outer;
+        self.has_source = source;
         self.clause(q.offset.iter().chain(&q.fetch));
         self.ctes.truncate(depth);
     }
@@ -272,6 +296,7 @@ impl<'a> Relations<'a> {
         }
     }
     fn query(&mut self, q: &'a QuerySpec) {
+        let outer = std::mem::replace(&mut self.has_source, !q.from.is_empty());
         self.top(&q.top);
         self.items(&q.projection);
         self.sources(&q.from);
@@ -280,6 +305,7 @@ impl<'a> Relations<'a> {
         for w in &q.window_defs {
             self.window(&w.spec);
         }
+        self.has_source = outer;
     }
     fn top(&mut self, top: &'a Option<TopClause>) {
         if let Some(t) = top {
@@ -348,6 +374,7 @@ impl<'a> Relations<'a> {
             TableFactor::Values { rows, .. } => self.within(11719, |r| r.exprs(rows.iter().flatten())),
             TableFactor::TableFunction { name, args, .. } => {
                 self.reads.calls.push((name, true));
+                self.beside_table.push(self.has_source);
                 self.exprs(args);
             }
             TableFactor::XmlNodes { source, xpath, .. } => self.exprs([source, xpath]),
@@ -491,6 +518,7 @@ impl<'a> Relations<'a> {
                 self.place = outer.or_else(|| crate::sequence_use::call_error(name.table_name(), over.is_some()));
                 if name.parts.len() > 1 {
                     self.reads.calls.push((name, false));
+                    self.beside_table.push(self.has_source);
                 }
                 for arg in args {
                     match arg {

@@ -1416,7 +1416,7 @@ impl Session {
             }
             DbccStmt::InputBuffer { spid } => {
                 let info = if *spid == self.session_id as i64 || *spid <= 0 {
-                    self.last_input_sql.clone()
+                    self.runtime.read().input.clone()
                 } else {
                     String::new()
                 };

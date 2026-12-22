@@ -4883,3 +4883,51 @@ Known differences:
   empty result set that the server sends first.
 - A named constraint in `RETURNS @r TABLE` is accepted (156 on the server).
 - The hexadecimal name of a table variable in a message has other digits.
+
+## Names, numbers and texts of objects
+
+Measured on SQL Server 2022.
+
+`OBJECT_ID` finds every kind of object: tables, views, modules, triggers,
+constraints, sequences and synonyms, also in another database. The type
+argument ignores case and trailing spaces. `OBJECT_NAME` and
+`OBJECT_SCHEMA_NAME` give NULL for a database that is not the current one,
+unless it is written as `DB_ID('name')`. `OBJECTPROPERTY` gives 0 or 1 where the
+property applies to the kind of object, and NULL elsewhere.
+
+Every object has its own number. Foreign keys, primary keys, unique keys and
+defaults could share a number with another object before. An existing database
+gets new numbers for its foreign keys when it is opened, so a stored
+`object_id` of a constraint is no longer valid.
+
+`sys.sql_expression_dependencies` and `sys.dm_sql_referencing_entities` read the
+statements of a module, not its text. Names in strings, comments and dynamic
+SQL are not dependencies.
+
+`DBCC CHECKIDENT` reports the values and sets the counter as the server does:
+`RESEED` on a table that never had a row gives the next row exactly that value,
+and a value below the current maximum is accepted.
+
+`CONTAINS` and `FREETEXT` on a table without a full-text index give error 7601.
+
+Known differences:
+
+- System objects such as `sys.objects` and `sp_help` have no object number.
+- `OBJECTPROPERTYEX` returns nvarchar for `BaseType`, not sql_variant, and NULL
+  for a synonym. `IsDeterministic` is NULL for a module with SCHEMABINDING.
+- `IDENT_CURRENT` and `CHECKIDENT` show another value between `RESEED` on an
+  unused table and its first row.
+- `sys.dm_sql_referenced_entities`, `sys.dm_db_stats_histogram`,
+  `sys.dm_db_index_operational_stats`, `sys.dm_db_database_page_allocations`,
+  `sys.dm_io_virtual_file_stats`, `sys.dm_os_volume_stats` and `fn_dblog` are not
+  offered (208).
+- `sys.dm_exec_query_plan` is always empty. `sys.dm_db_stats_properties` has NULL
+  for `steps` and `modification_counter`.
+- `sys.dm_exec_sql_text` knows only the running batch and modules. A nested
+  `EXEC('...')` shows the outer text.
+- A `database..name` dependency shows the schema dbo, and the server shows it
+  empty.
+- `sp_depends` returns no rows and no message.
+- `CREATE TABLE database.schema.name` inside `EXEC('...')` is refused (50000).
+- `tempdb.INFORMATION_SCHEMA.COLUMNS` does not list local temporary tables, and
+  their `create_date` is the time of the query.

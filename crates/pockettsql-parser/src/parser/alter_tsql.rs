@@ -1198,18 +1198,24 @@ impl<'a> Parser<'a> {
                     } else {
                         self.expect_kw("RESEED")?;
                         if self.eat_tok(&TokenKind::Comma) {
-                            reseed = Some(self.parse_i64_lit()?);
+                            reseed = Some(match self.peek().map(|t| t.kind.clone()) {
+                                Some(TokenKind::Var(name)) => {
+                                    self.advance();
+                                    Expr::Var(name)
+                                }
+                                _ => Expr::Int(self.parse_i64_lit()?.to_string()),
+                            });
                         }
                     }
                 }
                 self.expect_tok(&TokenKind::RParen)?;
-                if self.eat_kw("WITH") {
-                    let _ = self.parse_identifier()?;
-                }
+                let option = if self.eat_kw("WITH") { self.parse_identifier()? } else { String::new() };
                 Ok(Stmt::DbccCheckIdent {
                     table,
                     reseed,
                     noreseed,
+                    no_infomsgs: option.eq_ignore_ascii_case("NO_INFOMSGS"),
+                    last_value: option.eq_ignore_ascii_case("PQL_LAST_VALUE"),
                 })
             }
             "FREEPROCCACHE" => {

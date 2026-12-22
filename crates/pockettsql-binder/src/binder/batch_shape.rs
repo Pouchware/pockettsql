@@ -89,6 +89,9 @@ impl SessionVarsView for DescribeVars<'_> {
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
         self.tables.get(&name.name_key()).cloned().or_else(|| self.session.find_temp_table(name))
     }
+    fn temp_tables(&self) -> Vec<TableMeta> {
+        self.session.temp_tables()
+    }
     fn attach_external_db(&self, db: &str) -> Result<Option<String>, SqlError> {
         self.session.attach_external_db(db)
     }

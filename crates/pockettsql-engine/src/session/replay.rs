@@ -1,5 +1,5 @@
 use pockettsql_types::collation::Name;
-use super::{ParsedBatchEntry, Session, SqlError, SqlType, Stmt, helpers::render_tsql_literal};
+use super::{ParsedBatchEntry, Session, SqlError, SqlType, Stmt, Expr, helpers::render_tsql_literal};
 
 /// Transaction control changes replay semantics even though it does not
 /// require write permission. Preserve the caller's variable scopes with GO.
@@ -15,7 +15,7 @@ pub(super) struct Journal {
 // transaction control and options that change transaction ownership cannot.
 fn local_statement(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::DbccCheckIdent { table, reseed: Some(_), .. } => {
+        Stmt::DbccCheckIdent { table, reseed: Some(Expr::Int(_)), .. } => {
             table.parts.len() <= 2 && !table.table_name().starts_with(['#', '@'])
         }
         Stmt::Select(_)

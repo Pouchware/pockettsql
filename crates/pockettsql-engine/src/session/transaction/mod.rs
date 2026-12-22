@@ -52,7 +52,7 @@ enum BulkOutcome {
 }
 
 fn identity_replay(schema: &str, table: &str, last: i64) -> String {
-    format!("DBCC CHECKIDENT ([{}].[{}], RESEED, {last});", schema.replace(']', "]]"), table.replace(']', "]]"))
+    format!("DBCC CHECKIDENT ([{}].[{}], RESEED, {last}) WITH PQL_LAST_VALUE;", schema.replace(']', "]]"), table.replace(']', "]]"))
 }
 
 enum AllocationSnapshot {
@@ -226,7 +226,7 @@ impl Session {
         self.in_ddl_trigger = false;
         self.ddl_trigger_rolled_back = false;
         self.instance.lock_manager.clear_session(self.session_id);
-        self.last_input_sql.clear();
+        self.record_input("");
         self.runtime.write().trigger_stack.clear();
         self.sync_runtime_set_options();
 
@@ -1283,14 +1283,19 @@ impl Session {
         (outputs, fatal)
     }
 
+    pub(super) fn record_input(&self, text: &str) {
+        let mut runtime = self.runtime.write();
+        runtime.input.clear();
+        runtime.input.push_str(text);
+    }
+
     fn execute_batch_request(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         self.cancel_pending_bulk();
         self.batch_temp_mark = self.temp_counter;
         let started = std::time::Instant::now();
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
-        self.last_input_sql.clear();
-        self.last_input_sql.push_str(sql);
+        self.record_input(sql);
         let parsed = match self.parse_client_text(sql) {
             Ok(b) => b,
             Err(e) => {

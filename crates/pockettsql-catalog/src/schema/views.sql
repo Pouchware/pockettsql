@@ -127,7 +127,7 @@ JOIN __sys_tables t ON t.object_id = f.parent_object_id
 UNION ALL
 SELECT
     i.name AS name,
-    (1500000 + i.object_id * 100 + i.index_id) AS object_id,
+    (500000000 + i.object_id * 100 + i.index_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     i.object_id AS parent_object_id,
@@ -144,7 +144,7 @@ WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
 UNION ALL
 SELECT
     COALESCE(c.default_constraint_name, 'DF_' || t.name || '_' || c.name) AS name,
-    (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
+    (1000000000 + c.object_id * 1000 + c.column_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
@@ -217,7 +217,7 @@ SELECT
     c.scale AS scale,
     c.collation_name AS collation_name,
     c.is_nullable AS is_nullable,
-    1 AS is_ansi_padded,
+    c.system_type_id IN (98, 165, 167, 173, 175, 231, 239) AS is_ansi_padded,
     c.is_rowguidcol AS is_rowguidcol,
     c.is_identity AS is_identity,
     c.is_computed AS is_computed,
@@ -228,7 +228,7 @@ SELECT
     0 AS is_dts_replicated,
     0 AS is_xml_document,
     0 AS xml_collection_id,
-    CASE WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
+    CASE WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL THEN (1000000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
     0 AS rule_object_id,
     c.is_sparse AS is_sparse,
     0 AS is_column_set,
@@ -610,7 +610,7 @@ DROP VIEW IF EXISTS __view_sys_default_constraints;
 CREATE VIEW __view_sys_default_constraints AS
 SELECT
     COALESCE(c.default_constraint_name, 'DF_' || t.name || '_' || c.name) AS name,
-    (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
+    (1000000000 + c.object_id * 1000 + c.column_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
@@ -1092,7 +1092,7 @@ DROP VIEW IF EXISTS __view_sys_key_constraints;
 CREATE VIEW __view_sys_key_constraints AS
 SELECT
     i.name AS name,
-    (1500000 + i.object_id * 100 + i.index_id) AS object_id,
+    (500000000 + i.object_id * 100 + i.index_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     i.object_id AS parent_object_id,
@@ -1204,7 +1204,7 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
        c.collation_name AS collation_name, c.is_nullable AS is_nullable,
-       1 AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
+       c.system_type_id IN (98, 165, 167, 173, 175, 231, 239) AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
        c.is_computed AS is_computed, 0 AS is_filestream, 0 AS is_replicated,
        0 AS is_non_sql_subscribed, 0 AS is_merge_published, 0 AS is_dts_replicated,
        0 AS is_xml_document, 0 AS xml_collection_id, 0 AS default_object_id,
@@ -1228,7 +1228,7 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
        c.collation_name AS collation_name, c.is_nullable AS is_nullable,
-       1 AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
+       c.system_type_id IN (98, 165, 167, 173, 175, 231, 239) AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
        c.is_computed AS is_computed, 0 AS is_filestream, 0 AS is_replicated,
        0 AS is_non_sql_subscribed, 0 AS is_merge_published, 0 AS is_dts_replicated,
        0 AS is_xml_document, 0 AS xml_collection_id, 0 AS default_object_id,
@@ -1444,23 +1444,51 @@ FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_connections;
 CREATE VIEW __view_sys_dm_exec_connections AS
-SELECT tsql_spid() AS session_id, tsql_spid() AS most_recent_session_id,
-       tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TSQL' AS protocol_type,
-       1946157060 AS protocol_version, 4 AS endpoint_id, 'FALSE' AS encrypt_option, 'SQL' AS auth_scheme,
-       0 AS node_affinity, 0 AS num_reads, 0 AS num_writes, CURRENT_TIMESTAMP AS connect_time,
+SELECT tsql_spid() AS session_id, tsql_spid() AS most_recent_session_id, CURRENT_TIMESTAMP AS connect_time,
+       'TCP' AS net_transport, 'TSQL' AS protocol_type, 1946157060 AS protocol_version, 4 AS endpoint_id,
+       'FALSE' AS encrypt_option, 'SQL' AS auth_scheme, 0 AS node_affinity, 0 AS num_reads, 0 AS num_writes,
        CURRENT_TIMESTAMP AS last_read, CURRENT_TIMESTAMP AS last_write, 4096 AS net_packet_size,
-       '127.0.0.1' AS client_net_address, 0 AS client_tcp_port,
-       '127.0.0.1' AS local_net_address, 1434 AS local_tcp_port,
-       CAST(NULL AS INTEGER) AS parent_connection_id,
-       NULL AS most_recent_sql_handle;
+       '127.0.0.1' AS client_net_address, 0 AS client_tcp_port, '127.0.0.1' AS local_net_address,
+       1434 AS local_tcp_port, printf('00000000-0000-0000-0000-%012X', tsql_spid()) AS connection_id,
+       NULL AS parent_connection_id, tsql_sql_handle() AS most_recent_sql_handle;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_requests;
 CREATE VIEW __view_sys_dm_exec_requests AS
-SELECT tsql_spid() AS session_id, 0 AS request_id, 'running' AS status, 'SELECT' AS command, 0 AS blocking_session_id;
+SELECT tsql_spid() AS session_id, 0 AS request_id, CURRENT_TIMESTAMP AS start_time, 'running' AS status,
+       'SELECT' AS command, tsql_sql_handle() AS sql_handle, 0 AS statement_start_offset,
+       -1 AS statement_end_offset, NULL AS plan_handle,
+       COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       1 AS user_id, NULL AS connection_id, 0 AS blocking_session_id, NULL AS wait_type, 0 AS wait_time,
+       'SOS_SCHEDULER_YIELD' AS last_wait_type, '' AS wait_resource,
+       tsql_session_prop('open_transaction_count') AS open_transaction_count, 1 AS open_resultset_count,
+       tsql_current_transaction_id() AS transaction_id, tsql_context_info() AS context_info,
+       0 AS percent_complete, 0 AS estimated_completion_time, 0 AS cpu_time, 0 AS total_elapsed_time,
+       0 AS scheduler_id, NULL AS task_address, 0 AS reads, 0 AS writes, 0 AS logical_reads,
+       tsql_session_prop('text_size') AS text_size, tsql_session_prop('language') AS language,
+       tsql_session_prop('date_format') AS date_format, tsql_session_prop('date_first') AS date_first,
+       tsql_session_prop('quoted_identifier') AS quoted_identifier,
+       tsql_session_prop('arithabort') AS arithabort,
+       tsql_session_prop('ansi_null_dflt_on') AS ansi_null_dflt_on,
+       tsql_session_prop('ansi_defaults') AS ansi_defaults, tsql_session_prop('ansi_warnings') AS ansi_warnings,
+       tsql_session_prop('ansi_padding') AS ansi_padding, tsql_session_prop('ansi_nulls') AS ansi_nulls,
+       tsql_session_prop('concat_null_yields_null') AS concat_null_yields_null,
+       tsql_session_prop('transaction_isolation_level') AS transaction_isolation_level,
+       tsql_session_prop('lock_timeout') AS lock_timeout,
+       tsql_session_prop('deadlock_priority') AS deadlock_priority, tsql_session_prop('row_count') AS row_count,
+       tsql_session_prop('prev_error') AS prev_error, 0 AS nest_level, 0 AS granted_query_memory,
+       0 AS executing_managed_code, 2 AS group_id, NULL AS query_hash, NULL AS query_plan_hash,
+       NULL AS statement_sql_handle, NULL AS statement_context_id, 0 AS dop, NULL AS parallel_worker_count,
+       NULL AS external_script_request_id, 0 AS is_resumable, NULL AS page_resource, 0 AS page_server_reads,
+       NULL AS dist_statement_id, NULL AS label;
 
 DROP VIEW IF EXISTS __view_sys_dm_db_index_usage_stats;
 CREATE VIEW __view_sys_dm_db_index_usage_stats AS
-SELECT 1 AS database_id, object_id, index_id, 0 AS user_seeks, 0 AS user_scans, 0 AS user_lookups, 0 AS user_updates
+SELECT COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       object_id AS object_id, index_id AS index_id, 0 AS user_seeks, 0 AS user_scans, 0 AS user_lookups,
+       0 AS user_updates, NULL AS last_user_seek, NULL AS last_user_scan, NULL AS last_user_lookup,
+       NULL AS last_user_update, 0 AS system_seeks, 0 AS system_scans, 0 AS system_lookups, 0 AS system_updates,
+       NULL AS last_system_seek, NULL AS last_system_scan, NULL AS last_system_lookup,
+       NULL AS last_system_update
 FROM __sys_indexes;
 
 DROP VIEW IF EXISTS __view_sys_fulltext_catalogs;
@@ -1622,23 +1650,66 @@ JOIN __sys_tables t
 
 DROP VIEW IF EXISTS __view_sys_sql_expression_dependencies;
 CREATE VIEW __view_sys_sql_expression_dependencies AS
+WITH objects AS MATERIALIZED (
+    SELECT object_id, schema_id, name FROM __sys_tables
+    UNION ALL SELECT object_id, schema_id, name FROM __sys_modules
+    UNION ALL SELECT object_id, schema_id, name FROM __view_sys_synonyms
+    UNION ALL SELECT object_id, schema_id, name FROM __view_sys_sequences
+), expressions AS (
+    SELECT object_id AS id, 0 AS minor_id, parent_object_id AS table_id, tsql_expression_dependencies(definition) AS uses
+    FROM __view_sys_check_constraints
+    UNION ALL
+    SELECT object_id, 0, parent_object_id, tsql_expression_dependencies(definition) FROM __view_sys_default_constraints
+    UNION ALL
+    SELECT object_id, column_id, object_id, tsql_expression_dependencies(definition) FROM __view_sys_computed_columns
+), uses AS (
+    SELECT m.object_id AS id, 0 AS minor_id, 0 AS bound, m.schema_id AS schema_id, NULL AS table_id, d.value AS use
+    FROM __sys_modules m, json_each(tsql_module_dependencies(m.definition)) d
+    WHERE NOT EXISTS (SELECT 1 FROM __sys_module_dependencies b WHERE b.object_id = m.object_id)
+    UNION ALL
+    SELECT e.id, e.minor_id, 1, t.schema_id, e.table_id, d.value
+    FROM expressions e JOIN __sys_tables t ON t.object_id = e.table_id, json_each(e.uses) d
+), named AS (
+    SELECT id, minor_id, bound, schema_id, table_id, use ->> 0 AS class, use ->> 1 AS server_name, use ->> 2 AS database_name,
+           use ->> 3 AS schema_name, use ->> 4 AS name, use ->> 5 AS caller_dependent, use ->> 6 AS ambiguous
+    FROM uses
+), found AS (
+    SELECT n.*, CASE
+        WHEN class <> 1 OR caller_dependent OR server_name IS NOT NULL
+          OR database_name <> tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS THEN NULL
+        WHEN schema_name IS NOT NULL THEN (
+            SELECT o.object_id FROM objects o JOIN __sys_schemas s ON s.schema_id = o.schema_id
+            WHERE o.name = n.name COLLATE SQL_Latin1_General_CP1_CI_AS
+              AND s.name = n.schema_name COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)
+        ELSE (
+            SELECT o.object_id FROM objects o
+            WHERE o.name = n.name COLLATE SQL_Latin1_General_CP1_CI_AS AND o.schema_id IN (n.schema_id, 1)
+            ORDER BY o.schema_id <> n.schema_id LIMIT 1)
+        END AS referenced_id
+    FROM named n
+)
 SELECT d.object_id AS referencing_id, 0 AS referencing_minor_id, 1 AS referencing_class,
        'OBJECT_OR_COLUMN' AS referencing_class_desc, 1 AS is_schema_bound_reference, 1 AS referenced_class,
        'OBJECT_OR_COLUMN' AS referenced_class_desc, NULL AS referenced_server_name, NULL AS referenced_database_name,
        s.name AS referenced_schema_name, o.name AS referenced_entity_name, d.referenced_id AS referenced_id,
        d.column_id AS referenced_minor_id, 0 AS is_caller_dependent, 0 AS is_ambiguous
 FROM __sys_module_dependencies d
-JOIN (SELECT object_id, schema_id, name FROM __sys_tables UNION ALL SELECT object_id, schema_id, name FROM __sys_modules) o
-  ON o.object_id = d.referenced_id
+JOIN objects o ON o.object_id = d.referenced_id
 JOIN __sys_schemas s ON s.schema_id = o.schema_id
 UNION ALL
-SELECT m.object_id, 0, 1, 'OBJECT_OR_COLUMN', 0, 1, 'OBJECT_OR_COLUMN', NULL, NULL, s.name, t.name, t.object_id, 0, 0, 0
-FROM __sys_modules m
-JOIN __sys_tables t
-  ON t.is_user_table = 1
- AND instr(LOWER(m.definition), LOWER(t.name)) > 0
+SELECT id, minor_id, 1, 'OBJECT_OR_COLUMN', bound, class, CASE class WHEN 6 THEN 'TYPE' ELSE 'OBJECT_OR_COLUMN' END,
+       server_name, database_name, schema_name, name, referenced_id, 0, caller_dependent, ambiguous
+FROM found
+WHERE class <> 0
+  AND NOT (caller_dependent AND substr(LOWER(name), 1, 3) IN ('sp_', 'xp_')
+           AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.name = found.name COLLATE SQL_Latin1_General_CP1_CI_AS))
+UNION ALL
+SELECT n.id, n.minor_id, 1, 'OBJECT_OR_COLUMN', 1, 1, 'OBJECT_OR_COLUMN', NULL, NULL, s.name, t.name, t.object_id, c.column_id, 0, 0
+FROM named n
+JOIN __sys_tables t ON t.object_id = n.table_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-WHERE NOT EXISTS (SELECT 1 FROM __sys_module_dependencies d WHERE d.object_id = m.object_id);
+JOIN __sys_columns c ON c.object_id = t.object_id AND c.name = n.name COLLATE SQL_Latin1_General_CP1_CI_AS
+WHERE n.class = 0;
 
 DROP VIEW IF EXISTS __view_sys_data_spaces;
 CREATE VIEW __view_sys_data_spaces AS
@@ -1791,11 +1862,13 @@ SELECT 'Linux' AS host_platform,
 
 DROP VIEW IF EXISTS __view_sys_dm_db_partition_stats;
 CREATE VIEW __view_sys_dm_db_partition_stats AS
-SELECT p.partition_id, p.object_id, p.index_id, p.partition_number,
-       p.rows AS row_count,
-       COALESCE(ts.page_count, 1) AS in_row_data_page_count,
-       COALESCE(ts.page_count, 1) AS used_page_count,
-       COALESCE(ts.page_count, 1) AS reserved_page_count
+SELECT p.partition_id AS partition_id, p.object_id AS object_id, p.index_id AS index_id,
+       p.partition_number AS partition_number, COALESCE(ts.page_count, 1) AS in_row_data_page_count,
+       COALESCE(ts.page_count, 1) AS in_row_used_page_count,
+       COALESCE(ts.page_count, 1) AS in_row_reserved_page_count, 0 AS lob_used_page_count,
+       0 AS lob_reserved_page_count, 0 AS row_overflow_used_page_count, 0 AS row_overflow_reserved_page_count,
+       COALESCE(ts.page_count, 1) AS used_page_count, COALESCE(ts.page_count, 1) AS reserved_page_count,
+       p.rows AS row_count
 FROM __view_sys_partitions p
 LEFT JOIN __sys_table_stats ts ON ts.object_id = p.object_id;
 
@@ -2318,12 +2391,31 @@ UNION ALL SELECT 5, 'IDENTITY_CACHE', '1', NULL, 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_query_stats;
 CREATE VIEW __view_sys_dm_exec_query_stats AS
-SELECT CAST(X'00' AS BLOB) AS sql_handle, 0 AS statement_start_offset, -1 AS statement_end_offset,
-       0 AS plan_generation_num, CAST(X'00' AS BLOB) AS plan_handle,
-       CURRENT_TIMESTAMP AS creation_time, CURRENT_TIMESTAMP AS last_execution_time,
-       0 AS execution_count, 0 AS total_worker_time, 0 AS last_worker_time,
-       0 AS total_elapsed_time, 0 AS last_elapsed_time, 0 AS total_logical_reads,
-       0 AS total_logical_writes, 0 AS total_rows
+SELECT X'00' AS sql_handle, 0 AS statement_start_offset, 0 AS statement_end_offset, NULL AS plan_generation_num,
+       X'00' AS plan_handle, NULL AS creation_time, NULL AS last_execution_time, 0 AS execution_count,
+       0 AS total_worker_time, 0 AS last_worker_time, 0 AS min_worker_time, 0 AS max_worker_time,
+       0 AS total_physical_reads, 0 AS last_physical_reads, 0 AS min_physical_reads, 0 AS max_physical_reads,
+       0 AS total_logical_writes, 0 AS last_logical_writes, 0 AS min_logical_writes, 0 AS max_logical_writes,
+       0 AS total_logical_reads, 0 AS last_logical_reads, 0 AS min_logical_reads, 0 AS max_logical_reads,
+       0 AS total_clr_time, 0 AS last_clr_time, 0 AS min_clr_time, 0 AS max_clr_time, 0 AS total_elapsed_time,
+       0 AS last_elapsed_time, 0 AS min_elapsed_time, 0 AS max_elapsed_time, NULL AS query_hash,
+       NULL AS query_plan_hash, NULL AS total_rows, NULL AS last_rows, NULL AS min_rows, NULL AS max_rows,
+       NULL AS statement_sql_handle, NULL AS statement_context_id, NULL AS total_dop, NULL AS last_dop,
+       NULL AS min_dop, NULL AS max_dop, NULL AS total_grant_kb, NULL AS last_grant_kb, NULL AS min_grant_kb,
+       NULL AS max_grant_kb, NULL AS total_used_grant_kb, NULL AS last_used_grant_kb, NULL AS min_used_grant_kb,
+       NULL AS max_used_grant_kb, NULL AS total_ideal_grant_kb, NULL AS last_ideal_grant_kb,
+       NULL AS min_ideal_grant_kb, NULL AS max_ideal_grant_kb, NULL AS total_reserved_threads,
+       NULL AS last_reserved_threads, NULL AS min_reserved_threads, NULL AS max_reserved_threads,
+       NULL AS total_used_threads, NULL AS last_used_threads, NULL AS min_used_threads, NULL AS max_used_threads,
+       NULL AS total_columnstore_segment_reads, NULL AS last_columnstore_segment_reads,
+       NULL AS min_columnstore_segment_reads, NULL AS max_columnstore_segment_reads,
+       NULL AS total_columnstore_segment_skips, NULL AS last_columnstore_segment_skips,
+       NULL AS min_columnstore_segment_skips, NULL AS max_columnstore_segment_skips, NULL AS total_spills,
+       NULL AS last_spills, NULL AS min_spills, NULL AS max_spills, 0 AS total_num_physical_reads,
+       0 AS last_num_physical_reads, 0 AS min_num_physical_reads, 0 AS max_num_physical_reads,
+       0 AS total_page_server_reads, 0 AS last_page_server_reads, 0 AS min_page_server_reads,
+       0 AS max_page_server_reads, 0 AS total_num_page_server_reads, 0 AS last_num_page_server_reads,
+       0 AS min_num_page_server_reads, 0 AS max_num_page_server_reads
 WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_procedure_stats;
@@ -2336,8 +2428,8 @@ FROM __sys_modules WHERE type = 'P';
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_cached_plans;
 CREATE VIEW __view_sys_dm_exec_cached_plans AS
-SELECT 0 AS bucketid, 1 AS refcounts, 1 AS usecounts, 8192 AS size_in_bytes,
-       'Compiled Plan' AS cacheobjtype, 'Adhoc' AS objtype, CAST(X'00' AS BLOB) AS plan_handle
+SELECT 0 AS bucketid, 0 AS refcounts, 0 AS usecounts, 0 AS size_in_bytes, X'00' AS memory_object_address,
+       '' AS cacheobjtype, '' AS objtype, X'00' AS plan_handle, 0 AS pool_id, NULL AS parent_plan_handle
 WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_cursors;
@@ -2348,9 +2440,12 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_tran_active_transactions;
 CREATE VIEW __view_sys_dm_tran_active_transactions AS
-SELECT tsql_current_transaction_id() AS transaction_id, 'user_transaction' AS name,
-       CURRENT_TIMESTAMP AS transaction_begin_time, 1 AS transaction_type,
-       2 AS transaction_state, 0 AS dtc_state;
+SELECT tsql_current_transaction_id() AS transaction_id,
+       CASE WHEN tsql_session_prop('open_transaction_count') > 0 THEN 'user_transaction' ELSE 'SELECT' END AS name,
+       CURRENT_TIMESTAMP AS transaction_begin_time,
+       CASE WHEN tsql_session_prop('open_transaction_count') > 0 THEN 1 ELSE 2 END AS transaction_type,
+       NULL AS transaction_uow, 2 AS transaction_state, 0 AS transaction_status, 0 AS transaction_status2,
+       0 AS dtc_state, 0 AS dtc_status, 0 AS dtc_isolation_level, NULL AS filestream_transaction_id;
 
 DROP VIEW IF EXISTS __view_sys_dm_tran_session_transactions;
 CREATE VIEW __view_sys_dm_tran_session_transactions AS
@@ -2468,4 +2563,36 @@ SELECT CAST(X'00' AS BLOB) AS rsc_text, CAST(X'00' AS BLOB) AS rsc_bin, 0 AS rsc
        0 AS req_mode, 0 AS req_status, 0 AS req_refcnt, 0 AS req_crypterrefcnt,
        0 AS req_lifetime, tsql_spid() AS req_spid, 0 AS req_ecid, 0 AS req_ownertype,
        0 AS req_transactionID, 0 AS req_transactionUOW
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_db_session_space_usage;
+CREATE VIEW __view_sys_dm_db_session_space_usage AS
+SELECT tsql_spid() AS session_id, 2 AS database_id, 0 AS user_objects_alloc_page_count,
+       0 AS user_objects_dealloc_page_count, 0 AS internal_objects_alloc_page_count,
+       0 AS internal_objects_dealloc_page_count, 0 AS user_objects_deferred_dealloc_page_count;
+
+DROP VIEW IF EXISTS __view_sys_dm_db_missing_index_details;
+CREATE VIEW __view_sys_dm_db_missing_index_details AS
+SELECT 0 AS index_handle, 0 AS database_id, 0 AS object_id, NULL AS equality_columns, NULL AS inequality_columns,
+       NULL AS included_columns, NULL AS statement
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_db_missing_index_groups;
+CREATE VIEW __view_sys_dm_db_missing_index_groups AS
+SELECT 0 AS index_group_handle, 0 AS index_handle
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_db_missing_index_group_stats;
+CREATE VIEW __view_sys_dm_db_missing_index_group_stats AS
+SELECT 0 AS group_handle, NULL AS unique_compiles, NULL AS user_seeks, NULL AS user_scans,
+       NULL AS last_user_seek, NULL AS last_user_scan, NULL AS avg_total_user_cost, NULL AS avg_user_impact,
+       NULL AS system_seeks, NULL AS system_scans, NULL AS last_system_seek, NULL AS last_system_scan,
+       NULL AS avg_total_system_cost, NULL AS avg_system_impact
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_os_waiting_tasks;
+CREATE VIEW __view_sys_dm_os_waiting_tasks AS
+SELECT X'00' AS waiting_task_address, NULL AS session_id, NULL AS exec_context_id, NULL AS wait_duration_ms,
+       NULL AS wait_type, NULL AS resource_address, NULL AS blocking_task_address, NULL AS blocking_session_id,
+       NULL AS blocking_exec_context_id, NULL AS resource_description
 WHERE 0 = 1;

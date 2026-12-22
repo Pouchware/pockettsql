@@ -31,6 +31,7 @@ mod from;
 pub use from::{function_arguments, is_value_rowset};
 mod group_windows;
 mod indexed_views;
+mod management_functions;
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 mod row_limit;
@@ -38,6 +39,7 @@ pub use row_limit::RowLimit;
 mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
+mod temp_catalog;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub(crate) use dml::bind_default_assignment;
@@ -62,6 +64,10 @@ pub trait SessionVarsView {
     fn last_catch_error(&self) -> Option<&SqlError>;
     fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
         None
+    }
+    /// The `#` tables of the session, and none for a binder without a session.
+    fn temp_tables(&self) -> Vec<TableMeta> {
+        Vec::new()
     }
     fn attach_external_db(&self, _db: &str) -> Result<Option<String>, SqlError> {
         Ok(None)

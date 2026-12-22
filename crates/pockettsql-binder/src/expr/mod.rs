@@ -16,6 +16,7 @@ use crate::subst::subst_expr;
 mod arity;
 mod functions;
 mod helpers;
+mod object_names;
 
 use functions::*;
 pub(crate) use functions::{canonical_datepart, known_int, group_by_expression_error, nested_aggregate_error};

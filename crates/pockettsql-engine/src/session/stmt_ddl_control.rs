@@ -2242,88 +2242,100 @@ impl Session {
     }
 
     fn exec_dbcc_checkident_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
-        match stmt {
-            Stmt::DbccCheckIdent {
-                table,
-                reseed,
-                noreseed,
-            } => {
-                let resolved_obj = if table.parts.len() == 1
-                    && let Some(var_name) = table.parts[0].strip_prefix('@')
-                {
-                    let val = self
-                        .vars
-                        .get(&var_name.name_key())
-                        .map(|(_, v)| v.to_display_string())
-                        .unwrap_or_default();
-                    let parts: Vec<String> = val
-                        .split('.')
-                        .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']' || c == '"').to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if parts.is_empty() {
-                        return Err(SqlError::invalid_object(&val));
-                    }
-                    ObjectName { parts }
-                } else {
-                    table.clone()
-                };
-                let tm = self.resolve_user_table(&resolved_obj)?;
-                if !tm.columns.iter().any(|c| c.is_identity) {
-                    return Err(SqlError::new(7997, 16, 1, format!("'{}' does not contain an identity column.", tm.table_name)));
+        let Stmt::DbccCheckIdent { table, reseed, noreseed, no_infomsgs, last_value } = stmt else { unreachable!() };
+        let table = match table.parts.as_slice() {
+            [name] if name.starts_with('@') => {
+                let value = self.vars.get(&name[1..].name_key()).map(|(_, v)| v.to_display_string()).unwrap_or_default();
+                let parts: Vec<String> = value
+                    .split('.')
+                    .map(|p| p.trim().trim_matches(|c| matches!(c, '[' | ']' | '"')).to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    return Err(SqlError::invalid_object(&value));
                 }
-                let custom = tm.custom_identity().is_some();
-                let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
-                let cur_seq: Option<i64> = if custom {
-                    self.conn.query_row(&format!("SELECT last_value FROM {state} WHERE object_id=?1"),
-                        [tm.object_id], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
-                } else {
-                    self.conn.query_row("SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1",
-                        [&tm.physical_name], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
-                };
-                let mut cur_val = cur_seq.unwrap_or(0);
-                if let Some(new_val) = reseed {
-                    if custom {
-                        let changed = self.conn.execute(
-                            &format!("UPDATE {state} SET last_value=?1 WHERE object_id=?2"),
-                            params![new_val, tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
-                        if changed != 1 {
-                            return Err(SqlError::internal("Missing custom identity counter."));
-                        }
-                    } else {
-                        self.conn.execute(
-                            "INSERT OR REPLACE INTO main.sqlite_sequence(rowid,name,seq)
-                             VALUES((SELECT rowid FROM main.sqlite_sequence WHERE name=?1),?1,?2)",
-                            params![tm.physical_name, new_val]).map_err(|e| self.map_sqlite_err(e))?;
-                    }
-                    cur_val = *new_val;
-                } else if !noreseed
-                    && let Some(id_col) = tm.columns.iter().find(|c| c.is_identity)
-                {
-                    let max_id: Option<i64> = self
-                        .conn
-                        .query_row(
-                            &format!(
-                                "SELECT MAX({}) FROM {}",
-                                sqlite_ident(&id_col.name),
-                                sqlite_ident(&tm.physical_name)
-                            ),
-                            [],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                        .flatten();
-                    if let Some(m) = max_id {
-                        cur_val = m;
-                    }
-                }
-                outputs.push(ExecOutput::message(format!(
-                    "Checking identity information: current identity value '{cur_val}'."
-                )));
-                Ok(FlowSignal::None)
+                ObjectName { parts }
             }
-            _ => unreachable!(),
+            _ => table.clone(),
+        };
+        let tm = self.resolve_user_table(&table).map_err(|e| if e.number == 208 {
+            SqlError::new(2501, 16, 45, format!(
+                "Cannot find a table or object with the name \"{}\". Check the system catalog.", table.display()))
+        } else {
+            e
+        })?;
+        let Some(column) = tm.columns.iter().find(|c| c.is_identity) else {
+            return Err(SqlError::new(7997, 16, 1, format!("'{}' does not contain an identity column.", tm.table_name)));
+        };
+        let current: Option<i64> = if tm.custom_identity().is_some() {
+            let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
+            self.conn.query_row(&format!("SELECT last_value FROM {state} WHERE object_id=?1"), [tm.object_id], |r| r.get(0))
+        } else {
+            self.conn.query_row("SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [&tm.physical_name], |r| r.get(0))
+        }.map_err(|e| self.map_sqlite_err(e))?;
+        let falling = column.identity_increment < 0;
+        // The value that is furthest along in the direction of the counter.
+        let used: Option<i64> = self.conn.query_row(
+            &format!("SELECT CAST({}({}) AS INTEGER) FROM {}", if falling { "MIN" } else { "MAX" },
+                sqlite_ident(&column.name), sqlite_ident(&tm.physical_name)),
+            [], |r| r.get(0),
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        let shown = |value: Option<i64>| value.map_or("NULL".to_owned(), |v| v.to_string());
+        let message = if let Some(value) = reseed {
+            let SqlValue::BigInt(value) = self.eval_expr_typed(value, Some(&SqlType::BigInt))? else {
+                return Err(SqlError::syntax("Incorrect syntax near 'RESEED'.", 1));
+            };
+            // A table that has used no value yet gives this one to its next row.
+            let last = if current.is_some() || *last_value { Some(value) } else { value.checked_sub(column.identity_increment) };
+            let last = last.ok_or_else(|| SqlError::arithmetic_overflow("bigint"))?;
+            self.reset_identity_counter(&tm, last, used)?;
+            ExecOutput::info(7989, 0, 3, format!("Checking identity information: current identity value '{}'.", shown(current)))
+        } else {
+            if let (false, Some(last), Some(used)) = (noreseed, current, used)
+                && (if falling { used < last } else { used > last })
+            {
+                self.reset_identity_counter(&tm, used, Some(used))?;
+            }
+            ExecOutput::info(7998, 0, 3, format!(
+                "Checking identity information: current identity value '{}', current column value '{}'.", shown(current), shown(used)))
+        };
+        if !no_infomsgs {
+            outputs.push(message);
+            outputs.push(ExecOutput::info(
+                2528, 0, 1, "DBCC execution completed. If DBCC printed error messages, contact your system administrator."));
         }
+        Ok(FlowSignal::None)
+    }
+
+    /// `used` is the largest value in the table. SQLite never counts from a
+    /// smaller one or from below zero, so such a table gets its own counter.
+    fn reset_identity_counter(&mut self, tm: &TableMeta, last: i64, used: Option<i64>) -> Result<(), SqlError> {
+        let mut own = tm.custom_identity().is_some();
+        if !own && last < used.unwrap_or(0).max(0) {
+            let mut counted = tm.clone();
+            counted.counts_identity = true;
+            pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
+                pockettsql_catalog::schema::install_identity_state(&self.conn, &counted)
+            })?;
+            self.invalidate_db_schema();
+            own = true;
+        }
+        if own {
+            let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
+            let changed = self.conn.execute(
+                &format!("UPDATE {state} SET last_value=?1 WHERE object_id=?2"), params![last, tm.object_id],
+            ).map_err(|e| self.map_sqlite_err(e))?;
+            if changed != 1 {
+                return Err(SqlError::internal("Missing custom identity counter."));
+            }
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO main.sqlite_sequence(rowid,name,seq)
+                 VALUES((SELECT rowid FROM main.sqlite_sequence WHERE name=?1),?1,?2)",
+                params![tm.physical_name, last],
+            ).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
     }
 
 }

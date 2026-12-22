@@ -211,6 +211,13 @@ CREATE TABLE IF NOT EXISTS __sys_fk_columns (
     referenced_column_id INTEGER NOT NULL,
     PRIMARY KEY (constraint_object_id, constraint_column_id)
 );
+-- Every kind of object numbers itself from its own start, so that no two
+-- objects share a number.
+UPDATE __sys_fk_columns SET constraint_object_id = constraint_object_id + 7000000 WHERE constraint_object_id < 7000000;
+UPDATE __sys_fks SET object_id = object_id + 7000000 WHERE object_id < 7000000;
+INSERT INTO sqlite_sequence (name, seq) SELECT '__sys_fks', 7000000
+    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = '__sys_fks');
+UPDATE sqlite_sequence SET seq = seq + 7000000 WHERE name = '__sys_fks' AND seq < 7000000;
 
 CREATE TABLE IF NOT EXISTS __sys_rowversion_domain (
     id INTEGER PRIMARY KEY CHECK(id=1),

@@ -65,9 +65,52 @@ pub(super) fn register_system_udfs(
             "deadlock_priority" => Value::Integer(rt.deadlock_priority as i64),
             "row_count" => Value::Integer(rt.row_count),
             "prev_error" => Value::Integer(rt.prev_error as i64),
+            "open_transaction_count" => Value::Integer(rt.open_transactions.into()),
             _ => Value::Null,
         };
         Ok(val)
+    })?;
+    let rt_handle = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_sql_handle", 0, move |_| Ok(sql_handle(&rt_handle.read())))?;
+    let rt_text = Arc::clone(&runtime);
+    // A module and its text, or the batch of this session. An older batch is
+    // not kept, so its handle has no text.
+    reg_fn(conn, "tsql_sql_text", 1, move |ctx| {
+        let handle = match ctx.get_raw(0) {
+            ValueRef::Null => return Ok(Value::Null),
+            ValueRef::Blob(b) => b,
+            _ => &[],
+        };
+        match handle.first() {
+            Some(3) if handle.len() == HANDLE_LENGTH => {
+                let id = i32::from_le_bytes([handle[4], handle[5], handle[6], handle[7]]);
+                Ok(Value::Text(serde_json::json!([id, null]).to_string()))
+            }
+            Some(2) if handle.len() == HANDLE_LENGTH => {
+                let runtime = rt_text.read();
+                Ok(if batch_handle(&runtime.input) == handle {
+                    Value::Text(serde_json::json!([null, runtime.input]).to_string())
+                } else {
+                    Value::Null
+                })
+            }
+            _ => Err(tsql_udf_err(569, 16, 4, "The handle that was passed to dm_exec_sql_text was invalid.")),
+        }
+    })?;
+    let rt_input = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_input_buffer", 1, move |ctx| {
+        let runtime = rt_input.read();
+        let own = matches!(ctx.get_raw(0), ValueRef::Integer(id) if id == runtime.spid.cast_signed());
+        Ok(own.then(|| runtime.input.clone()))
+    })?;
+    reg_det(conn, "tsql_module_dependencies", 1, |ctx| {
+        let found = pockettsql_parser::dependencies::module_dependencies(&value_ref_to_string(ctx.get_raw(0)));
+        Ok(serde_json::Value::from_iter(found.iter().map(dependency_row)).to_string())
+    })?;
+    reg_det(conn, "tsql_expression_dependencies", 1, |ctx| {
+        let (found, columns) = pockettsql_parser::dependencies::expression_dependencies(&value_ref_to_string(ctx.get_raw(0)));
+        let columns = columns.iter().map(|name| serde_json::json!([0, null, null, null, name, 0, 0]));
+        Ok(serde_json::Value::from_iter(found.iter().map(dependency_row).chain(columns)).to_string())
     })?;
     let rt_sc = Arc::clone(&runtime);
     reg_fn(conn, "tsql_session_context", 1, move |ctx| {
@@ -1127,3 +1170,33 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Class, server, database, schema, name, caller dependent and ambiguous.
+fn dependency_row(d: &pockettsql_parser::dependencies::Dependency) -> serde_json::Value {
+    serde_json::json!([
+        if d.is_type { 6 } else { 1 }, d.server, d.database, d.schema, d.name,
+        i32::from(d.caller_dependent), i32::from(d.ambiguous),
+    ])
+}
+
+const HANDLE_LENGTH: usize = 44;
+
+/// The first byte is 2 for a batch and 3 for a module.
+fn batch_handle(text: &str) -> Vec<u8> {
+    use sha2::Digest;
+    let mut handle = vec![2, 0, 0, 0];
+    handle.extend(sha2::Sha256::digest(text.as_bytes()));
+    handle.resize(HANDLE_LENGTH, 0);
+    handle
+}
+
+fn sql_handle(runtime: &SessionRuntimeInfo) -> Vec<u8> {
+    match i32::try_from(runtime.proc_id) {
+        Ok(0) | Err(_) => batch_handle(&runtime.input),
+        Ok(id) => {
+            let mut handle = vec![3, 0, 0, 0];
+            handle.extend(id.to_le_bytes());
+            handle.resize(HANDLE_LENGTH, 0);
+            handle
+        }
+    }
+}

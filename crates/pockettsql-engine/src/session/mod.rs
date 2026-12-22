@@ -421,7 +421,6 @@ pub struct Session {
     ownership_chain_schema: Option<String>,
     synced_db_catalog_ver: u64,
     deadlock_priority: i8,
-    last_input_sql: String,
     in_ddl_trigger: bool,
     ddl_trigger_rolled_back: bool,
     transaction_trace: Option<transaction_events::Trace>,
@@ -967,7 +966,6 @@ impl Session {
             ownership_chain_schema: None,
             synced_db_catalog_ver,
             deadlock_priority: 0,
-            last_input_sql: String::new(),
             in_ddl_trigger: false,
             ddl_trigger_rolled_back: false,
             transaction_trace: None,
@@ -1836,6 +1834,10 @@ impl SessionVarsView for Session {
 
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
         self.temp_tables.get(&name.name_key()).cloned()
+    }
+
+    fn temp_tables(&self) -> Vec<TableMeta> {
+        self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).map(|(_, table)| table.clone()).collect()
     }
 
     fn get_xml_doc(&self, handle: i32) -> Option<String> {

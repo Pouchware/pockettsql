@@ -3,6 +3,77 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "object_id_knows_every_kind_of_object",
+            setup: "CREATE TABLE dbo.OkP (id INT CONSTRAINT PK_OkP PRIMARY KEY, u INT CONSTRAINT UQ_OkP UNIQUE, n INT CONSTRAINT DF_OkP DEFAULT 5, CONSTRAINT CK_OkP CHECK (n > 0)); CREATE TABLE dbo.OkC (id INT, p INT CONSTRAINT FK_OkC REFERENCES dbo.OkP (id) ON DELETE CASCADE); CREATE SEQUENCE dbo.OkSq; CREATE SYNONYM dbo.OkSy FOR dbo.OkP;",
+            query: "SELECT n, k, OBJECT_NAME(OBJECT_ID(n, k)), OBJECT_SCHEMA_NAME(OBJECT_ID('dbo.' + n)), OBJECTPROPERTY(OBJECT_ID(n), 'IsConstraint'), OBJECTPROPERTY(OBJECT_ID(n), 'CnstIsColumn'), OBJECT_ID(n, 'V')
+                    FROM (VALUES ('CK_OkP', 'C'), ('DF_OkP', 'D'), ('FK_OkC', 'F'), ('OkP', 'U'), ('OkSq', 'SO'), ('OkSy', 'SN'), ('PK_OkP', 'PK'), ('UQ_OkP', 'UQ')) q(n, k) ORDER BY n;
+                    SELECT COUNT(*), COUNT(DISTINCT object_id) FROM sys.objects WHERE name LIKE '%Ok[PCS]%';
+                    SELECT OBJECTPROPERTY(OBJECT_ID('OkP'), 'TableHasForeignRef'), OBJECTPROPERTY(OBJECT_ID('FK_OkC'), 'CnstIsDeleteCascade'), OBJECT_NAME(OBJECT_ID('OkP'), 9999);
+                    IF OBJECT_ID('FK_OkC', 'F') IS NOT NULL ALTER TABLE dbo.OkC DROP CONSTRAINT FK_OkC;
+                    SELECT OBJECT_ID('FK_OkC');",
+            expected_rows: vec![
+                vec!["CK_OkP", "C", "CK_OkP", "dbo", "1", "1", "NULL"], vec!["DF_OkP", "D", "DF_OkP", "dbo", "1", "1", "NULL"],
+                vec!["FK_OkC", "F", "FK_OkC", "dbo", "1", "1", "NULL"], vec!["OkP", "U", "OkP", "dbo", "0", "NULL", "NULL"],
+                vec!["OkSq", "SO", "OkSq", "dbo", "0", "NULL", "NULL"], vec!["OkSy", "SN", "OkSy", "dbo", "0", "NULL", "NULL"],
+                vec!["PK_OkP", "PK", "PK_OkP", "dbo", "1", "0", "NULL"], vec!["UQ_OkP", "UQ", "UQ_OkP", "dbo", "1", "0", "NULL"],
+                vec!["9", "9"], vec!["1", "1", "NULL"], vec!["NULL"],
+            ],
+        },
+        Scenario {
+            name: "checkident_sets_the_counter",
+            setup: "CREATE TABLE dbo.CiA (id INT IDENTITY PRIMARY KEY, n INT); CREATE TABLE dbo.CiB (id INT IDENTITY(10, -5), n INT);",
+            query: "DBCC CHECKIDENT('dbo.CiA', RESEED, 0) WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1), (2); SELECT id FROM dbo.CiA ORDER BY id;
+                    DELETE dbo.CiA; DBCC CHECKIDENT('dbo.CiA', RESEED, 0) WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1); SELECT id FROM dbo.CiA;
+                    TRUNCATE TABLE dbo.CiA; DBCC CHECKIDENT('dbo.CiA', RESEED, 1) WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1); SELECT id FROM dbo.CiA;
+                    SET IDENTITY_INSERT dbo.CiA ON; INSERT dbo.CiA (id, n) VALUES (50, 1); SET IDENTITY_INSERT dbo.CiA OFF;
+                    DECLARE @n INT = 3; DBCC CHECKIDENT('dbo.CiA', RESEED, @n) WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1);
+                    DBCC CHECKIDENT('dbo.CiA') WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1); SELECT id FROM dbo.CiA ORDER BY id;
+                    DBCC CHECKIDENT('dbo.CiA', RESEED, -4) WITH NO_INFOMSGS; INSERT dbo.CiA (n) VALUES (1); SELECT MIN(id) FROM dbo.CiA;
+                    INSERT dbo.CiB (n) VALUES (1), (1); DBCC CHECKIDENT('dbo.CiB', RESEED, 100) WITH NO_INFOMSGS; DBCC CHECKIDENT('dbo.CiB') WITH NO_INFOMSGS; INSERT dbo.CiB (n) VALUES (1); SELECT id FROM dbo.CiB ORDER BY id;",
+            expected_rows: vec![
+                vec!["0"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["4"], vec!["50"], vec!["51"], vec!["-3"],
+                vec!["0"], vec!["5"], vec!["10"],
+            ],
+        },
+        Scenario {
+            name: "dependencies_come_from_the_statements",
+            setup: "CREATE TABLE dbo.DpT (id INT PRIMARY KEY, nm VARCHAR(20), CONSTRAINT CK_DpT CHECK (id > 0)); CREATE TABLE dbo.DpTt (id INT, w AS id + 1); CREATE TYPE dbo.DpTy AS TABLE (i INT);
+GO
+CREATE FUNCTION dbo.DpF(@a INT) RETURNS INT AS BEGIN RETURN 1 END
+GO
+CREATE VIEW dbo.DpV AS SELECT id FROM DpT
+GO
+CREATE PROC dbo.DpP @x dbo.DpTy READONLY AS BEGIN TRY WITH c AS (SELECT id FROM dbo.DpV) SELECT dbo.DpF(id) FROM c END TRY BEGIN CATCH EXEC DpQ END CATCH; SELECT i INTO #z FROM @x; EXEC ('SELECT * FROM dbo.DpT'); UPDATE q SET id = 1 FROM dbo.DpTt q; SELECT 'dbo.DpT' FROM sys.objects;",
+            query: "SELECT OBJECT_NAME(referencing_id), referencing_minor_id, referenced_class, referenced_schema_name, referenced_entity_name, OBJECT_NAME(referenced_id), referenced_minor_id, is_schema_bound_reference, is_caller_dependent, is_ambiguous
+                    FROM sys.sql_expression_dependencies WHERE OBJECT_NAME(referencing_id) IN ('DpP', 'DpV', 'CK_DpT', 'DpTt') ORDER BY 1, 5;
+                    SELECT referencing_entity_name FROM sys.dm_sql_referencing_entities('dbo.DpT', 'OBJECT') ORDER BY 1;
+                    SELECT referencing_entity_name FROM sys.dm_sql_referencing_entities('dbo.DpTy', 'TYPE');",
+            expected_rows: vec![
+                vec!["CK_DpT", "0", "1", "dbo", "DpT", "DpT", "1", "1", "0", "0"],
+                vec!["DpP", "0", "1", "dbo", "DpF", "DpF", "0", "0", "0", "1"], vec!["DpP", "0", "1", "NULL", "DpQ", "NULL", "0", "0", "1", "0"],
+                vec!["DpP", "0", "1", "dbo", "DpTt", "DpTt", "0", "0", "0", "0"], vec!["DpP", "0", "6", "dbo", "DpTy", "NULL", "0", "0", "0", "0"],
+                vec!["DpP", "0", "1", "dbo", "DpV", "DpV", "0", "0", "0", "0"],
+                vec!["DpTt", "2", "1", "dbo", "DpTt", "DpTt", "1", "1", "0", "0"],
+                vec!["DpV", "0", "1", "NULL", "DpT", "DpT", "0", "0", "0", "0"],
+                vec!["CK_DpT"], vec!["DpV"], vec!["DpP"],
+            ],
+        },
+        Scenario {
+            name: "the_running_text_and_temporary_columns_are_visible",
+            setup: "CREATE PROC dbo.RtP AS SELECT OBJECT_NAME(x.objectid), x.number, LEFT(x.text, 19) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) x WHERE r.session_id = @@SPID",
+            query: "SELECT x.objectid, x.encrypted, LEFT(x.text, 8) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) x WHERE r.session_id = @@SPID;
+                    EXEC dbo.RtP; SELECT event_type, parameters FROM sys.dm_exec_input_buffer(@@SPID, 0);
+                    CREATE TABLE #RtU (a INT IDENTITY, b VARCHAR(9), c DECIMAL(9, 3) NOT NULL);
+                    SELECT c.name, TYPE_NAME(c.system_type_id), c.max_length, c.is_nullable, c.is_identity FROM tempdb.sys.columns c WHERE c.object_id = OBJECT_ID('tempdb..#RtU') ORDER BY c.column_id;
+                    SELECT COUNT(*) FROM tempdb.sys.tables WHERE name LIKE '#RtU%';
+                    DROP TABLE #RtU; SELECT COUNT(*) FROM tempdb.sys.tables WHERE name LIKE '#RtU%';",
+            expected_rows: vec![
+                vec!["NULL", "0", "SELECT x"], vec!["RtP", "1", "CREATE PROC dbo.RtP"], vec!["Language Event", "0"],
+                vec!["a", "int", "4", "0", "1"], vec!["b", "varchar", "9", "1", "0"], vec!["c", "decimal", "5", "0", "0"],
+                vec!["1"], vec!["0"],
+            ],
+        },
+        Scenario {
             name: "tables_in_functions_have_their_rules",
             setup: "CREATE TABLE dbo.FtK (k INT); INSERT dbo.FtK VALUES (1), (2);
 GO

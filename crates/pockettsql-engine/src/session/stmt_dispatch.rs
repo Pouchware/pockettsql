@@ -16,6 +16,9 @@ pub(super) fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
     name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
 }
 
+/// How often a statement outside of a transaction runs again after a deadlock.
+const DEADLOCKS: u64 = 100;
+
 /// Nested statements wait on their own. Repeating a compound statement or a
 /// procedure would run its completed statements twice. Database operations
 /// span several files and retry their catalog steps.
@@ -316,7 +319,17 @@ impl Session {
         }
         let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
-        match self.exec_stmt_once(stmt, outputs) {
+        let mut result = self.exec_stmt_once(stmt, outputs);
+        for attempt in 0..DEADLOCKS {
+            if !matches!(&result, Err(e) if e.number == 1205) || !self.runs_again() || !repeatable(stmt) {
+                break;
+            }
+            // Sessions that gave way at the same time must not meet again.
+            std::thread::sleep(std::time::Duration::from_millis(1 + (attempt + self.session_id) % 8));
+            outputs.truncate(start);
+            result = self.exec_stmt_once(stmt, outputs);
+        }
+        match result {
             Err(e) if e.origin == pockettsql_types::error::ErrorOrigin::StorageLock => {
                 if repeatable(stmt) && self.restart_as_writer()? {
                     outputs.truncate(start);
@@ -330,7 +343,7 @@ impl Session {
 
     /// Two sessions can wait for each other in a way that the lock manager
     /// does not see, so no wait for storage is endless.
-    fn storage_limit(&self) -> std::time::Duration {
+    pub(super) fn storage_limit(&self) -> std::time::Duration {
         std::time::Duration::from_millis(u64::try_from(self.lock_timeout_ms).unwrap_or(30_000).min(30_000))
     }
 
@@ -362,7 +375,9 @@ impl Session {
             && std::time::Instant::now() < deadline
         {
             self.check_attention()?;
-            std::thread::sleep(delay);
+            if self.look_for_writer(delay.as_millis() as i64)? {
+                std::thread::sleep(delay);
+            }
             delay = (delay * 2).min(std::time::Duration::from_millis(20));
             outputs.truncate(start);
             match self.exec_stmt_once(stmt, outputs) {

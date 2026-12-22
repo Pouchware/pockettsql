@@ -14,6 +14,8 @@ use pockettsql_parser::{Cte, Join, JoinType, MergeStmt, MergeWhen, ReadQuery};
 use super::*;
 
 const ROW_KEY: &str = "__pockettsql_tgt_rowid";
+/// How long a transaction waits for a writer that does not end.
+const QUEUE_MS: i64 = 250;
 /// SQL Server locks the table instead of more rows than this.
 const ESCALATION: usize = 5000;
 
@@ -144,10 +146,10 @@ impl Session {
 
     /// Return whether another session was in the way.
     fn keep(&mut self, key: LockKey, mode: LockMode, wait: Option<i64>) -> Result<bool, SqlError> {
-        let waited = {
-            let wait = wait.map_or_else(|| self.lock_wait(), LockWait::from);
-            self.instance.lock_manager.hold(self.session_id, key, mode, wait)?
-        };
+        let waited = self.giving_way(|s, gives_way| {
+            let wait = wait.map_or_else(|| s.lock_wait(), LockWait::from).giving_way(gives_way);
+            s.instance.lock_manager.hold(s.session_id, key.clone(), mode, wait)
+        })?;
         self.statement_locks = true;
         Ok(waited)
     }
@@ -157,8 +159,82 @@ impl Session {
         if request.keep {
             return self.keep(key, mode, wait);
         }
-        let wait = wait.map_or_else(|| self.lock_wait(), LockWait::from);
-        self.instance.lock_manager.pass(self.session_id, key, mode, wait)
+        self.pass(&key, mode, wait)
+    }
+
+    fn pass(&mut self, key: &LockKey, mode: LockMode, wait: Option<i64>) -> Result<bool, SqlError> {
+        self.giving_way(|s, gives_way| {
+            let wait = wait.map_or_else(|| s.lock_wait(), LockWait::from).giving_way(gives_way);
+            s.instance.lock_manager.pass(s.session_id, key.clone(), mode, wait)
+        })
+    }
+
+    /// SQLite has one writer for each file, so sessions can deadlock that do
+    /// not on SQL Server. A session that waits for its turn to write, but has
+    /// not written, lets the others go first. A statement outside of a
+    /// transaction can do so too, because it can run again.
+    fn giving_way(&mut self, wait: impl Fn(&Self, bool) -> Result<bool, SqlError>) -> Result<bool, SqlError> {
+        let writer = LockKey::writer(&self.current_db_cached);
+        let reserved = self.transaction.depth() > 0 && self.instance.lock_manager.has(self.session_id, &writer) && !self.has_written();
+        match wait(self, reserved || self.runs_again()) {
+            Err(error) if reserved && error.number == 1205 => {
+                self.instance.lock_manager.release(self.session_id, &writer);
+                self.tx_resources.queued_as_writer = false;
+                wait(self, false).map(|_| true)
+            }
+            result => result,
+        }
+    }
+
+    fn has_written(&self) -> bool {
+        self.transaction.storage_active()
+            && !matches!(self.conn.transaction_state(Some("main")), Ok(rusqlite::TransactionState::None | rusqlite::TransactionState::Read))
+    }
+
+    /// Whether a statement can release its locks and start again.
+    pub(super) fn runs_again(&self) -> bool {
+        self.transaction.depth() == 0 && self.trigger_depth == 0 && self.open_boundaries == 0
+    }
+
+    /// Wait to be the only writer. The lock manager then sees who waits for
+    /// whom, which SQLite cannot tell.
+    pub(super) fn take_writer(&mut self) -> Result<(), SqlError> {
+        let wait = LockWait::interruptible(self.storage_limit().as_millis() as i64, &self.cancel_flag).giving_way(self.runs_again());
+        self.instance.lock_manager.hold(self.session_id, LockKey::writer(&self.current_db_cached), LockMode::Exclusive, wait)?;
+        self.statement_locks = true;
+        Ok(())
+    }
+
+    /// A transaction that is going to write is best the writer before it locks
+    /// rows. It waits while the others make progress. A transaction that stays
+    /// open can be independent, and then this one goes on without its turn.
+    fn queue_as_writer(&mut self) -> Result<(), SqlError> {
+        if self.transaction.depth() == 0 || self.tx_resources.queued_as_writer
+            || !self.instance.lock_manager.others_have_locks(self.session_id)
+        {
+            return Ok(());
+        }
+        self.tx_resources.queued_as_writer = true;
+        let locks = &self.instance.lock_manager;
+        let writer = LockKey::writer(&self.current_db_cached);
+        let limit = self.storage_limit();
+        let start = std::time::Instant::now();
+        loop {
+            let releases = locks.releases();
+            let left = limit.saturating_sub(start.elapsed()).as_millis() as i64;
+            let wait = LockWait::interruptible(left.min(QUEUE_MS), &self.cancel_flag).giving_way(true);
+            match locks.hold(self.session_id, writer.clone(), LockMode::Exclusive, wait) {
+                Err(error) if error.number == 1222 && left > 0 && releases != locks.releases() => {}
+                Err(error) if !matches!(error.number, 1205 | 1222) => return Err(error),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The rows are locked, and the statement is going to write them.
+    fn start_writing(&mut self) -> Result<(), SqlError> {
+        // Without storage the transaction keeps the writes for now.
+        if self.transaction.depth() == 0 || self.transaction.storage_active() { self.take_writer() } else { Ok(()) }
     }
 
     /// What the hints and the isolation level ask for, or None for a read
@@ -217,7 +293,14 @@ impl Session {
                     continue;
                 }
                 let Some(request) = self.request(hints, query) else { continue };
-                let Some(table) = self.lockable(name)? else { continue };
+                let Some(table) = self.lockable(name)? else {
+                    // The rows behind a view have no locks, so storage must
+                    // keep them as they are.
+                    if request.keep && !is_temp_or_var_obj(name) {
+                        self.materialize_storage(false)?;
+                    }
+                    continue;
+                };
                 self.lock_read(query, from, &table, qualifier, request)?;
             }
         }
@@ -230,6 +313,9 @@ impl Session {
         let db = self.current_db();
         let oid = table.object_id;
         let gap = |mode| if mode == LockMode::Shared { LockMode::Shared } else { LockMode::Update };
+        if request.keep && !request.skip && request.mode != LockMode::Shared {
+            self.queue_as_writer()?;
+        }
         if let Some(mode) = request.table {
             return self.take(LockKey::table(&db, oid), mode, &request).map(drop);
         }
@@ -328,12 +414,25 @@ impl Session {
         let mut attempt = 0;
         loop {
             match look(self) {
-                Err(error) if is_busy(&error) && StorageWait::pause(attempt) => attempt += 1,
+                Err(error) if is_busy(&error) && StorageWait::pause(attempt) => {
+                    attempt += 1;
+                    self.look_for_writer(0)?;
+                }
                 result => {
                     self.check_attention()?;
                     return result;
                 }
             }
+        }
+    }
+
+    /// Wait for the writer of the file, which can wait for a row of this
+    /// session. Return whether there is none.
+    pub(super) fn look_for_writer(&mut self, ms: i64) -> Result<bool, SqlError> {
+        match self.pass(&LockKey::writer(&self.current_db()), LockMode::Shared, Some(ms)) {
+            Ok(_) => Ok(true),
+            Err(error) if is_timeout(&error) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -441,7 +540,8 @@ impl Session {
         if !self.locks_matter() || is_temp_or_var_obj(written.target) {
             return Ok(());
         }
-        self.lock_writes(written).map_err(|error| self.write_lock_error(error))
+        self.queue_as_writer().and_then(|()| self.lock_writes(written)).and_then(|()| self.start_writing())
+            .map_err(|error| self.write_lock_error(error))
     }
 
     fn lock_writes(&mut self, written: &WrittenRows<'_>) -> Result<(), SqlError> {
@@ -516,8 +616,7 @@ impl Session {
             let mut waited = false;
             if found.access == Access::Scan && looks {
                 // Looking for the rows takes an update lock on each of them.
-                let wait = self.lock_wait();
-                waited |= self.instance.lock_manager.pass(self.session_id, LockKey::every_row(&db, oid), LockMode::Update, wait)?;
+                waited |= self.pass(&LockKey::every_row(&db, oid), LockMode::Update, None)?;
             }
             for row in &found.rows {
                 waited |= self.keep(LockKey::row(&db, oid, row.to_string()), LockMode::Exclusive, None)?;
@@ -555,7 +654,9 @@ impl Session {
 
     fn lock_new_rows(&mut self, name: &ObjectName, hints: &[String]) -> Result<(), SqlError> {
         let Some(table) = self.lockable(name)? else { return Ok(()) };
-        self.lock_added_rows(table.object_id, asks(hints, &["TABLOCK", "TABLOCKX"]))
+        self.queue_as_writer()?;
+        self.lock_added_rows(table.object_id, asks(hints, &["TABLOCK", "TABLOCKX"]))?;
+        self.start_writing()
     }
 
     pub(super) fn lock_added_rows(&mut self, oid: i64, whole: bool) -> Result<(), SqlError> {
@@ -585,6 +686,6 @@ impl Session {
         self.lock_writes(&WrittenRows {
             target: &target, alias: None, from: &from, ctes: &merge.ctes, filter: None, top: None, hints: &[],
         })?;
-        if adds { self.lock_new_rows(&merge.target, &merge.hints) } else { Ok(()) }
+        if adds { self.lock_new_rows(&merge.target, &merge.hints) } else { self.start_writing() }
     }
 }

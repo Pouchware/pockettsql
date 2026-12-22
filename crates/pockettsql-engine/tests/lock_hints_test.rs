@@ -195,3 +195,62 @@ fn a_second_writer_obeys_its_timeout() {
     assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     owner.execute_batch("ROLLBACK").unwrap();
 }
+
+/// Two sessions change the same rows in another order than the one in which
+/// they become the writer. SQL Server has no deadlock here, and SQLite would
+/// have one.
+#[test]
+fn a_session_that_waits_to_write_does_not_deadlock() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("order");
+    for engine in [&memory, &disk] {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        setup.execute_batch("CREATE TABLE dbo.t(id int PRIMARY KEY, v int); INSERT dbo.t VALUES (1, 0), (2, 0)").unwrap();
+        for other in ["BEGIN TRAN; UPDATE dbo.t SET v += 1 WHERE id = 2; COMMIT", "UPDATE dbo.t SET v += 1 WHERE id = 2"] {
+            let mut first = engine.open_session("master", "sa").unwrap();
+            let mut second = engine.open_session("master", "sa").unwrap();
+            // The first one has a row, but is not the writer yet.
+            first.execute_batch("BEGIN TRAN; SELECT v FROM dbo.t WITH (UPDLOCK) WHERE id = 2").unwrap();
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                let waits = scope.spawn(move || second.execute_batch(other).map(drop));
+                std::thread::sleep(Duration::from_millis(500));
+                first.execute_batch("UPDATE dbo.t SET v += 1 WHERE id = 1; SELECT v FROM dbo.t; UPDATE dbo.t SET v += 1 WHERE id = 2; COMMIT").unwrap();
+                waits.join().unwrap().unwrap();
+            });
+            assert!(start.elapsed() < Duration::from_secs(5), "{other}: {:?}", start.elapsed());
+        }
+        assert_eq!(rows(&setup.execute_batch("SELECT v FROM dbo.t ORDER BY id").unwrap()), ["2", "4"]);
+    }
+}
+
+/// Money moves between accounts while others read, in every isolation level.
+#[test]
+fn parallel_transfers_keep_the_balance() {
+    let memory = Engine::new(Instance::in_memory().unwrap());
+    let (_dir, disk) = on_disk("transfers");
+    for engine in [&memory, &disk] {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        setup.execute_batch("CREATE TABLE dbo.acc(id int PRIMARY KEY, bal int NOT NULL); INSERT dbo.acc VALUES (1,100),(2,100),(3,100),(4,100),(5,100),(6,100)").unwrap();
+        setup.execute_batch(
+            "CREATE PROCEDURE dbo.move @a int, @b int, @m int AS
+             DECLARE @have int = (SELECT bal FROM dbo.acc WITH (UPDLOCK) WHERE id = @a);
+             IF @have >= @m BEGIN UPDATE dbo.acc SET bal -= @m WHERE id = @a; UPDATE dbo.acc SET bal += @m WHERE id = @b END").unwrap();
+        std::thread::scope(|scope| for worker in 0..6_usize {
+            scope.spawn(move || {
+                let mut session = engine.open_session("master", "sa").unwrap();
+                let level = ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"][worker % 3];
+                session.execute_batch(&format!("SET TRANSACTION ISOLATION LEVEL {level}")).unwrap();
+                for turn in 0..15 {
+                    let (from, to) = ((worker + turn) % 6 + 1, (worker + turn * 5 + 2) % 6 + 1);
+                    let sql = format!("BEGIN TRAN; EXEC dbo.move {from}, {to}, 7; COMMIT");
+                    while let Err(error) = session.execute_batch(&sql) {
+                        assert_eq!(error.number, 1205, "{error}");
+                        session.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK").unwrap();
+                    }
+                }
+            });
+        });
+        assert_eq!(rows(&setup.execute_batch("SELECT SUM(bal) FROM dbo.acc UNION ALL SELECT COUNT(*) FROM dbo.acc WHERE bal < 0").unwrap()), ["600", "0"]);
+    }
+}

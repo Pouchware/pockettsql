@@ -102,6 +102,8 @@ impl LockMode {
 const EVERY_ROW: &str = "*";
 /// The space between the rows, where new rows go.
 const GAP: &str = "+";
+/// No object has this number. SQL Server has no such lock, so no view shows it.
+const WRITER: i64 = i64::MIN + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LockKey {
@@ -124,6 +126,11 @@ impl LockKey {
             table_oid,
             row_key: None,
         }
+    }
+
+    /// The only writer that SQLite admits to the file of a database.
+    pub fn writer(db: &str) -> Self {
+        Self::table(db, WRITER)
     }
 
     pub fn every_row(db: &str, table_oid: i64) -> Self {
@@ -150,6 +157,7 @@ struct Waiter {
     key: LockKey,
     mode: LockMode,
     since: Instant,
+    gives_way: bool,
 }
 
 /// The rows that READPAST does not read.
@@ -304,7 +312,13 @@ impl LockState {
         None
     }
 
-    fn pick_deadlock_victim(&self, requester: u64, cycle: &[u64]) -> u64 {
+    fn pick_deadlock_victim(&self, requester: u64, gives_way: bool, cycle: &[u64]) -> u64 {
+        if gives_way {
+            return requester;
+        }
+        if let Some(&session) = cycle.iter().find(|session| self.wait_for.get(session).is_some_and(|w| w.gives_way)) {
+            return session;
+        }
         let req_prio = self.priorities.get(&requester).copied().unwrap_or(0);
         let mut victim = requester;
         let mut lowest = req_prio;
@@ -325,6 +339,7 @@ impl LockState {
 pub struct LockWait<'a> {
     deadline: Option<Instant>,
     cancel: Option<&'a AtomicBool>,
+    gives_way: bool,
 }
 
 impl From<i64> for LockWait<'_> {
@@ -332,6 +347,7 @@ impl From<i64> for LockWait<'_> {
         Self {
             deadline: (ms >= 0).then(|| Instant::now() + Duration::from_millis(ms as u64)),
             cancel: None,
+            gives_way: false,
         }
     }
 }
@@ -339,6 +355,13 @@ impl From<i64> for LockWait<'_> {
 impl<'a> LockWait<'a> {
     pub fn interruptible(ms: i64, cancel: &'a AtomicBool) -> Self {
         Self { cancel: Some(cancel), ..Self::from(ms) }
+    }
+
+    /// The session can go on after a deadlock without an error for the client,
+    /// so it is the first victim.
+    #[must_use]
+    pub fn giving_way(self, gives_way: bool) -> Self {
+        Self { gives_way, ..self }
     }
 
     fn cancelled(self) -> bool {
@@ -437,6 +460,30 @@ impl LockManager {
     /// Keep the lock. Return whether another session was in the way.
     pub fn hold<'a>(&self, tx_id: u64, key: LockKey, mode: LockMode, wait: impl Into<LockWait<'a>>) -> Result<bool, SqlError> {
         self.request(tx_id, key, mode, wait.into(), None, true).map(|(_, waited)| waited)
+    }
+
+    pub fn has(&self, session: u64, key: &LockKey) -> bool {
+        self.state.lock().holders.get(key).is_some_and(|bucket| bucket.contains_key(&session))
+    }
+
+    pub fn others_have_locks(&self, session: u64) -> bool {
+        self.has_holders() && self.state.lock().holders.values().any(|bucket| bucket.keys().any(|&owner| owner != session))
+    }
+
+    pub fn release(&self, session: u64, key: &LockKey) {
+        let mut state = self.state.lock();
+        if let Some(bucket) = state.holders.get_mut(key) {
+            bucket.remove(&session);
+            if bucket.is_empty() {
+                state.holders.remove(key);
+            }
+        }
+        // The others have not looked again yet, and must not seem to wait.
+        for waiter in state.wait_for.values_mut().filter(|w| w.key == *key) {
+            waiter.blockers.remove(&session);
+        }
+        self.occupied.store(!state.holders.is_empty(), Ordering::Release);
+        self.cv.notify_all();
     }
 
     /// The rows of a table that a session cannot lock now.
@@ -575,7 +622,7 @@ impl LockManager {
             }
 
             if let Some(cycle) = st.deadlock_cycle_participants(tx_id, &blockers) {
-                let victim = st.pick_deadlock_victim(tx_id, &cycle);
+                let victim = st.pick_deadlock_victim(tx_id, wait.gives_way, &cycle);
                 if victim == tx_id {
                     st.wait_for.remove(&tx_id);
                     self.cv.notify_all();
@@ -598,7 +645,7 @@ impl LockManager {
             match st.wait_for.get_mut(&tx_id) {
                 Some(waiter) => waiter.blockers = blockers,
                 None => {
-                    st.wait_for.insert(tx_id, Waiter { blockers, key: key.clone(), mode, since: Instant::now() });
+                    st.wait_for.insert(tx_id, Waiter { blockers, key: key.clone(), mode, since: Instant::now(), gives_way: wait.gives_way });
                 }
             }
 
@@ -659,7 +706,7 @@ impl LockManager {
     /// The locks that are held.
     pub fn held(&self) -> Vec<LockRequest> {
         let state = self.state.lock();
-        let mut found: Vec<_> = state.holders.iter()
+        let mut found: Vec<_> = state.holders.iter().filter(|(key, _)| key.table_oid != WRITER)
             .flat_map(|(key, holders)| holders.iter().map(|(&session, &mode)| state.describe(session, key, mode)))
             .collect();
         found.sort_by_key(|lock| (lock.session, lock.object, lock.row.is_some()));
@@ -669,7 +716,7 @@ impl LockManager {
     /// The locks that sessions wait for.
     pub fn waiting(&self) -> Vec<LockRequest> {
         let state = self.state.lock();
-        state.wait_for.iter().filter_map(|(&session, waiter)| {
+        state.wait_for.iter().filter(|(_, waiter)| waiter.key.table_oid != WRITER).filter_map(|(&session, waiter)| {
             let mut lock = state.describe(session, &waiter.key, waiter.mode);
             lock.waited = Some(waiter.since.elapsed());
             lock.blocker = waiter.blockers.iter().copied().min()?;

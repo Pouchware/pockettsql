@@ -23,6 +23,7 @@ pub(super) struct Resources {
     pub(super) snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
     pub(super) touched_rows: Vec<(i64, String)>,
     staged_ops: Vec<StagedTxOp>,
+    pub(super) queued_as_writer: bool,
     // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
     bulk_untrusted: Vec<(&'static str, i64, i64)>,
     /// Sequences that DDL has changed, with their state before the change.
@@ -720,10 +721,8 @@ impl Session {
             self.tx_resources.touched_rows.clear();
             self.tx_resources.staged_ops.clear();
             self.tx_resources.bulk_untrusted.clear();
-            if matches!(
-                self.isolation_level,
-                IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
-            ) {
+            // Other levels lock the rows that they read.
+            if self.isolation_level == IsolationLevel::Snapshot {
                 self.begin_storage(false, false)
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.transaction.storage_started();
@@ -736,6 +735,7 @@ impl Session {
             runtime.clock.begin_transaction();
             drop(runtime);
             self.tx_resources.snapshot_ver = snapshot;
+            self.tx_resources.queued_as_writer = false;
             self.record_transaction(transaction_events::Change::Begin);
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
@@ -788,6 +788,7 @@ impl Session {
         if !self.can_retry_as_writer() {
             return Err(SqlError::internal("Cannot restart a non-restartable transaction."));
         }
+        self.take_writer()?;
         self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_ended();
         self.begin_storage(true, false).map_err(|e| self.map_sqlite_err(e))?;
@@ -1920,6 +1921,9 @@ impl Session {
             self.prepare_cleanup().map(|_| ()).map_err(|e| self.map_sqlite_err(e))?;
         }
         let immediate = reserve_writer || self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
+        if immediate {
+            self.take_writer()?;
+        }
         self.begin_storage(immediate, true)
             .map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_started();

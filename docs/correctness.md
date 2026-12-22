@@ -4974,7 +4974,7 @@ Known differences:
 
 Measured on SQL Server 2022: 56 statements that hold locks, and 20 statements of
 a second session against each of them. 467 of the 1120 results differed. With
-`--data-dir` 51 are left, and each one belongs to a difference below.
+`--data-dir` 43 are left, and each one belongs to a difference below.
 
 - `TABLOCK` and `TABLOCKX` took no lock. Hints in a CTE, a derived table, a
   subquery, `IF`, `SET`, `SELECT @x =`, a cursor and a source of `INSERT` took
@@ -4999,7 +4999,7 @@ Known differences:
 
 - SQLite has one writer for each file. Until the first writer ends, a second one
   waits even for other rows and other tables. Without a lock timeout it gets error
-  1222 after 30 seconds, because such a wait can be part of a deadlock.
+  1222 after 30 seconds.
 - With `--memory`, readers can also wait for a `DELETE`, `INSERT` or `MERGE` that is
   not committed.
 - `NOLOCK` reads the last committed rows, not the changes of other transactions.
@@ -5040,3 +5040,30 @@ Known differences:
   writer.
 - A transaction with a savepoint, a trigger or an uncommitted schema change cannot
   begin again. It gets error 1222 if it read before another session committed.
+
+## Sessions that write at the same time
+
+Measured with 12 connections that run 720 transactions: transfers between 20
+accounts in a procedure with `UPDLOCK`, the same with `REPEATABLE READ`, and
+workers that take jobs from a queue with `READPAST` through a temporary table. SQL
+Server 2022 took 1 to 10 seconds and chose 0 to 3 deadlock victims.
+
+Neither storage mode could finish this load. A session that had the writer of the file
+waited for a row, and the session with that row waited for the writer. The lock
+manager did not see the second wait, so both stopped until a timeout. No data was
+wrong. Now the load ends in a similar time with 0 or 1 victims.
+
+- The writer is a lock, so a deadlock with it is found at once. No view shows it.
+- A transaction that has not written yet lets the others go first and waits
+  again. A statement outside of a transaction runs again. The client sees no error.
+- When other sessions hold locks, a transaction that is going to write first waits
+  for its turn. After 250 ms without progress of the others it goes on.
+- `REPEATABLE READ` and `SERIALIZABLE` lock rows and no longer open a storage
+  transaction, except to read a view.
+
+Known differences:
+
+- Two transactions that have both locked rows can still deadlock where SQL Server
+  only waits, because one of them needs the writer. One gets error 1205.
+- A transaction that writes while an independent one stays open can take 250 ms
+  longer.

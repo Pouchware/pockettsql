@@ -116,6 +116,7 @@ impl Session {
         {
             return Ok(false);
         }
+        self.take_writer()?;
         let copy = TempCopy::all(&self.conn).map_err(|e| self.map_sqlite_err(e))?;
         self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
         let writer = self.begin_storage(true, true);

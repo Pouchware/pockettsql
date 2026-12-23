@@ -1911,6 +1911,10 @@ impl SessionVarsView for Session {
         self.temp_tables.get(&name.name_key()).cloned()
     }
 
+    fn temp_indexes(&self, table: &TableMeta) -> Result<Option<std::collections::BTreeMap<i64, pockettsql_binder::ScanIndex>>, SqlError> {
+        self.temp_scan_indexes(table)
+    }
+
     fn temp_tables(&self) -> Vec<TableMeta> {
         self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).map(|(_, table)| table.clone()).collect()
     }

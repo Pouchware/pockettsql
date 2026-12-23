@@ -5,7 +5,7 @@ pub mod lower;
 pub mod subst;
 
 pub use binder::{
-    BindContext, Clause, CursorShape, CursorSource, cursor_shape, RowLimit, column_default, lower_in, BoundParamOrigin, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn,
+    BindContext, Clause, ScanIndex, CursorShape, CursorSource, cursor_shape, RowLimit, column_default, lower_in, BoundParamOrigin, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn,
     SessionVarsView, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_select, bind_update, RowPlan, plan_delete, plan_update,
     depends_on_variables, may_have_constants,
     describe_undeclared_parameters, describe_undeclared_parameters_with_conn,

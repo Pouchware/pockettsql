@@ -12,8 +12,8 @@ pub struct CursorSource {
     pub attached_catalog: Option<String>,
     /// The columns of a unique key, which finds the row again.
     pub key: Vec<String>,
-    /// The columns of the index that gives the order of the rows.
-    pub order: Vec<String>,
+    /// The columns of the index that gives the order of the rows, and whether each ascends.
+    pub order: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,8 +53,8 @@ pub fn cursor_shape(
         if target.table.storage_rowid().is_err() || sources.iter().any(|s| s.qualifier.same_name(&qualifier)) {
             return Ok(None);
         }
-        let keys = table_keys(conn, &target)?;
-        let key = keys.iter().find(|key| key.unique).map(|key| key.columns.clone()).unwrap_or_default();
+        let keys = table_keys(conn, vars, &target)?;
+        let key = keys.iter().find(|key| key.unique).map(Key::names).unwrap_or_default();
         if sources.is_empty() {
             first_keys = keys;
         }
@@ -82,15 +82,19 @@ pub fn cursor_shape(
 }
 
 struct Key {
-    columns: Vec<String>,
+    columns: Vec<(String, bool)>,
     unique: bool,
     clustered: bool,
 }
 
 impl Key {
+    fn names(&self) -> Vec<String> {
+        self.columns.iter().map(|(name, _)| name.clone()).collect()
+    }
+
     /// Whether a scan of the index has the order.
     fn orders(&self, order_by: &[OrderByExpr], query: &QuerySpec, source: &CursorSource) -> bool {
-        let covered = order_by.iter().zip(&self.columns).all(|(item, column)| {
+        let covered = order_by.iter().zip(&self.columns).all(|(item, (column, _))| {
             let aliased = match &item.expr {
                 Expr::Ident(name) => query.projection.iter().find_map(|p| match p {
                     SelectItem::Expr { expr, alias: Some(alias) } if alias.same_name(name) => Some(expr),
@@ -106,17 +110,11 @@ impl Key {
             }
         });
         covered && (order_by.len() <= self.columns.len() || self.unique)
-            && order_by.windows(2).all(|pair| pair[0].asc == pair[1].asc)
+            && order_by.iter().zip(&self.columns).map(|(item, (_, asc))| item.asc == *asc).collect::<Vec<_>>().windows(2).all(|pair| pair[0] == pair[1])
     }
 }
 
-fn table_keys(conn: &Connection, target: &InsertTarget) -> Result<Vec<Key>, SqlError> {
-    if target.attached_catalog.is_none() && target.table.object_id > 0 {
-        let indexes = pockettsql_catalog::schema::load_table_indexes(conn, target.table.object_id)?;
-        return Ok(indexes.into_iter().filter(|i| !i.columns.is_empty())
-            .map(|i| Key { columns: i.columns, unique: i.is_unique, clustered: i.index_id == 1 }).collect());
-    }
-    // The catalog of the session keeps only the primary key of a temporary table.
-    let columns: Vec<String> = target.table.columns.iter().filter(|c| c.is_primary_key).map(|c| c.name.clone()).collect();
-    Ok(if columns.is_empty() { Vec::new() } else { vec![Key { columns, unique: true, clustered: true }] })
+fn table_keys(conn: &Connection, vars: &dyn SessionVarsView, target: &InsertTarget) -> Result<Vec<Key>, SqlError> {
+    let indexes = super::natural_order::table_indexes(conn, vars, target.attached_catalog.as_deref(), &target.table)?;
+    Ok(indexes.into_iter().map(|(id, index)| Key { columns: index.key, unique: index.unique, clustered: id == 1 }).collect())
 }

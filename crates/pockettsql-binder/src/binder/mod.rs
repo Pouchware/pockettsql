@@ -34,6 +34,7 @@ mod indexed_views;
 mod management_functions;
 mod module_names;
 mod natural_order;
+pub use natural_order::ScanIndex;
 pub use module_names::{Home, moved_statement, statement_home};
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
@@ -69,6 +70,10 @@ pub trait SessionVarsView {
     fn last_catch_error(&self) -> Option<&SqlError>;
     fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
         None
+    }
+    /// The indexes of a `#` table by their id, or None if they are not known.
+    fn temp_indexes(&self, _table: &TableMeta) -> Result<Option<std::collections::BTreeMap<i64, ScanIndex>>, SqlError> {
+        Ok(None)
     }
     /// The `#` tables of the session, and none for a binder without a session.
     fn temp_tables(&self) -> Vec<TableMeta> {

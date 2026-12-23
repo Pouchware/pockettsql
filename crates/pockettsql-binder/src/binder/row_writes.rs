@@ -19,6 +19,8 @@ pub struct RowPlan {
     /// Reads the row key, the new column values and the source columns.
     /// `/*order*/` marks the place of an index hint when only the target is read.
     pub sql: String,
+    /// The ORDER BY clause of a clustered key that descends.
+    pub order: String,
     pub params: Vec<SqlValue>,
     /// See [`BoundQuery::startup`].
     pub startup: Option<Box<str>>,
@@ -624,6 +626,8 @@ struct Rows {
     filter: String,
     scope: Vec<ScopeColumn>,
     source: Vec<ScopeColumn>,
+    /// See [`RowPlan::order`].
+    order: String,
 }
 
 struct Statement<'a> {
@@ -633,6 +637,8 @@ struct Statement<'a> {
     ctes: &'a [Cte],
     filter: Option<&'a Expr>,
     top: Option<&'a TopClause>,
+    /// The SET list of an UPDATE.
+    sets: &'a [(String, Expr)],
     output: Option<&'a OutputClause>,
     hints: &'a [String],
 }
@@ -691,12 +697,22 @@ impl Statement<'_> {
         if target_can_be_missing(&from, place) {
             conditions.push(format!("{key} IS NOT NULL"));
         }
+        let alone = access.key.is_none() && scope.len() == access.columns.len() && from.len() == 1 && from[0].joins.is_empty();
+        let (order, descends) = if alone {
+            super::natural_order::target_order(&super::natural_order::Target {
+                name: &access.base.name, table: &access.base.table, filter: self.filter, sets: self.sets, top: self.top,
+            }, &scope, ctx)?
+        } else {
+            Default::default()
+        };
         if self.top.is_some() || ctx.vars.rowcount_limit() > 0 {
             let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-            let targets = limit_targets(format!("SELECT DISTINCT {key} FROM {sql}{filter}"), self.top, ctx)?;
+            // A join can give a target more than once.
+            let distinct = if alone { "" } else { "DISTINCT " };
+            let targets = limit_targets(format!("SELECT {distinct}{key} FROM {sql}{filter}{order}"), self.top, ctx)?;
             conditions.push(format!("{key} IN ({targets})"));
         }
-        if access.key.is_none() && scope.len() == access.columns.len() && from.len() == 1 && from[0].joins.is_empty() {
+        if alone {
             sql.push_str(" /*order*/");
         }
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
@@ -706,7 +722,7 @@ impl Statement<'_> {
             query: &query, tables: &tables, scope: &scope, from: &parts, filter: &filter, projection: &[], groups: "", more: true,
         }, Vec::new())?;
         let source = self.output.map(|out| source_columns(out, &qualifier, &access, &scope)).unwrap_or_default();
-        Ok(Rows { access, prefix, from: sql, key, filter, scope, source })
+        Ok(Rows { access, prefix, from: sql, key, filter, scope, source, order: if descends { order } else { String::new() } })
     }
 }
 
@@ -771,7 +787,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     ctx.limit_recursion(stmt.max_recursion);
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
-        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), sets: &stmt.assignments, output: stmt.output.as_ref(),
         hints: &stmt.hints,
     };
     let rows = read.read(Some(&updated_columns(stmt)), &mut ctx)?;
@@ -792,6 +808,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         prefix: &rows.prefix, key: &rows.key, from: &rows.from, filter: &rows.filter, source: &rows.source,
     }, rows.access.sql.clone(), table.clone(), ctx, stmt)?;
     plan.visible = visible(&rows.access);
+    plan.order = rows.order;
     plan.evaluates_output = evaluates_output;
     Ok(plan)
 }
@@ -810,7 +827,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     ctx.limit_recursion(stmt.max_recursion);
     let read = Statement {
         target: &stmt.target, alias: stmt.alias.as_deref(), from: &stmt.from, ctes: &stmt.ctes,
-        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), output: stmt.output.as_ref(),
+        filter: stmt.where_clause.as_ref(), top: stmt.top.as_ref(), sets: &[], output: stmt.output.as_ref(),
         hints: &stmt.hints,
     };
     let rows = read.read(None, &mut ctx)?;
@@ -819,6 +836,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
     Ok(RowPlan {
         sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        order: rows.order,
         evaluates_output,
         startup: ctx.finish_write(&rows.access.base.table, None)?,
         params: ctx.params,
@@ -847,7 +865,7 @@ pub fn plan_merge(
 ) -> Result<MergeTarget, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     ctx.mark_storage_statement();
-    let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, output: None, hints: &[] };
+    let read = Statement { target, alias, from: &[], ctes, filter: None, top: None, sets: &[], output: None, hints: &[] };
     let rows = read.read((!written.is_empty()).then_some(written), &mut ctx)?;
     let columns: Vec<_> = rows.access.columns.iter().filter_map(|(name, base)| {
         let column = rows.scope.iter().find(|c| c.display_name.same_name(name))?;

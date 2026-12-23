@@ -669,6 +669,7 @@ impl SetList {
             .chain(source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>().join(", ");
         Ok(RowPlan {
             evaluates_output: false,
+            order: String::new(),
             startup: ctx.finish_write(&target, Some(stmt))?,
             sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
             params: ctx.params,
@@ -769,6 +770,8 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         if !sub_where.is_empty() {
             sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
         }
+        let target = super::natural_order::Target { name: &stmt.target, table: &target_meta, filter: stmt.where_clause.as_ref(), sets: &stmt.assignments, top: stmt.top.as_ref() };
+        sub.push_str(&super::natural_order::target_order(&target, &scope, &mut ctx)?.0);
         let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
         sql.push_str(&format!(" WHERE {key} IN ({sub})"));
     } else {
@@ -880,6 +883,8 @@ pub fn bind_delete(
         if !sub_where.is_empty() {
             sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
         }
+        let target = super::natural_order::Target { name: &stmt.target, table: &target_meta, filter: stmt.where_clause.as_ref(), sets: &[], top: stmt.top.as_ref() };
+        sub.push_str(&super::natural_order::target_order(&target, &scope, &mut ctx)?.0);
         let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
         sql.push_str(&format!(" WHERE {key} IN ({sub})"));
     } else {

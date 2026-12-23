@@ -4,22 +4,26 @@
 use std::collections::BTreeMap;
 
 use pockettsql_catalog::schema::TableMeta;
-use pockettsql_parser::{Expr, FunctionArg, ObjectName, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr, TableFactor, WindowSpec};
+use pockettsql_parser::{Expr, FunctionArg, ObjectName, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr, TableFactor, TopClause, WindowSpec};
 use pockettsql_types::SqlError;
 use pockettsql_types::collation::Name;
 use rusqlite::Connection;
 
 use super::grouping::{has_aggregate, has_window, parts};
-use super::{BindContext, Relation};
+use super::startup::takes_one_row;
+use super::{BindContext, Relation, ScopeColumn, SessionVarsView};
+use crate::expr::lower_expr;
 
-/// An index: the columns of its key with their direction, and the others.
-#[derive(Default)]
-struct Index {
-    key: Vec<(String, bool)>,
-    included: Vec<String>,
+/// An index that holds every row.
+#[derive(Debug, Clone, Default)]
+pub struct ScanIndex {
+    /// The columns of the key, and whether each ascends.
+    pub key: Vec<(String, bool)>,
+    pub included: Vec<String>,
+    pub unique: bool,
 }
 
-impl Index {
+impl ScanIndex {
     fn holds(&self, name: &str) -> bool {
         self.key.iter().map(|(column, _)| column).chain(&self.included).any(|column| column.same_name(name))
     }
@@ -71,7 +75,7 @@ pub(super) fn with_scan_order(
     let grouped = !q.group_by.is_empty() || q.group_by_sets.is_some() || aggregates;
     let source = table_source(q, ctx);
     let scan = match &source {
-        Some((table, qualifier, catalog)) => scan_order(ctx.conn, catalog.as_deref(), table, q)?.unwrap_or_default().into_iter()
+        Some((table, qualifier, catalog)) => scan_order(ctx, catalog.as_deref(), table, q)?.unwrap_or_default().into_iter()
             .map(|(column, asc)| OrderByExpr { expr: Expr::CompoundIdent(vec![qualifier.clone(), column]), asc }).collect(),
         None => Vec::new(),
     };
@@ -252,24 +256,91 @@ fn collect_columns(e: &mut Expr, found: &mut Vec<String>) -> bool {
     true
 }
 
-fn scan_order(
-    conn: &Connection, catalog: Option<&str>, table: &TableMeta, q: &QuerySpec,
-) -> Result<Option<Vec<(String, bool)>>, SqlError> {
-    let mut indexes = if table.object_id > 0 {
-        load_indexes(conn, catalog.unwrap_or("main"), table.object_id)?
-    } else {
-        // The catalog of the session keeps only the primary key of a temporary table.
-        let key: Vec<_> = table.columns.iter().filter(|c| c.is_primary_key).map(|c| (c.name.clone(), true)).collect();
-        if key.is_empty() { BTreeMap::new() } else { BTreeMap::from([(1, Index { key, included: Vec::new() })]) }
+/// The indexes of a table by their id. 1 is the clustered index.
+pub(super) fn table_indexes(
+    conn: &Connection, vars: &dyn SessionVarsView, catalog: Option<&str>, table: &TableMeta,
+) -> Result<BTreeMap<i64, ScanIndex>, SqlError> {
+    if table.object_id > 0 {
+        return load_indexes(conn, catalog.unwrap_or("main"), table.object_id);
+    }
+    if let Some(indexes) = vars.temp_indexes(table)? {
+        return Ok(indexes);
+    }
+    // The catalog of a table variable keeps only the primary key.
+    let key: Vec<_> = table.columns.iter().filter(|c| c.is_primary_key).map(|c| (c.name.clone(), true)).collect();
+    Ok(if key.is_empty() { BTreeMap::new() } else { BTreeMap::from([(1, ScanIndex { key, included: Vec::new(), unique: true })]) })
+}
+
+/// Whether the rows of the table itself have the order of this index.
+fn is_storage_order(table: &TableMeta, index: &ScanIndex) -> bool {
+    matches!(index.key.as_slice(), [(name, true)]
+        if table.custom_identity().is_none() && table.columns.iter().any(|c| c.is_identity && c.name.same_name(name)))
+}
+
+/// The target of a write, and what the write reads and changes.
+pub(super) struct Target<'a> {
+    pub name: &'a ObjectName,
+    pub table: &'a TableMeta,
+    pub filter: Option<&'a Expr>,
+    pub sets: &'a [(String, Expr)],
+    pub top: Option<&'a TopClause>,
+}
+
+/// The ORDER BY clause that makes a write read its target like the server, and
+/// whether the clause has a descending column. A heap gives an empty text.
+pub(super) fn target_order(
+    target: &Target<'_>, scope: &[ScopeColumn], ctx: &mut BindContext<'_>,
+) -> Result<(String, bool), SqlError> {
+    let Target { name, table, filter, sets, top } = target;
+    let catalog = match ctx.resolve_relation(name) {
+        Ok(Relation::Table(target)) => target.attached_catalog,
+        _ => None,
     };
-    let clustered = indexes.remove(&1);
-    if indexes.is_empty() && let Some(scan) = &clustered
-        && let [(name, true)] = scan.key.as_slice()
-        && table.custom_identity().is_none() && table.columns.iter().any(|c| c.is_identity && c.name.same_name(name))
-    {
+    let read = QuerySpec {
+        projection: sets.iter().map(|(_, value)| SelectItem::Expr { expr: value.clone(), alias: None }).collect(),
+        where_clause: filter.cloned(),
+        ..Default::default()
+    };
+    let mut indexes = table_indexes(ctx.conn, ctx.vars, catalog.as_deref(), table)?;
+    let changes = |index: &ScanIndex| index.key.iter().any(|(key, _)| sets.iter().any(|(name, _)| name.same_name(key)));
+    // Except for a single row, a change of a unique clustered key reads the
+    // whole row, and a write avoids an index whose key it changes.
+    if !takes_one_row(*top) {
+        let moved = indexes.get(&1).filter(|index| index.unique && changes(index)).cloned();
+        let percent = top.is_some_and(|top| top.percent);
+        let whole = |index: &ScanIndex| moved.as_ref().is_none_or(|key| {
+            table.columns.iter().all(|c| index.holds(&c.name) || key.holds(&c.name))
+        });
+        indexes.retain(|id, index| *id == 1 || whole(index) && (percent || !changes(index)));
+    }
+    let Some(order) = index_order(table, indexes, &read) else { return Ok((String::new(), false)) };
+    let mut terms = Vec::new();
+    for (column, ascends) in &order {
+        let Some(found) = scope.iter().find(|c| c.display_name.same_name(column)) else { return Ok((String::new(), false)) };
+        let path = found.qualifier.iter().cloned().chain([column.clone()]).collect();
+        let value = lower_expr(&Expr::CompoundIdent(path), ctx, scope)?.sort_key()?.sql;
+        terms.push(if *ascends { value } else { format!("{value} DESC") });
+    }
+    Ok((format!(" ORDER BY {}", terms.join(", ")), order.iter().any(|(_, ascends)| !ascends)))
+}
+
+fn scan_order(
+    ctx: &BindContext<'_>, catalog: Option<&str>, table: &TableMeta, q: &QuerySpec,
+) -> Result<Option<Vec<(String, bool)>>, SqlError> {
+    let indexes = table_indexes(ctx.conn, ctx.vars, catalog, table)?;
+    if indexes.len() == 1 && indexes.get(&1).is_some_and(|scan| is_storage_order(table, scan)) {
         // The table itself has this order.
         return Ok(None);
     }
+    Ok(index_order(table, indexes, q))
+}
+
+/// The order of the clustered index, or of the narrowest index that holds what
+/// the query reads.
+fn index_order(
+    table: &TableMeta, mut indexes: BTreeMap<i64, ScanIndex>, q: &QuerySpec,
+) -> Option<Vec<(String, bool)>> {
+    let clustered = indexes.remove(&1);
     let leading = clustered.as_ref().and_then(|scan| scan.key.first()).map(|(name, _)| name);
     let mut read = Vec::new();
     let mut seeks = false;
@@ -283,7 +354,7 @@ fn scan_order(
             known &= collect_columns(&mut expr.clone(), &mut read);
         }
     }
-    let width = |index: &Index| -> i64 {
+    let width = |index: &ScanIndex| -> i64 {
         table.columns.iter().filter(|c| index.holds(&c.name) || clustered.as_ref().is_some_and(|s| s.key.iter().any(|(k, _)| k.same_name(&c.name))))
             .map(|c| i64::from(c.sql_type.max_length_bytes())).map(|n| if n < 0 { 8000 } else { n }).sum()
     };
@@ -292,7 +363,7 @@ fn scan_order(
         index.holds(name) || clustered.as_ref().is_some_and(|scan| scan.key.iter().any(|(key, _)| key.same_name(name)))
     })).min_by_key(|index| width(index))).flatten();
     let base = clustered.as_ref().map(|scan| scan.key.clone()).unwrap_or_default();
-    Ok(match (narrow, base) {
+    match (narrow, base) {
         (Some(index), base) => {
             let mut order = index.key.clone();
             order.extend(base.into_iter().filter(|(name, _)| !index.key.iter().any(|(key, _)| key.same_name(name))));
@@ -300,24 +371,25 @@ fn scan_order(
         }
         (None, base) if base.is_empty() => None,
         (None, base) => Some(base),
-    })
+    }
 }
 
 /// The indexes that hold every row, by their id.
-fn load_indexes(conn: &Connection, catalog: &str, object_id: i64) -> Result<BTreeMap<i64, Index>, SqlError> {
+fn load_indexes(conn: &Connection, catalog: &str, object_id: i64) -> Result<BTreeMap<i64, ScanIndex>, SqlError> {
     let failed = |e: rusqlite::Error| SqlError::internal(e.to_string());
     let catalog = pockettsql_types::sqlite_ident(catalog);
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT i.index_id, c.name, k.is_descending_key, k.is_included_column OR k.key_ordinal = 0
+        "SELECT i.index_id, c.name, k.is_descending_key, k.is_included_column OR k.key_ordinal = 0, i.is_unique
          FROM {catalog}.__sys_indexes i
          JOIN {catalog}.__sys_index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id
          JOIN {catalog}.__sys_columns c ON c.object_id = k.object_id AND c.column_id = k.column_id
          WHERE i.object_id = ?1 AND i.has_filter = 0 AND i.is_disabled = 0
          ORDER BY i.index_id, k.key_ordinal")).map_err(failed)?;
     let mut rows = stmt.query([object_id]).map_err(failed)?;
-    let mut indexes: BTreeMap<i64, Index> = BTreeMap::new();
+    let mut indexes: BTreeMap<i64, ScanIndex> = BTreeMap::new();
     while let Some(row) = rows.next().map_err(failed)? {
         let index = indexes.entry(row.get(0).map_err(failed)?).or_default();
+        index.unique = row.get(4).map_err(failed)?;
         let name: String = row.get(1).map_err(failed)?;
         if row.get(3).map_err(failed)? {
             index.included.push(name);

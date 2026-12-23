@@ -198,7 +198,7 @@ fn column(source: &CursorSource, name: &str) -> Expr {
 
 /// The hidden columns after the storage keys: first the key of a table, then its order.
 fn key_columns(source: &CursorSource) -> impl Iterator<Item = &String> {
-    source.key.iter().chain(source.order.iter().filter(|name| !source.key.contains(name)))
+    source.key.iter().chain(source.order.iter().map(|(name, _)| name).filter(|name| !source.key.contains(name)))
 }
 
 /// The query with the keys of its tables after its own columns.
@@ -213,7 +213,7 @@ fn keyed(query: &SelectStmt, sources: &[CursorSource]) -> SelectStmt {
     }
     // A scan of one table follows its clustered index.
     if query.order_by.is_empty() && let [source] = sources {
-        query.order_by.extend(source.order.iter().map(|name| OrderByExpr { expr: column(source, name), asc: true }));
+        query.order_by.extend(source.order.iter().map(|(name, asc)| OrderByExpr { expr: column(source, name), asc: *asc }));
     }
     query
 }

@@ -764,6 +764,9 @@ impl Session {
         if step.starts_with("SEARCH") {
             return Ok(plan.sql.clone());
         }
+        if !plan.order.is_empty() {
+            return Ok(plan.sql.replacen("/*order*/", "NOT INDEXED", 1) + &plan.order);
+        }
         let hint = match self.clustered_storage_index(&plan.target)? {
             Some(index) => format!("INDEXED BY {}", sqlite_ident(&index)),
             None => "NOT INDEXED".to_owned(),

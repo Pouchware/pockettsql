@@ -4,7 +4,8 @@ use pockettsql_types::collation::Name;
 use super::*;
 
 use super::security_ddl::DuplicateKey;
-use pockettsql_binder::{TempSource, temp_copy_sql, temp_expression_sql};
+use std::collections::BTreeMap;
+use pockettsql_binder::{ScanIndex, TempSource, temp_copy_sql, temp_expression_sql};
 use pockettsql_parser::{AlterTableAction, AlterTableStmt, CreateIndexStmt, IndexKind};
 
 /// The declaration that produced the storage of a temporary table.
@@ -539,6 +540,51 @@ impl Session {
 
     pub(super) fn temp_table_by_storage(&self, physical: &str) -> Option<&TableMeta> {
         self.temp_tables.values().find(|t| t.physical_name == physical)
+    }
+
+    /// The indexes that hold every row, with id 1 for the clustered one.
+    pub(super) fn temp_scan_indexes(&self, table: &TableMeta) -> Result<Option<BTreeMap<i64, ScanIndex>>, SqlError> {
+        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Ok(None) };
+        let mut found: Vec<(Option<bool>, bool, ScanIndex)> = Vec::new();
+        let ascending = |name: &String| vec![(name.clone(), true)];
+        for column in &definition.columns {
+            if column.is_primary_key {
+                found.push((column.pk_clustered, true, ScanIndex { key: ascending(&column.name), included: Vec::new(), unique: true }));
+            }
+            if column.is_unique {
+                found.push((column.uq_clustered.then_some(true), false, ScanIndex { key: ascending(&column.name), included: Vec::new(), unique: true }));
+            }
+        }
+        for constraint in &definition.constraints {
+            let (columns, clustered, descending, primary) = match constraint {
+                TableConstraint::PrimaryKey { columns, clustered, descending, .. } => (columns, clustered, descending, true),
+                TableConstraint::Unique { columns, clustered, descending, .. } => (columns, clustered, descending, false),
+                _ => continue,
+            };
+            let key = columns.iter().enumerate()
+                .map(|(i, name)| (name.clone(), !descending.get(i).copied().unwrap_or(false))).collect();
+            found.push((*clustered, primary, ScanIndex { key, included: Vec::new(), unique: true }));
+        }
+        if !definition.indexes.is_empty() {
+            for index in self.live_temp_indexes(table, &definition.indexes)? {
+                if index.where_clause.is_some() || index.kind != IndexKind::Rows {
+                    continue;
+                }
+                let key = index_columns(&index).into_iter().zip(index.columns.iter().map(|c| c.asc)).collect();
+                found.push((Some(index.clustered), false, ScanIndex { key, included: index.included_columns, unique: index.unique }));
+            }
+        }
+        // A primary key is clustered unless it or another index says otherwise.
+        let clustered = found.iter().position(|(clustered, ..)| *clustered == Some(true))
+            .or_else(|| found.iter().position(|(clustered, primary, _)| *primary && clustered.is_none()));
+        let mut id = 1;
+        Ok(Some(found.into_iter().enumerate().map(|(at, (.., index))| {
+            if Some(at) == clustered {
+                return (1, index);
+            }
+            id += 1;
+            (id, index)
+        }).collect()))
     }
 
     pub(super) fn temp_clustered_key(&self, table: &TableMeta) -> Vec<String> {

@@ -5376,9 +5376,15 @@ it. Measured with SQL Server 2022 on small tables, and applied to queries withou
 - Rows with window functions follow the last window of the select list.
 - `DISTINCT` sorts by all columns, and `ROLLUP` puts each total after its groups.
 - `GROUP BY a, b` with an aggregate sorts by `b, a`. Other numbers of keys keep their order.
+- A cursor, and an `UPDATE` or `DELETE` with `TOP` or `SET ROWCOUNT`, take the rows in the order of the
+  same scan, also in temporary tables. Except for `TOP (1)` as a constant, an `UPDATE` does not follow an
+  index whose key it changes (with `TOP … PERCENT` it does), and a change of a unique clustered key follows
+  another index only if that index holds every column.
 
 Known differences: joins, `UNION`, `CUBE` and `GROUPING SETS`; tables of some thousand rows, where the
-server uses hashing; an index hint; a table whose clustered index was dropped. `TOP` with a condition on
+server uses hashing; an index hint; a table whose clustered index was dropped. The rows of `OUTPUT` of an
+`UPDATE` come in the order of insertion; the same rows are changed. `WITH q AS (SELECT TOP (1) * FROM t)
+DELETE q` can take another row if `t` has a narrower index, because the server reads only the columns it needs. `TOP` with a condition on
 an index can be slower than before, because the rows are sorted first.
 
 ## Random queries compared with the server

@@ -5276,3 +5276,18 @@ leave the message out.
 The join planner had its own rules for the type of a computed column. `COALESCE(int, bigint)` was
 an `int`, `UPPER` of a `varchar(10)` was `nvarchar(max)`, and `ISNULL(x, 0)` was nullable. Now the
 binder gives the types, as for any other query. Measured with 100 expressions in both kinds of join.
+
+## Conditions of joined queries
+
+Measured on SQL Server 2022 with 644 joined queries: conditions in `ON`, `WHERE` and `HAVING`, keys of
+two types, grouping and order. Three kinds of query gave wrong rows and are correct now:
+
+- `LEFT JOIN … WHERE ISNULL(x.v, '') = ''` lost the rows without a match. The planner changed the join
+  to an inner join for any comparison that names the table. `COALESCE`, `CASE` and `CONCAT` had the same fault.
+- A `varchar` key and an `nvarchar` key did not match in `JOIN`, `IN` and `EXISTS`.
+- `decimal` or `money` compared with text used the text as written. The server first converts it to the
+  type of the number, so `1.24 = '1.239'` is true for a `decimal(9,2)`. Text that is no number gives
+  message 8114 or 235.
+
+Not the same: which one of two equal values, such as `'abc'` and `'Abc '`, stands for its group, and
+which of two conditions joined by `AND` comes first when one of them fails with an error.

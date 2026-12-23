@@ -475,6 +475,12 @@ pub(super) fn resolve_and_canonicalize_expr(
     let compatible = |a: &Expr, b: &Expr| {
         let l = infer_expr_type(a, rels).0;
         let r = infer_expr_type(b, rels).0;
+        // The rules of nvarchar apply when one side has that type. A native
+        // comparison takes the rules of the column.
+        if l.is_string() && r.is_string() && l.is_ansi() != r.is_ansi() {
+            let (national, other) = if r.is_ansi() { (a, b) } else { (b, a) };
+            return matches!(national, Expr::CompoundIdent(_)) && matches!(other, Expr::String { .. } | Expr::Var(_));
+        }
         if l.is_string() && r.is_string()
             && let (Some((_, left)), Some((_, right))) = (projection_origin(a, rels), projection_origin(b, rels))
         {
@@ -915,7 +921,19 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                 "YEAR" | "MONTH" | "DAY" => {
                     (SqlType::Int, true)
                 }
-                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" => (SqlType::NVarChar(None), true),
+                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" => {
+                    let input = match args.as_slice() {
+                        [FunctionArg::Expr(e)] => infer_expr_type(e, rels).0,
+                        _ => SqlType::NVarChar(None),
+                    };
+                    let ty = match input {
+                        SqlType::Char(n) if up.contains("TRIM") => SqlType::VarChar(Some(n)),
+                        SqlType::NChar(n) if up.contains("TRIM") => SqlType::NVarChar(Some(n)),
+                        SqlType::Char(_) | SqlType::NChar(_) | SqlType::VarChar(_) | SqlType::NVarChar(_) => input,
+                        _ => SqlType::NVarChar(None),
+                    };
+                    (ty, true)
+                }
                 "REPLACE" => match args.as_slice() {
                     [FunctionArg::Expr(source), FunctionArg::Expr(pattern), FunctionArg::Expr(to)] => {
                         let ty = infer_expr_type(source, rels).0;

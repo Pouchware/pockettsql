@@ -33,3 +33,57 @@ fn a_join_keeps_the_types_of_computed_columns() {
     let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!() };
     assert_eq!(set.rows[0][0].as_i64().unwrap(), Some(5_000_000_000));
 }
+
+fn ids(s: &mut pockettsql_engine::Session, sql: &str) -> Vec<Vec<Option<i64>>> {
+    let out = s.execute_batch(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!("{sql}") };
+    set.rows.iter().map(|r| r.iter().map(|v| v.as_i64().unwrap()).collect()).collect()
+}
+
+#[test]
+fn an_outer_join_keeps_rows_that_a_condition_gives_a_value() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.m(id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.x(id int NOT NULL PRIMARY KEY, mid int, v varchar(10));
+        INSERT dbo.m VALUES (1), (2); INSERT dbo.x VALUES (1, 1, 'a')").unwrap();
+    for condition in ["ISNULL(x.v, '') = ''", "COALESCE(x.v, '') = ''", "ISNULL(x.v, '') <> 'a'", "ISNULL(x.v, 'q') LIKE 'q%'",
+        "ISNULL(x.v, 'q') IN ('q', 'r')", "ISNULL(x.v, 'q') BETWEEN 'p' AND 'r'", "CASE WHEN x.v = 'a' THEN 'n' ELSE 'y' END = 'y'",
+        "CONCAT(x.v, 'z') = 'z'"]
+    {
+        let on = "x.mid = m.id";
+        assert_eq!(ids(&mut s, &format!("SELECT m.id, x.id FROM dbo.m m LEFT JOIN dbo.x x ON {on} WHERE {condition}")), [[Some(2), None]], "{condition}");
+        assert_eq!(ids(&mut s, &format!("SELECT m.id, x.id FROM dbo.x x RIGHT JOIN dbo.m m ON {on} WHERE {condition}")), [[Some(2), None]], "{condition}");
+        assert_eq!(ids(&mut s, &format!("SELECT m.id, x.id FROM dbo.x x FULL JOIN dbo.m m ON {on} WHERE {condition}")), [[Some(2), None]], "{condition}");
+    }
+}
+
+#[test]
+fn varchar_and_nvarchar_keys_join() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.a(id int NOT NULL PRIMARY KEY, v varchar(10), c char(5));
+        CREATE TABLE dbo.b(id int NOT NULL PRIMARY KEY, n nvarchar(10));
+        INSERT dbo.a VALUES (1, 'Abc', 'x'), (2, 'q', 'y'); INSERT dbo.b VALUES (5, N'abc'), (6, N'X')").unwrap();
+    for (sql, expected) in [
+        ("SELECT a.id, b.id FROM dbo.a a JOIN dbo.b b ON a.v = b.n", vec![vec![Some(1), Some(5)]]),
+        ("SELECT a.id, b.id FROM dbo.a a JOIN dbo.b b ON b.n = a.c", vec![vec![Some(1), Some(6)]]),
+        ("SELECT a.id, b.id FROM dbo.a a JOIN dbo.b b ON UPPER(a.v) = b.n", vec![vec![Some(1), Some(5)]]),
+        ("SELECT id FROM dbo.a WHERE v IN (SELECT n FROM dbo.b)", vec![vec![Some(1)]]),
+        ("SELECT id FROM dbo.a a WHERE NOT EXISTS (SELECT 1 FROM dbo.b b WHERE b.n = a.v)", vec![vec![Some(2)]]),
+    ] {
+        assert_eq!(ids(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn text_takes_the_type_of_the_number_it_is_compared_with() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.t(id int NOT NULL PRIMARY KEY, d decimal(9,2), m money, v varchar(10), n nvarchar(10));
+        INSERT dbo.t VALUES (1, 1.24, 1.2394, '1.239', N'1.2394'), (2, 1000, 1000, '1,000', N'$1000')").unwrap();
+    for condition in ["id = 1 AND d = v", "id = 1 AND d = n", "id = 1 AND m = n", "id = 1 AND NOT (d IS DISTINCT FROM v)"] {
+        assert_eq!(ids(&mut s, &format!("SELECT id FROM dbo.t WHERE {condition}")), [[Some(1)]], "{condition}");
+    }
+    assert_eq!(ids(&mut s, "SELECT id FROM dbo.t WHERE id = 2 AND m = v AND m = n"), [[Some(2)]]);
+    for (condition, number) in [("d = v", 8114), ("d > n", 8114), ("d < 'x'", 8114), ("m < 'x'", 235)] {
+        let error = s.execute_batch(&format!("SELECT id FROM dbo.t WHERE id = 2 AND {condition}")).unwrap_err();
+        assert_eq!(error.number, number, "{condition}");
+    }
+}

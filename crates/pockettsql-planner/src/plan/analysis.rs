@@ -301,11 +301,42 @@ pub(super) fn expr_is_strict_for_rel(expr: &Expr, rel_idx: usize, rels: &[RelSca
             | BinaryOp::Lt
             | BinaryOp::Le
             | BinaryOp::Gt
-            | BinaryOp::Ge => true,
+            | BinaryOp::Ge => {
+                expr_is_null_with_rel(left, rel_idx, rels) || expr_is_null_with_rel(right, rel_idx, rels)
+            }
             _ => false,
         },
-        Expr::IsNull { negated, .. } => *negated,
-        Expr::Between { .. } | Expr::InList { .. } | Expr::Like { .. } => true,
+        Expr::IsNull { expr, negated: true }
+        | Expr::Between { expr, .. }
+        | Expr::InList { expr, .. }
+        | Expr::Like { expr, .. } => expr_is_null_with_rel(expr, rel_idx, rels),
+        _ => false,
+    }
+}
+
+/// Whether the value is NULL for a row that an outer join fills with NULLs
+/// for `rel_idx`. `ISNULL`, `COALESCE`, `CASE` and the like can give a value.
+fn expr_is_null_with_rel(expr: &Expr, rel_idx: usize, rels: &[RelScanSpec]) -> bool {
+    let null = |e: &Expr| expr_is_null_with_rel(e, rel_idx, rels);
+    match expr {
+        Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => {
+            let mut touched = HashSet::new();
+            collect_expr_rel_indices(expr, rels, &mut touched);
+            touched.contains(&rel_idx)
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => null(expr),
+        Expr::BinaryOp {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
+            left,
+            right,
+        } => null(left) || null(right),
+        Expr::FunctionCall { name, args, over: None, .. } => {
+            let name = name.table_name();
+            ["UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "LEN", "DATALENGTH", "ABS", "LEFT", "RIGHT", "SUBSTRING",
+                "YEAR", "MONTH", "DAY"].iter().any(|f| name.eq_ignore_ascii_case(f))
+                && args.iter().any(|a| matches!(a, FunctionArg::Expr(e) if null(e)))
+        }
         _ => false,
     }
 }

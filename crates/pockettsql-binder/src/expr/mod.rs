@@ -282,6 +282,16 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         }
     }
 
+    // Text takes the precision and scale of the number that it is compared with.
+    if let Some(ty) = values.iter().map(|v| &v.sql_type).filter(|t| t.is_decimal())
+        .max_by_key(|t| t.max_length_bytes()).cloned()
+    {
+        for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
+            v.sql = convert_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
+            v.sql_type = ty.clone();
+        }
+    }
+
     if values.iter().any(|v| v.sql_type == SqlType::UniqueIdentifier) {
         for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
             v.sql = format!("tsql_convert('UNIQUEIDENTIFIER', {}, 0, 0)", v.sql);

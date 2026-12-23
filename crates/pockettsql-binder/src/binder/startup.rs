@@ -172,6 +172,19 @@ impl BindContext<'_> {
         Ok(())
     }
 
+    /// The constants of an UPDATE, or of a DELETE without `update`. If the write
+    /// concerns a key in some ways, the server does not convert plain values first.
+    pub(super) fn finish_write(&mut self, table: &TableMeta, update: Option<&UpdateStmt>) -> Result<Option<Box<str>>, SqlError> {
+        let columns = update.map(updated_columns);
+        if self.startup.found.iter().any(|sql| converts_only(sql))
+            && (writes_foreign_key(self.conn, table, columns.as_deref())?
+                || update.map_or(Ok(false), |update| moves_unique_key(self.conn, table, update))?)
+        {
+            self.startup.found.retain(|sql| !converts_only(sql));
+        }
+        Ok(self.startup.finish(&self.params))
+    }
+
     /// Collect the constants of an UPDATE or DELETE of one table.
     pub(super) fn end_write(
         &mut self, table: &TableMeta, qualifier: &str, scope: &[ScopeColumn], filter: Option<&Expr>, texts: &[&str], subqueries: Vec<String>,
@@ -194,6 +207,58 @@ impl BindContext<'_> {
 
 pub(super) fn takes_no_row(top: Option<&TopClause>) -> bool {
     top.is_some_and(|top| matches!(&*top.expr, Expr::Int(n) if n == "0"))
+}
+
+/// The server computes the values of a write with TOP (1) when it has the row.
+pub(super) fn takes_one_row(top: Option<&TopClause>) -> bool {
+    top.is_some_and(|top| !top.percent && matches!(&*top.expr, Expr::Int(n) if n == "1"))
+}
+
+/// Whether the text converts a value and computes nothing.
+fn converts_only(sql: &str) -> bool {
+    let bare: String = sql.split('\'').step_by(2).collect();
+    bare.split('(').rev().skip(1).all(|before| {
+        let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
+        word.is_empty() || ["tsql_convert", "tsql_check_", "tsql_fit", "tsql_try"].iter().any(|name| word.starts_with(name))
+    })
+}
+
+/// Whether an UPDATE can give several rows a new place in a unique index.
+fn moves_unique_key(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -> Result<bool, SqlError> {
+    if !update.from.is_empty() || update.top.is_some() { return Ok(false) }
+    let mut computed = Vec::new();
+    let mut fixed = Vec::new();
+    for (column, value) in &update.assignments {
+        match value {
+            Expr::Int(_) => fixed.push(column),
+            Expr::Ident(name) | Expr::QuotedIdent(name) if name.same_name(column) => {}
+            _ if !reads_nothing(&mut value.clone()) && !matches!(value, Expr::Subquery(_)) => computed.push(column),
+            _ => {}
+        }
+    }
+    if computed.is_empty() && fixed.is_empty() { return Ok(false) }
+    let has = |columns: &[&String], key: &[String]| key.iter().any(|name| columns.iter().any(|c| c.same_name(name)));
+    let indexes = pockettsql_catalog::load_table_indexes(conn, table.object_id)?;
+    Ok(indexes.iter().any(|index| (index.is_unique || index.is_primary_key) && has(&computed, &index.columns)
+            || index.is_unique && index.index_id == 1 && has(&fixed, &index.columns))
+        || indexes.is_empty() && temporary_keys(table, conn).iter().any(|key| has(&computed, key)))
+}
+
+/// Whether a table refers with one of the columns to another table, or another
+/// table refers to it. None is a DELETE, which concerns the second only.
+fn writes_foreign_key(conn: &Connection, table: &TableMeta, columns: Option<&[String]>) -> Result<bool, SqlError> {
+    let fail = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.parent_object_id = ?1, c.name FROM __sys_fks f JOIN __sys_fk_columns k ON k.constraint_object_id = f.object_id
+         JOIN __sys_columns c ON c.object_id = ?1 AND (c.object_id = k.parent_object_id AND c.column_id = k.parent_column_id
+            OR c.object_id = k.referenced_object_id AND c.column_id = k.referenced_column_id)
+         WHERE ?1 IN (f.parent_object_id, f.referenced_object_id)").map_err(fail)?;
+    let keys = stmt.query_map([table.object_id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?))).map_err(fail)?;
+    for key in keys {
+        let (refers, name) = key.map_err(fail)?;
+        if columns.map_or(!refers, |columns| columns.iter().any(|column| column.same_name(&name))) { return Ok(true) }
+    }
+    Ok(false)
 }
 
 fn used(columns: &[(String, String)], texts: &[&str]) -> Vec<String> {
@@ -722,6 +787,18 @@ fn always_fits(sql: &str, params: &[SqlValue]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversion_computes_nothing() {
+        for (sql, expected) in [
+            ("tsql_convert(?2, ?1, 0, 0, '~VARCHAR(1)')", true),
+            ("tsql_convert('INT', (tsql_convert(?2, ?1, 0, 0)), 0, 0)", true),
+            ("tsql_convert('INT', tsql_idiv(?1, ?2, 0), 0, 0)", false),
+            ("tsql_len(tsql_convert(?2, ?1, 0, 0))", false),
+        ] {
+            assert_eq!(converts_only(sql), expected, "{sql}");
+        }
+    }
 
     #[test]
     fn the_largest_call_without_a_column_counts() {

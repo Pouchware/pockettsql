@@ -2,7 +2,7 @@ use pockettsql_types::collation::Name;
 use super::from::select_body_has_into;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
-use super::startup::takes_no_row;
+use super::startup::{takes_no_row, takes_one_row};
 use pockettsql_catalog::schema::HistoryWrite;
 
 /// Only these operands can be projected for diagnostics without re-running
@@ -191,7 +191,7 @@ pub fn bind_insert_with_identity(
 
     let track_identity = cols.iter().any(|c| c.is_identity);
 
-    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
+    let startup = if takes_no_row(stmt.top.as_ref()) || takes_one_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
     Ok(BoundWrite {
         startup,
         single_input,
@@ -657,15 +657,16 @@ impl SetList {
     }
 
     pub(super) fn plan(
-        self, rows: &UpdateRows<'_>, target_sql: String, target: TableMeta, mut ctx: BindContext<'_>,
+        self, rows: &UpdateRows<'_>, target_sql: String, target: TableMeta, mut ctx: BindContext<'_>, stmt: &UpdateStmt,
     ) -> Result<RowPlan, SqlError> {
-        ctx.startup.add_order(&self.steps.iter().chain(&self.values).map(String::as_str).collect::<Vec<_>>().join(", "));
+        let one = takes_one_row(stmt.top.as_ref());
+        if !one { ctx.startup.add_order(&self.steps.iter().chain(&self.values).map(String::as_str).collect::<Vec<_>>().join(", ")) }
         let UpdateRows { prefix, key, from, filter, source } = rows;
         // SQLite evaluates result columns from left to right.
         let list = std::iter::once((*key).to_owned()).chain(self.steps.iter().cloned()).chain(self.values.iter().cloned())
             .chain(source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>().join(", ");
         Ok(RowPlan {
-            startup: ctx.startup.finish(&ctx.params),
+            startup: ctx.finish_write(&target, Some(stmt))?,
             sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
             params: ctx.params,
             key: target.storage_rowid()?,
@@ -739,8 +740,12 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         encrypted: enc_cols.keys().cloned().collect(),
     };
     let sets = SetList::bind(stmt, false, &set_target, &scope, &mut ctx, find)?;
-    let set_subqueries = ctx.startup.split(0);
-    let set_values = sets.values.join(", ");
+    let mut set_subqueries = ctx.startup.split(0);
+    let mut set_values = sets.values.join(", ");
+    if takes_one_row(stmt.top.as_ref()) {
+        set_subqueries.clear();
+        set_values.clear();
+    }
     let mut filter = String::new();
 
     let target_oid = target_meta.object_id;
@@ -790,7 +795,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         Vec::new()
     };
     ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &set_values, &returned], set_subqueries)?;
-    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
+    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.finish_write(&target_meta, Some(stmt))? };
 
     Ok(BoundWrite {
         startup,
@@ -899,7 +904,7 @@ pub fn bind_delete(
         Vec::new()
     };
     ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &returned], Vec::new())?;
-    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
+    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.finish_write(&target_meta, None)? };
 
     Ok(BoundWrite {
         startup,

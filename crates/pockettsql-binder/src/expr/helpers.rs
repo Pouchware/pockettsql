@@ -927,8 +927,7 @@ pub fn normalize_literal_for_column(
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
     if matches!(target_col, SqlType::UniqueIdentifier) {
-        if let Expr::String { value, .. } = expr {
-            let bytes = parse_guid_str(value)?;
+        if let Expr::String { value, .. } = expr && let Ok(bytes) = parse_guid_str(value) {
             let idx = ctx.push_param(SqlValue::Guid(bytes));
             return Ok(BoundExpr {
                 sql: format!("?{idx}"),

@@ -786,7 +786,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         |name| rows.access.column(name).cloned())?;
     let mut plan = sets.plan(&UpdateRows {
         prefix: &rows.prefix, key: &rows.key, from: &rows.from, filter: &rows.filter, source: &rows.source,
-    }, rows.access.sql.clone(), table.clone(), ctx)?;
+    }, rows.access.sql.clone(), table.clone(), ctx, stmt)?;
     plan.visible = visible(&rows.access);
     Ok(plan)
 }
@@ -813,7 +813,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
     Ok(RowPlan {
         sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
-        startup: ctx.startup.finish(&ctx.params),
+        startup: ctx.finish_write(&rows.access.base.table, None)?,
         params: ctx.params,
         key: rows.access.base.table.storage_rowid()?,
         visible: visible(&rows.access),

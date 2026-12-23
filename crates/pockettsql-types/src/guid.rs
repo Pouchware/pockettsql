@@ -14,7 +14,8 @@ pub fn guid_from_bytes_le(le: [u8; 16]) -> [u8; 16] {
 
 pub fn parse_guid_str(s: &str) -> Result<[u8; 16], SqlError> {
     // Text after the value is ignored. An opening brace needs a closing one.
-    let failed = || SqlError::conversion_failed(s, "uniqueidentifier");
+    let failed = || SqlError::new(8169, 16, 2,
+        "Conversion failed when converting from a character string to uniqueidentifier.");
     let (inner, braced) = match s.strip_prefix('{') {
         Some(rest) => (rest, true),
         None => (s, false),

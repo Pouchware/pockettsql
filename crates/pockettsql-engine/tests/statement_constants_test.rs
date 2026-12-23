@@ -81,6 +81,56 @@ fn isnull_drops_the_replacement_of_a_known_value() {
     ]);
 }
 
+/// A write that concerns a foreign key converts plain values with the first row.
+#[test]
+fn writes_of_foreign_keys_convert_later() {
+    let mut s = session();
+    s.execute_batch("CREATE TABLE dbo.p(id int PRIMARY KEY, u int NULL);
+        CREATE TABLE dbo.f(p int REFERENCES dbo.p(id), v int NULL); INSERT dbo.p VALUES (1, 1);").unwrap();
+    for (sql, number) in [
+        ("UPDATE dbo.p SET id = 'x' WHERE id > 4", 0),
+        ("UPDATE dbo.p SET id = 9 WHERE id > 4 AND u = 'x'", 0),
+        ("UPDATE dbo.p SET id = 1/0 WHERE id > 4", 8134),
+        ("UPDATE dbo.p SET u = 'x' WHERE id > 4", 245),
+        ("DELETE dbo.p WHERE id > 4 AND u = 'x'", 0),
+        ("UPDATE dbo.f SET p = 'x' WHERE v > 4", 0),
+        ("UPDATE dbo.f SET v = 'x' WHERE v > 4", 245),
+        ("DELETE dbo.f WHERE p > 4 AND v = 'x'", 245),
+    ] {
+        assert_eq!(error(&mut s, sql), number, "{sql}");
+    }
+}
+
+#[test]
+fn writes_of_unique_keys_convert_later() {
+    check(&[
+        ("UPDATE dbo.w SET id = id + 9, c = 'x' WHERE id > 7", 0),
+        ("UPDATE dbo.w SET id = 5 WHERE id > 7 AND c = 'x'", 0),
+        ("UPDATE dbo.w SET id = 'x' WHERE id > 7", 245),
+        ("UPDATE dbo.w SET id = id + 9, c = 1/0 WHERE id > 7", 8134),
+        ("UPDATE dbo.w SET id = id, c = 'x' WHERE id > 7", 245),
+    ]);
+}
+
+#[test]
+fn a_bad_uniqueidentifier_has_its_own_error() {
+    let mut s = session();
+    s.execute_batch("CREATE TABLE dbo.g(i int PRIMARY KEY, g uniqueidentifier NULL)").unwrap();
+    for sql in ["INSERT dbo.g VALUES (1, 'bad')", "UPDATE dbo.g SET g = 'bad' WHERE i > 7", "SELECT 1 FROM dbo.g WHERE g = 'bad'"] {
+        assert_eq!(error(&mut s, sql), 8169, "{sql}");
+    }
+}
+
+#[test]
+fn a_write_of_one_row_computes_its_values_later() {
+    check(&[
+        ("UPDATE TOP (1) dbo.w SET c = 1/0 WHERE id > 7", 0),
+        ("UPDATE TOP (2) dbo.w SET c = 1/0 WHERE id > 7", 8134),
+        ("UPDATE TOP (1) dbo.w SET c = 1 WHERE id > 7 AND c = 1/0", 8134),
+        ("INSERT TOP (1) dbo.e(q) SELECT 1/0 FROM dbo.w WHERE id > 7", 0),
+    ]);
+}
+
 /// A plan that is kept must not hide the error of a later value.
 #[test]
 fn a_later_value_is_evaluated_again() {

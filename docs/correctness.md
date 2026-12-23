@@ -5415,7 +5415,11 @@ The server does not evaluate the constants
 - that a condition on the rows of `VALUES` or of a `SELECT` without FROM removes, since the server computes these rows;
 - in the select list of `EXISTS`, and in columns of a derived table, CTE or view that nothing reads;
 - in the arguments of aggregates without `GROUP BY`;
-- in the conditions of `IF` and `WHILE`.
+- in the conditions of `IF` and `WHILE`;
+- that an `UPDATE TOP (1)` assigns, and in an `INSERT TOP (1)`;
+- that only convert a value, such as `'x'` for an `int` column, in an UPDATE of a column of a foreign key or of the key
+  that it refers to, and in a DELETE from the table that it refers to. The same holds for an UPDATE of one table that
+  gives a column of a unique index a value computed from a column, or a column of the clustered key a number.
 
 Known differences: a `MERGE` with one action, the `OUTPUT` list of a write, `APPLY (VALUES …)` and a conversion that `UNION`
 adds do not evaluate their constants first. `COUNT(1/0)` fails, and the server counts the rows. The server gives 8152 for some

@@ -8,6 +8,7 @@ use crate::variables::{Marks, Role, Variables};
 
 
 mod nested_write;
+mod odbc;
 mod alter_tsql;
 mod ddl;
 mod dml;

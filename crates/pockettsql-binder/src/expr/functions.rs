@@ -124,6 +124,22 @@ fn string_position(sql: &str, ty: &SqlType) -> String {
     else { format!("tsql_convert('INT', {sql}, 0, 0{})", conversion_source(ty, &SqlType::Int)) }
 }
 
+/// `{fn CONCAT(a, b)}`: the plus operator, but only for text and binary values.
+fn odbc_concat(left: &Expr, right: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<BoundExpr, SqlError> {
+    let joins = |ty: &SqlType| ty.is_string() || matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::Null);
+    let (l, r) = (lower_expr(left, ctx, scope)?.sql_type, lower_expr(right, ctx, scope)?.sql_type);
+    if !joins(&l) || !joins(&r) {
+        return Err(if l == r {
+            invalid_operand(&l, "concat")
+        } else {
+            SqlError::new(402, 16, 1, format!("The data types {} and {} are incompatible in the concat operator.",
+                type_pair::shown(&l), type_pair::shown(&r)))
+        });
+    }
+    let sum = Expr::BinaryOp { op: BinaryOp::Add, left: Box::new(left.clone()), right: Box::new(right.clone()) };
+    lower_expr(&sum, ctx, scope)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_function_call(
     name: &ObjectName,
@@ -135,6 +151,9 @@ pub(super) fn lower_function_call(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
+    if let ([part], [FunctionArg::Expr(left), FunctionArg::Expr(right)]) = (&name.parts[..], args) && part == ODBC_CONCAT {
+        return odbc_concat(left, right, ctx, scope);
+    }
     let fn_upper = name.table_name().to_ascii_uppercase();
     if name.parts.len() == 1 {
         super::arity::check(&fn_upper, args.len(), ctx.vars.compat_level())?;

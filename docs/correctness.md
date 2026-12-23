@@ -4275,9 +4275,22 @@ group from the left. Earlier versions bound `&` tighter than `^` and `|`, and al
 three looser than `+`, so `1|2&4` gave 1 instead of 0. A unary minus covers a
 whole product: `-a * b` is `-(a * b)`. A default accepts arithmetic without
 parentheses (`DEFAULT 1 + 2`). A number can end with its point (`1.`). The ODBC
-escapes `{d}`, `{t}`, `{ts}`, `{guid}` and `{fn}` are accepted. Known difference:
-`{fn CONVERT(x, SQL_VARCHAR)}` gives error 102, and an impossible date in an
-escape gives 242 instead of 241.
+escapes `{d}`, `{t}`, `{ts}`, `{guid}` and `{fn}` are accepted. `{escape '!'}` works after
+LIKE. `{fn}` accepts the functions of ODBC and no others: `{fn GETDATE()}` gives
+195. Earlier versions did not know LOCATE, INSERT, REPEAT, TRUNCATE, DAYNAME,
+MONTHNAME, EXTRACT, TIMESTAMPADD, TIMESTAMPDIFF, CONVERT, DATABASE, BIT_LENGTH
+and ATAN2, and `{fn CONCAT(a, NULL)}` gave `a` instead of NULL. Known difference:
+an impossible date in an escape gives 242 instead of 241.
+
+### RAND and COMPRESS
+
+RAND gives the numbers of the server for a seed, and for the calls after it:
+`RAND(1)` is 0.7135919932129235 and the next `RAND()` is 0.47224141500963573.
+The sign of a seed does not count, and 0 or a seed above 2147483562 is the same
+as 12345. Earlier versions had another generator. COMPRESS and DECOMPRESS of an
+empty value give an empty value, and DECOMPRESS of other data gives 9826. Known
+differences: the bytes of COMPRESS, because the data is stored without
+compression, and the last digit of some results of COT.
 
 ### Indexes in a table declaration
 

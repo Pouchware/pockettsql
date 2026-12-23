@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use pockettsql_catalog::find_fulltext_index;
 use pockettsql_parser::{
+    ODBC_CONCAT,
     BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
 };
 use pockettsql_types::collation::database_collation;

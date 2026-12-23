@@ -1254,6 +1254,9 @@ pub enum InsertSource {
     DefaultValues,
 }
 
+/// The name that the parser gives `{fn CONCAT(a, b)}`, which joins text only.
+pub const ODBC_CONCAT: &str = "{fn CONCAT}";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurableClass {
     Database,

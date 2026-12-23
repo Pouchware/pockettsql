@@ -256,6 +256,11 @@ impl<'a> Parser<'a> {
             let pattern = self.parse_expr_bp(35)?;
             let escape = if self.eat_kw("ESCAPE") {
                 Some(Box::new(self.parse_expr_bp(35)?))
+            } else if self.check_tok(&TokenKind::LBrace) && self.check_kw_at(1, "ESCAPE") {
+                self.pos += 2;
+                let escape = self.parse_expr_bp(35)?;
+                self.expect_tok(&TokenKind::RBrace)?;
+                Some(Box::new(escape))
             } else {
                 None
             };
@@ -448,74 +453,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
-    }
-
-    /// ODBC escapes: `{d '…'}`, `{t '…'}`, `{ts '…'}`, `{guid '…'}` and `{fn …}`.
-    fn parse_odbc_escape(&mut self) -> Result<Expr, SqlError> {
-        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
-            name: ObjectName { parts: vec![name.into()] },
-            distinct: false,
-            args: args.into_iter().map(FunctionArg::Expr).collect(),
-            within_group: None,
-            over: None,
-            ignore_nulls: false,
-        };
-        let convert = |sql_type, expr, style: i32| Expr::Convert {
-            sql_type, expr: Box::new(expr), style: Some(Box::new(Expr::Int(style.to_string()))), is_try: false,
-        };
-        let today = || convert(SqlType::VarChar(Some(10)), call("GETDATE", Vec::new()), 23);
-        if self.eat_kw("FN") {
-            let Expr::FunctionCall { mut name, distinct, mut args, within_group, over, ignore_nulls } = self.parse_primary_atom()? else {
-                return Err(self.unexpected());
-            };
-            let native = match name.table_name().to_ascii_uppercase().as_str() {
-                "NOW" => "GETDATE",
-                "UCASE" => "UPPER",
-                "LCASE" => "LOWER",
-                "LENGTH" => "LEN",
-                "IFNULL" => "ISNULL",
-                "CURDATE" | "CURRENT_DATE" => return Ok(today()),
-                "CURTIME" | "CURRENT_TIME" => return Ok(convert(SqlType::VarChar(Some(8)), call("GETDATE", Vec::new()), 108)),
-                "MOD" if args.len() == 2 => {
-                    let (Some(FunctionArg::Expr(right)), Some(FunctionArg::Expr(left))) = (args.pop(), args.pop()) else {
-                        return Err(self.unexpected());
-                    };
-                    return Ok(Expr::BinaryOp { op: BinaryOp::Mod, left: Box::new(left), right: Box::new(right) });
-                }
-                part @ ("DAYOFWEEK" | "DAYOFYEAR" | "DAYOFMONTH" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER" | "WEEK") => {
-                    let part = match part { "DAYOFWEEK" => "weekday", "DAYOFMONTH" => "day", other => other };
-                    args.insert(0, FunctionArg::Expr(Expr::Ident(part.to_ascii_lowercase())));
-                    "DATEPART"
-                }
-                _ => "",
-            };
-            if !native.is_empty() {
-                name = ObjectName { parts: vec![native.into()] };
-            }
-            return Ok(Expr::FunctionCall { name, distinct, args, within_group, over, ignore_nulls });
-        }
-        let kind = self.parse_identifier()?.to_ascii_lowercase();
-        let Some(Token { kind: TokenKind::StringLit { value, .. }, .. }) = self.peek().cloned() else {
-            return Err(self.unexpected());
-        };
-        self.advance();
-        let text = Expr::String { value, is_unicode: false };
-        let (sql_type, expr) = match kind.as_str() {
-            "d" | "ts" => (SqlType::DateTime, text),
-            "t" => {
-                let space = Expr::String { value: " ".into(), is_unicode: false };
-                let join = |left, right| Expr::BinaryOp { op: BinaryOp::Add, left: Box::new(left), right: Box::new(right) };
-                (SqlType::DateTime, join(join(today(), space), text))
-            }
-            "guid" => (SqlType::UniqueIdentifier, text),
-            _ => return Err(SqlError::new(155, 15, 1, format!(
-                "'{kind}' is not a recognized ODBC date/time extension option."))),
-        };
-        if sql_type == SqlType::DateTime {
-            // The escape has the ODBC canonical format, whatever DATEFORMAT is.
-            return Ok(convert(sql_type, expr, 121));
-        }
-        Ok(Expr::Cast { expr: Box::new(expr), sql_type, is_try: false })
     }
 
     pub(super) fn parse_primary_atom(&mut self) -> Result<Expr, SqlError> {

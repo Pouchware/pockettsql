@@ -614,6 +614,11 @@ pub(super) fn register_string_and_convert_udfs(
         let msg = value_ref_to_string(ctx.get_raw(1));
         Err::<Value, _>(rusqlite::Error::UserFunctionError(format!("TSQL_ERR_{code}:{msg}").into()))
     })?;
+    // The value of a NOT NULL column. The error has the form of SQLite.
+    reg_fn(conn, "tsql_missing", 1, |ctx| {
+        let column = value_ref_to_string(ctx.get_raw(0));
+        Err::<Value, _>(rusqlite::Error::UserFunctionError(format!("NOT NULL constraint failed: {column}").into()))
+    })?;
     reg_fn(conn, "tsql_maxrec_step", 2, |ctx| {
         let depth: i64 = ctx.get(0).unwrap_or(0);
         let limit: i64 = ctx.get(1).unwrap_or(100);

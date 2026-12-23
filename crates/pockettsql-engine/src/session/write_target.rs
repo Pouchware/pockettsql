@@ -20,7 +20,10 @@ impl Session {
                     OR EXISTS(SELECT 1 FROM main.__sys_check_constraints
                               WHERE parent_object_id=?1 AND is_disabled=1)
                     OR EXISTS(SELECT 1 FROM main.__sys_fks
-                              WHERE (parent_object_id=?1 OR referenced_object_id=?1) AND is_disabled=1),
+                              WHERE (parent_object_id=?1 OR referenced_object_id=?1) AND is_disabled=1)
+                    OR (EXISTS(SELECT 1 FROM main.__sys_fks WHERE referenced_object_id=?1
+                               AND (delete_referential_action<>0 OR update_referential_action<>0))
+                        AND EXISTS(SELECT 1 FROM main.__sys_triggers WHERE parent_class=1)),
                     EXISTS(SELECT 1 FROM main.__sys_fks
                            WHERE parent_object_id=?1 OR referenced_object_id=?1)
                  FROM main.__sys_tables WHERE object_id=?1"

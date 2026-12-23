@@ -15,7 +15,7 @@ fn create_copy(
     pockettsql_binder::ddl::create_table_with_initial_rows(conn, &ct, rows)
 }
 
-fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
+pub(super) fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
     !t.is_disabled && match event {
         TriggerEvent::Insert => t.on_insert,
         TriggerEvent::Update => t.on_update,
@@ -724,7 +724,8 @@ impl Session {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let tmeta = target.table;
             let mut proc_outputs = Vec::new();
-            let result = self.run_exec_stmt(exec_stmt, &mut proc_outputs);
+            let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
+                |s| s.run_exec_stmt(exec_stmt, &mut proc_outputs));
             // The caller sees the messages before the row count.
             outputs.extend(proc_outputs.iter()
                 .filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))).cloned());
@@ -964,7 +965,10 @@ impl Session {
         if matching.is_empty() {
             return Ok(());
         }
-        let upd_entry = build_columns_updated_entry(meta, updated_col_names);
+        let mut upd_entry = build_columns_updated_entry(meta, updated_col_names);
+        if ev == TriggerEvent::Delete {
+            upd_entry.0.clear();
+        }
         self.runtime.write().trigger_updated_cols.push(upd_entry);
         let res = self.run_trigger_list(meta, matching, inserted_rows, deleted_rows, false, outputs);
         self.runtime.write().trigger_updated_cols.pop();
@@ -1038,6 +1042,7 @@ impl Session {
         self.trigger_depth += 1;
         self.nestlevel += 1;
 
+        let counted = std::mem::replace(&mut self.trancount_shown, TranCount::Depth);
         let entry_count = self.rowcount;
         let in_transaction = self.transaction.depth() > 0;
         let was_doomed = self.transaction.doomed();
@@ -1128,6 +1133,7 @@ impl Session {
         }
 
         self.rowcount = entry_count;
+        self.trancount_shown = counted;
         self.nestlevel -= 1;
         self.trigger_depth -= 1;
         self.scope_identity = prev_scope_id;

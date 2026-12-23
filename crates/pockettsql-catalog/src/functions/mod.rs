@@ -78,6 +78,8 @@ pub struct SessionRuntimeInfo {
     pub context_info: Option<Vec<u8>>,
     pub last_catch_procedure: Option<String>,
     pub trigger_nestlevel: i32,
+    /// @@TRANCOUNT, for the functions that the statement calls.
+    pub trancount: i32,
     pub trigger_stack: Vec<(i64, bool)>,
     pub trigger_updated_cols: Vec<(Vec<u8>, Vec<String>)>,
     pub host_id: String,
@@ -172,6 +174,7 @@ impl Default for SessionRuntimeInfo {
             context_info: None,
             last_catch_procedure: None,
             trigger_nestlevel: 0,
+            trancount: 0,
             trigger_stack: Vec::new(),
             trigger_updated_cols: Vec::new(),
             host_id: std::process::id().to_string(),

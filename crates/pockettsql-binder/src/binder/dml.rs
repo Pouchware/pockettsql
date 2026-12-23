@@ -114,6 +114,7 @@ pub fn bind_insert_with_identity(
     meta.accepts(HistoryWrite::Insert, || vars.current_database())?;
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id)?;
 
+    ctx.store_rows();
     let (source, target_cols) = lower_insert_source(stmt, &cols, meta, &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
     // Only primitive operands are safe to project again on a failed write.
@@ -350,11 +351,13 @@ fn lower_insert_source(
                         Field::Typed(mut be) => {
                             be.sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
                             be.sql_type = ty.clone();
-                            vals.push(checked_assignment(
+                            let nullable = be.nullable;
+                            let value = checked_assignment(
                                 be, &col.sql_type, col.code_page(),
                                 stmt.table.schema_name().unwrap_or("dbo"),
                                 stmt.table.table_name(), &col.name, ctx,
-                            )?);
+                            )?;
+                            vals.push(required_value(value, nullable, col, meta, ctx));
                         }
                     }
                 }
@@ -366,7 +369,12 @@ fn lower_insert_source(
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
             ctx.parameterized_integers = previous;
-            let values = format!("VALUES {}", row_sqls.join(", "));
+            // SQLite evaluates one row of VALUES in the order of the table.
+            let sorted = target_cols.is_sorted_by_key(|c| c.column_id);
+            let values = match row_sqls.as_slice() {
+                [row] if !sorted && row.contains("tsql_missing(") => format!("SELECT {}", &row[1..row.len() - 1]),
+                _ => format!("VALUES {}", row_sqls.join(", ")),
+            };
             Some(if let Some(limit) = insert_limit(stmt, ctx, InsertCardinality::Known(row_sqls.len()))? {
                 format!("SELECT * FROM ({values}) LIMIT {limit}")
             } else {
@@ -405,10 +413,11 @@ fn lower_insert_source(
                     sql_type: src.sql_type.clone(),
                     nullable: src.nullable,
                 };
-                proj.push(checked_assignment(
+                let value = checked_assignment(
                     value, &tgt.sql_type, tgt.code_page(), stmt.table.schema_name().unwrap_or("dbo"),
                     stmt.table.table_name(), &tgt.name, ctx,
-                )?);
+                )?;
+                proj.push(required_value(value, src.nullable, tgt, meta, ctx));
             }
 
             proj.extend(omitted_defaults);
@@ -535,6 +544,7 @@ pub(super) struct UpdateRows<'a> {
 pub(super) struct SetList {
     columns: Vec<String>,
     values: Vec<String>,
+    nullable: Vec<bool>,
     steps: Vec<String>,
     variables: Vec<(String, SqlType)>,
     /// The slot that holds the value of a column shared with a variable.
@@ -548,7 +558,7 @@ impl SetList {
     ) -> Result<Self, SqlError> {
         ctx.clause = Clause::Set;
         let mut list = Self {
-            columns: Vec::new(), values: Vec::new(), steps: Vec::new(), variables: Vec::new(), shared: HashMap::new(),
+            columns: Vec::new(), values: Vec::new(), nullable: Vec::new(), steps: Vec::new(), variables: Vec::new(), shared: HashMap::new(),
         };
         let database = ctx.vars.current_database();
         let resolve = |name: &str| {
@@ -556,6 +566,7 @@ impl SetList {
             meta.validate_update(|| into.meta.full_name(&database))?;
             Ok::<_, SqlError>(meta)
         };
+        let nullable = std::cell::Cell::new(false);
         let assign = |expr: &Expr, meta: &ColumnCatalogMeta, ctx: &mut BindContext<'_>| {
             if matches!(expr, Expr::Default) {
                 return Ok(column_default(meta, into.meta, ctx)?.unwrap_or_else(|| "NULL".to_owned()));
@@ -564,7 +575,9 @@ impl SetList {
                 return Ok(lower_expr(expr, ctx, scope)?.sql);
             }
             let value = normalize_literal_for_column(expr, &meta.sql_type, ctx, scope)?;
-            checked_assignment(value, &meta.sql_type, meta.code_page(), into.schema, into.name, &meta.name, ctx)
+            nullable.set(value.nullable);
+            let value = checked_assignment(value, &meta.sql_type, meta.code_page(), into.schema, into.name, &meta.name, ctx)?;
+            Ok(required_value(value, nullable.get(), meta, into.meta, ctx))
         };
         if running {
             let mut slots = HashMap::new();
@@ -601,20 +614,40 @@ impl SetList {
         }
         for (name, expr) in &stmt.assignments {
             let meta = resolve(name)?;
+            nullable.set(false);
             let value = match list.shared.get(&meta.name.name_key()) {
                 Some(slot) => format!("tsql_running({slot}, NULL)"),
                 None => assign(expr, &meta, ctx)?,
             };
             list.columns.push(sqlite_ident(&meta.name));
             list.values.push(value);
+            list.nullable.push(nullable.get());
         }
         ctx.running = None;
         ctx.clause = Clause::Select;
         Ok(list)
     }
 
-    fn sql(&self) -> String {
-        self.columns.iter().zip(&self.values).map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", ")
+    /// The server converts the constants of an UPDATE first, except for one row
+    /// that a key finds. SQLite evaluates the values in the order of the table.
+    fn sql(&self, table: &TableMeta, filter: Option<&Expr>, ctx: &BindContext<'_>) -> Result<String, SqlError> {
+        let place = |column: &String| table.columns.iter().position(|c| sqlite_ident(&c.name) == *column);
+        let places: Vec<_> = self.columns.iter().map(place).collect();
+        let mut one_row = None;
+        let mut sets = Vec::with_capacity(self.columns.len());
+        for (i, (column, value)) in self.columns.iter().zip(&self.values).enumerate() {
+            let guarded = self.nullable[i] && places[i].is_some_and(|at| !table.columns[at].nullable)
+                && places[..i].iter().all(|before| *before < places[i])
+                && match one_row {
+                    Some(one) => one,
+                    None => *one_row.insert(finds_one_row(table, filter, ctx)?),
+                };
+            sets.push(match places[i].filter(|_| guarded) {
+                Some(at) => format!("{column} = {}", guard_null(value, &table.columns[at], table)),
+                None => format!("{column} = {value}"),
+            });
+        }
+        Ok(sets.join(", "))
     }
 
     pub(super) fn plan(
@@ -702,7 +735,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     let target_oid = target_meta.object_id;
     let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta.clone())], &scope, &mut ctx)?;
 
-    let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.sql());
+    let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.sql(&target_meta, stmt.where_clause.as_ref(), &ctx)?);
     let rc = ctx.vars.rowcount_limit();
     if stmt.top.is_some() || rc > 0 {
         let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
@@ -988,6 +1021,45 @@ fn lower_output_clause(
     Ok((ret_parts.join(", "), out_cols))
 }
 
+/// The server looks for a NULL in a NOT NULL column before it converts the
+/// next value. SQLite would look after the conversion of all values.
+pub fn required_value(value: String, nullable: bool, column: &ColumnCatalogMeta, table: &TableMeta, ctx: &BindContext<'_>) -> String {
+    if !ctx.stores_rows || !nullable || column.nullable {
+        return value;
+    }
+    guard_null(&value, column, table)
+}
+
+fn finds_one_row(table: &TableMeta, filter: Option<&Expr>, ctx: &BindContext<'_>) -> Result<bool, SqlError> {
+    fn equal<'a>(filter: &'a Expr, found: &mut Vec<&'a str>) {
+        match filter {
+            Expr::BinaryOp { op: BinaryOp::And, left, right } => {
+                equal(left, found);
+                equal(right, found);
+            }
+            Expr::BinaryOp { op: BinaryOp::Eq, left, right } => for side in [left, right] {
+                match side.as_ref() {
+                    Expr::Ident(name) | Expr::QuotedIdent(name) => found.push(name),
+                    Expr::CompoundIdent(parts) => found.extend(parts.last().map(String::as_str)),
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    let mut columns = Vec::new();
+    if let Some(filter) = filter {
+        equal(filter, &mut columns);
+    }
+    Ok(!columns.is_empty() && pockettsql_catalog::load_table_indexes(ctx.conn, table.object_id)?.iter()
+        .any(|index| index.is_unique && index.columns.iter().all(|key| columns.iter().any(|c| key.same_name(c)))))
+}
+
+fn guard_null(value: &str, column: &ColumnCatalogMeta, table: &TableMeta) -> String {
+    let storage = table.physical_name.rsplit_once('.').map_or(table.physical_name.as_str(), |(_, name)| name);
+    format!("coalesce({value}, tsql_missing('{}'))", format!("{storage}.{}", column.name).replace('\'', "''"))
+}
+
 pub fn checked_assignment(
     input: crate::expr::BoundExpr,
     col_type: &SqlType,
@@ -1183,8 +1255,14 @@ fn bind_row_assignment(
             sql_type: src.sql_type.clone(),
             nullable: src.nullable,
         };
-        let assigned = checked_assignment(expr, &col.sql_type, col.code_page(), obj.schema_name().unwrap_or("dbo"),
-            obj.table_name(), &col.name, &mut ctx)?;
+        let assigned = if origin == RowSource::Procedure && physical.is_some() {
+            // The rows of EXECUTE get message 8152, without the names.
+            let state = if matches!(col.sql_type, SqlType::Binary(_) | SqlType::VarBinary(_)) { 11 } else { 14 };
+            assignment_sql(expr, &col.sql_type, col.code_page(), "", "", -state, &mut ctx)?
+        } else {
+            checked_assignment(expr, &col.sql_type, col.code_page(), obj.schema_name().unwrap_or("dbo"),
+                obj.table_name(), &col.name, &mut ctx)?
+        };
         if matches!(origin, RowSource::Bulk { keep_nulls: false })
             && let Some(default) = column_default(col, meta, &mut ctx)?
         {

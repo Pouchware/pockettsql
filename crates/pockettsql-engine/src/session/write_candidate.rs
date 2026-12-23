@@ -3,7 +3,7 @@
 use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::functions::WriteCandidate;
-use pockettsql_parser::{InsertSource, InsertStmt};
+use pockettsql_parser::{InsertSource, InsertStmt, TopClause};
 
 type CandidateColumns = Vec<(String, SqlType)>;
 
@@ -85,10 +85,53 @@ impl Session {
             && fails_on_a_row(&error)
             && !ins.columns.iter().any(|name| table.columns.iter().any(|c| c.is_identity && c.name.same_name(name)))
         {
+            let attempts = if attempts == 0 { self.rows_until_error(ins, &table)? } else { attempts };
             let exhausted = error.number == 8115 && error.message.contains("converting IDENTITY");
             self.retain_failed_identity(&table, if exhausted { i64::MAX } else { attempts.max(1) })?;
         }
         Err(error)
+    }
+
+    /// Nothing has counted the rows of the failed INSERT. Repeat it with TOP
+    /// to find the row that fails. A trigger or a sequence must not run again.
+    fn rows_until_error(&mut self, ins: &InsertStmt, table: &TableMeta) -> Result<i64, SqlError> {
+        // A later row costs more time than its exact number is worth.
+        const LIMIT: i64 = 4096;
+        let rows = match &ins.source {
+            InsertSource::Values(rows) => i64::try_from(rows.len()).unwrap_or(LIMIT).min(LIMIT),
+            InsertSource::Exec(_) => 1,
+            _ => LIMIT,
+        };
+        if rows == 1 || ins.top.is_some() || self.table_has_triggers(table, TriggerEvent::Insert)?
+            || self.cascade_fires_triggers(table.object_id)? || format!("{ins:?}").contains("NextValueFor")
+            || table.columns.iter().any(|c| c.default_expr.as_ref().is_some_and(|d| d.contains("NEXT VALUE FOR")))
+        {
+            return Ok(1);
+        }
+        let mut fails = |count: i64| -> Result<bool, SqlError> {
+            let part = InsertStmt { top: Some(TopClause { expr: Box::new(Expr::Int(count.to_string())), percent: false, with_ties: false }), ..ins.clone() };
+            let mut stored = false;
+            let undone = self.with_write_scope(true, &mut Vec::new(), |s, out| {
+                s.exec_insert_with_triggers(&part, out)?;
+                stored = true;
+                Err(SqlError::internal("Undo a repeated INSERT."))
+            });
+            debug_assert!(undone.is_err());
+            Ok(!stored)
+        };
+        let (mut good, mut bad) = (0, 1);
+        while !fails(bad)? {
+            good = bad;
+            if bad >= rows {
+                return Ok(rows);
+            }
+            bad = (bad * 2).min(rows);
+        }
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            if fails(middle)? { bad = middle } else { good = middle }
+        }
+        Ok(bad)
     }
 
     /// A row that fails has used its identity value, like the rows before it.

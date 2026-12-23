@@ -351,10 +351,14 @@ impl<'a> Parser<'a> {
         self.expect_kw("ON")?;
         let on = self.parse_condition()?;
 
+        let line = self.current_line();
         let mut when_clauses = Vec::new();
+        let (mut actions, mut ended, mut misplaced) = (Vec::new(), Vec::new(), None);
         while self.eat_kw("WHEN") {
             let not_matched = self.eat_kw("NOT");
             self.expect_kw("MATCHED")?;
+            let clause;
+            let conditional;
             if not_matched {
                 let by_source = if self.eat_kw("BY") {
                     if self.eat_kw("SOURCE") {
@@ -372,6 +376,9 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.expect_kw("THEN")?;
+                clause = if by_source { "WHEN NOT MATCHED BY SOURCE" } else { "WHEN NOT MATCHED" };
+                conditional = condition.is_some();
+                self.check_merge_action(clause, &mut actions)?;
                 if by_source {
                     let action = self.parse_merge_matched_action(target_alias.as_deref().unwrap_or(target.table_name()))?;
                     when_clauses.push(MergeWhen::NotMatchedBySource { condition, action });
@@ -409,13 +416,27 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.expect_kw("THEN")?;
+                clause = "WHEN MATCHED";
+                conditional = condition.is_some();
+                self.check_merge_action(clause, &mut actions)?;
                 let action = self.parse_merge_matched_action(target_alias.as_deref().unwrap_or(target.table_name()))?;
                 when_clauses.push(MergeWhen::Matched { condition, action });
+            }
+            if ended.contains(&clause) {
+                misplaced.get_or_insert_with(|| SqlError::new(5324, 16, 1, format!(
+                    "In a MERGE statement, a '{clause}' clause with a search condition cannot appear after a '{clause}' clause with no search condition."))
+                    .with_line(line));
+            } else if !conditional {
+                ended.push(clause);
             }
         }
 
         if when_clauses.is_empty() {
             return Err(self.syntax_err("MERGE requires at least one WHEN clause."));
+        }
+
+        if let Some(error) = misplaced {
+            return Err(error);
         }
 
         let output = self.parse_output_clause()?;
@@ -432,6 +453,24 @@ impl<'a> Parser<'a> {
             output,
             max_recursion,
         })
+    }
+
+    /// Each action can appear once for each kind of WHEN clause.
+    fn check_merge_action(
+        &self, clause: &'static str, seen: &mut Vec<(&'static str, &'static str)>,
+    ) -> Result<(), SqlError> {
+        let Some(action) = ["INSERT", "UPDATE", "DELETE"].into_iter().find(|kw| self.check_kw(kw)) else { return Ok(()) };
+        let refuse = |number, text| Err(SqlError::new(number, 15, 1, text).with_line(self.current_line()));
+        if (action == "INSERT") != (clause == "WHEN NOT MATCHED") {
+            return refuse(if action == "INSERT" { 10711 } else { 10710 }, format!(
+                "An action of type '{action}' is not allowed in the '{clause}' clause of a MERGE statement."));
+        }
+        if seen.contains(&(clause, action)) {
+            return refuse(10714, format!(
+                "An action of type '{clause}' cannot appear more than once in a '{action}' clause of a MERGE statement."));
+        }
+        seen.push((clause, action));
+        Ok(())
     }
 
     pub(super) fn parse_merge_matched_action(&mut self, target: &str) -> Result<MergeMatchedAction, SqlError> {

@@ -49,6 +49,7 @@ use crate::engine::{
 };
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
+mod cascades;
 mod catalog_scope;
 mod dml_triggers;
 mod btree_scan;
@@ -85,6 +86,8 @@ mod write_candidate;
 mod insert_flow;
 mod cursors;
 mod udf_vm;
+mod unique_order;
+pub(crate) use unique_order::is_repeated_key;
 mod function_tables;
 
 pub(crate) use stmt_dispatch::view_columns;
@@ -289,6 +292,17 @@ fn is_shard_conn_pool_enabled() -> bool {
 
 static NEXT_FAST_STMT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What @@TRANCOUNT adds to the open transactions.
+#[derive(Clone, Copy)]
+enum TranCount {
+    Depth,
+    /// A statement that writes a table has its own transaction, and counts it
+    /// even inside the transaction of the session.
+    Write,
+    /// The module of INSERT ... EXECUTE.
+    Execute(i32),
+}
+
 pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
@@ -336,6 +350,7 @@ pub struct Session {
     /// The table functions whose bodies run now.
     function_depth: u32,
     nestlevel: i32,
+    trancount_shown: TranCount,
     active_instead_of: Vec<i64>,
     xml_docs: HashMap<i32, String>,
     next_xml_doc: i32,
@@ -892,6 +907,7 @@ impl Session {
             open_boundaries: 0,
             function_depth: 0,
             nestlevel: 0,
+            trancount_shown: TranCount::Depth,
             active_instead_of: Vec::new(),
             xml_docs: HashMap::new(),
             next_xml_doc: 1,
@@ -1689,6 +1705,32 @@ impl Session {
         self.current_db_cached.clone()
     }
 
+    /// @@TRANCOUNT in the statement that runs.
+    fn shown_trancount(&self) -> i32 {
+        let depth = self.transaction.depth();
+        match self.trancount_shown {
+            TranCount::Depth => depth,
+            TranCount::Write => depth.max(1) + 1,
+            TranCount::Execute(more) => depth + more,
+        }
+    }
+
+    fn with_trancount<T>(&mut self, shown: TranCount, run: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.trancount_shown, shown);
+        self.share_trancount();
+        let result = run(self);
+        self.trancount_shown = previous;
+        result
+    }
+
+    /// Functions read the count from the runtime.
+    fn share_trancount(&self) {
+        let count = self.shown_trancount();
+        if self.runtime.read().trancount != count {
+            self.runtime.write().trancount = count;
+        }
+    }
+
     pub fn trancount(&self) -> i32 {
         self.transaction.depth()
     }
@@ -1765,7 +1807,7 @@ impl SessionVarsView for Session {
             )),
             "SPID" => Some((SqlType::SmallInt, SqlValue::SmallInt(self.session_id as i16))),
             "ROWCOUNT" => Some((SqlType::Int, SqlValue::Int(self.rowcount))),
-            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(self.transaction.depth()))),
+            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(self.shown_trancount()))),
             "IDENTITY" => Some((
                 SqlType::Decimal {
                     precision: 38,

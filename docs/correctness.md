@@ -566,7 +566,7 @@ volatile joins against live instances. Verify joined multiplicities and
 row security independently. Benchmark lock probes and large target sets.
 
 MERGE now resolves matches and selects actions before applying mutations.
-Repeated actions on an existing target produce 8672. Source reads and
+Repeated actions on an existing target produce 8672, except that DELETE can match a row twice. Source reads and
 changes share a statement savepoint. Assignments use the same checked
 conversion as ordinary writes and inserts consult the custom counter.
 The pending actions retain old values in memory. Evaluate spill behavior,
@@ -5302,3 +5302,34 @@ that use derived tables, common table expressions, `APPLY`, windows, set operato
 
 Not the same: which one of two equal values, such as `'abc'` and `'Abc '`, stands for its group, and
 which of two conditions joined by `AND` comes first when one of them fails with an error.
+
+## Writes: cascades, unique keys and the order of errors
+
+Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
+
+- `ON DELETE` and `ON UPDATE` actions of a foreign key fire the AFTER triggers of the tables that they
+  change, innermost first and before the trigger of the written table. `@@ROWCOUNT` is the number of
+  changed rows of that table. Without a changed row these triggers do not run, and an `OUTPUT` clause
+  that sends rows to the client also turns them off.
+- Unique keys hold at the end of a statement. `UPDATE t SET id = id + 1`, two rows that exchange their
+  keys, and a `MERGE` that inserts a key it also deletes gave message 2627. SQLite checks every row, so
+  after such an error the rows are written again in an order in which each key is free. This is not
+  possible, and message 2627 remains, if rows exchange keys in a table with change tracking, change data
+  capture or system versioning, or if a trigger of a referencing table has to run.
+- If a statement repeats several keys, the message names the one with the lowest index id, and its lowest
+  value.
+- A row is checked for NULL first (515), then for a repeated key (2627, 2601), for `CHECK` (547) and for
+  references (547). NULL and the conversion of values follow the order of the column list.
+- `MERGE` refuses the same action twice for one kind of `WHEN` (10714), a clause after one without a
+  condition (5324), and an action that does not belong to the clause (10710, 10711).
+- `MERGE … WHEN MATCHED THEN DELETE` accepts a target row that several source rows match.
+- `@@TRANCOUNT` inside a writing statement counts the transaction of the statement: 2 in autocommit mode
+  and 1 in the batch of `INSERT … EXEC`. `COLUMNS_UPDATED()` is empty in a DELETE trigger.
+- An INSERT that fails uses the identity values of all rows up to the one that fails. Beyond 4,096 rows,
+  with `TOP`, a trigger or a sequence, only one value is used if a value of the row is at fault.
+
+Known differences, which depend on the plan of the server: in rare cases the repeated key that the
+message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a constant that cannot be
+converted against a NULL in `INSERT … SELECT` and `UPDATE … FROM`; a column with `DEFAULT @@TRANCOUNT`.
+A SELECT without `ORDER BY` returns rows in the order of insertion, and the server mostly in the order
+of the clustered key.

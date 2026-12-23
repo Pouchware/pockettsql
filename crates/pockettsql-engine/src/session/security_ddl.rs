@@ -5,7 +5,9 @@ use super::write_candidate::KeyValues;
 use super::temp_alter::{InitialRows, TempDefinition, temp_full_name};
 use pockettsql_binder::binder::SingleInsertInput;
 
-type DiagnosticInput<'a> = (&'a SingleInsertInput, &'a [rusqlite::types::Value]);
+const MISSING: &str = "NOT NULL constraint failed:";
+
+pub(crate) type DiagnosticInput<'a> = (&'a SingleInsertInput, &'a [rusqlite::types::Value]);
 
 pub(super) struct DuplicateKey {
     pub(super) oid: i64,
@@ -20,7 +22,13 @@ pub(super) struct DuplicateKey {
 impl DuplicateKey {
     fn error(self, session: &Session, input: Option<DiagnosticInput<'_>>) -> SqlError {
         let key = self.first_repeated(session, input).unwrap_or(self);
-        let value = key.values(session, input).and_then(|values| {
+        let values = key.values(session, input);
+        key.error_with(values)
+    }
+
+    pub(super) fn error_with(self, values: Option<KeyValues>) -> SqlError {
+        let key = self;
+        let value = values.and_then(|values| {
             values.iter().map(|(value, ty)| {
                 let value = sqlite_value_to_sql_value(value.into(), ty).ok()?;
                 Some(if value.is_null() { "<NULL>".into() } else { value.to_display_string() })
@@ -92,6 +100,15 @@ impl DuplicateKey {
     }
 }
 
+pub(super) fn is_check_failure(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(f, _) if i32::from(f.extended_code) == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
+}
+
+pub(super) fn is_unique_failure(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(f, Some(text)) if f.code == rusqlite::ErrorCode::ConstraintViolation
+        && text.starts_with("UNIQUE constraint failed:"))
+}
+
 impl Session {
     pub(crate) fn map_sqlite_err(&self, err: rusqlite::Error) -> SqlError {
         self.map_sqlite_err_inner(err, None)
@@ -108,13 +125,52 @@ impl Session {
                 return error;
             }
         }
-        if let Some(input) = &bound.single_input
-            && err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
-        {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
             let values = bound.params.iter().map(sql_value_to_sqlite_param).collect::<Vec<_>>();
-            return self.map_sqlite_err_inner(err, Some((input, &values)));
+            // A sequence or a variable must not change again.
+            let repeats = !["tsql_next_seq", "tsql_running_set"].iter().any(|name| bound.sql.contains(name));
+            return self.write_failure(err, repeats.then_some((bound.sql.as_str(), values.as_slice())),
+                bound.single_input.as_deref().map(|input| (input, values.as_slice())));
         }
         self.map_sqlite_err(err)
+    }
+
+    /// SQLite checks the CHECK constraints of a row before its unique keys, and
+    /// the server after them. `repeat` is the statement, if it can run again.
+    pub(crate) fn write_failure(
+        &self, err: rusqlite::Error, repeat: Option<(&str, &[rusqlite::types::Value])>, input: Option<DiagnosticInput<'_>>,
+    ) -> SqlError {
+        if is_check_failure(&err) && let Some((sql, params)) = repeat && let Some(first) = self.repeated_key(sql, params) {
+            return self.map_sqlite_err_inner(first, input);
+        }
+        self.map_sqlite_err_inner(err, input)
+    }
+
+    /// Repeat a write without CHECK constraints and undo it. The result is the
+    /// unique key that breaks in the same row.
+    fn repeated_key(&self, sql: &str, params: &[rusqlite::types::Value]) -> Option<rusqlite::Error> {
+        let failed = self.runtime.read().write_candidates.clone();
+        self.conn.execute_batch("SAVEPOINT __pql_checks").ok()?;
+        for row in &mut self.runtime.write().write_candidates {
+            row.attempts = 0;
+        }
+        let result = self.conn.pragma_update(None, "ignore_check_constraints", true).and_then(|()| {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+            while rows.next()?.is_some() {}
+            Ok(())
+        });
+        let undone = self.conn.pragma_update(None, "ignore_check_constraints", false)
+            .and(self.conn.execute_batch("ROLLBACK TO __pql_checks; RELEASE __pql_checks"));
+        let mut runtime = self.runtime.write();
+        let same_row = runtime.write_candidates.iter().map(|row| row.attempts).eq(failed.iter().map(|row| row.attempts));
+        match result {
+            Err(error) if undone.is_ok() && same_row && is_unique_failure(&error) => Some(error),
+            _ => {
+                runtime.write_candidates = failed;
+                None
+            }
+        }
     }
 
     pub(super) fn map_sqlite_err_inner(
@@ -150,12 +206,12 @@ impl Session {
             if f.code == rusqlite::ErrorCode::OperationInterrupted {
                 return SqlError::cancelled();
             }
-            if f.code == rusqlite::ErrorCode::ConstraintViolation {
+            if f.code == rusqlite::ErrorCode::ConstraintViolation || msg.starts_with(MISSING) {
                 let d = detail.as_deref().unwrap_or(&msg);
                 let db_now = self.current_db();
-                // MERGE names its insertions UPDATE as well.
+                // MERGE names its insertions UPDATE as well, if a value is missing.
                 let verb = if self.current_dml_verb == "MERGE" { "UPDATE" } else { self.current_dml_verb };
-                if let Some(after) = d.strip_prefix("NOT NULL constraint failed:") {
+                if let Some(after) = d.strip_prefix(MISSING) {
                     let col_ref = after.trim();
                     let (phys, raw_col) = col_ref.split_once('.').unwrap_or(("", col_ref));
                     if let Some(table) = self.temp_table_by_storage(phys) {
@@ -267,7 +323,8 @@ impl Session {
                 }
                 if let Some(after) = d.strip_prefix("CHECK constraint failed:") {
                     let ck_raw = after.trim().trim_matches('"');
-                    if let Some(error) = self.temp_check_violation(ck_raw, verb) {
+                    let verb = self.current_dml_verb;
+                    if let Some(error) = self.temp_check_violation(ck_raw, self.current_dml_verb) {
                         return error;
                     }
                     if let Some((ck_name, schema_name, table_name, col_opt)) =

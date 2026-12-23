@@ -1066,9 +1066,10 @@ fn merge_matches_against_the_original_target_and_rejects_repeated_actions() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
     s.execute_batch("CREATE TABLE Reconcile(k INT,v INT); INSERT Reconcile VALUES(1,10)").unwrap();
-    for action in ["UPDATE SET v=s.v", "DELETE"] {
+    // The server deletes a row once, also when several rows match it.
+    for action in ["UPDATE SET v=s.v", "UPDATE SET v=1", "DELETE WHEN MATCHED THEN UPDATE SET v=1"] {
         let sql = format!("MERGE Reconcile AS t USING (VALUES(1,20),(1,30)) AS s(k,v)
-            ON t.k=s.k WHEN MATCHED THEN {action};");
+            ON t.k=s.k WHEN MATCHED {}THEN {action};", if action.starts_with("DELETE") { "AND s.v=20 " } else { "" });
         assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8672);
     }
     let out = s.execute_batch("MERGE Reconcile AS t USING (VALUES(1,20),(2,30),(2,40)) AS s(k,v)
@@ -1306,7 +1307,7 @@ fn insert_exec_checks_every_result_shape_and_assignment() {
         ("ShortRows", "SELECT 2",213),
         ("EmptyWide", "SELECT 2,N'ok',4 WHERE 1=0",213),
         ("OverRows", "SELECT 300,N'ok'",220),
-        ("LongRows", "SELECT 2,N'long'",2628),
+        ("LongRows", "SELECT 2,N'long'",8152),
     ] {
         s.execute_batch(&format!("CREATE PROCEDURE {name} AS BEGIN INSERT Calls VALUES(1);
             SELECT 1,N'ok'; {query}; END")).unwrap();

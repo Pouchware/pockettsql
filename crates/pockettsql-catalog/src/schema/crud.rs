@@ -1528,3 +1528,51 @@ fn busy_cache_commit_releases_writer_and_preserves_previous_snapshot() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A table whose rows change with those of another table.
+#[derive(Debug, Clone)]
+pub struct CascadeMeta {
+    pub object_id: i64,
+    pub schema_name: String,
+    pub table_name: String,
+    /// The rows go away. Otherwise the columns of the key change.
+    pub deletes: bool,
+    pub columns: Vec<String>,
+}
+
+/// Follow the CASCADE, SET NULL and SET DEFAULT actions of the foreign keys
+/// that reference a table, depth first, in the order of the keys.
+pub fn find_cascades(conn: &Connection, table: i64, delete: bool) -> Result<Vec<CascadeMeta>, SqlError> {
+    fn follow(conn: &Connection, table: i64, delete: bool, depth: usize, found: &mut Vec<CascadeMeta>) -> rusqlite::Result<()> {
+        // The server refuses cycles. A damaged file must not loop.
+        if depth == 32 {
+            return Ok(());
+        }
+        let steps: Vec<(i64, CascadeMeta)> = conn.prepare_cached(
+            "SELECT f.object_id, f.parent_object_id, s.name, t.name,
+                    CASE WHEN ?2 THEN f.delete_referential_action ELSE f.update_referential_action END
+             FROM __sys_fks f JOIN __sys_tables t ON t.object_id = f.parent_object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id
+             WHERE f.referenced_object_id = ?1 AND f.is_disabled = 0
+               AND CASE WHEN ?2 THEN f.delete_referential_action ELSE f.update_referential_action END <> 0
+             ORDER BY f.object_id",
+        )?.query_map(params![table, delete], |r| Ok((r.get(0)?, CascadeMeta {
+            object_id: r.get(1)?, schema_name: r.get(2)?, table_name: r.get(3)?,
+            deletes: delete && r.get::<_, i64>(4)? == 1, columns: Vec::new(),
+        })))?.collect::<rusqlite::Result<_>>()?;
+        for (key, mut step) in steps {
+            if !step.deletes {
+                step.columns = conn.prepare_cached(
+                    "SELECT c.name FROM __sys_fk_columns k JOIN __sys_columns c ON c.object_id = k.parent_object_id AND c.column_id = k.parent_column_id
+                     WHERE k.constraint_object_id = ?1 ORDER BY k.constraint_column_id",
+                )?.query_map([key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            }
+            let (child, deletes) = (step.object_id, step.deletes);
+            found.push(step);
+            follow(conn, child, deletes, depth + 1, found)?;
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    follow(conn, table, delete, 0, &mut found).map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(found)
+}

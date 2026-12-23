@@ -1189,7 +1189,9 @@ impl Session {
             drop(guard);
             // The general path knows the target and names the foreign key.
             // It also keeps the identity value of the row that failed.
-            if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error) || plan.identity_table.is_some() {
+            if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error)
+                || super::security_ddl::is_check_failure(&error) || plan.identity_table.is_some()
+                || (plan.tds_cur_cmd == 0x00C4 && super::security_ddl::is_unique_failure(&error)) {
                 return Ok(None);
             }
             let mut values = Vec::new();
@@ -1317,7 +1319,10 @@ impl Session {
                 // group commit. Diagnostics can require the catalog again.
                 self.attach_shard_conn()?;
                 self.release_read_snapshot();
-                if is_storage_lock(&sqlite_err) {
+                if is_storage_lock(&sqlite_err) || super::security_ddl::is_check_failure(&sqlite_err)
+                    || (cur_cmd == 0x00C4 && super::security_ddl::is_unique_failure(&sqlite_err))
+                    // The general path counts the rows before the one that failed.
+                    || (identity_table.is_some() && single_input.is_none()) {
                     return Ok(None);
                 }
                 let params = op.take_failed_params();

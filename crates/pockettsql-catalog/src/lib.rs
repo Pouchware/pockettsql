@@ -48,7 +48,7 @@ pub use schema::{
     drop_module, drop_synonym, drop_table_type, drop_trigger, ensure_schema,
     find_active_rls_policies, find_alias_type, find_ddl_triggers, find_fulltext_index,
     find_module, find_synonym, find_table, find_table_type, find_temporal_meta,
-    find_triggers_for_table, initialize_db_catalog, load_columns, load_table_indexes,
+    find_cascades, find_triggers_for_table, CascadeMeta, initialize_db_catalog, load_columns, load_table_indexes,
     physical_table_name, record_check_constraint, resolve_sql_type_alias, resolve_system_view,
     set_trigger_disabled, sync_configs_cache, sync_databases_cache, store_database_collation, stored_database_collation, DatabaseRow,
     sync_dm_hadr_replica_states_cache, sync_messages_cache,

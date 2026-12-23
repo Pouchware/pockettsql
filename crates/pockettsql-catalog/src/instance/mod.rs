@@ -285,6 +285,7 @@ pub struct DbCatalogCacheInner {
     pub crypto_maps: HashMap<i64, Arc<HashMap<String, ColumnCryptoMeta>>>,
     pub temporal_metas: HashMap<i64, Option<TemporalMeta>>,
     pub triggers: HashMap<i64, Arc<[TriggerMeta]>>,
+    pub cascades: HashMap<(i64, bool), Arc<[crate::CascadeMeta]>>,
     pub has_any_mstvf: Option<bool>,
     pub has_any_disabled_clustered: Option<bool>,
 }
@@ -300,6 +301,7 @@ impl DbCatalogCacheInner {
         self.crypto_maps.clear();
         self.temporal_metas.clear();
         self.triggers.clear();
+        self.cascades.clear();
         self.has_any_mstvf = None;
         self.has_any_disabled_clustered = None;
     }

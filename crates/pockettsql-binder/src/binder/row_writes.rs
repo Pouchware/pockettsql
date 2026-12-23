@@ -44,6 +44,11 @@ impl RowPlan {
         self.columns.len()
     }
 
+    /// The names of these columns in SQL.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
     /// Update the target from the values in `temp.<capture>(rid, c0, ...)`.
     pub fn update(&self, capture: &str) -> BoundWrite {
         let Self { target_sql, key, .. } = self;
@@ -768,6 +773,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         meta: table, schema: &table.schema_name, name: &table.table_name,
         encrypted: ctx.table_crypto_map_cached(0, table.object_id).unwrap_or_default().keys().cloned().collect(),
     };
+    ctx.store_rows();
     let sets = SetList::bind(stmt, !stmt.var_assignments.is_empty(), &set_target, &rows.scope, &mut ctx,
         |name| rows.access.column(name).cloned())?;
     let mut plan = sets.plan(&UpdateRows {

@@ -3,6 +3,7 @@
 //! then writes the target by row key. An UPDATE that assigns variables reads
 //! in clustered-key order, so each row sees the values of the previous one.
 use pockettsql_types::collation::Name;
+use super::cascades::Cascades;
 use super::helpers::build_target_select;
 use super::*;
 use crate::transition_output::TransitionOutput;
@@ -39,10 +40,10 @@ struct Evaluated<'p> {
     count: usize,
 }
 
-struct Images {
-    keys: Vec<i64>,
-    inserted: Vec<Vec<SqlValue>>,
-    deleted: Vec<Vec<SqlValue>>,
+pub(super) struct Images {
+    pub keys: Vec<i64>,
+    pub inserted: Vec<Vec<SqlValue>>,
+    pub deleted: Vec<Vec<SqlValue>>,
 }
 
 /// An alias of the only table in the statement needs no FROM clause.
@@ -368,17 +369,37 @@ impl Session {
             Some(table) => self.table_has_triggers(table, TriggerEvent::Update)?,
             None => false,
         };
+        let cascades = match table {
+            // The server does not run these triggers if OUTPUT sends rows to the client.
+            Some(table) if upd.output.as_ref().is_none_or(|out| out.into_table.is_some()) =>
+                self.watch_cascades(table, &[TriggerEvent::Update])?,
+            _ => Default::default(),
+        };
         let Some(table) = table.filter(|_| has_triggers || upd.output.is_some()) else {
-            return self.run_bound_write(&bound, outputs);
+            let park = cascades.is_empty();
+            let start = outputs.len();
+            return match self.run_bound_write(&bound, outputs) {
+                Ok(()) => self.finish_cascades(cascades, start, outputs),
+                Err(error) => {
+                    let images = self.update_again(upd, rows, &bound, error, park)?;
+                    self.count_written(images.keys.len(), outputs)?;
+                    self.finish_cascades(cascades, start, outputs)
+                }
+            };
         };
         let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
-        let images = self.update_images(table, &bound)?;
+        let images = match self.update_images(table, &bound) {
+            Err(error) => self.update_again(upd, rows, &bound, error, cascades.is_empty())?,
+            images => images?,
+        };
+        let cascaded = self.cascaded_rows(cascades)?;
         if let Some(out) = output {
             let source = self.source_rows(rows, &images.keys)?;
             out.emit(self, &images.inserted, &images.deleted, &source, outputs)?;
         }
         let count = images.inserted.len();
         self.rowcount = count as i32;
+        self.fire_cascaded(cascaded, outputs)?;
         if has_triggers {
             let columns: Vec<String> = upd.assignments.iter().map(|(c, _)| c.clone()).collect();
             self.fire_triggers_for_event_with_cols(
@@ -388,6 +409,35 @@ impl Session {
             outputs.push(ExecOutput::RowCount { count: count as u64, is_select: false });
         }
         Ok(())
+    }
+
+    /// The first try found a repeated key. A later row can free this key.
+    fn update_again(
+        &mut self, upd: &UpdateStmt, rows: Option<&Evaluated<'_>>, bound: &BoundWrite, error: SqlError, park: bool,
+    ) -> Result<Images, SqlError> {
+        if !super::unique_order::is_repeated_key(&error) || bound.sql.contains("tsql_next_seq") {
+            return Err(error);
+        }
+        let mut images = None;
+        self.with_write_scope(true, &mut Vec::new(), |s, _| {
+            if let Some(rows) = rows {
+                images = s.update_rows_again(rows, park)?;
+                return Ok(());
+            }
+            let plan = plan_update(&UpdateStmt { output: None, ..upd.clone() }, &s.conn, s)?;
+            let rows = s.evaluate_rows(&plan)?;
+            images = s.update_rows_again(&rows, park)?;
+            s.drop_rows(rows)
+        })?;
+        images.ok_or(error)
+    }
+
+    fn update_rows_again(&self, rows: &Evaluated<'_>, park: bool) -> Result<Option<Images>, SqlError> {
+        let (table, columns) = (&rows.plan.target, rows.plan.columns());
+        match self.repeated_after_update(table, columns, &rows.capture) {
+            Some(error) => Err(error),
+            None => self.update_in_order(table, columns, &rows.capture, park),
+        }
     }
 
     fn write_output(
@@ -514,7 +564,7 @@ impl Session {
              END;"
         )).map_err(|e| self.map_sqlite_err(e))?;
         let mut direct = HashSet::new();
-        {
+        let written = (|| {
             let sql = format!("{} RETURNING {key}", bound.sql);
             let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
             let args = bound.params.iter().map(sql_value_to_sqlite_param);
@@ -525,6 +575,12 @@ impl Session {
                     return Err(SqlError::internal("Duplicate UPDATE transition key."));
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            self.conn.execute_batch(&format!("DROP TRIGGER temp.{capture}_tr; DROP TABLE temp.{capture};"))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            return Err(error);
         }
         let mut keys = Vec::with_capacity(direct.len());
         let mut inserted = Vec::with_capacity(direct.len());
@@ -595,30 +651,61 @@ impl Session {
             Some(table) => self.table_has_triggers(table, TriggerEvent::Delete)?,
             None => false,
         };
-        let table = rows.map(|r| &r.plan.target).or(target.table.as_ref())
+        let written = rows.map(|r| &r.plan.target).or(target.table.as_ref());
+        let table = written
             .filter(|_| has_triggers || (rows.is_some() && del.output.is_some()));
         let bind = |s: &Self, output| match rows {
             Some(rows) => Ok(rows.plan.delete(&rows.capture)),
             None => bind_delete(&DeleteStmt { output, ..del.clone() }, &s.conn, s),
         };
+        let cascades = match written {
+            Some(table) if del.output.as_ref().is_none_or(|out| out.into_table.is_some()) =>
+                self.watch_cascades(table, &[TriggerEvent::Delete])?,
+            _ => Default::default(),
+        };
         let Some(table) = table else {
             let bound = bind(self, del.output.clone())?;
-            return self.run_bound_write(&bound, outputs);
+            return self.write_with_cascades(&bound, cascades, outputs);
         };
         let output = self.write_output(del.output.as_ref(), table, TriggerEvent::Delete, has_triggers, &target.shown, rows)?;
         let bound = bind(self, None)?;
         let (keys, deleted) = self.deleted_images(table, &bound)?;
+        let cascaded = self.cascaded_rows(cascades)?;
         self.rowcount = deleted.len() as i32;
         if let Some(out) = output {
             let source = self.source_rows(rows, &keys)?;
             out.emit(self, &[], &deleted, &source, outputs)?;
         }
+        self.fire_cascaded(cascaded, outputs)?;
         if has_triggers {
             self.fire_triggers_for_event(table, TriggerEvent::Delete, &[], &deleted, outputs)?;
         }
         if !self.nocount {
             outputs.push(ExecOutput::RowCount { count: deleted.len() as u64, is_select: false });
         }
+        Ok(())
+    }
+
+    fn write_with_cascades(
+        &mut self, bound: &BoundWrite, cascades: Cascades, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let start = outputs.len();
+        self.run_bound_write(bound, outputs)?;
+        self.finish_cascades(cascades, start, outputs)
+    }
+
+    fn finish_cascades(
+        &mut self, cascades: Cascades, start: usize, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let cascaded = self.cascaded_rows(cascades)?;
+        if cascaded.is_empty() {
+            return Ok(());
+        }
+        // The client gets the count of the statement after the triggers.
+        let counted = (outputs.len() > start && matches!(outputs.last(), Some(ExecOutput::RowCount { .. })))
+            .then(|| outputs.pop()).flatten();
+        self.fire_cascaded(cascaded, outputs)?;
+        outputs.extend(counted);
         Ok(())
     }
 

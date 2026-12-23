@@ -2,6 +2,7 @@ use pockettsql_types::collation::Name;
 use std::collections::HashSet;
 
 use pockettsql_binder::binder::{MergeTarget, give_ctes, plan_merge};
+use pockettsql_binder::binder::{SingleInsertInput, required_value};
 use pockettsql_binder::{
     BindContext, Clause, RowLimit, ScopeColumn, column_default, lower_in, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_value_to_sql_value,
@@ -13,7 +14,7 @@ use pockettsql_parser::{
 };
 use pockettsql_types::{ExecOutput, SqlError, SqlType, SqlValue};
 
-use crate::session::Session;
+use crate::session::{Session, is_repeated_key};
 
 pub(crate) fn action_events(m: &MergeStmt) -> Vec<TriggerEvent> {
     let mut events = Vec::with_capacity(3);
@@ -29,6 +30,8 @@ pub(crate) fn action_events(m: &MergeStmt) -> Vec<TriggerEvent> {
             events.push(event);
         }
     }
+    // The triggers run in this order.
+    events.sort_by_key(|event| *event as u8);
     events
 }
 
@@ -351,11 +354,10 @@ fn execute_merge_inner(
     let direct_output = m.output.as_ref().is_some_and(|o| o.into_table.is_none());
     let mut transitions: Vec<_> = sess.merge_trigger_events(tgt_meta, action_events(m), direct_output, m.target_alias.as_deref().unwrap_or(&m.target.display()))?
         .into_iter().map(|event| TransitionRows { event, inserted: Vec::new(), deleted: Vec::new() }).collect();
-    let key = tgt_meta.storage_rowid()?;
     let mut matched_rowids: HashSet<i64> = HashSet::new();
     // Freeze the join and action predicates before applying any mutation.
     // A source row cannot match a row inserted or changed by an earlier action.
-    let mut modified = HashSet::new();
+    let mut modified = std::collections::HashMap::new();
     let empty_src = vec![SqlValue::Null; source.columns.len()];
     let mut pending = Vec::new();
 
@@ -400,7 +402,11 @@ fn execute_merge_inner(
                         {
                             continue;
                         }
-                        if !modified.insert(rowid) {
+                        let deletes = matches!(action, MergeMatchedAction::Delete);
+                        if let Some(earlier) = modified.insert(rowid, deletes) {
+                            if earlier && deletes {
+                                break;
+                            }
                             return Err(SqlError::new(8672, 16, 1,
                                 concat!(
                                     "The MERGE statement attempted to UPDATE or DELETE the same row more than once. ",
@@ -469,7 +475,7 @@ fn execute_merge_inner(
     let pending_count = pending.len() as u64;
     // Freeze all assignments before the first write. A scalar subquery can
     // read the target indirectly (e.g. through a view), even on INSERT.
-    let mut writes = Vec::with_capacity(pending.len());
+    let mut writes: Vec<(MergeWrite, &[SqlValue])> = Vec::with_capacity(pending.len());
     for change in pending {
         let (write, row) = match change {
             PendingMerge::Existing { rowid, mut old, action, source: row } => {
@@ -487,31 +493,28 @@ fn execute_merge_inner(
         };
         writes.push((write, row));
     }
+    // The server does not run these triggers if OUTPUT sends rows to the client.
+    let cascades = if direct_output { Default::default() } else { sess.watch_cascades(tgt_meta, &action_events(m))? };
     // The server checks references after the last row.
     sess.defer_foreign_keys(true)?;
-    let mut stored = false;
-    let applied = (|| {
-    for (write, row) in writes {
-        let (event, old, new) = match write {
-            MergeWrite::Existing { rowid, old, update: Some(assignment) } => {
-                let new = apply_merge_update(sess, tgt_meta, rowid, assignment)?;
-                (TriggerEvent::Update, Some(old), Some(new))
-            }
-            MergeWrite::Existing { rowid, old, update: None } => {
-                let changed = sess.conn().execute(
-                    &format!("DELETE FROM {} WHERE {key} = ?1", sqlite_ident(&tgt_meta.physical_name)),
-                    [rowid],
-                ).map_err(|e| sess.map_err(e))?;
-                if changed != 1 {
-                    return Err(SqlError::internal("MERGE delete target changed during execution."));
-                }
-                (TriggerEvent::Delete, Some(old), None)
-            }
-            MergeWrite::Insert(assignment) => {
-                let (_, new) = apply_merge_insert(sess, tgt_meta, assignment)?;
-                (TriggerEvent::Insert, None, Some(new))
-            }
-        };
+    // An INSERT together with an action that frees a key writes the other
+    // unique indexes after all rows.
+    let by_row = !frees_keys(sess, m, tgt_meta)?;
+    let all: Vec<usize> = (0..writes.len()).collect();
+    sess.conn().execute_batch("SAVEPOINT __pql_merge").map_err(|e| sess.map_err(e))?;
+    let mut applied = apply_writes(sess, tgt_meta, &mut writes, &all, by_row);
+    if applied.as_ref().is_err_and(is_repeated_key) {
+        // A later row can free the key.
+        sess.conn().execute_batch("ROLLBACK TO __pql_merge").map_err(|e| sess.map_err(e))?;
+        let final_error = repeated_after_merge(sess, tgt_meta, &writes)?;
+        applied = if let Some(error) = final_error { Err(error) } else { apply_in_order(sess, tgt_meta, &mut writes, cascades.is_empty(), by_row).unwrap_or(applied) };
+    }
+    if applied.is_err() {
+        sess.conn().execute_batch("ROLLBACK TO __pql_merge").map_err(|e| sess.map_err(e))?;
+    }
+    sess.conn().execute_batch("RELEASE __pql_merge").map_err(|e| sess.map_err(e))?;
+    sess.defer_foreign_keys(false)?;
+    for ((event, old, new), (_, row)) in applied?.into_iter().zip(&writes) {
         if let Some(out) = &mut output {
             let verb = match event {
                 TriggerEvent::Insert => "INSERT",
@@ -520,16 +523,12 @@ fn execute_merge_inner(
             };
             out.push(sess, new.as_deref(), old.as_deref(), Some((row, verb)))?;
         }
-        stored |= event != TriggerEvent::Delete;
         if let Some(rows) = transitions.iter_mut().find(|t| t.event == event) {
             rows.deleted.extend(old);
             rows.inserted.extend(new);
         }
     }
-        sess.check_deferred_foreign_keys(stored)
-    })();
-    sess.defer_foreign_keys(false)?;
-    applied?;
+    let cascaded = sess.cascaded_rows(cascades)?;
     if !tgt_meta.columns.iter().any(|c| c.is_identity)
         && m.when_clauses.iter().any(|clause| matches!(clause, MergeWhen::NotMatchedByTarget { .. }))
     {
@@ -539,6 +538,7 @@ fn execute_merge_inner(
     if let Some(out) = output {
         out.finish(sess, outputs)?;
     }
+    sess.fire_cascaded(cascaded, outputs)?;
     // Even an action with no rows has an AFTER event. Its transition
     // tables are empty, but @@ROWCOUNT reflects the entire statement.
     for rows in transitions {
@@ -733,8 +733,194 @@ fn evaluate_assignment(
     Ok(MergeAssignment { columns, values })
 }
 
+type Written = (TriggerEvent, Option<Vec<SqlValue>>, Option<Vec<SqlValue>>);
+
+/// Apply the writes in the given order. The result has the order of `writes`.
+fn apply_writes(
+    sess: &mut Session, target: &TableMeta, writes: &mut [(MergeWrite, &[SqlValue])], order: &[usize], by_row: bool,
+) -> Result<Vec<Written>, SqlError> {
+    let key = target.storage_rowid()?;
+    let mut written: Vec<Option<Written>> = writes.iter().map(|_| None).collect();
+    let mut repeated = None;
+    let mut stored = false;
+    for &at in order {
+        let result = (|| Ok(match &mut writes[at].0 {
+            MergeWrite::Existing { rowid, old, update: Some(assignment) } => {
+                let new = apply_merge_update(sess, target, *rowid, old, assignment, by_row)?;
+                (TriggerEvent::Update, Some(old.clone()), Some(new))
+            }
+            MergeWrite::Existing { rowid, old, update: None } => {
+                let changed = sess.conn().execute(
+                    &format!("DELETE FROM {} WHERE {key} = ?1", sqlite_ident(&target.physical_name)),
+                    [*rowid],
+                ).map_err(|e| sess.map_err(e))?;
+                if changed != 1 {
+                    return Err(SqlError::internal("MERGE delete target changed during execution."));
+                }
+                (TriggerEvent::Delete, Some(old.clone()), None)
+            }
+            MergeWrite::Insert(assignment) => {
+                let (_, new) = apply_merge_insert(sess, target, assignment, by_row)?;
+                (TriggerEvent::Insert, None, Some(new))
+            }
+        }))();
+        match result {
+            Ok(row) => {
+                stored |= row.0 != TriggerEvent::Delete;
+                written[at] = Some(row);
+            }
+            // The rows after this one can still break a CHECK constraint.
+            Err(error) if !by_row && is_repeated_key(&error) && !error.message.contains(" PRIMARY KEY ") => {
+                repeated.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(error) = repeated {
+        return Err(error);
+    }
+    sess.check_deferred_foreign_keys(stored)?;
+    written.into_iter().map(|row| row.ok_or_else(|| SqlError::internal("Missing row of a MERGE."))).collect()
+}
+
+/// The key that repeats after all writes.
+fn repeated_after_merge(
+    sess: &Session, target: &TableMeta, writes: &[(MergeWrite, &[SqlValue])],
+) -> Result<Option<SqlError>, SqlError> {
+    let fail = |e| sess.map_err(e);
+    let width = target.columns.len();
+    let capture = format!("__pql_after_{}", uuid::Uuid::new_v4().simple());
+    let columns: String = (0..width).map(|i| format!(", c{i}")).collect();
+    sess.conn().execute_batch(&format!("CREATE TEMP TABLE {capture}(rid INTEGER, live INTEGER{columns})")).map_err(fail)?;
+    // The storage knows the defaults, so they are not known here.
+    let mut known = vec![true; width];
+    {
+        let slots = vec!["?"; width + 2].join(", ");
+        let mut insert = sess.conn().prepare(&format!("INSERT INTO temp.{capture} VALUES({slots})")).map_err(fail)?;
+        for (write, _) in writes {
+            let (rowid, old, set) = match write {
+                MergeWrite::Existing { rowid, old, update } => (Some(*rowid), Some(old), update.as_ref()),
+                MergeWrite::Insert(set) => (None, None, Some(set)),
+            };
+            let mut row = vec![rowid.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Integer),
+                rusqlite::types::Value::Integer(i64::from(set.is_some()))];
+            for (i, known) in known.iter_mut().enumerate() {
+                let value = set.and_then(|set| set.columns.iter().rposition(|c| *c == i).map(|at| &set.values[at]))
+                    .or_else(|| old.map(|old| &old[i]));
+                *known &= value.is_some();
+                row.push(value.map_or(rusqlite::types::Value::Null, sql_value_to_sqlite_param));
+            }
+            insert.execute(rusqlite::params_from_iter(row)).map_err(fail)?;
+        }
+    }
+    let error = sess.repeated_after(target, |at| known[at].then(|| format!("a.c{at}")), &format!("temp.{capture} a WHERE a.live"),
+        &format!("SELECT rid FROM temp.{capture} WHERE rid IS NOT NULL"));
+    sess.conn().execute_batch(&format!("DROP TABLE temp.{capture}")).map_err(fail)?;
+    Ok(error)
+}
+
+/// Delete first, then update the rows in an order that keeps the keys unique,
+/// and insert last. None means that another order cannot help.
+fn apply_in_order(
+    sess: &mut Session, target: &TableMeta, writes: &mut [(MergeWrite, &[SqlValue])], park: bool, by_row: bool,
+) -> Option<Result<Vec<Written>, SqlError>> {
+    let (mut deletes, mut updates, mut inserts) = (Vec::new(), std::collections::HashMap::new(), Vec::new());
+    let mut changed = std::collections::BTreeSet::new();
+    for (at, (write, _)) in writes.iter().enumerate() {
+        match write {
+            MergeWrite::Existing { update: None, .. } => deletes.push(at),
+            MergeWrite::Existing { rowid, update: Some(set), .. } => {
+                changed.extend(set.columns.iter().copied());
+                updates.insert(*rowid, at);
+            }
+            MergeWrite::Insert(_) => inserts.push(at),
+        }
+    }
+    let changed: Vec<usize> = changed.into_iter().collect();
+    let names: Vec<String> = changed.iter().map(|&i| target.columns[i].name.clone()).collect();
+    let mut plan = || -> Result<Option<Vec<usize>>, SqlError> {
+        let mut order = deletes.clone();
+        if updates.is_empty() {
+            order.extend(&inserts);
+            return Ok((!deletes.is_empty()).then_some(order));
+        }
+        let capture = format!("__pql_rows_{}", uuid::Uuid::new_v4().simple());
+        let columns: String = (0..changed.len()).map(|i| format!(", c{i}")).collect();
+        let slots = vec!["?"; changed.len() + 1].join(", ");
+        sess.conn().execute_batch(&format!("CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY{columns})")).map_err(|e| sess.map_err(e))?;
+        {
+            let mut insert = sess.conn().prepare(&format!("INSERT INTO temp.{capture} VALUES({slots})")).map_err(|e| sess.map_err(e))?;
+            for (rowid, &at) in &updates {
+                let MergeWrite::Existing { old, update: Some(set), .. } = &writes[at].0 else { continue };
+                let mut row = vec![rusqlite::types::Value::Integer(*rowid)];
+                row.extend(changed.iter().map(|i| {
+                    let new = set.columns.iter().rposition(|c| c == i).map_or(&old[*i], |at| &set.values[at]);
+                    sql_value_to_sqlite_param(new)
+                }));
+                insert.execute(rusqlite::params_from_iter(row)).map_err(|e| sess.map_err(e))?;
+            }
+        }
+        let found = sess.unique_write_order(target, &names, &capture, park)?;
+        sess.conn().execute_batch(&format!("DROP TABLE temp.{capture}")).map_err(|e| sess.map_err(e))?;
+        let Some(found) = found else {
+            if deletes.is_empty() && inserts.is_empty() {
+                return Ok(None);
+            }
+            let mut rest: Vec<usize> = updates.values().copied().collect();
+            rest.sort_unstable();
+            order.extend(rest);
+            order.extend(&inserts);
+            return Ok(Some(order));
+        };
+        let moved = sess.park_rows(target, &found)?;
+        for row in &found.rows {
+            let at = updates[row];
+            if let (Some(place), MergeWrite::Existing { rowid, .. }) = (moved.get(row), &mut writes[at].0) {
+                *rowid = *place;
+            }
+            order.push(at);
+        }
+        order.extend(&inserts);
+        Ok(Some(order))
+    };
+    match plan() {
+        Ok(None) => None,
+        Ok(Some(order)) => Some(apply_writes(sess, target, writes, &order, by_row)),
+        Err(error) => Some(Err(error)),
+    }
+}
+
+fn frees_keys(sess: &Session, m: &MergeStmt, target: &TableMeta) -> Result<bool, SqlError> {
+    if !m.when_clauses.iter().any(|clause| matches!(clause, MergeWhen::NotMatchedByTarget { .. })) {
+        return Ok(false);
+    }
+    let keys: Vec<String> = pockettsql_catalog::load_table_indexes(sess.conn(), target.object_id)?.into_iter()
+        .filter(|index| index.is_unique).flat_map(|index| index.columns).collect();
+    Ok(m.when_clauses.iter().any(|clause| match clause {
+        MergeWhen::Matched { action, .. } | MergeWhen::NotMatchedBySource { action, .. } => match action {
+            MergeMatchedAction::Delete => true,
+            MergeMatchedAction::Update(sets) => sets.iter().any(|(name, _)| keys.iter().any(|key| key.same_name(name))),
+        },
+        MergeWhen::NotMatchedByTarget { .. } => false,
+    }))
+}
+
+/// The error of a row that MERGE cannot write. `row` has all its columns.
+fn merge_failure(
+    sess: &Session, error: rusqlite::Error, (sql, params): (&str, &[rusqlite::types::Value]), target: &TableMeta, row: &[SqlValue], by_row: bool,
+) -> SqlError {
+    let slots: Vec<String> = (1..=row.len()).map(|i| format!("?{i}")).collect();
+    let input = SingleInsertInput {
+        object_id: target.object_id,
+        columns: target.columns.iter().map(|c| (c.name.clone(), c.sql_type.clone())).collect(),
+        sql: format!("SELECT {}", slots.join(", ")),
+    };
+    let values: Vec<_> = row.iter().map(sql_value_to_sqlite_param).collect();
+    sess.write_failure(error, by_row.then_some((sql, params)), Some((&input, &values)))
+}
+
 fn apply_merge_update(
-    sess: &Session, tgt_meta: &TableMeta, rowid: i64, assignment: MergeAssignment,
+    sess: &Session, tgt_meta: &TableMeta, rowid: i64, old: &[SqlValue], assignment: &MergeAssignment, by_row: bool,
 ) -> Result<Vec<SqlValue>, SqlError> {
     let key = tgt_meta.storage_rowid()?;
     let MergeAssignment { columns: target_col_indices, values: new_col_vals } = assignment;
@@ -756,9 +942,15 @@ fn apply_merge_update(
         set_sqls.join(", "),
         upd_params.len()
     );
-    sess.conn()
-        .execute(&upd_sql, rusqlite::params_from_iter(upd_params.iter()))
-        .map_err(|e| sess.map_err(e))?;
+    let rowid: i64 = sess.conn()
+        .query_row(&format!("{upd_sql} RETURNING {key}"), rusqlite::params_from_iter(upd_params.iter()), |r| r.get(0))
+        .map_err(|e| {
+            let mut row = old.to_vec();
+            for (&index, value) in target_col_indices.iter().zip(new_col_vals) {
+                row[index] = value.clone();
+            }
+            merge_failure(sess, e, (&upd_sql, &upd_params), tgt_meta, &row, by_row)
+        })?;
 
     // Read back updated row (captures ROWVERSION / triggers too)
     let tgt_col_list: Vec<String> = tgt_meta
@@ -811,6 +1003,7 @@ fn evaluate_merge_insert(
 
     let mut ctx = BindContext::new(sess.conn(), sess);
     ctx.bind_single_row();
+    ctx.store_rows();
     let src_cte = source.row_cte(src_vals, &mut ctx.params);
     let mut eval_proj = Vec::with_capacity(values.len());
     for (v, &index) in values.iter().zip(&target_cols) {
@@ -824,8 +1017,11 @@ fn evaluate_merge_insert(
             continue;
         }
         let be = lower_in(Clause::Values, v, &mut ctx, &source.columns)?;
-        eval_proj.push(checked_assignment(be, &col.sql_type, col.code_page(), &tgt_meta.schema_name,
-            &tgt_meta.table_name, &col.name, &mut ctx)?);
+        // The server converts constants before it reads a row.
+        let nullable = be.nullable && !matches!(v, Expr::Null);
+        let value = checked_assignment(be, &col.sql_type, col.code_page(), &tgt_meta.schema_name,
+            &tgt_meta.table_name, &col.name, &mut ctx)?;
+        eval_proj.push(required_value(value, nullable, col, tgt_meta, &ctx));
     }
 
     // The storage knows the other defaults.
@@ -847,18 +1043,20 @@ fn evaluate_merge_insert(
 }
 
 fn apply_merge_insert(
-    sess: &mut Session, tgt_meta: &TableMeta, assignment: MergeAssignment,
+    sess: &mut Session, tgt_meta: &TableMeta, assignment: &mut MergeAssignment, by_row: bool,
 ) -> Result<(i64, Vec<SqlValue>), SqlError> {
     let key = tgt_meta.storage_rowid()?;
-    let MergeAssignment { columns: target_cols, values: mut ins_vals } = assignment;
-    let mut col_names: Vec<String> = target_cols.iter().map(|&i| sqlite_ident(&tgt_meta.columns[i].name)).collect();
+    // A second try keeps the identity value of the first one.
     if let Some(id) = tgt_meta.custom_identity()
-        && !target_cols.iter().any(|&i| tgt_meta.columns[i].is_identity)
+        && let Some(index) = tgt_meta.columns.iter().position(|c| c.is_identity)
+        && !assignment.columns.contains(&index)
     {
         let value = sess.identity_range(tgt_meta.object_id, id)?.at(0)?;
-        col_names.push(sqlite_ident(&id.name));
-        ins_vals.push(SqlValue::BigInt(value));
+        assignment.columns.push(index);
+        assignment.values.push(SqlValue::BigInt(value));
     }
+    let MergeAssignment { columns: target_cols, values: ins_vals } = assignment;
+    let col_names: Vec<String> = target_cols.iter().map(|&i| sqlite_ident(&tgt_meta.columns[i].name)).collect();
     let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
     let ins_sql = format!(
         "INSERT INTO {} ({}) VALUES ({})",
@@ -870,7 +1068,11 @@ fn apply_merge_insert(
         ins_vals.iter().map(sql_value_to_sqlite_param).collect();
     sess.conn()
         .execute(&ins_sql, rusqlite::params_from_iter(ins_params.iter()))
-        .map_err(|e| sess.map_err(e))?;
+        .map_err(|e| {
+            let row: Vec<_> = (0..tgt_meta.columns.len())
+                .map(|i| target_cols.iter().position(|&c| c == i).map_or(SqlValue::Null, |at| ins_vals[at].clone())).collect();
+            merge_failure(sess, e, (&ins_sql, &ins_params), tgt_meta, &row, by_row)
+        })?;
     let rowid = sess.conn().last_insert_rowid();
 
     let tgt_col_list: Vec<String> = tgt_meta

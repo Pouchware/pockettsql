@@ -45,7 +45,7 @@ mod temp_catalog;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub(crate) use dml::{assignment_sql, bind_default_assignment};
-pub use dml::{column_default, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
+pub use dml::{column_default, required_value, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
     auto_tables, bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
@@ -343,6 +343,8 @@ pub struct BindContext<'a> {
     module_params: Option<&'a [pockettsql_parser::ProcParam]>,
     pub(crate) parameterized_integers: bool,
     storage_statement: bool,
+    /// The assigned values go to the table, and not to an INSTEAD OF trigger.
+    pub(crate) stores_rows: bool,
     reads_relation: bool,
     pending_xact_state: Vec<usize>,
     pub default_schema: &'a str,
@@ -414,6 +416,7 @@ impl<'a> BindContext<'a> {
             module_params: None,
             parameterized_integers: false,
             storage_statement: false,
+            stores_rows: false,
             reads_relation: false,
             pending_xact_state: Vec::new(),
             default_schema: "dbo",
@@ -521,6 +524,11 @@ impl<'a> BindContext<'a> {
     // Autocommit has an active statement transaction while accessing
     // storage. A later set operand or subquery may establish that fact
     // after an earlier projection has already bound XACT_STATE().
+    /// See `stores_rows`.
+    pub fn store_rows(&mut self) {
+        self.stores_rows = true;
+    }
+
     pub(crate) fn mark_storage_statement(&mut self) {
         self.storage_statement = true;
         for slot in self.pending_xact_state.drain(..) {

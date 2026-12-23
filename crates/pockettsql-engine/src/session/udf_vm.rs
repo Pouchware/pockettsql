@@ -398,7 +398,7 @@ impl SessionVarsView for ScalarUdfVm<'_> {
                 SqlType::NVarChar(Some(128)),
                 SqlValue::String("MSSQLSERVER".into()),
             )),
-            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
+            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(self.runtime.read().trancount))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
             "OPTIONS" => Some((SqlType::Int, SqlValue::Int(self.runtime.read().options_bitmask))),
             "DATEFIRST" => Some((

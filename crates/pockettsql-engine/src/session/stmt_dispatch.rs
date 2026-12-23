@@ -54,6 +54,20 @@ fn command_name(stmt: &Stmt) -> Option<&'static str> {
     })
 }
 
+/// A table variable is not part of a transaction.
+fn writes_table(stmt: &Stmt) -> bool {
+    use pockettsql_binder::binder::named_target;
+    let target = match stmt {
+        Stmt::Insert(ins) => Some(&ins.table),
+        Stmt::Update(upd) => Some(named_target(&upd.target, &upd.from, &upd.ctes).ok().flatten().unwrap_or(&upd.target)),
+        Stmt::Delete(del) => Some(named_target(&del.target, &del.from, &del.ctes).ok().flatten().unwrap_or(&del.target)),
+        Stmt::Merge(merge) => Some(&merge.target),
+        Stmt::Select(select) => select.body.into_target(),
+        _ => None,
+    };
+    target.is_some_and(|name| !name.table_name().starts_with('@'))
+}
+
 impl Session {
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
     /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
@@ -681,6 +695,14 @@ impl Session {
         }
         self.prepare_statement_transaction(stmt)?;
         self.check_statement_permissions(stmt)?;
+        if writes_table(stmt) {
+            return self.with_trancount(TranCount::Write, |s| s.exec_checked_stmt(stmt, outputs));
+        }
+        self.share_trancount();
+        self.exec_checked_stmt(stmt, outputs)
+    }
+
+    fn exec_checked_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         match stmt {
             Stmt::UpdateStatistics { target } => {
                 let meta = self.resolve_user_table(target).map_err(|e| if e.number == 208 {

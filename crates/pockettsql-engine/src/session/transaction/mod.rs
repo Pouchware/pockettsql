@@ -1859,7 +1859,7 @@ impl Session {
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         let has_triggers = match self.current_dml_target_oid {
-            Some(oid) if oid > 0 => !self.triggers_for_table_cached(oid)?.is_empty(),
+            Some(oid) if oid > 0 => !self.triggers_for_table_cached(oid)?.is_empty() || self.cascade_fires_triggers(oid)?,
             _ => false,
         };
         if !multi_step && !has_triggers {

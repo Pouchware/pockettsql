@@ -107,6 +107,16 @@ impl SqlError {
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)
     }
 
+    /// Some numbers mean two things. This is false if the compiler, or a
+    /// procedure that checks its parameters, reported the error.
+    pub fn is_raised_by_a_row(&self) -> bool {
+        match self.number {
+            214 => self.state == 11,
+            536 => self.state < 6,
+            _ => true,
+        }
+    }
+
     /// The number that @@ERROR has after the error and those that follow it.
     pub fn last_number(&self) -> i32 {
         let mut last = self;

@@ -510,6 +510,11 @@ impl<'a> Parser<'a> {
             if right.into_target().is_some() {
                 return Err(self.syntax_err("INTO is only allowed in the first SELECT of a compound query."));
             }
+            if matches!(&left, SetExpr::Query(q) if q.projection.iter().any(|item| item.new_identity().is_some())) {
+                return Err(SqlError::new(1057, 15, 1, concat!(
+                    "The IDENTITY function cannot be used with a SELECT INTO statement containing a ",
+                    "UNION, INTERSECT or EXCEPT operator.")));
+            }
             left = SetExpr::SetOp {
                 op,
                 all,
@@ -695,6 +700,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+        }
+
+        if into.is_none() && projection.iter().any(|item| item.new_identity().is_some()) {
+            return Err(SqlError::new(177, 15, 1,
+                "The IDENTITY function can only be used when the SELECT statement has an INTO clause."));
         }
 
         Ok(QuerySpec {
@@ -901,11 +911,21 @@ impl<'a> Parser<'a> {
                 _ => self.parse_identifier()?,
             };
             self.advance(); // =
-            let expr = self.parse_value()?;
+            let expr = match self.parse_new_identity()? {
+                Some(identity) => identity,
+                None => self.parse_value()?,
+            };
             return Ok(SelectItem::Expr {
                 expr,
                 alias: Some(alias),
             });
+        }
+
+        if let Some(expr) = self.parse_new_identity()? {
+            return match self.parse_optional_alias(true)? {
+                Some(alias) => Ok(SelectItem::Expr { expr, alias: Some(alias) }),
+                None => Err(self.unexpected()),
+            };
         }
 
         // Check `tbl.*` or `schema.tbl.*`
@@ -945,6 +965,33 @@ impl<'a> Parser<'a> {
         }
         let alias = self.parse_optional_alias(true)?;
         Ok(SelectItem::Expr { expr, alias })
+    }
+
+    /// `IDENTITY(type [, seed, increment])`, which only SELECT INTO has. It
+    /// becomes a call with the type in a CAST of NULL.
+    fn parse_new_identity(&mut self) -> Result<Option<Expr>, SqlError> {
+        if !self.check_kw("IDENTITY") || !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            return Ok(None);
+        }
+        self.pos += 2;
+        let sql_type = self.parse_sql_type()?;
+        let mut numbers = [1, 1];
+        if self.eat_tok(&TokenKind::Comma) {
+            numbers[0] = self.parse_i64_lit()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            numbers[1] = self.parse_i64_lit()?;
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        let mut args = vec![FunctionArg::Expr(Expr::Cast { expr: Box::new(Expr::Null), sql_type, is_try: false })];
+        args.extend(numbers.map(|number| FunctionArg::Expr(Expr::Int(number.to_string()))));
+        Ok(Some(Expr::FunctionCall {
+            name: ObjectName { parts: vec!["IDENTITY".into()] },
+            distinct: false,
+            args,
+            within_group: None,
+            over: None,
+            ignore_nulls: false,
+        }))
     }
 
     pub(super) fn parse_optional_alias(&mut self, allow_string_alias: bool) -> Result<Option<String>, SqlError> {

@@ -1743,7 +1743,7 @@ fn lower_value(
             Ok(BoundExpr {
                 sql: format!("tsql_at_time_zone({}, {}, {is_dto})", inner.sql, tz_be.sql),
                 sql_type: inner.sql_type.with_offset(),
-                nullable: inner.nullable || tz_be.nullable,
+                nullable: true,
             })
         }
     }

@@ -282,6 +282,10 @@ fn lower_call_body(
     fn_upper: String,
     grouped: bool,
 ) -> Result<BoundExpr, SqlError> {
+    // SELECT INTO numbers the rows after the query.
+    if fn_upper == "IDENTITY" && let [FunctionArg::Expr(Expr::Cast { sql_type, .. }), _, _] = args {
+        return Ok(BoundExpr { sql: "NULL".into(), sql_type: sql_type.clone(), nullable: false });
+    }
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
             FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,

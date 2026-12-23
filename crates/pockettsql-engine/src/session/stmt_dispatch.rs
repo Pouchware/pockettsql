@@ -216,7 +216,7 @@ impl Session {
                     let is_dml = matches!(
                         cur_stmt,
                         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
-                    );
+                    ) || matches!(cur_stmt, Stmt::Select(select) if select.body.into_target().is_some());
                     let failure = self.statement_failure(&e, is_dml).in_trigger(self.trigger_depth > 0, &e);
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
@@ -2247,11 +2247,13 @@ fn written_name<'a>(name: &'a ObjectName, alias: Option<&'a str>, target: &'a Wr
 }
 
 /// Whether the statement had started when it failed.
-fn failed_at_run_time(error: &SqlError) -> bool {
+pub(super) fn failed_at_run_time(error: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
     matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
-        || matches!(error.number, 220 | 229 | 232 | 241 | 242 | 244 | 245 | 248 | 296 | 512 | 515 | 517 | 535
-            | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
+        || matches!(error.number, 220 | 229 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 281 | 289 | 296 | 512 | 515 | 517 | 535 | 537
+            | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169
+            | 3623 | 4199 | 8672 | 9809 | 9810 | 9812 | 9818..=9820 | 9828 | 13607..=13609 | 13622)
+        || (matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
         || (error.origin == ErrorOrigin::Dml && matches!(error.number, 547 | 16917 | 16929 | 16931..=16933 | 16947))
 }
 

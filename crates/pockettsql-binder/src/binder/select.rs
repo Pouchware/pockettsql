@@ -17,6 +17,8 @@ pub struct CopiedIdentity {
     pub ordinal: usize,
     pub seed: i64,
     pub increment: i64,
+    /// The IDENTITY function asked for it, so that the rows have no values yet.
+    pub generated: bool,
 }
 
 /// The highest parameter in a statement. A column that nothing reads can have
@@ -53,6 +55,12 @@ pub fn bind_select_into(
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
+    if stmt.body.into_target().is_some() && bound.columns.iter().any(|column| column.name.is_empty()) {
+        return Err(SqlError::new(1038, 15, 5, concat!(
+            "An object or column name is missing or empty. For SELECT INTO statements, verify each column has a name. ",
+            "For other statements, look for empty alias names. Aliases defined as \"\" or [] are not allowed. ",
+            "Change the alias to a valid name.")));
+    }
     let copied = match &stmt.body {
         SetExpr::Query(q) if q.into.is_some() => ctx.copied_identity,
         _ => None,
@@ -1053,7 +1061,27 @@ fn copied_identity(q: &QuerySpec, aliases: &[(String, TableMeta)], projection: &
     let mut matches = projection.iter().enumerate().filter(|(_, c)| c.is_identity);
     let (ordinal, _) = matches.next()?;
     if matches.next().is_some() { return None; }
-    Some(CopiedIdentity { ordinal, seed: id.identity_seed, increment: id.identity_increment })
+    Some(CopiedIdentity { ordinal, seed: id.identity_seed, increment: id.identity_increment, generated: false })
+}
+
+fn generated_identity(q: &QuerySpec, projection: &[ColumnMeta]) -> Result<Option<CopiedIdentity>, SqlError> {
+    let mut items = q.projection.iter().filter_map(SelectItem::new_identity);
+    let Some((ty, seed, increment, name)) = items.next() else { return Ok(None) };
+    let table = q.into.as_ref().map_or("", |table| table.table_name());
+    if items.next().is_some() {
+        return Err(SqlError::new(8109, 16, 1, format!(
+            "Attempting to add multiple identity columns to table '{table}' using the SELECT INTO statement.")));
+    }
+    if !ty.is_integer() && !matches!(ty, SqlType::Decimal { scale: 0, .. } | SqlType::Numeric { scale: 0, .. }) {
+        return Err(SqlError::new(2749, 16, 1, format!(
+            "Identity column '{}' must be of data type int, bigint, smallint, tinyint, or decimal or numeric with a scale of 0, unencrypted, and constrained to be nonnullable.",
+            pockettsql_types::type_pair::shown(ty))));
+    }
+    if increment == 0 {
+        return Err(SqlError::new(2753, 16, 2, format!("Identity column '{name}' contains invalid INCREMENT.")));
+    }
+    Ok(projection.iter().position(|column| column.name.same_name(name))
+        .map(|ordinal| CopiedIdentity { ordinal, seed, increment, generated: true }))
 }
 
 /// The condition of HAVING for a group that has at least one row.
@@ -1826,7 +1854,18 @@ fn lower_group_branch(
     let output_group = ctx.grouping.take();
     let ungrouped = if restricted { ctx.ungrouped.pop() } else { None };
     if q.into.is_some() {
-        ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
+        let copied = copied_identity(q, &local_aliases, &out_cols);
+        ctx.copied_identity = match generated_identity(q, &out_cols)? {
+            Some(identity) => {
+                if let Some(copied) = copied {
+                    return Err(SqlError::new(8108, 16, 1, format!(
+                        "Cannot add identity column, using the SELECT INTO statement, to table '{}', which already has column '{}' that inherits the identity property.",
+                        q.into.as_ref().map_or("", |name| name.table_name()), out_cols[copied.ordinal].name)));
+                }
+                Some(identity)
+            }
+            None => copied,
+        };
     }
 
     let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope)?;

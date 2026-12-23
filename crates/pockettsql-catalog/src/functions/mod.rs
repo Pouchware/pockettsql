@@ -34,6 +34,7 @@ mod datetime;
 mod json_path;
 mod json_vector;
 pub use json_vector::base64_encode_bytes;
+mod series;
 mod string_convert;
 mod system;
 pub(crate) use system::sql_handle;
@@ -295,6 +296,7 @@ pub fn register_sqlite_extensions(
     system::register_variant_udfs(conn)?;
     system::register_ddm_udf(conn)?;
     crypto_agg::register_batch3_udfs(conn, Arc::clone(&runtime))?;
+    series::register(conn)?;
     crate::cdc_ct::register_ct_cdc_functions(conn)?;
 
     Ok(())

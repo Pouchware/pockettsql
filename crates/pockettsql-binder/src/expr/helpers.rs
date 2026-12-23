@@ -92,15 +92,15 @@ pub(super) fn lower_method_call(
             nullable: true,
         }),
         "TOSTRING" => {
-            let fn_name = if matches!(target_be.sql_type, SqlType::Geometry | SqlType::Geography) {
-                "tsql_spatial_as_text"
+            let (fn_name, length) = if matches!(target_be.sql_type, SqlType::Geometry | SqlType::Geography) {
+                ("tsql_spatial_as_text", None)
             } else {
-                "tsql_hid_to_string"
+                ("tsql_hid_to_string", Some(4000))
             };
             Ok(BoundExpr {
                 sql: format!("{fn_name}({})", target_be.sql),
-                sql_type: SqlType::NVarChar(None),
-                nullable: target_be.nullable,
+                sql_type: SqlType::NVarChar(length),
+                nullable: true,
             })
         }
         "STDISTANCE" if !arg_be.is_empty() => {

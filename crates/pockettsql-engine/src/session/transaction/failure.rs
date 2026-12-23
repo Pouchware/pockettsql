@@ -69,6 +69,7 @@ impl Policy {
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
             || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
+            || (runtime && matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
             || (is_statement_terminating_error(error.number, is_dml)
                 && !(error.origin == ErrorOrigin::ExecutedRow && error.number == 213))
         {
@@ -80,6 +81,7 @@ impl Policy {
             disposition,
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
             doom_if_caught: abort || (error.number != 3726 && is_batch_txn_aborting_error(error.number, is_dml))
+                || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13622))
                 || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
@@ -163,9 +165,9 @@ fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
     matches!(
         num,
         155 | 201 | 206 | 213 | 220 | 229 | 230 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
-            | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
+            | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
-            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925
+            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 9812 | 9818 | 9819 | 9820 | 9828 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925
             | 16929 | 16931..=16933 | 16947 | 16950
     )
 }

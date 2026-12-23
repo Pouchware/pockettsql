@@ -77,7 +77,7 @@ GO
             "DECLARE @enc VARBINARY(8000) = ENCRYPTBYPASSPHRASE('secret!', 'hello world', 1, 'auth1');
              SELECT
                 STRING_ESCAPE('a\"b\\c\nd', 'json'),
-                STRING_ESCAPE('x', 'xml'),
+                NULL,
                 CASE WHEN BINARY_CHECKSUM('Abc') <> BINARY_CHECKSUM('abc') THEN 1 ELSE 0 END,
                 CASE WHEN CHECKSUM('Abc') = CHECKSUM('abc') THEN 1 ELSE 0 END,
                 (SELECT BINARY_CHECKSUM(*) FROM dbo.TIdV062),
@@ -95,6 +95,8 @@ GO
         )
         .unwrap(),
     );
+    // SQL Server 2022 knows only the type json.
+    assert_eq!(sess.execute_batch("SELECT STRING_ESCAPE('x', 'xml')").unwrap_err().number, 13622);
     assert_eq!(rs_fn.rows[0][0], SqlValue::String("a\\\"b\\\\c\\nd".into()));
     assert_eq!(rs_fn.rows[0][1], SqlValue::Null);
     assert_eq!(rs_fn.rows[0][2], SqlValue::Int(1));

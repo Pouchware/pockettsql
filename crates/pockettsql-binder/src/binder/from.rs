@@ -1282,77 +1282,40 @@ fn lower_table_function(
             if ctx.vars.compat_level() < 160 {
                 return Err(SqlError::invalid_object("GENERATE_SERIES"));
             }
-            if args.len() < 2 || args.len() > 3 {
-                return Err(SqlError::new(
-                    8144,
-                    16,
-                    10,
-                    "Procedure or function GENERATE_SERIES has wrong number of arguments specified.",
-                ));
+            if args.len() < 2 {
+                return Err(SqlError::new(313, 16, 3,
+                    "An insufficient number of arguments were supplied for the procedure or function GENERATE_SERIES."));
             }
-            let b_start = lower_expr(&args[0], ctx, outer_scope)?;
-            let b_stop = lower_expr(&args[1], ctx, outer_scope)?;
-            let b_step = if let Some(s) = args.get(2) {
-                Some(lower_expr(s, ctx, outer_scope)?)
-            } else {
-                None
-            };
-            let val_ty = if matches!(b_start.sql_type, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
-                b_start.sql_type.clone()
-            } else if matches!(b_stop.sql_type, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
-                b_stop.sql_type.clone()
-            } else if matches!(b_start.sql_type, SqlType::Float | SqlType::Real)
-                || matches!(b_stop.sql_type, SqlType::Float | SqlType::Real)
-            {
-                SqlType::Float
-            } else if matches!(b_start.sql_type, SqlType::BigInt)
-                || matches!(b_stop.sql_type, SqlType::BigInt)
-            {
-                SqlType::BigInt
-            } else {
-                SqlType::Int
-            };
-            let use_dec = matches!(val_ty, SqlType::Decimal { .. } | SqlType::Numeric { .. });
-            let step_sql = match &b_step {
-                Some(bs) => bs.sql.clone(),
-                None => format!("(CASE WHEN ({}) <= ({}) THEN 1 ELSE -1 END)", b_start.sql, b_stop.sql),
-            };
-            let q_ident = sqlite_ident(&qual);
-            let cte_sql = if use_dec {
-                format!(
-                    "(WITH RECURSIVE __gs(value, stop_v, step_v) AS (\
-                     SELECT ({s}), ({e}), ({st}) WHERE (tsql_dec_cmp(({st}), 0) > 0 AND tsql_dec_cmp(({s}), ({e})) <= 0) OR (tsql_dec_cmp(({st}), 0) < 0 AND tsql_dec_cmp(({s}), ({e})) >= 0) \
-                     UNION ALL \
-                     SELECT tsql_dec_add(value, step_v), stop_v, step_v FROM __gs WHERE (tsql_dec_cmp(step_v, 0) > 0 AND tsql_dec_cmp(tsql_dec_add(value, step_v), stop_v) <= 0) OR (tsql_dec_cmp(step_v, 0) < 0 AND tsql_dec_cmp(tsql_dec_add(value, step_v), stop_v) >= 0)\
-                     ) SELECT value FROM __gs) AS {q_ident}",
-                    s = b_start.sql,
-                    e = b_stop.sql,
-                    st = step_sql,
-                )
-            } else {
-                format!(
-                    "(WITH RECURSIVE __gs(value, stop_v, step_v) AS (\
-                     SELECT ({s}), ({e}), ({st}) WHERE ((({st}) > 0 AND ({s}) <= ({e})) OR (({st}) < 0 AND ({s}) >= ({e}))) \
-                     UNION ALL \
-                     SELECT value + step_v, stop_v, step_v FROM __gs WHERE (step_v > 0 AND value + step_v <= stop_v) OR (step_v < 0 AND value + step_v >= stop_v)\
-                     ) SELECT value FROM __gs) AS {q_ident}",
-                    s = b_start.sql,
-                    e = b_stop.sql,
-                    st = step_sql,
-                )
-            };
+            if args.len() > 3 {
+                return Err(SqlError::new(8144, 16, 3, "Procedure or function GENERATE_SERIES has too many arguments specified."));
+            }
+            let bound = args.iter().map(|arg| lower_expr(arg, ctx, outer_scope)).collect::<Result<Vec<_>, _>>()?;
+            let value_type = series_type(&bound)?;
+            if args.get(2).is_some_and(is_zero) {
+                return Err(SqlError::new(4199, 16, 1, "Argument value 0 is invalid for argument 3 of generate_series function."));
+            }
+            let nulls = args.iter().filter(|arg| matches!(arg, Expr::Null)).count();
+            let nullable = nulls == args.len()
+                || !value_type.is_decimal() && args.iter().zip(&bound).any(|(arg, b)| b.nullable && !matches!(arg, Expr::Null));
+            let mut values: Vec<String> = bound.into_iter()
+                .map(|b| crate::expr::branch_sql(b.sql, &b.sql_type, &value_type)).collect();
+            // A tinyint has no negative step, so that a falling series is empty.
+            if values.len() == 2 && value_type == SqlType::TinyInt {
+                values.push("1".into());
+            }
+            let sql = format!("tsql_series({}) AS {}", values.join(", "), sqlite_ident(&qual));
             let scope = vec![ScopeColumn {
                 qualifier: Some(qual.to_string()),
                 display_name: "value".into(),
                 physical_name: "value".into(),
-                sql_type: val_ty,
-                nullable: false,
+                sql_type: value_type,
+                nullable,
                 is_identity: false,
                 hidden: false,
                 rowguid: false,
                 computed_sql: None,
             }];
-            Ok((cte_sql, scope))
+            Ok((sql, scope))
         }
         "CONTAINSTABLE" | "FREETEXTTABLE" => {
             if args.len() < 3 {
@@ -2085,6 +2048,43 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
         pk_selects.join("")
     );
     Ok((sql, scope))
+}
+
+/// The common type of the arguments of GENERATE_SERIES. The server converts
+/// none of them: they need the same type, apart from precision and scale.
+fn series_type(arguments: &[crate::expr::BoundExpr]) -> Result<SqlType, SqlError> {
+    let clash = |error: SqlError| arguments.iter().fold(error, |error, argument| {
+        error.followed_by(SqlError::new(206, 16, 2,
+            format!("Operand type clash: {} is incompatible with void type", type_pair::shown(&argument.sql_type))))
+    });
+    for (at, argument) in (1_u8..).zip(arguments) {
+        let ty = &argument.sql_type;
+        if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null
+            | SqlType::Decimal { .. } | SqlType::Numeric { .. })
+        {
+            return Err(clash(SqlError::new(8116, 16, at, format!(
+                "Argument data type {} is invalid for argument {at} of generate_series function.", type_pair::shown(ty)))));
+        }
+    }
+    let mut common = SqlType::Null;
+    for (at, argument) in (0_u8..).zip(arguments) {
+        let ty = &argument.sql_type;
+        if common != SqlType::Null && *ty != SqlType::Null && type_pair::shown(&common) != type_pair::shown(ty) {
+            return Err(clash(SqlError::new(5373, 16, at, concat!(
+                "All the input parameters should be of the same type. ",
+                "Supported types are tinyint, smallint, int, bigint, decimal and numeric."))));
+        }
+        common = crate::expr::widen_set_type(common, ty);
+    }
+    Ok(if common == SqlType::Null { SqlType::Int } else { common })
+}
+
+fn is_zero(expr: &Expr) -> bool {
+    match expr {
+        Expr::Float(text) => text.parse::<f64>().is_ok_and(|value| value == 0.0),
+        Expr::Unary { expr, .. } => is_zero(expr),
+        other => crate::expr::known_int(other) == Some(0),
+    }
 }
 
 /// The third argument of STRING_SPLIT, a constant 0 or 1.

@@ -100,25 +100,40 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let (bound, copied) = pockettsql_binder::binder::bind_select_into(sel, &self.conn, self)?;
-        let rs = self.run_bound_query(&bound)?;
+        let (mut rows, failure) = match self.run_bound_query(&bound) {
+            Ok(set) => (set.rows, None),
+            // The server creates the table first, and a failed row does not remove it.
+            Err(error) if super::stmt_dispatch::failed_at_run_time(&error) => (Vec::new(), Some(error)),
+            Err(error) => return Err(error),
+        };
 
+        let mut last_identity = None;
         let mut col_defs = Vec::with_capacity(bound.columns.len());
         for (i, c) in bound.columns.iter().enumerate() {
-            let cname = if c.name.is_empty() {
-                format!("col_{}", i + 1)
-            } else {
-                c.name.clone()
-            };
             let identity = copied.filter(|id| id.ordinal == i).map(|id| (id.seed, id.increment));
             col_defs.push(ColumnDef {
                 nullable: Some(identity.is_none() && c.nullable),
                 identity,
                 collation: c.collation.map(|info| info.name.to_owned()),
-                ..ColumnDef::new(cname, c.sql_type.clone())
+                ..ColumnDef::new(c.name.clone(), c.sql_type.clone())
             });
         }
 
-        let count = i32::try_from(rs.rows.len())
+        let generated = copied.filter(|identity| identity.generated);
+        if let Some(identity) = generated {
+            let range = pockettsql_types::IdentityRange {
+                ty: bound.columns[identity.ordinal].sql_type.clone(),
+                base: identity.seed,
+                increment: identity.increment,
+                started: false,
+            };
+            for (row, offset) in rows.iter_mut().zip(0..) {
+                row[identity.ordinal] = coerce_value(SqlValue::BigInt(range.at(offset)?), &range.ty)?;
+                last_identity = Some(range.at(offset)?);
+            }
+        }
+
+        let count = i32::try_from(rows.len())
             .map_err(|_| SqlError::arithmetic_overflow("SELECT INTO row count exceeds INT."))?;
         let dest_name = dest.table_name();
         if dest.parts.len() == 1 && dest_name.starts_with("##") {
@@ -127,14 +142,23 @@ impl Session {
             }
             let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
             let (_, conn) = self.instance.open_database_connection("tempdb", runtime)?;
-            create_copy(&conn, dest, col_defs, &rs.rows)?;
+            create_copy(&conn, dest, col_defs, &rows)?;
         } else if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
-            self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rs.rows))?;
+            self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rows))?;
         } else {
             if dest.db_name().is_some_and(|db| !db.same_name(&self.current_db())) {
                 return Err(SqlError::internal("Cross-database SELECT INTO is unsupported."));
             }
-            create_copy(&self.conn, dest, col_defs, &rs.rows)?;
+            create_copy(&self.conn, dest, col_defs, &rows)?;
+        }
+        if let Some(error) = failure {
+            if self.transaction.depth() > 0 {
+                self.transaction.mark_write();
+            }
+            return Err(error);
+        }
+        if let Some(last) = last_identity {
+            self.set_last_identity(last);
         }
 
         self.rowcount = count;

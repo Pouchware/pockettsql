@@ -881,6 +881,18 @@ pub enum SetExpr {
     Parenthesized(Box<SelectStmt>),
 }
 
+impl SelectItem {
+    /// The type, seed and increment of `IDENTITY(type, seed, increment) AS name`
+    /// in SELECT INTO, with the name.
+    pub fn new_identity(&self) -> Option<(&SqlType, i64, i64, &str)> {
+        let Self::Expr { expr: Expr::FunctionCall { name, args, .. }, alias: Some(alias) } = self else { return None };
+        let [FunctionArg::Expr(Expr::Cast { sql_type, .. }), FunctionArg::Expr(Expr::Int(seed)), FunctionArg::Expr(Expr::Int(increment))]
+            = args.as_slice() else { return None };
+        (name.parts == ["IDENTITY"]).then_some(())?;
+        Some((sql_type, seed.parse().ok()?, increment.parse().ok()?, alias))
+    }
+}
+
 impl SetExpr {
     /// INTO belongs to the entire compound query and is declared by its first SELECT.
     pub fn into_target(&self) -> Option<&ObjectName> {

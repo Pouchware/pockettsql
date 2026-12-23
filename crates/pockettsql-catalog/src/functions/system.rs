@@ -603,11 +603,14 @@ pub(super) fn register_system_udfs(
     reg_det(conn, "tsql_string_escape", 2, |ctx| {
             let v_raw = ctx.get_raw(0);
             let t_raw = ctx.get_raw(1);
-            if matches!(v_raw, ValueRef::Null) || matches!(t_raw, ValueRef::Null) {
-                return Ok(Value::Null);
+            if matches!(t_raw, ValueRef::Null) {
+                return Err(tsql_udf_err(8116, 16, 8, "Argument data type NULL is invalid for argument 2 of STRING_ESCAPE function."));
             }
             let esc_type = value_ref_to_string(t_raw);
-            if !esc_type.trim().eq_ignore_ascii_case("json") {
+            if !esc_type.trim_end_matches(' ').eq_ignore_ascii_case("json") {
+                return Err(tsql_udf_err(13622, 16, 1, "An invalid value was specified for argument 2."));
+            }
+            if matches!(v_raw, ValueRef::Null) {
                 return Ok(Value::Null);
             }
             let s = value_ref_to_string(v_raw);

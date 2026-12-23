@@ -5382,3 +5382,32 @@ an index can be slower than before, because the rows are sorted first.
 Known differences: which of two equal texts stands for its group (173 queries); the presence of message
 8153, which depends on the plan of the server (about 130); the last digit of an `AVG` of `float`, which
 depends on the order of the additions (1); an error that the server reports twice (1).
+
+## Errors of running statements
+
+60 run-time errors were measured on SQL Server 2022 in `UPDATE`, in `SELECT`, in a transaction and in `TRY`:
+
+- 214 (separator of `STRING_SPLIT`), 536, 537, 9812, 9818, 9819, 9820 and 9828 end only the statement. The batch ended
+  before. An error that the compiler finds, such as 536 for `LEFT('abc', -1)`, still ends the batch.
+- 235, 281, 4199, 8672, 13607, 13608, 13609 and 13622 make the transaction uncommittable when `CATCH` handles them.
+- Message 3621 follows also 242, 512, 517, 535, 537, 9809 and the errors of the first group in a write.
+- A `SELECT INTO` that fails while it reads rows leaves the empty table. Only the rollback of a transaction
+  removes it.
+- `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
+
+Known differences: a constant that cannot be converted or that divides by zero fails on the server even if no row
+matches, as in `UPDATE t SET n = 'x' WHERE id > 7`, unless the condition compares a unique key for equality. An
+invalid `hierarchyid` gives 50000 and not 6522. `ROUND` of a decimal that overflows has state 8 and not 2.
+
+## GENERATE_SERIES
+
+`GENERATE_SERIES` is a virtual table, so `APPLY` can pass columns to it. The arguments must have one type:
+`tinyint`, `smallint`, `int`, `bigint`, `decimal` or `numeric`; others give 5373 or 8116. The result has the type of
+the arguments, and for decimals the precision and scale that hold all of them. A step of 0 gives 4199. A falling
+`tinyint` series without a step is empty. Measured on SQL Server 2022 with 55 calls.
+
+## The IDENTITY function
+
+`SELECT IDENTITY(type, seed, increment) AS name, … INTO t` numbers the rows in the order of the query. The errors
+177, 1057, 2749, 2753, 8108 and 8109 are those of the server. Known differences: an overflow of the type sends
+message 3621 and not 3606, and a query that fails does not use up numbers.

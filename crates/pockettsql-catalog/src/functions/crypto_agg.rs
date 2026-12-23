@@ -391,6 +391,30 @@ pub(super) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     inflate_deflate(data, pos)
 }
 
+/// The generator of RAND: two multiplicative generators (L'Ecuyer, 1988). A
+/// seed sets the first, and the second always starts with the same number.
+struct Generator(i64, i64);
+
+impl Generator {
+    const FIRST: i64 = 2_147_483_563;
+    const SECOND: i64 = 2_147_483_399;
+
+    fn new(seed: i64) -> Self {
+        let seed = seed.saturating_abs();
+        Self(if (1..Self::FIRST).contains(&seed) { seed } else { 12345 }, 67890)
+    }
+
+    fn next(&mut self) -> f64 {
+        self.0 = self.0 * 40014 % Self::FIRST;
+        self.1 = self.1 * 40692 % Self::SECOND;
+        let mut value = self.0 - self.1;
+        if value < 1 {
+            value += Self::FIRST - 1;
+        }
+        value as f64 * 4.656613e-10
+    }
+}
+
 /// The server works with the sums of the values and of their squares.
 #[derive(Default)]
 struct VarianceState {
@@ -641,38 +665,24 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         ))))
     })?;
 
-    let rand_state = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9E37_79B9_7F4A_7C15),
+    let state = std::sync::Mutex::new(Generator::new(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as i64 % 2_147_483_561 + 1),
     ));
-    let rand_state_fn = std::sync::Arc::clone(&rand_state);
     reg_fn(conn, "tsql_rand", -1, move |ctx| {
-        let mut s = if !ctx.is_empty() {
-            match ctx.get_raw(0) {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !ctx.is_empty() {
+            let seed = match ctx.get_raw(0) {
                 ValueRef::Null => return Ok(Value::Null),
-                ValueRef::Integer(seed) => (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
-                ValueRef::Real(f) => ((f as i64) as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
-                other => {
-                    let seed = value_ref_to_string(other).trim().parse::<i64>().unwrap_or(1);
-                    (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-                }
+                ValueRef::Integer(seed) => seed,
+                ValueRef::Real(seed) => seed as i64,
+                other => value_ref_to_string(other).trim().parse::<f64>().map_or(0, |seed| seed as i64),
+            };
+            if i32::try_from(seed).is_err() {
+                return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."));
             }
-        } else {
-            rand_state_fn.load(std::sync::atomic::Ordering::Relaxed)
-        };
-        // xorshift64*
-        if s == 0 {
-            s = 0x9E37_79B9_7F4A_7C15;
+            *state = Generator::new(seed);
         }
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        rand_state_fn.store(s, std::sync::atomic::Ordering::Relaxed);
-        let out = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        let frac = ((out >> 11) as f64) / ((1u64 << 53) as f64);
-        Ok(Value::Real(frac))
+        Ok(Value::Real(state.next()))
     })?;
 
     conn.create_scalar_function("tsql_pwdencrypt", 1, det, |ctx| {
@@ -749,7 +759,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
                 text_bytes(value_ref_to_string(other), form)
             }
         };
-        Ok(Value::Blob(gzip_compress_stored(&bytes)))
+        Ok(Value::Blob(if bytes.is_empty() { bytes } else { gzip_compress_stored(&bytes) }))
     })?;
 
     conn.create_scalar_function("tsql_decompress", 1, det, |ctx| {
@@ -760,7 +770,11 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         let ValueRef::Blob(b) = raw else {
             return Err(tsql_udf_err(529, 16, 2, "Explicit conversion from data type varchar to varbinary(max) is not allowed."));
         };
-        let out = gzip_decompress(b).map_err(|e| tsql_udf_err(532, 16, 1, e))?;
+        if b.is_empty() {
+            return Ok(Value::Blob(Vec::new()));
+        }
+        let out = gzip_decompress(b).map_err(|_| tsql_udf_err(9826, 16, 1,
+            "Uncompressed or corrupted data passed as argument to DECOMPRESS builtin."))?;
         Ok(Value::Blob(out))
     })?;
 

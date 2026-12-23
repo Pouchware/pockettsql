@@ -127,6 +127,25 @@ impl<'a> Parser<'a> {
                 elements.push(element, line);
             }
             self.module = None;
+            // A foreign key finds the other tables of the statement, also later ones.
+            let tables: Vec<String> = elements.iter().filter_map(|element| match element {
+                Stmt::CreateTable(table) if table.name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case(&name)) =>
+                    Some(table.name.table_name().to_owned()),
+                _ => None,
+            }).collect();
+            for element in elements.stmts_mut() {
+                let Stmt::CreateTable(table) = element else { continue };
+                let keys = table.columns.iter_mut().filter_map(|column| column.references.as_mut())
+                    .chain(table.constraints.iter_mut().filter_map(|constraint| match constraint {
+                        TableConstraint::ForeignKey { references, .. } => Some(references),
+                        _ => None,
+                    }));
+                for key in keys {
+                    if key.table.parts.len() == 1 && tables.iter().any(|t| t.eq_ignore_ascii_case(key.table.table_name())) {
+                        key.table.parts.insert(0, name.clone());
+                    }
+                }
+            }
             return Ok(Stmt::CreateSchema { name, elements });
         }
         if !or_alter && self.eat_kw("LOGIN") {
@@ -1964,6 +1983,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_tok(&TokenKind::RParen)?;
         self.expect_kw("RETURNS")?;
+        let mut null_on_null_input = false;
         let kind = if self.eat_kw("TABLE") {
             self.module_options("FUNCTION")?;
             self.expect_kw("AS")?;
@@ -2005,7 +2025,7 @@ impl<'a> Parser<'a> {
             }
         } else {
             let return_type = self.parse_sql_type_or_alias()?;
-            self.module_options("FUNCTION")?;
+            null_on_null_input = self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
                 {
@@ -2023,6 +2043,7 @@ impl<'a> Parser<'a> {
             write,
             params,
             kind,
+            null_on_null_input,
             raw_sql,
         }))
     }

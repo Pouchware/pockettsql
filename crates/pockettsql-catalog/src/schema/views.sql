@@ -671,10 +671,10 @@ SELECT
     0 AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published,
-    coalesce(s.start_value, s.current_value) AS start_value,
-    s.increment_by AS increment,
-    s.min_value AS minimum_value,
-    s.max_value AS maximum_value,
+    tsql_variant_pack(s.spec, coalesce(s.start_value, s.current_value)) AS start_value,
+    tsql_variant_pack(s.spec, s.increment_by) AS increment,
+    tsql_variant_pack(s.spec, s.min_value) AS minimum_value,
+    tsql_variant_pack(s.spec, s.max_value) AS maximum_value,
     s.is_cycling AS is_cycling,
     s.is_cached AS is_cached,
     s.cache_size AS cache_size,
@@ -682,10 +682,10 @@ SELECT
     s.system_type_id AS user_type_id,
     s.precision AS precision,
     0 AS scale,
-    coalesce(tsql_sequence(n.name, s.name, 'current'), s.current_value) AS current_value,
+    tsql_variant_pack(s.spec, coalesce(tsql_sequence(n.name, s.name, 'current'), s.current_value)) AS current_value,
     coalesce(tsql_sequence(n.name, s.name, 'exhausted'), 0) AS is_exhausted,
-    tsql_sequence(n.name, s.name, 'last') AS last_used_value
-FROM __sys_sequences s
+    CASE WHEN tsql_sequence(n.name, s.name, 'last') IS NOT NULL THEN tsql_variant_pack(s.spec, tsql_sequence(n.name, s.name, 'last')) END AS last_used_value
+FROM (SELECT *, CASE system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT' WHEN 106 THEN 'DECIMAL(' || precision || ',0)' WHEN 108 THEN 'NUMERIC(' || precision || ',0)' ELSE 'BIGINT' END AS spec FROM __sys_sequences) s
 JOIN __sys_schemas n ON n.schema_id = s.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_sql_modules;
@@ -697,7 +697,7 @@ SELECT object_id,
        tsql_module_option(definition, 'SCHEMABINDING') AS is_schema_bound,
        0 AS uses_database_collation,
        0 AS is_recompiled,
-       0 AS null_on_null_input,
+       (object_type = 'FN' AND tsql_module_option(definition, 'RETURNS')) AS null_on_null_input,
        NULL AS execute_as_principal_id,
        0 AS uses_native_compilation,
        0 AS inline_type,

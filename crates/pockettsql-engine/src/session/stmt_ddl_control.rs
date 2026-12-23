@@ -735,6 +735,7 @@ impl Session {
             Stmt::DropType { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let tname = name.table_name();
+                self.check_type_is_unused(schema, tname)?;
                 if !drop_alias_type(&self.conn, schema, tname)? {
                     drop_table_type(&self.conn, schema, tname, *if_exists)?;
                 }

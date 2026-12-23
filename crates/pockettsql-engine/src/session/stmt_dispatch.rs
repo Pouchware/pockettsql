@@ -989,14 +989,47 @@ impl Session {
             }
             Stmt::CreateSchema { name, elements } => {
                 execute_create_schema(&self.conn, name)?;
-                for (index, element) in elements.iter().enumerate() {
-                    if let Err(mut error) = self.exec_stmt(element, &mut Vec::new()) {
-                        let _ = execute_drop_schema(&self.conn, name, true);
-                        error.locate(elements.line(index).unwrap_or(1), None);
-                        let mut last = SqlError::new(2759, 16, 0, "CREATE SCHEMA failed due to previous errors.");
-                        last.locate(elements.line(elements.len() - 1).unwrap_or(1), None);
-                        return Err(error.followed_by(last));
+                // Tables come first, in the order of their foreign keys.
+                let mut waiting: Vec<usize> = (0..elements.len()).collect();
+                waiting.sort_by_key(|&index| match &elements[index] {
+                    Stmt::CreateTable(_) => 0,
+                    Stmt::CreateView(_) => 1,
+                    _ => 2,
+                });
+                let mut created = Vec::new();
+                while !waiting.is_empty() {
+                    let mut failed = Vec::new();
+                    for &index in &waiting {
+                        if !failed.is_empty() && !matches!(elements[index], Stmt::CreateTable(_)) {
+                            break;
+                        }
+                        match self.exec_stmt(&elements[index], &mut Vec::new()) {
+                            Ok(_) => created.push(index),
+                            Err(error) => failed.push((index, error)),
+                        }
                     }
+                    let left = waiting.len();
+                    waiting.retain(|index| !created.contains(index));
+                    if failed.is_empty() || waiting.len() < left && failed.iter().all(|(_, error)| error.number == 1767) {
+                        continue;
+                    }
+                    let Some((index, mut error)) = failed.into_iter().next() else { break };
+                    for index in created.into_iter().rev() {
+                        let text = match &elements[index] {
+                            Stmt::CreateTable(table) => format!("DROP TABLE {}", table.name.quoted()),
+                            Stmt::CreateView(view) => format!("DROP VIEW {}", view.name.quoted()),
+                            _ => continue,
+                        };
+                        self.exec_stmt_list(&parse_batch(&text)?.statements, &mut Vec::new())?;
+                    }
+                    execute_drop_schema(&self.conn, name, true)?;
+                    error.locate(elements.line(index).unwrap_or(1), None);
+                    if let Some(summary) = error.constraint_summary() {
+                        error = error.with_origin(pockettsql_types::error::ErrorOrigin::Engine).followed_by(summary);
+                    }
+                    let mut last = SqlError::new(2759, 16, 0, "CREATE SCHEMA failed due to previous errors.");
+                    last.locate(elements.line(elements.len() - 1).unwrap_or(1), None);
+                    return Err(error.followed_by(last));
                 }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)

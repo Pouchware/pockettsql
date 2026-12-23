@@ -148,6 +148,38 @@ impl Session {
         }
     }
 
+    /// A type stays while a parameter or a result of a module has it.
+    pub(super) fn check_type_is_unused(&self, schema: &str, name: &str) -> Result<(), SqlError> {
+        let failed = |e: rusqlite::Error| self.map_sqlite_err(e);
+        let mut modules = self.conn.prepare_cached(
+            "SELECT m.name, m.definition FROM __sys_modules m
+             WHERE m.object_type IN ('P', 'FN', 'IF', 'TF') AND instr(LOWER(m.definition), LOWER(?1)) > 0 ORDER BY m.object_id")
+            .map_err(failed)?;
+        let modules = modules.query_map([name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>).map_err(failed)?;
+        let is_type = |ty: &ObjectName| ty.table_name().same_name(name) && ty.schema_name().unwrap_or("dbo").same_name(schema);
+        let is_alias = |ty: &SqlType| matches!(ty, SqlType::UserDefined(text)
+            if pockettsql_parser::parse_object_name(text).is_ok_and(|ty| is_type(&ty)));
+        for (module, definition) in modules {
+            let Ok(batch) = pockettsql_parser::parse_batch(&definition) else { continue };
+            let (params, result) = match batch.statements.first() {
+                Some(Stmt::CreateProcedure(p)) => (&p.params, None),
+                Some(Stmt::CreateFunction(f)) => (&f.params, match &f.kind {
+                    pockettsql_parser::FunctionKind::Scalar { return_type, .. } => Some(return_type),
+                    _ => None,
+                }),
+                _ => continue,
+            };
+            if result.is_some_and(is_alias)
+                || params.iter().any(|p| p.table_type.as_ref().is_some_and(is_type) || is_alias(&p.sql_type))
+            {
+                return Err(SqlError::new(3732, 16, 1, format!(
+                    "Cannot drop type '{schema}.{name}' because it is being referenced by object '{module}'. There may be other objects that reference this type.")));
+            }
+        }
+        Ok(())
+    }
+
     fn require_schema(&self, name: &ObjectName) -> Result<(), SqlError> {
         let Some(schema) = name.schema_name().filter(|schema| !schema.is_empty()) else { return Ok(()) };
         let exists: bool = self.conn.query_row(

@@ -5402,6 +5402,20 @@ synonyms and sequences in queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE`. It 
 Known differences: `IDENT_SEED` and similar functions of a view give the values of its table on the server;
 `HAS_PERMS_BY_NAME` with an unknown permission gives NULL there; `sys.all_columns` has no columns of system views here.
 
+## Options of functions, CREATE SCHEMA, DROP TYPE and sequences
+
+Measured with SQL Server 2022:
+
+- `RETURNS NULL ON NULL INPUT`: a call with a NULL argument gives NULL and does not run the body. `EXECUTE` runs it.
+  `sys.sql_modules.null_on_null_input` shows the option.
+- `CREATE SCHEMA` with elements creates the tables first, whatever their order and foreign keys, and then the views in
+  the order of the text. An error (followed by 2759) leaves neither the schema nor any of its objects.
+- `DROP TYPE` fails with 3732 while a parameter or a result of a module has the type.
+- The values in `sys.sequences` are `sql_variant` with the type of the sequence.
+
+Known differences: a column of a table does not keep its type from `DROP TYPE`; message 11729 about the size of the
+cache of a sequence is missing.
+
 ## Random queries compared with the server
 
 8,000 random queries (joins, `APPLY`, subqueries, grouping sets, windows and set operators, all with

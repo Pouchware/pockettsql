@@ -31,6 +31,10 @@ impl StmtList {
         Self { stmts: vec![stmt], lines: vec![line] }
     }
 
+    pub(crate) fn stmts_mut(&mut self) -> &mut [Stmt] {
+        &mut self.stmts
+    }
+
     /// The line of a statement. A list that the parser made up from one
     /// statement has none, so the line of that statement applies.
     pub fn line(&self, index: usize) -> Option<i32> {
@@ -950,6 +954,8 @@ pub struct CreateFunctionStmt {
     pub write: ModuleWrite,
     pub params: Vec<ProcParam>,
     pub kind: FunctionKind,
+    /// RETURNS NULL ON NULL INPUT: a NULL argument gives NULL without a call.
+    pub null_on_null_input: bool,
     pub raw_sql: String,
 }
 

@@ -409,7 +409,12 @@ fn lower_call_body(
             bound.sql_type.validate_assignment_pair(&param.sql_type)?;
             arguments.push(bound.sql);
         }
-        if values.iter().all(helpers::is_repeatable) {
+        let skipped: Vec<String> = if cf.null_on_null_input {
+            arguments.iter().map(|sql| format!("({sql}) IS NULL")).collect()
+        } else {
+            Vec::new()
+        };
+        if skipped.is_empty() && values.iter().all(helpers::is_repeatable) {
             let mut types: HashMap<String, SqlType> = cf.params.iter().map(|p| (p.name.name_key(), p.sql_type.clone())).collect();
             let mut subst = cf.params.iter().zip(&values).map(|(p, value)| (p.name.name_key(), Expr::Cast {
                 expr: Box::new(value.clone()), sql_type: p.sql_type.clone(), is_try: false,
@@ -428,8 +433,12 @@ fn lower_call_body(
         sql_args.push(format!("?{s_idx}"));
         sql_args.push(format!("?{n_idx}"));
         sql_args.extend(arguments);
+        let mut sql = format!("tsql_eval_scalar_udf({})", sql_args.join(", "));
+        if !skipped.is_empty() {
+            sql = format!("(CASE WHEN {} THEN NULL ELSE {sql} END)", skipped.join(" OR "));
+        }
         return Ok(BoundExpr {
-            sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),
+            sql,
             sql_type: return_type.clone(),
             nullable: true,
         });
@@ -2529,7 +2538,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("ENCRYPTBYKEY", 2, false, "tsql_encryptbykey", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYKEY", 1, false, "tsql_decryptbykey", SqlType::VarBinary(Some(8000)), true),
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
-        ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
+        ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, true),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
         ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),

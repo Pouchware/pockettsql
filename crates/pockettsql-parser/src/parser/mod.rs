@@ -1205,11 +1205,12 @@ impl<'a> Parser<'a> {
     }
 
     /// The options of a module after WITH. The kind is the word of CREATE.
-    fn module_options(&mut self, kind: &str) -> Result<(), SqlError> {
+    /// Returns whether they have RETURNS NULL ON NULL INPUT.
+    fn module_options(&mut self, kind: &str) -> Result<bool, SqlError> {
         if !self.eat_kw("WITH") {
-            return Ok(());
+            return Ok(false);
         }
-        let (mut bound, mut native) = (false, false);
+        let (mut bound, mut native, mut skips_null) = (false, false, false);
         loop {
             let name = self.parse_identifier()?;
             let option = name.to_ascii_uppercase();
@@ -1221,6 +1222,7 @@ impl<'a> Parser<'a> {
                     self.advance(); // CALLER | SELF | OWNER | 'user' | N'user'
                 }
                 "RETURNS" if kind == "FUNCTION" => {
+                    skips_null = true;
                     self.expect_kw("NULL")?;
                     self.expect_kw("ON")?;
                     self.expect_kw("NULL")?;
@@ -1252,7 +1254,7 @@ impl<'a> Parser<'a> {
                     return Err(SqlError::new(10796, 15, 1,
                         "The SCHEMABINDING option is supported only for natively compiled modules, and is required for those modules."));
                 }
-                return Ok(());
+                return Ok(skips_null);
             }
         }
     }

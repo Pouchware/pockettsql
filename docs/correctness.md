@@ -5400,7 +5400,8 @@ synonyms and sequences in queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE`. It 
 - A `MERGE` without its semicolon fails with 10713. This engine accepted it.
 
 Known differences: `IDENT_SEED` and similar functions of a view give the values of its table on the server;
-`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there; `sys.all_columns` has no columns of system views here.
+`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there, and 0 for a system object or a column that
+does not exist (1 here); `sys.all_columns` has no columns of system views here.
 
 ## Options of functions, CREATE SCHEMA, DROP TYPE and sequences
 

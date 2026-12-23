@@ -87,6 +87,11 @@ fn functions_accept_every_form_of_a_table_name() {
             "SELECT IDENT_CURRENT('{name}'), IDENT_SEED('{name}'), IDENT_INCR('{name}'), COL_LENGTH('{name}', 'b')")), [8, 5, 3, 14], "{name}");
     }
     assert_eq!(numbers(&mut s, "SELECT HAS_PERMS_BY_NAME('[dbo].[m g]', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('[m h]', 'OBJECT', 'SELECT')"), [1, 0]);
+    assert_eq!(numbers(&mut s, "DECLARE @o nvarchar(128) = N'sys.all_columns'; SELECT HAS_PERMS_BY_NAME(@o, 'OBJECT', 'SELECT'),
+        HAS_PERMS_BY_NAME('master.sys.objects', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('sp_help', 'OBJECT', 'EXECUTE'),
+        HAS_PERMS_BY_NAME('INFORMATION_SCHEMA.TABLES', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('#m', 'OBJECT', 'SELECT'),
+        HAS_PERMS_BY_NAME('#none', 'OBJECT', 'SELECT'), HAS_PERMS_BY_NAME('', 'OBJECT', 'SELECT'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'), HAS_PERMS_BY_NAME('dbo', 'SCHEMA', 'ALTER')"), [1, 1, 1, 1, 1, 0, -1, 1, 1]);
     s.execute_batch("CREATE UNIQUE INDEX ix ON [m g] (b)").unwrap();
     assert_eq!(numbers(&mut s, "SELECT LEN(INDEX_COL('[dbo].[m g]', 2, 1)), LEN(INDEX_COL('[m g]', 2, 2))"), [1, -1]);
     assert_eq!(numbers(&mut s, "SELECT IDENT_CURRENT('#m'), IDENT_SEED('tempdb..#m'), IDENT_INCR('#m'), COL_LENGTH('tempdb..#m', 'b'), COL_LENGTH('#m', 'b')"),

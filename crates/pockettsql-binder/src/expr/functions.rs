@@ -2127,6 +2127,7 @@ fn lower_call_body(
                     .map(|(i, sql)| format!("({sql}) AS a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                // The catalog has no ids for most system objects, so they count as present.
                 let found = match args.first() {
                     Some(FunctionArg::Expr(name)) => super::object_names::object_id(name, None, ctx, scope)?.sql,
                     _ => "NULL".into(),
@@ -2134,7 +2135,12 @@ fn lower_call_body(
                 BoundExpr {
                     sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
                         SELECT CASE WHEN a2 IS NULL OR (a1 IS NULL) <> (a0 IS NULL)
-                        THEN NULL WHEN UPPER(RTRIM(a1)) = 'OBJECT' AND {found} IS NULL THEN 0 ELSE 1 END FROM __perms)"),
+                        THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
+                        WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
+                        WHEN UPPER(COALESCE(tsql_parsename(a0, 2), '')) IN ('SYS', 'INFORMATION_SCHEMA')
+                          OR substr(LOWER(tsql_parsename(a0, 1)), 1, 3) IN ('sp_', 'xp_') THEN 1
+                        WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
+                        WHEN {found} IS NULL THEN 0 ELSE 1 END FROM __perms)"),
                     sql_type: SqlType::Int,
                     nullable: true,
                 }

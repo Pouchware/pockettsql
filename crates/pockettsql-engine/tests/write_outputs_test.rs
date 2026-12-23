@@ -113,3 +113,54 @@ fn an_output_list_names_the_table_of_each_column() {
         ("DELETE dbo.w OUTPUT *", 102), ("SELECT 1; DELETE dbo.w OUTPUT deleted.nope", 207),
     ]);
 }
+
+/// What the client gets from a statement that fails.
+fn sent(sql: &str) -> (Vec<String>, i32) {
+    let out = session().execute_batch(&format!("{sql}; SELECT 1")).unwrap();
+    let rows = out.iter().find_map(|o| match o {
+        ExecOutput::Unfinished(set) => Some(set.rows.iter()
+            .map(|r| r.iter().map(|v| v.to_display_string()).collect::<Vec<_>>().join(" ")).collect()),
+        _ => None,
+    }).unwrap_or_else(|| panic!("{sql}: {out:?}"));
+    (rows, out.iter().find_map(|o| match o { ExecOutput::Error(e) => Some(e.number), _ => None }).unwrap())
+}
+
+#[test]
+fn the_client_gets_the_rows_before_the_one_that_fails() {
+    for (sql, rows, number) in [
+        ("INSERT dbo.d OUTPUT inserted.k, inserted.a VALUES (5), (6), (NULL)", vec!["1 5", "2 6"], 515),
+        ("INSERT dbo.d(a) OUTPUT inserted.a SELECT c FROM dbo.w", vec!["1"], 515),
+        ("INSERT dbo.w(id) OUTPUT inserted.id VALUES (7), (1), (8)", vec!["7"], 2627),
+        ("INSERT dbo.w(id) OUTPUT inserted.id VALUES (1)", vec![], 2627),
+        ("INSERT dbo.d(a) OUTPUT inserted.a VALUES (5), (1/0)", vec![], 8134),
+        ("UPDATE dbo.w SET c = 10 / (id - 3) OUTPUT inserted.id", vec!["1", "2"], 8134),
+        ("UPDATE dbo.w SET v = CASE id WHEN 2 THEN 'too long' ELSE v END OUTPUT inserted.id, deleted.v", vec!["1 a"], 2628),
+        ("DELETE dbo.w OUTPUT 10 / (deleted.id - 3)", vec!["-5", "-10"], 8134),
+        ("UPDATE dbo.w SET v = 'k' OUTPUT inserted.c INTO dbo.d(a) OUTPUT inserted.id", vec!["1"], 515),
+    ] {
+        assert_eq!(sent(sql), (rows.into_iter().map(String::from).collect(), number), "{sql}");
+    }
+    // Nothing of the write stays, but its identity values are used.
+    let mut s = session();
+    s.execute_batch("INSERT dbo.d OUTPUT inserted.a VALUES (5), (6), (NULL); SELECT 1").unwrap();
+    assert_eq!(results(&mut s, "INSERT dbo.d OUTPUT inserted.k VALUES (5); SELECT COUNT(*) FROM dbo.d"), [["4"], ["1"]]);
+}
+
+#[test]
+fn insert_exec_keeps_the_rows_that_a_failed_write_has_sent() {
+    let mut s = session();
+    assert_eq!(results(&mut s, "INSERT dbo.e(q) EXEC('INSERT dbo.d OUTPUT inserted.a VALUES (5), (6), (NULL)');
+        SELECT q FROM dbo.e; SELECT COUNT(*) FROM dbo.d"), [vec!["error 515"], vec!["5", "6"], vec!["0"]]);
+}
+
+#[test]
+fn the_first_row_that_fails_gives_the_error() {
+    for (sql, number) in [
+        ("INSERT dbo.w(id, c) VALUES (1, 1), (9, CAST('x' AS int))", 245),
+        ("CREATE TABLE #t(id int PRIMARY KEY, m int NOT NULL); INSERT #t VALUES (1, 1), (1, 1), (9, NULL)", 2627),
+        ("CREATE TABLE #t(id int CHECK (id < 5), m int NOT NULL); INSERT #t VALUES (7, 1), (1, NULL)", 547),
+        ("CREATE TABLE dbo.t(id int PRIMARY KEY, m int NOT NULL); INSERT dbo.t VALUES (1, 1), (1, 1), (9, NULL)", 2627),
+    ] {
+        refuse(&[(sql, number)]);
+    }
+}

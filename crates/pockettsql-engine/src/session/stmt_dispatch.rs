@@ -224,6 +224,8 @@ impl Session {
                     if is_dml && self.try_depth > 0 && !self.nocount && failed_at_run_time(&e)
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                    } else if self.try_depth > 0 && matches!(outputs.last(), Some(ExecOutput::Unfinished(_))) {
+                        outputs.push(ExecOutput::Uncounted);
                     }
                     if self.may_continue_after(failure)
                         || (matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e))
@@ -365,6 +367,8 @@ impl Session {
         }
         let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
+        self.sent_rows = None;
+        self.failed_at_start.set(false);
         let mut result = self.exec_stmt_once(stmt, outputs);
         for attempt in 0..DEADLOCKS {
             if !matches!(&result, Err(e) if e.number == 1205) || !self.runs_again() || !repeatable(stmt) {
@@ -383,6 +387,7 @@ impl Session {
                 }
                 self.wait_for_storage(stmt, outputs, start)
             }
+            Err(e) => Err(self.first_bad_row(stmt, e, outputs)?),
             result => result,
         }
     }

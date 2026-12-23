@@ -3,7 +3,8 @@
 use pockettsql_types::collation::Name;
 use super::*;
 use pockettsql_catalog::functions::WriteCandidate;
-use pockettsql_parser::{InsertSource, InsertStmt, TopClause};
+use pockettsql_parser::{InsertSource, InsertStmt};
+use super::write_outputs::sends_rows;
 
 type CandidateColumns = Vec<(String, SqlType)>;
 
@@ -76,6 +77,7 @@ impl Session {
         let mut attempts = Some(0);
         let result = self.observed_insert(ins, target, allocate, &mut attempts, outputs);
         let Err(mut error) = result else { return Ok(()) };
+        if self.finds_bad_row { return Err(error) }
         let table = match target {
             Some(table) if ins.table.db_name().is_none() => Some(table.clone()),
             Some(_) => None,
@@ -84,12 +86,13 @@ impl Session {
         if let (Some(table), Some(attempts)) = (table, attempts)
             && fails_on_a_row(&error)
             && !ins.columns.iter().any(|name| table.columns.iter().any(|c| c.is_identity && c.name.same_name(name)))
-            && (table.columns.iter().any(|c| c.is_identity) || !stops_at_constraint(&error) && self.has_foreign_key(&table)?)
+            && (table.columns.iter().any(|c| c.is_identity) || !stops_at_constraint(&error) && self.has_constraint(&table)?)
         {
             // A foreign key breaks in a row before the one that stopped the write.
             let refers = error.number == 547 && error.message.contains("FOREIGN KEY");
-            let attempts = if attempts == 0 || refers || !stops_at_constraint(&error) && self.has_foreign_key(&table)? {
-                let (count, first) = self.rows_until_error(ins, &table)?;
+            let attempts = if attempts == 0 || refers || sends_rows(&ins.output)
+                || !stops_at_constraint(&error) && self.has_constraint(&table)? {
+                let (count, first) = self.rows_until_error(&Stmt::Insert(ins.clone()), Some(&table), &error)?;
                 // The server checks each row completely before the next one.
                 if let Some(first) = first { error = first }
                 count
@@ -100,51 +103,6 @@ impl Session {
             self.retain_failed_identity(&table, if exhausted { i64::MAX } else { attempts.max(1) })?;
         }
         Err(error)
-    }
-
-    /// Nothing has counted the rows of the failed INSERT. Repeat it with TOP
-    /// to find the row that fails, and its error if an earlier foreign key
-    /// breaks. A trigger or a sequence must not run again.
-    fn rows_until_error(&mut self, ins: &InsertStmt, table: &TableMeta) -> Result<(i64, Option<SqlError>), SqlError> {
-        // A later row costs more time than its exact number is worth.
-        const LIMIT: i64 = 4096;
-        let rows = match &ins.source {
-            InsertSource::Values(rows) => i64::try_from(rows.len()).unwrap_or(LIMIT).min(LIMIT),
-            InsertSource::Exec(_) => 1,
-            _ => LIMIT,
-        };
-        if rows == 1 || ins.top.is_some() || self.table_has_triggers(table, TriggerEvent::Insert)?
-            || self.cascade_fires_triggers(table.object_id)? || format!("{ins:?}").contains("NextValueFor")
-            || table.columns.iter().any(|c| c.default_expr.as_ref().is_some_and(|d| d.contains("NEXT VALUE FOR")))
-        {
-            return Ok((1, None));
-        }
-        let mut first = None;
-        let mut fails = |count: i64| -> Result<bool, SqlError> {
-            let part = InsertStmt { top: Some(TopClause { expr: Box::new(Expr::Int(count.to_string())), percent: false, with_ties: false }), ..ins.clone() };
-            let mut stored = false;
-            let undone = self.with_write_scope(true, &mut Vec::new(), |s, out| {
-                s.exec_insert_with_triggers(&part, out)?;
-                stored = true;
-                Err(SqlError::internal("Undo a repeated INSERT."))
-            });
-            debug_assert!(undone.is_err());
-            if !stored { first = undone.err().filter(|e| e.number == 547) }
-            Ok(!stored)
-        };
-        let (mut good, mut bad) = (0, 1);
-        while !fails(bad)? {
-            good = bad;
-            if bad >= rows {
-                return Ok((rows, None));
-            }
-            bad = (bad * 2).min(rows);
-        }
-        while bad - good > 1 {
-            let middle = good + (bad - good) / 2;
-            if fails(middle)? { bad = middle } else { good = middle }
-        }
-        Ok((bad, first))
     }
 
     /// A row that fails has used its identity value, like the rows before it.
@@ -458,7 +416,7 @@ impl Session {
 }
 
 /// The write has already looked for a foreign key in an earlier row.
-fn stops_at_constraint(error: &SqlError) -> bool {
+pub(super) fn stops_at_constraint(error: &SqlError) -> bool {
     matches!(error.number, 547 | 2601 | 2627)
 }
 

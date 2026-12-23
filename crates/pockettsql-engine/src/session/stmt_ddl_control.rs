@@ -1268,7 +1268,7 @@ impl Session {
         let used = stmt.parameter_count();
         let values = params.iter().take(used).map(sql_value_to_sqlite_param);
         let mut rows = stmt.query(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
-        rows.next().map_err(|e| self.map_sqlite_err(e))?;
+        rows.next().map_err(|e| { self.failed_at_start.set(true); self.map_sqlite_err(e) })?;
         Ok(())
     }
 

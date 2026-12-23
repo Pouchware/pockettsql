@@ -784,7 +784,7 @@ impl Session {
             let mut batches = Vec::new();
             let mut total = 0usize;
             for output in proc_outputs {
-                let ExecOutput::ResultSet(rs) = output else { continue; };
+                let (ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs)) = output else { continue; };
                 if rs.rows.iter().any(|row| row.len() != rs.columns.len()) {
                     return Err(SqlError::internal("INSERT EXEC received inconsistent result metadata."));
                 }

@@ -1,7 +1,9 @@
 //! Writes whose rows go to two places: a statement with two OUTPUT clauses,
 //! and an INSERT that reads the OUTPUT rows of a nested write.
 use super::*;
-use pockettsql_parser::{NestedWrite, OutputClause, SelectItem};
+use super::write_candidate::{fails_on_a_row, stops_at_constraint};
+use pockettsql_catalog::TableMeta;
+use pockettsql_parser::{InsertSource, NestedWrite, OutputClause, SelectItem, TopClause};
 
 /// The column between the lists of two OUTPUT clauses.
 const BETWEEN: &str = "__pql_client";
@@ -16,7 +18,139 @@ fn output_of(stmt: &mut Stmt) -> Option<&mut OutputClause> {
     }
 }
 
+fn top_of(stmt: &mut Stmt) -> Option<&mut Option<TopClause>> {
+    match stmt {
+        Stmt::Insert(i) => Some(&mut i.top),
+        Stmt::Update(u) => Some(&mut u.top),
+        Stmt::Delete(d) => Some(&mut d.top),
+        Stmt::Merge(m) => Some(&mut m.top),
+        _ => None,
+    }
+}
+
+/// Whether the rows of OUTPUT go to the client.
+pub(super) fn sends_rows(output: &Option<OutputClause>) -> bool {
+    output.as_ref().is_some_and(|out| out.into_table.is_none() || !out.client.is_empty())
+}
+
 impl Session {
+    /// The server sends the rows of OUTPUT while it writes. Before an error the
+    /// client has its columns and the rows before the one that failed.
+    pub(super) fn first_bad_row(&mut self, stmt: &Stmt, mut error: SqlError, outputs: &mut Vec<ExecOutput>) -> Result<SqlError, SqlError> {
+        let (output, target) = match stmt {
+            Stmt::Insert(i) => (&i.output, None),
+            Stmt::Update(u) => (&u.output, Some(&u.target)),
+            Stmt::Delete(d) => (&d.output, None),
+            Stmt::Merge(m) => (&m.output, None),
+            _ => return Ok(error),
+        };
+        if self.finds_bad_row || !fails_on_a_row(&error) || self.transaction.doomed() { return Ok(error) }
+        let sends = sends_rows(output);
+        if sends && self.sent_rows.is_none() || !sends && !stops_at_constraint(&error) && !self.failed_at_start.get()
+            && match target {
+                Some(name) if name.parts.len() < 3 => match self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())? {
+                    Some(table) => self.has_constraint(&table)?,
+                    None => false,
+                },
+                _ => false,
+            }
+        {
+            let (_, first) = self.rows_until_error(stmt, None, &error)?;
+            if let Some(first) = first { error = first }
+        }
+        if let Some(set) = self.sent_rows.take().filter(|_| sends) {
+            outputs.push(ExecOutput::Unfinished(set));
+        }
+        Ok(error)
+    }
+
+    /// Nothing has counted the rows of the failed write. Repeat it with TOP to
+    /// find the row that fails, and its error if an earlier row breaks another
+    /// rule. A trigger or a sequence must not run again.
+    pub(super) fn rows_until_error(
+        &mut self, stmt: &Stmt, target: Option<&TableMeta>, error: &SqlError,
+    ) -> Result<(i64, Option<SqlError>), SqlError> {
+        // A later row costs more time than its exact number is worth.
+        const LIMIT: i64 = 4096;
+        let rows = match stmt {
+            Stmt::Insert(InsertStmt { source: InsertSource::Values(rows), .. }) => i64::try_from(rows.len()).unwrap_or(LIMIT).min(LIMIT),
+            Stmt::Insert(InsertStmt { source: InsertSource::Exec(_), .. }) => return Ok((1, None)),
+            _ => LIMIT,
+        };
+        let shown = format!("{stmt:?}");
+        if shown.contains("NextValueFor") || matches!(stmt, Stmt::Update(u) if !u.var_assignments.is_empty()) {
+            return Ok((1, None));
+        }
+        if let Some(table) = target
+            && (self.table_has_triggers(table, TriggerEvent::Insert)? || self.cascade_fires_triggers(table.object_id)?
+                || table.columns.iter().any(|c| c.default_expr.as_ref().is_some_and(|d| d.contains("NEXT VALUE FOR"))))
+        {
+            return Ok((1, None));
+        }
+        let sends = match stmt {
+            Stmt::Insert(i) => sends_rows(&i.output),
+            Stmt::Update(u) => sends_rows(&u.output),
+            Stmt::Delete(d) => sends_rows(&d.output),
+            Stmt::Merge(m) => sends_rows(&m.output),
+            _ => false,
+        };
+        // An UPDATE of some rows can repeat a key that all rows together do not.
+        let moves_keys = matches!(stmt, Stmt::Update(_) | Stmt::Merge(_));
+        let unique = |e: &SqlError| matches!(e.number, 2601 | 2627);
+        if rows == 1 && !sends { return Ok((1, None)) }
+        let (mut first, mut sent) = (None, None);
+        let identity = (self.last_identity, self.scope_identity);
+        let starts = self.failed_at_start.get();
+        // The rows of VALUES are computed together, and then converted and checked one by one.
+        let plain = |e: &Expr| matches!(e, Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_));
+        let computed = !stops_at_constraint(error) && error.number != 515
+            && matches!(stmt, Stmt::Insert(InsertStmt { source: InsertSource::Values(rows), .. }) if !rows.iter().flatten().all(plain));
+        self.finds_bad_row = true;
+        let mut fails = |count: i64| -> Result<bool, SqlError> {
+            let mut part = stmt.clone();
+            if let Some(top) = top_of(&mut part) {
+                *top = Some(TopClause { expr: Box::new(Expr::Int(count.to_string())), percent: false, with_ties: false });
+            }
+            let mut stored = false;
+            let undone = self.with_write_scope(true, &mut Vec::new(), |s, out| {
+                match &part {
+                    Stmt::Insert(ins) if target.is_some() => s.exec_insert_with_triggers(ins, out)?,
+                    part => drop(s.exec_stmt_inner(part, out)?),
+                }
+                stored = true;
+                sent = out.drain(..).find_map(|o| match o { ExecOutput::ResultSet(set) => Some(set), _ => None });
+                Err(SqlError::internal("Undo a repeated write."))
+            });
+            debug_assert!(undone.is_err());
+            if stored { return Ok(false) }
+            let found = undone.err();
+            if moves_keys && found.as_ref().is_some_and(unique) { return Ok(false) }
+            first = found;
+            Ok(true)
+        };
+        let found = (|| {
+            // Without a row, the write gives its columns.
+            if sends && fails(0)? || starts || computed || moves_keys && unique(error) { return Ok(0) }
+            let (mut good, mut bad) = (0, 1);
+            while !fails(bad)? {
+                good = bad;
+                if bad >= rows { return Ok(rows) }
+                bad = (bad * 2).min(rows);
+            }
+            while bad - good > 1 {
+                let middle = good + (bad - good) / 2;
+                if fails(middle)? { bad = middle } else { good = middle }
+            }
+            Ok(bad)
+        })();
+        self.finds_bad_row = false;
+        self.failed_at_start.set(starts);
+        (self.last_identity, self.scope_identity) = identity;
+        self.sent_rows = sent.filter(|_| sends);
+        let count = found?;
+        Ok((count.max(1), first.filter(|e| count > 0 && if moves_keys { e.number == 547 } else { fails_on_a_row(e) })))
+    }
+
     /// Execute a write of this kind. None is any other statement.
     pub(super) fn exec_divided_write(
         &mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>,
@@ -43,7 +177,14 @@ impl Session {
         out.items.append(&mut out.client);
         self.with_write_scope(true, outputs, |s, outputs| {
             let start = outputs.len();
-            s.exec_stmt_inner(&stmt, outputs)?;
+            if let Err(error) = s.exec_stmt_inner(&stmt, outputs) {
+                // The first list is not for the client.
+                if let Some(set) = &mut s.sent_rows && let Some(at) = set.columns.iter().position(|c| c.name == BETWEEN) {
+                    set.columns.drain(..=at);
+                    set.rows.iter_mut().for_each(|row| drop(row.drain(..=at)));
+                }
+                return Err(error);
+            }
             let set = outputs[start..].iter_mut().find_map(|out| match out {
                 ExecOutput::ResultSet(set) if set.columns.iter().any(|c| c.name == BETWEEN) => Some(set),
                 _ => None,

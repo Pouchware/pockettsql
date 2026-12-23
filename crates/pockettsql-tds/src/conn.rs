@@ -1157,7 +1157,7 @@ pub async fn handle_connection_with_limits(
                         let total_rows: usize = outputs
                             .iter()
                             .filter_map(|o| match o {
-                                ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
+                                ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => Some(rs.rows.len()),
                                 _ => None,
                             })
                             .sum();
@@ -1298,7 +1298,7 @@ pub async fn handle_connection_with_limits(
                                     let total_rows: usize = outputs
                                         .iter()
                                         .filter_map(|o| match o {
-                                            ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
+                                            ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => Some(rs.rows.len()),
                                             _ => None,
                                         })
                                         .sum();
@@ -1738,7 +1738,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
             .iter()
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
-            ExecOutput::ResultSet(rs) => {
+            ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => {
                 encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
@@ -1757,7 +1757,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                         sw.flush_full_packets().await?;
                     }
                 }
-                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
+                if matches!(out, ExecOutput::ResultSet(_)) && needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {
@@ -2021,7 +2021,7 @@ fn encode_traced(
             .iter()
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
-            ExecOutput::ResultSet(rs) => {
+            ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => {
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
                     let start = buf.len();
@@ -2037,7 +2037,7 @@ fn encode_traced(
                     }
                 }
                 // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
-                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
+                if matches!(out, ExecOutput::ResultSet(_)) && needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {

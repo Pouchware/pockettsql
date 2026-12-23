@@ -101,7 +101,7 @@ pub fn exec_outputs_to_outcomes(
         Ok(items) => {
             for item in items {
                 match item {
-                    ExecOutput::ResultSet(rs) => {
+                    ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => {
                         out.push(result_set_to_outcome(&rs, ignore_cols));
                     }
                     ExecOutput::RowCount { count, is_select } => {

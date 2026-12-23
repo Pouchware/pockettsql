@@ -78,6 +78,8 @@ impl ResultSet {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecOutput {
     ResultSet(ResultSet),
+    /// The rows that a write has sent before the error that stops it.
+    Unfinished(ResultSet),
     /// Successful completion without an affected-row count (e.g. DDL).
     Done,
     RowCount { count: u64, is_select: bool },

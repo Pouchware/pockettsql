@@ -348,6 +348,12 @@ pub struct Session {
     trigger_depth: u8,
     /// An INSERT reads the OUTPUT rows of the current write.
     pub(crate) nested_write: bool,
+    /// The rows of OUTPUT before the row that fails, for the client.
+    sent_rows: Option<ResultSet>,
+    /// A failed write runs again to find its first bad row.
+    finds_bad_row: bool,
+    /// The last write failed on a constant, before its first row.
+    failed_at_start: std::cell::Cell<bool>,
     /// Savepoints of statements that have not ended.
     open_boundaries: u32,
     /// The table functions whose bodies run now.
@@ -908,6 +914,9 @@ impl Session {
             known_texts: RefCell::default(),
             trigger_depth: 0,
             nested_write: false,
+            sent_rows: None,
+            finds_bad_row: false,
+            failed_at_start: std::cell::Cell::new(false),
             open_boundaries: 0,
             function_depth: 0,
             nestlevel: 0,

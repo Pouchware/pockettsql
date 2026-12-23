@@ -96,6 +96,15 @@ impl Session {
             .and_then(|mut stmt| stmt.query_row([table.object_id], |row| row.get(0))).map_err(|e| self.map_sqlite_err(e))
     }
 
+    /// Whether a row can break a constraint of the table.
+    pub(super) fn has_constraint(&self, table: &TableMeta) -> Result<bool, SqlError> {
+        // The catalog does not list the constraints of temporary tables.
+        Ok(table.object_id <= 0 || self.has_foreign_key(table)? || self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 0)
+                 OR EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND is_disabled = 0)")
+            .and_then(|mut stmt| stmt.query_row([table.object_id], |row| row.get(0))).map_err(|e| self.map_sqlite_err(e))?)
+    }
+
     /// The server checks each row completely before it writes the next one, and
     /// SQLite checks foreign keys at the end. After another broken constraint,
     /// look for a foreign key that a row before the failed one breaks. The

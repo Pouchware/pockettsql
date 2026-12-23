@@ -5448,7 +5448,24 @@ An OUTPUT list reads a column only through `inserted`, `deleted` or the name of 
 error 207, a subquery is 10705 and `*` is 102.
 
 Known differences: some errors that the server finds before the batch starts come from the statement itself, such as a wrong
-list for a temporary table. The server sends the columns of the list, and the rows before the one that fails, before an error.
+list for a temporary table.
+
+## The first row that fails
+
+Measured with SQL Server 2022.
+
+The server writes and checks one row after the other. A write with OUTPUT that fails has sent the columns and the rows
+before the bad row. `INSERT … EXEC` stores these rows, although the inner write is undone. The first bad row gives the error, so
+`INSERT t VALUES (1, 1), (1, 1), (9, NULL)` fails with 2627 and not with 515. Expressions such as `1/0` in VALUES are computed
+before the first row, and constants such as `'x'` for an int are converted row by row.
+
+SQLite reports only the error. A failed write therefore runs again with TOP, in a scope that is undone, to find the first bad row
+among the first 4096. This happens only for a write that sends rows to the client or whose table has a constraint.
+
+Known differences: an UPDATE that repeats a key sends no rows, and its duplicate does not hide the error of a later row. No rows are
+sent by an UPDATE that also assigns a variable, by a write that calls `NEXT VALUE FOR` or by `INSERT … OUTPUT … EXEC`. The server can
+sort the rows of `INSERT … SELECT` by the clustered key, and ignores an ORDER BY that changes no value, so other rows can come first.
+For a value that is too long for a temporary table, the server gives 2628 or 8152 for the same statement; it is always 2628 here.
 
 ## GENERATE_SERIES
 

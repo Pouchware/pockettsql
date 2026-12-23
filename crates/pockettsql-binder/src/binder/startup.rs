@@ -27,6 +27,8 @@ pub(crate) struct Startup {
     projected: Vec<Option<String>>,
     /// The derived columns that the last query could read, if its constants count.
     last: Option<Vec<(String, String)>>,
+    /// The columns that are not NULL in the rows of the last query.
+    known: Vec<String>,
 }
 
 /// The positions of the constants when the binding of a query started.
@@ -86,7 +88,7 @@ impl Startup {
 
     pub(super) fn add_order(&mut self, order: &str) {
         if let Some(columns) = &self.last {
-            self.found.extend(constants(order));
+            self.found.extend(constants(&without_replacements(order, &self.known)));
             self.found.extend(used(columns, &[order]));
         }
     }
@@ -120,6 +122,12 @@ impl BindContext<'_> {
             self.startup.found.truncate(mark.found);
             return Ok(());
         }
+        let conditions = conditions(level.query);
+        let computed = computed_rows(level.query, level.scope);
+        self.startup.known = not_null(&conditions, level.scope);
+        self.startup.known.extend_from_slice(&computed);
+        // The server computes such rows, and knows whether one meets the condition.
+        let decided = computed.iter().any(|column| level.filter.contains(column.as_str()));
         let mut before = Vec::new();
         for from in level.from {
             before.extend(join_constants(from));
@@ -133,7 +141,7 @@ impl BindContext<'_> {
             .any(|item| matches!(item, SelectItem::Expr { expr, .. } if has_aggregate(&mut expr.clone())));
         if !mark.unread && !total {
             for list in &lists {
-                after.extend(constants(list));
+                after.extend(constants(&without_replacements(list, &self.startup.known)));
             }
         }
         if !mark.unread {
@@ -142,8 +150,7 @@ impl BindContext<'_> {
         if grouped {
             after.extend(constants(level.groups));
         }
-        let conditions = conditions(level.query);
-        if never_true(&conditions, level.scope) {
+        if decided || never_true(&conditions, level.scope) {
             self.startup.found.truncate(mark.found);
             return Ok(());
         }
@@ -169,9 +176,10 @@ impl BindContext<'_> {
     pub(super) fn end_write(
         &mut self, table: &TableMeta, qualifier: &str, scope: &[ScopeColumn], filter: Option<&Expr>, texts: &[&str], subqueries: Vec<String>,
     ) -> Result<(), SqlError> {
-        let own: Vec<String> = texts.iter().flat_map(|sql| constants(sql)).collect();
         let mut list = Vec::new();
         split(filter, &mut list);
+        let known = not_null(&list, scope);
+        let own: Vec<String> = texts.iter().flat_map(|sql| constants(&without_replacements(sql, &known))).collect();
         if never_true(&list, scope) {
             self.startup.found.clear();
             return Ok(());
@@ -384,16 +392,88 @@ fn truth(e: &Expr) -> Option<bool> {
     }
 }
 
-fn never_true(conditions: &[&Expr], scope: &[ScopeColumn]) -> bool {
-    let column = |e: &Expr| {
-        let (qualifier, name) = match e {
-            Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
-            Expr::CompoundIdent(names) if names.len() > 1 => (Some(&names[names.len() - 2]), &names[names.len() - 1]),
-            _ => return None,
-        };
-        scope.iter().position(|c| c.answers_to(name)
-            && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q))))
+/// The place of a column in the scope.
+fn place(e: &Expr, scope: &[ScopeColumn]) -> Option<usize> {
+    let (qualifier, name) = match e {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+        Expr::CompoundIdent(names) if names.len() > 1 => (Some(&names[names.len() - 2]), &names[names.len() - 1]),
+        _ => return None,
     };
+    scope.iter().position(|c| c.answers_to(name)
+        && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q))))
+}
+
+/// The columns that are not NULL in a row that meets the conditions.
+fn not_null(conditions: &[&Expr], scope: &[ScopeColumn]) -> Vec<String> {
+    /// The columns that make the value NULL.
+    fn operands(e: &Expr, scope: &[ScopeColumn], found: &mut Vec<usize>) {
+        match e {
+            Expr::BinaryOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, left, right } => {
+                operands(left, scope, found);
+                operands(right, scope, found);
+            }
+            _ => found.extend(place(e, scope)),
+        }
+    }
+    fn needs(e: &Expr, scope: &[ScopeColumn], found: &mut Vec<usize>) {
+        match e {
+            Expr::BinaryOp { op: BinaryOp::And, left, right } => {
+                needs(left, scope, found);
+                needs(right, scope, found);
+            }
+            Expr::BinaryOp { op: BinaryOp::Or, left, right } => {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                needs(left, scope, &mut a);
+                needs(right, scope, &mut b);
+                found.extend(a.into_iter().filter(|at| b.contains(at)));
+            }
+            Expr::BinaryOp { op: BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, left, right } => {
+                operands(left, scope, found);
+                operands(right, scope, found);
+            }
+            Expr::IsNull { expr, negated: true } | Expr::InList { expr, .. } | Expr::Between { expr, negated: false, .. }
+            | Expr::Like { expr, .. } => operands(expr, scope, found),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for condition in conditions {
+        needs(condition, scope, &mut found);
+    }
+    found.into_iter().map(|at| scope[at].sql_ref()).collect()
+}
+
+/// The columns of derived tables that read no table.
+fn computed_rows(query: &QuerySpec, scope: &[ScopeColumn]) -> Vec<String> {
+    fn computed(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Query(query) => query.from.is_empty() && query.projection.iter()
+                .all(|item| matches!(item, SelectItem::Expr { expr, .. } if reads_nothing(&mut expr.clone()))),
+            SetExpr::SetOp { left, right, .. } => computed(left) && computed(right),
+            SetExpr::Parenthesized(select) => select.ctes.is_empty() && computed(&select.body),
+        }
+    }
+    let aliases: Vec<&String> = query.from.iter().flat_map(TableRef::relations).filter_map(|relation| match relation {
+        TableFactor::Values { rows, alias, .. } if rows.iter().flatten().all(|e| reads_nothing(&mut e.clone())) => Some(alias),
+        TableFactor::Derived { query, alias, .. } if query.ctes.is_empty() && computed(&query.body) => Some(alias),
+        _ => None,
+    }).collect();
+    scope.iter().filter(|c| c.qualifier.as_deref().is_some_and(|q| aliases.iter().any(|alias| alias.same_name(q))))
+        .map(ScopeColumn::sql_ref).collect()
+}
+
+/// The text where ISNULL of these columns is lazy. The server drops its replacement.
+fn without_replacements<'t>(sql: &'t str, known: &[String]) -> std::borrow::Cow<'t, str> {
+    let mut text = std::borrow::Cow::Borrowed(sql);
+    if !sql.contains("ifnull(") { return text }
+    for column in known {
+        text = text.replace(&format!("ifnull({column},"), &format!("COALESCE({column},")).into();
+    }
+    text
+}
+
+fn never_true(conditions: &[&Expr], scope: &[ScopeColumn]) -> bool {
+    let column = |e: &Expr| place(e, scope);
     let is_null = |e: &Expr, wanted: bool| matches!(e, Expr::IsNull { expr, negated } if *negated != wanted
         && column(expr).is_some_and(|at| !scope[at].nullable));
     // The range that the conditions leave to a column.

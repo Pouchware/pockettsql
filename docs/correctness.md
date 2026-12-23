@@ -5410,14 +5410,17 @@ The server does not evaluate the constants
 - of a query that compares a unique key of every table with constants for equality;
 - of a query with a condition that is never true, such as `1 = 0`, `c = NULL` or `c = 1 AND c = 2`, or with `TOP 0`;
 - of a query without FROM, before a row needs it;
-- inside `CASE`, `COALESCE`, `NULLIF`, `IIF` and `CHOOSE` if the expression reads a column. `ISNULL` evaluates both arguments;
+- inside `CASE`, `COALESCE`, `NULLIF`, `IIF` and `CHOOSE` if the expression reads a column. `ISNULL` evaluates both arguments,
+  unless its first is a column that is NOT NULL or that a condition such as `c > 7` keeps from being NULL;
+- that a condition on the rows of `VALUES` or of a `SELECT` without FROM removes, since the server computes these rows;
 - in the select list of `EXISTS`, and in columns of a derived table, CTE or view that nothing reads;
 - in the arguments of aggregates without `GROUP BY`;
 - in the conditions of `IF` and `WHILE`.
 
 Known differences: a `MERGE` with one action, the `OUTPUT` list of a write, `APPLY (VALUES …)` and a conversion that `UNION`
 adds do not evaluate their constants first. `COUNT(1/0)` fails, and the server counts the rows. The server gives 8152 for some
-constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A cursor
+constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A condition
+on the rows of `VALUES` can still fail for a constant next to it, and never fails before the first row. A cursor
 fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true.
 
 ## GENERATE_SERIES

@@ -1082,9 +1082,13 @@ fn lower_call_body(
             } else {
                 arg_sqls[1].clone()
             };
+            // The server drops the replacement of a column that is not NULL. Otherwise
+            // ISNULL is not lazy, unlike COALESCE, and `startup` tells them by the name.
+            let dropped = !first_nullable
+                && matches!(args[0], FunctionArg::Expr(Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)));
+            let function = if dropped { "COALESCE" } else { "ifnull" };
             BoundExpr {
-                // IFNULL is not lazy for the server, unlike COALESCE.
-                sql: format!("ifnull({}, {fallback})", arg_sqls[0]),
+                sql: format!("{function}({}, {fallback})", arg_sqls[0]),
                 sql_type: target.clone(),
                 nullable: first_nullable && replacement_nullable(&args[1], replacement, target, nullable_iif_branch),
             }

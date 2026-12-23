@@ -63,6 +63,24 @@ fn some_constants_are_not_evaluated() {
     ]);
 }
 
+/// The server drops the replacement of a value that cannot be NULL.
+#[test]
+fn isnull_drops_the_replacement_of_a_known_value() {
+    check(&[
+        ("SELECT ISNULL(id, 1/0) FROM dbo.w", 0),
+        ("SELECT ISNULL(id, 'x') FROM dbo.w WHERE id > 7", 0),
+        ("SELECT ISNULL(q, 1/0) FROM dbo.e WHERE q > 7", 0),
+        ("SELECT ISNULL(q, 1/0) FROM dbo.e WHERE q = 1 OR q = 2", 0),
+        ("SELECT ISNULL(q, 1/0) FROM dbo.e WHERE q = 1 OR r = 2", 8134),
+        ("SELECT ISNULL(e.q, 1/0) FROM dbo.e e JOIN dbo.w w ON w.id = e.q", 0),
+        ("UPDATE dbo.e SET r = ISNULL(q, 1/0) WHERE q > 1", 0),
+        ("SELECT ISNULL(n, 'bad') FROM (VALUES (CAST(1 AS decimal(6,2)))) t(n)", 0),
+        ("DECLARE @v int = 1; SELECT ISNULL(n, 1/0) FROM (SELECT @v AS n) t", 0),
+        ("SELECT 1/0 FROM (VALUES (1), (2)) t(n) WHERE n > 7", 0),
+        ("SELECT 1/0 FROM dbo.e CROSS JOIN (VALUES (1)) t(n)", 8134),
+    ]);
+}
+
 /// A plan that is kept must not hide the error of a later value.
 #[test]
 fn a_later_value_is_evaluated_again() {

@@ -583,6 +583,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
             where_clause: None,
             group_by: Vec::new(),
             group_by_sets: None,
+            group_all: false,
             having: None,
             window_defs: Vec::new(),
         }),

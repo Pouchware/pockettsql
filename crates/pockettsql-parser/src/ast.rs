@@ -1042,6 +1042,8 @@ pub struct QuerySpec {
     pub where_clause: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub group_by_sets: Option<Vec<Vec<Expr>>>,
+    /// GROUP BY ALL also returns the groups that WHERE leaves empty.
+    pub group_all: bool,
     pub having: Option<Expr>,
     pub window_defs: Vec<NamedWindow>,
 }

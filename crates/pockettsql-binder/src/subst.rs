@@ -290,6 +290,7 @@ fn subst_set_expr(se: &SetExpr, map: &HashMap<String, Expr>) -> SetExpr {
             from: q.from.iter().map(|tr| subst_table_ref(tr, map)).collect(),
             where_clause: q.where_clause.as_ref().map(|w| subst_expr(w, map)),
             group_by: q.group_by.iter().map(|g| subst_expr(g, map)).collect(),
+            group_all: q.group_all,
             group_by_sets: q.group_by_sets.as_ref().map(|sets| {
                 sets.iter()
                     .map(|s| s.iter().map(|g| subst_expr(g, map)).collect())

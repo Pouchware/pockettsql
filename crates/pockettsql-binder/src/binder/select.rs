@@ -341,7 +341,7 @@ pub fn lower_select_with_ctx(
     // aggregates, joins and the denominator of an outer TOP PERCENT.
     match ctx.clause {
         Clause::GroupBy => return Err(crate::expr::group_by_expression_error()),
-        Clause::Aggregate => return Err(crate::expr::nested_aggregate_error()),
+        Clause::Aggregate if !ctx.aggregates_filter => return Err(crate::expr::nested_aggregate_error()),
         _ => {}
     }
     let running = ctx.running.take();
@@ -363,6 +363,15 @@ fn lower_select(
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
     ctx.limit_recursion(stmt.max_recursion);
+    let grouped;
+    let stmt = if let SetExpr::Query(q) = &stmt.body
+        && q.group_all && let Some((query, order_by)) = grouping::with_empty_groups(q, &stmt.order_by, ctx)?
+    {
+        grouped = SelectStmt { body: SetExpr::Query(query), order_by, ..stmt.clone() };
+        &grouped
+    } else {
+        stmt
+    };
     let mut rewritten;
     // ORDER BY is owned by SelectStmt. Rewrite its window inputs along
     // with the projection before handing the body to the set binder.
@@ -988,6 +997,9 @@ fn lower_query_spec(
     outer_order_by: &[OrderByExpr],
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
+    if q.group_all && let Some((query, order)) = grouping::with_empty_groups(q, outer_order_by, ctx)? {
+        return lower_query_spec(&query, ctx, &order, rank_page);
+    }
     // A simple GROUP BY can also use GROUPING in its ORDER BY. Bind
     // this inside the grouping scope instead of the final result scope.
     let sets = q.group_by_sets.as_deref().or_else(|| {

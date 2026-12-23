@@ -5182,3 +5182,14 @@ Known differences:
 - When several constraints fail in `WITH CHECK CHECK CONSTRAINT ALL`, the error can name
   another constraint.
 - A constraint that stands between two columns of `CREATE TABLE` counts as one after them.
+- `ALTER INDEX ... DISABLE` of a clustered index of a temporary table fails with error 50000.
+- `ALTER INDEX ... SET` of a disabled index succeeds. The server reports error 1973.
+
+## GROUP BY ALL
+
+`GROUP BY ALL` with a `WHERE` clause returns also the groups without a row that meets the
+condition. The binder groups all rows and lets only the aggregates of the select list,
+`HAVING` and `ORDER BY` see the condition.
+
+- A variable assignment (`SELECT @x = COUNT(*) ... GROUP BY ALL`) with a `WHERE` clause fails
+  with error 50000. The JSON aggregates also do.

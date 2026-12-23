@@ -331,6 +331,7 @@ pub(super) fn assigned_select(assign: &SelectAssignStmt) -> SelectStmt {
             where_clause: assign.where_clause.clone(),
             group_by: assign.group_by.clone(),
             group_by_sets: assign.group_by_sets.clone(),
+            group_all: false,
             having: assign.having.clone(),
             window_defs: Vec::new(),
         }),

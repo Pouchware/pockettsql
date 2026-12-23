@@ -385,6 +385,8 @@ pub struct BindContext<'a> {
     /// The subquery belongs to a select list or HAVING, where an aggregate
     /// over an outer column is valid.
     pub(crate) in_projection: bool,
+    /// GROUP BY ALL moved a condition with a subquery into the aggregates.
+    pub(crate) aggregates_filter: bool,
 }
 
 impl<'a> BindContext<'a> {
@@ -439,6 +441,7 @@ impl<'a> BindContext<'a> {
             running: None,
             clause: Clause::Select,
             in_projection: false,
+            aggregates_filter: false,
         }
     }
 

@@ -1113,12 +1113,17 @@ impl Session {
     }
 
     pub(super) fn exec_alter_index(
-        &self,
+        &mut self,
         index_name: Option<&str>,
         table: &ObjectName,
         action: AlterIndexAction,
         ignore_dup_key: Option<bool>,
     ) -> Result<Vec<ExecOutput>, SqlError> {
+        if is_temp_or_var_obj(table) {
+            let meta = self.resolve_user_table(table).map_err(|e| ddl_target_error(e, table, 9))?;
+            self.alter_temp_index(&meta, index_name, action, ignore_dup_key)?;
+            return Ok(Vec::new());
+        }
         let mut warnings = Vec::new();
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.alter_index_inner(index_name, table, action, ignore_dup_key, &mut warnings)
@@ -1135,9 +1140,6 @@ impl Session {
         warnings: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tm = self.resolve_user_table(table).map_err(|e| ddl_target_error(e, table, 9))?;
-        if is_temp_or_var_obj(table) {
-            return self.alter_temp_index(&tm, index_name, action, ignore_dup_key);
-        }
         let mut stmt = self
             .conn
             .prepare(

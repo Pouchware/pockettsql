@@ -66,6 +66,9 @@ impl<'a> Parser<'a> {
                 };
                 let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
                     self.expect_kw("BY")?;
+                    if where_clause.is_some() && self.check_kw("ALL") {
+                        return Err(SqlError::internal("GROUP BY ALL with a WHERE clause is unsupported in a variable assignment."));
+                    }
                     self.parse_group_by()?
                 } else {
                     (Vec::new(), None)
@@ -666,11 +669,10 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let mut group_all = false;
         let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
-            if where_clause.is_some() && self.check_kw("ALL") {
-                return Err(self.syntax_err("GROUP BY ALL with a WHERE clause is not supported."));
-            }
+            group_all = self.check_kw("ALL");
             self.parse_group_by()?
         } else {
             (Vec::new(), None)
@@ -704,6 +706,7 @@ impl<'a> Parser<'a> {
             where_clause,
             group_by,
             group_by_sets,
+            group_all,
             having,
             window_defs,
         })
@@ -714,7 +717,7 @@ impl<'a> Parser<'a> {
         // GROUPING SETS concatenates alternatives, preserving duplicates.
         let mut fixed = Vec::new();
         let mut product: Option<Vec<Vec<Expr>>> = None;
-        let _ = self.eat_kw("ALL");
+        let all = self.eat_kw("ALL");
         loop {
             let alternatives = if self.check_kw("GROUPING") && self.check_kw_at(1, "SETS") {
                 self.pos += 2;
@@ -772,6 +775,10 @@ impl<'a> Parser<'a> {
             product = Some(Self::grouping_sets(units, cube)?);
         }
         let Some(mut sets) = product else { return Ok((fixed, None)); };
+        if all {
+            return Err(SqlError::new(1028, 15, 1,
+                "The CUBE, ROLLUP, and GROUPING SETS constructs are not allowed in a GROUP BY ALL clause."));
+        }
         Self::check_group_width(fixed.len())?;
         let mut keys = fixed.clone();
         for set in &mut sets {

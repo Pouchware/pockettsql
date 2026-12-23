@@ -143,6 +143,52 @@ pub(super) fn has_aggregate(e: &mut Expr) -> bool {
     is_aggregate(e) || parts(e).into_iter().any(has_aggregate)
 }
 
+/// GROUP BY ALL makes the groups before WHERE. Only the aggregates see the
+/// condition, so that a group without a row that meets it stays.
+pub(super) fn with_empty_groups(
+    q: &QuerySpec, order_by: &[OrderByExpr], ctx: &mut BindContext<'_>,
+) -> Result<Option<(QuerySpec, Vec<OrderByExpr>)>, SqlError> {
+    let Some(condition) = &q.where_clause else { return Ok(None) };
+    ctx.aggregates_filter |= has_subquery(&mut condition.clone());
+    let mut query = q.clone();
+    query.group_all = false;
+    query.where_clause = None;
+    let mut order = order_by.to_vec();
+    let items = query.projection.iter_mut().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    for e in items.chain(&mut query.having).chain(order.iter_mut().map(|o| &mut o.expr)) {
+        restrict(e, condition)?;
+    }
+    Ok(Some((query, order)))
+}
+
+/// Let every aggregate of the expression read only rows that meet the condition.
+fn restrict(e: &mut Expr, condition: &Expr) -> Result<(), SqlError> {
+    if !is_aggregate(e) {
+        return parts(e).into_iter().try_for_each(|part| restrict(part, condition));
+    }
+    let when = |value: Expr| Expr::Case { operand: None, when_clauses: vec![(condition.clone(), value)], else_clause: None };
+    let Expr::FunctionCall { args, within_group, .. } = e else {
+        return Err(SqlError::internal("GROUP BY ALL with a WHERE clause is unsupported with this aggregate function."));
+    };
+    if let Some(order) = within_group.as_mut().filter(|_| args.len() == 1) {
+        // The value of a percentile stands in WITHIN GROUP.
+        for o in order {
+            o.expr = when(o.expr.clone());
+        }
+        return Ok(());
+    }
+    if let Some(first) = args.first_mut() {
+        *first = FunctionArg::Expr(when(match first {
+            FunctionArg::Expr(value) => value.clone(),
+            FunctionArg::Star => Expr::Int("1".into()),
+        }));
+    }
+    Ok(())
+}
+
 /// Two calls of a window function are never the same expression.
 pub(super) fn has_window(e: &mut Expr) -> bool {
     matches!(e, Expr::FunctionCall { over: Some(_), .. }) || parts(e).into_iter().any(has_window)

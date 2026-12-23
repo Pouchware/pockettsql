@@ -16,6 +16,9 @@ pub(super) struct TempDefinition {
     pub indexes: Vec<CreateIndexStmt>,
     /// Names of statistics made by CREATE STATISTICS.
     pub statistics: Vec<String>,
+    /// Constraints that NOCHECK or DISABLE took out of storage.
+    pub disabled: Vec<TableConstraint>,
+    pub disabled_indexes: Vec<CreateIndexStmt>,
 }
 
 type CopyRows<'a> = &'a dyn Fn(&Session, &TableMeta) -> Result<(), SqlError>;
@@ -59,7 +62,7 @@ impl TempDefinition {
     /// Give a name to every constraint that a statement can report.
     pub(super) fn named(table: &str, object_id: i64, columns: &[ColumnDef], constraints: &[TableConstraint]) -> Self {
         let table = catalog_name(table, object_id);
-        let mut definition = Self { columns: columns.to_vec(), constraints: constraints.to_vec(), indexes: Vec::new(), statistics: Vec::new() };
+        let mut definition = Self { columns: columns.to_vec(), constraints: constraints.to_vec(), ..Self::default() };
         definition.constraints.retain(|constraint| match constraint {
             TableConstraint::Index(inline) => {
                 definition.indexes.push(inline.on(ObjectName::single(table.as_str())));
@@ -140,7 +143,7 @@ impl Edit {
         let uses = |expr: &Expr| temp_expression_sql(expr, &others, &session.conn).is_err()
             && temp_expression_sql(expr, columns, &session.conn).is_ok();
         let mut found = Vec::new();
-        for index in &self.definition.indexes {
+        for index in self.definition.indexes.iter().chain(&self.definition.disabled_indexes) {
             let keyed = index.columns.iter().any(|c| match &c.expr {
                 Expr::Ident(name) | Expr::QuotedIdent(name) => same(name, column),
                 Expr::CompoundIdent(parts) => parts.last().is_some_and(|name| same(name, column)),
@@ -161,7 +164,7 @@ impl Edit {
             }
             if c.check_expr.as_ref().is_some_and(uses) { found.push((Dependent::Value, object(&c.check_constraint_name))); }
         }
-        for constraint in &self.definition.constraints {
+        for constraint in self.definition.constraints.iter().chain(&self.definition.disabled) {
             match constraint {
                 TableConstraint::PrimaryKey { name, columns, .. } | TableConstraint::Unique { name, columns, .. }
                     if columns.iter().any(|c| same(c, column)) => found.push((Dependent::Key, object(name))),
@@ -261,15 +264,18 @@ impl Edit {
 
     fn drop_constraint(&mut self, name: &str) -> bool {
         let named = |n: &Option<String>| n.as_deref().is_some_and(|n| same(n, name));
-        let before = self.definition.constraints.len();
-        self.definition.constraints.retain(|c| match c {
+        let held = |c: &TableConstraint| match c {
             TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. }
             | TableConstraint::ForeignKey { name, .. } | TableConstraint::Check { name, .. }
             | TableConstraint::Default { name, .. } => !named(name),
             TableConstraint::Index(_) => true,
-        });
-        if self.definition.constraints.len() != before {
-            return true;
+        };
+        for list in [&mut self.definition.constraints, &mut self.definition.disabled] {
+            let before = list.len();
+            list.retain(held);
+            if list.len() != before {
+                return true;
+            }
         }
         for c in &mut self.definition.columns {
             if c.is_primary_key && named(&c.pk_constraint_name) {
@@ -291,6 +297,113 @@ impl Edit {
             return true;
         }
         false
+    }
+
+    /// ALTER TABLE NOCHECK and CHECK CONSTRAINT.
+    fn toggle(&mut self, only: Option<&str>, enable: bool, validate: bool) -> Result<(), SqlError> {
+        let chosen = |name: &Option<String>| only.is_none_or(|only| name.as_deref().is_some_and(|n| same(n, only)));
+        let definition = &mut self.definition;
+        let mut checks: Vec<TableConstraint> = Vec::new();
+        for column in &mut definition.columns {
+            if column.check_expr.is_some() && chosen(&column.check_constraint_name) {
+                checks.extend(column.check_expr.take().map(|expr| TableConstraint::Check { name: column.check_constraint_name.take(), expr }));
+            }
+        }
+        for list in [&mut definition.constraints, &mut definition.disabled] {
+            let (found, kept) = std::mem::take(list).into_iter()
+                .partition(|c| matches!(c, TableConstraint::Check { name, .. } if chosen(name)));
+            *list = kept;
+            let found: Vec<TableConstraint> = found;
+            checks.extend(found);
+        }
+        if let Some(name) = only.filter(|_| checks.is_empty()) {
+            let known = definition.columns.iter()
+                .flat_map(|c| [c.pk_constraint_name.as_ref(), c.uq_constraint_name.as_ref(), c.default_metadata.as_ref().and_then(|d| d.name.as_ref())])
+                .chain(definition.constraints.iter().chain(&definition.disabled).map(|c| match c {
+                    TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } | TableConstraint::Default { name, .. } => name.as_ref(),
+                    _ => None,
+                })).flatten().any(|n| same(n, name));
+            let error = if known {
+                SqlError::new(11415, 16, 1, format!(
+                    "Object '{name}' cannot be disabled or enabled. This action applies only to foreign key and check constraints."))
+            } else {
+                SqlError::new(4917, 16, 0, format!("Constraint '{name}' does not exist."))
+            };
+            return Err(error.followed_by(SqlError::new(4916, 16, 0, "Could not enable or disable the constraint. See previous errors.")));
+        }
+        if enable && validate {
+            self.checks.extend(checks.iter().filter_map(|c| match c {
+                TableConstraint::Check { name, expr } => Some((name.clone().unwrap_or_default(), expr.clone())),
+                _ => None,
+            }));
+        }
+        if enable { &mut definition.constraints } else { &mut definition.disabled }.extend(checks);
+        Ok(())
+    }
+
+    /// ALTER INDEX DISABLE. Return false if a clustered index is among them.
+    fn disable_indexes(&mut self, only: Option<&str>) -> bool {
+        let chosen = |name: Option<&str>| only.is_none_or(|only| name.is_some_and(|n| same(n, only)));
+        let definition = &mut self.definition;
+        for column in &mut definition.columns {
+            if column.is_primary_key && chosen(column.pk_constraint_name.as_deref()) {
+                if column.pk_clustered != Some(false) {
+                    return false;
+                }
+                column.is_primary_key = false;
+                column.nullable = Some(false);
+                definition.disabled.push(TableConstraint::PrimaryKey {
+                    name: column.pk_constraint_name.take(), columns: vec![column.name.clone()], clustered: Some(false),
+                    descending: vec![false], ignore_dup_key: column.ignore_dup_key, data_space: None,
+                });
+            } else if column.is_unique && chosen(column.uq_constraint_name.as_deref()) {
+                if column.uq_clustered {
+                    return false;
+                }
+                column.is_unique = false;
+                definition.disabled.push(TableConstraint::Unique {
+                    name: column.uq_constraint_name.take(), columns: vec![column.name.clone()], clustered: Some(false),
+                    descending: vec![false], ignore_dup_key: column.ignore_dup_key, data_space: None,
+                });
+            }
+        }
+        for constraint in std::mem::take(&mut definition.constraints) {
+            let clustered = match &constraint {
+                TableConstraint::PrimaryKey { name, clustered, .. } if chosen(name.as_deref()) => *clustered != Some(false),
+                TableConstraint::Unique { name, clustered, .. } if chosen(name.as_deref()) => *clustered == Some(true),
+                _ => {
+                    definition.constraints.push(constraint);
+                    continue;
+                }
+            };
+            if clustered {
+                return false;
+            }
+            definition.disabled.push(constraint);
+        }
+        for index in std::mem::take(&mut definition.indexes) {
+            if !chosen(Some(&index.name)) {
+                definition.indexes.push(index);
+            } else if index.clustered {
+                return false;
+            } else {
+                definition.disabled_indexes.push(index);
+            }
+        }
+        true
+    }
+
+    /// ALTER INDEX REBUILD.
+    fn enable_indexes(&mut self, only: Option<&str>) {
+        let chosen = |name: Option<&str>| only.is_none_or(|only| name.is_some_and(|n| same(n, only)));
+        let definition = &mut self.definition;
+        for constraint in std::mem::take(&mut definition.disabled) {
+            let back = matches!(&constraint, TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } if chosen(name.as_deref()));
+            if back { &mut definition.constraints } else { &mut definition.disabled }.push(constraint);
+        }
+        for index in std::mem::take(&mut definition.disabled_indexes) {
+            if chosen(Some(&index.name)) { &mut definition.indexes } else { &mut definition.disabled_indexes }.push(index);
+        }
     }
 
     fn apply(&mut self, session: &Session, action: &AlterTableAction, table: &TableMeta, populated: bool) -> Result<(), SqlError> {
@@ -336,6 +449,10 @@ impl Edit {
                     SqlError::new(3727, 16, 0, "Could not drop constraint. See previous errors."),
                 ]).map_or(Ok(()), Err)
             }
+            AlterTableAction::ToggleConstraint { with_check, enable, constraint } =>
+                self.toggle(constraint.as_deref(), *enable, *with_check == Some(true)),
+            // The new storage is the rebuilt table.
+            AlterTableAction::Rebuild { .. } => Ok(()),
             _ => Err(SqlError::internal("This ALTER TABLE action is unsupported for a temporary table.")),
         }
     }
@@ -346,27 +463,46 @@ impl Session {
     fn temp_index_names(&self, table: &TableMeta) -> Result<Vec<String>, SqlError> {
         let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Ok(Vec::new()) };
         let columns = definition.columns.iter().flat_map(|c| [&c.pk_constraint_name, &c.uq_constraint_name]).flatten();
-        let keys = definition.constraints.iter().filter_map(|c| match c {
+        let keys = definition.constraints.iter().chain(&definition.disabled).filter_map(|c| match c {
             TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_ref(),
             _ => None,
         });
         let indexes = self.live_temp_indexes(table, &definition.indexes)?;
-        Ok(columns.chain(keys).cloned().chain(indexes.into_iter().map(|i| i.name)).collect())
+        Ok(columns.chain(keys).cloned().chain(indexes.into_iter().map(|i| i.name))
+            .chain(definition.disabled_indexes.iter().map(|i| i.name.clone())).collect())
     }
 
-    /// SQLite keeps its indexes in order, so there is nothing to rebuild.
+    /// SQLite keeps its indexes in order, so that only a disabled one is built again.
     pub(super) fn alter_temp_index(
-        &self, table: &TableMeta, index: Option<&str>, action: AlterIndexAction, ignore_dup_key: Option<bool>,
+        &mut self, table: &TableMeta, index: Option<&str>, action: AlterIndexAction, ignore_dup_key: Option<bool>,
     ) -> Result<(), SqlError> {
         if let Some(name) = index
             && !self.temp_index_names(table)?.iter().any(|known| same(known, name))
         {
             return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{name}'.")));
         }
-        if action == AlterIndexAction::Disable || ignore_dup_key.is_some() {
-            return Err(SqlError::internal("This ALTER INDEX action is unsupported for a temporary table."));
+        let unsupported = || SqlError::internal("This ALTER INDEX action is unsupported for a temporary table.");
+        if ignore_dup_key.is_some() {
+            return Err(unsupported());
         }
-        Ok(())
+        let mut edit = self.temp_edit(table)?;
+        let held = edit.definition.disabled.len() + edit.definition.disabled_indexes.len();
+        match action {
+            AlterIndexAction::Disable => if !edit.disable_indexes(index) {
+                return Err(unsupported());
+            },
+            AlterIndexAction::Rebuild => edit.enable_indexes(index),
+            _ => return Ok(()),
+        }
+        if held == edit.definition.disabled.len() + edit.definition.disabled_indexes.len() {
+            return Ok(());
+        }
+        self.replace_temp_table(table.clone(), &edit).map_err(|error| if error.number == 1505 {
+            let message = error.message.replacen(&format!("'tempdb.{}'", table.table_name), &format!("'dbo.{}'", padded_name(table)), 1);
+            SqlError::new(1505, 16, 1, message).with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite)
+        } else {
+            error
+        })
     }
 
     /// Return false when the table is not a temporary one.
@@ -540,24 +676,33 @@ impl Session {
         let key = stmt.name.table_name().name_key();
         let old = self.temp_tables.get(&key).cloned().ok_or_else(|| SqlError::new(4902, 16, 1, format!(
             "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", stmt.name.table_name())))?;
-        let mut definition = self.temp_definitions.get(&old.physical_name).cloned()
-            .ok_or_else(|| SqlError::internal("Missing temporary table definition."))?;
-        definition.indexes = self.live_temp_indexes(&old, &definition.indexes)?;
         let populated: bool = self.conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM temp.{})", sqlite_ident(&old.physical_name)), [], |r| r.get(0),
         ).map_err(|e| self.map_sqlite_err(e))?;
-        let mut edit = Edit {
-            origins: definition.columns.iter().map(|c| Some(c.name.clone())).collect(),
-            definition,
-            checks: Vec::new(),
-        };
+        let mut edit = self.temp_edit(&old)?;
         for action in &stmt.actions {
             edit.apply(self, action, &old, populated)?;
         }
+        self.replace_temp_table(old, &edit)
+    }
 
+    /// The present declaration of a table, to be changed.
+    fn temp_edit(&self, table: &TableMeta) -> Result<Edit, SqlError> {
+        let mut definition = self.temp_definitions.get(&table.physical_name).cloned()
+            .ok_or_else(|| SqlError::internal("Missing temporary table definition."))?;
+        definition.indexes = self.live_temp_indexes(table, &definition.indexes)?;
+        Ok(Edit {
+            origins: definition.columns.iter().map(|c| Some(c.name.clone())).collect(),
+            definition,
+            checks: Vec::new(),
+        })
+    }
+
+    fn replace_temp_table(&mut self, old: TableMeta, edit: &Edit) -> Result<(), SqlError> {
+        let key = old.table_name.name_key();
         self.conn.execute_batch("SAVEPOINT __pql_temp_alter").map_err(|e| self.map_sqlite_err(e))?;
         self.temp_tables.remove(&key);
-        let result = self.rebuild_temp_table(&old, &edit);
+        let result = self.rebuild_temp_table(&old, edit);
         let end = if result.is_ok() { "RELEASE __pql_temp_alter" }
             else { "ROLLBACK TO __pql_temp_alter; RELEASE __pql_temp_alter" };
         let ended = self.conn.execute_batch(end).map_err(|e| self.map_sqlite_err(e));
@@ -612,6 +757,8 @@ impl Session {
         if let Some(stored) = self.temp_definitions.get_mut(&new.physical_name) {
             stored.indexes.clone_from(&definition.indexes);
             stored.statistics.clone_from(&definition.statistics);
+            stored.disabled.clone_from(&definition.disabled);
+            stored.disabled_indexes.clone_from(&definition.disabled_indexes);
         }
         self.refresh_temp_ignored_keys(&new)?;
         let table = sqlite_ident(&new.physical_name);

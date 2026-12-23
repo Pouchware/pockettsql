@@ -282,6 +282,7 @@ pub(super) fn build_target_select(
             where_clause: where_clause.clone(),
             group_by: Vec::new(),
             group_by_sets: None,
+            group_all: false,
             having: None,
             window_defs: Vec::new(),
         }),

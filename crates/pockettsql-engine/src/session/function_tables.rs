@@ -290,6 +290,7 @@ pub(super) fn query(projection: Vec<SelectItem>, from: Vec<TableRef>, where_clau
             where_clause,
             group_by: Vec::new(),
             group_by_sets: None,
+            group_all: false,
             having: None,
             window_defs: Vec::new(),
         }),

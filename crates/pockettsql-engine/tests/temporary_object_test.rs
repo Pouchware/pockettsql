@@ -73,3 +73,18 @@ fn index_and_statistics_statements_find_their_target() {
         }
     }
 }
+
+#[test]
+fn constraints_and_indexes_of_a_temporary_table_can_be_disabled() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE #t(a int CONSTRAINT ck CHECK (a > 0), b int CONSTRAINT uq UNIQUE, c int); CREATE UNIQUE INDEX ix ON #t(c)").unwrap();
+    s.execute_batch("ALTER TABLE #t NOCHECK CONSTRAINT ck; ALTER INDEX uq ON #t DISABLE; ALTER INDEX ix ON #t DISABLE").unwrap();
+    s.execute_batch("BEGIN TRAN; INSERT #t VALUES (-1, 1, 1), (-1, 1, 1); COMMIT").unwrap();
+    assert_eq!(s.execute_batch("ALTER INDEX uq ON #t REBUILD").unwrap_err().number, 1505);
+    assert_eq!(s.execute_batch("ALTER INDEX ix ON #t REBUILD").unwrap_err().number, 1505);
+    assert_eq!(s.execute_batch("ALTER TABLE #t WITH CHECK CHECK CONSTRAINT ck").unwrap_err().number, 547);
+    s.execute_batch("DELETE TOP (1) #t; ALTER INDEX ALL ON #t REBUILD; ALTER TABLE #t CHECK CONSTRAINT ALL; ALTER TABLE #t REBUILD").unwrap();
+    assert_eq!(s.execute_batch("INSERT #t VALUES (-1, 2, 2)").unwrap_err().number, 547);
+    assert_eq!(s.execute_batch("INSERT #t VALUES (1, 1, 2)").unwrap_err().number, 2627);
+    assert_eq!(s.execute_batch("INSERT #t VALUES (1, 2, 1)").unwrap_err().number, 2601);
+}

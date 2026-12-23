@@ -465,6 +465,7 @@ impl Session {
                 where_clause: query.filter.cloned(),
                 group_by: Vec::new(),
                 group_by_sets: None,
+                group_all: false,
                 having: None,
                 window_defs: Vec::new(),
             }),

@@ -358,7 +358,7 @@ pub(super) fn register_system_udfs(
     reg_fn(conn, "tsql_current_request_id", 0, |_ctx| {
         Ok(Value::Integer(1))
     })?;
-    reg_det(conn, "tsql_square", 1, |ctx| {
+    reg_math(conn, &runtime, "tsql_square", 1, |ctx| {
             let v = ctx.get_raw(0);
             let f = match v {
                 ValueRef::Null => return Ok(Value::Null),

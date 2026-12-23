@@ -57,7 +57,8 @@ struct Policy {
 impl Policy {
     fn classify(self, error: &SqlError, is_dml: bool) -> StatementFailure {
         let runtime = matches!(error.origin,
-            ErrorOrigin::Engine | ErrorOrigin::StorageLock | ErrorOrigin::Dml | ErrorOrigin::Projection);
+            ErrorOrigin::Engine | ErrorOrigin::StorageLock | ErrorOrigin::Dml | ErrorOrigin::Projection
+                | ErrorOrigin::ExecutedRow);
         let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
@@ -67,7 +68,9 @@ impl Policy {
             Disposition::Rollback
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
-            || is_statement_terminating_error(error.number, is_dml)
+            || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
+            || (is_statement_terminating_error(error.number, is_dml)
+                && !(error.origin == ErrorOrigin::ExecutedRow && error.number == 213))
         {
             Disposition::Continue
         } else {
@@ -78,6 +81,7 @@ impl Policy {
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
             doom_if_caught: abort || (error.number != 3726 && is_batch_txn_aborting_error(error.number, is_dml))
                 || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
+                || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
             report_statement_end: is_dml && disposition != Disposition::Rollback,
             inside_trigger: false,
@@ -188,7 +192,7 @@ fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::StorageLock | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
+        ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::StorageLock | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow => {}
     }
     let num = err.number;
     matches!(

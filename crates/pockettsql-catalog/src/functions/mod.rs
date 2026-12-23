@@ -66,7 +66,8 @@ pub struct SessionRuntimeInfo {
     pub dateformat: String,
     pub arithabort: bool,
     pub arithignore: bool,
-    pub arithmetic_notice: Option<i32>,
+    /// The suppressed errors of the current statement: 1 for message 3606 and 2 for 3607.
+    pub arithmetic_notice: u8,
     /// An aggregate of the current statement has read a NULL.
     pub null_eliminated: Arc<std::sync::atomic::AtomicBool>,
     /// The current INSERT skips rows that repeat a key with IGNORE_DUP_KEY.
@@ -163,9 +164,9 @@ impl Default for SessionRuntimeInfo {
             collation: pockettsql_types::CollationInfo::server(),
             datefirst: 7,
             dateformat: "mdy".into(),
-            arithabort: true,
+            arithabort: false,
             arithignore: false,
-            arithmetic_notice: None,
+            arithmetic_notice: 0,
             null_eliminated: Arc::default(),
             ignore_duplicates: false,
             duplicates_ignored: 0,
@@ -212,7 +213,7 @@ impl Default for SessionRuntimeInfo {
             write_candidates: Vec::new(),
             running_values: Vec::new(),
             skipped_rows: std::collections::HashMap::new(),
-            options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
+            options_bitmask: 8 | 16 | 32 | 256 | 1024 | 4096,
         }
     }
 }
@@ -220,8 +221,10 @@ impl Default for SessionRuntimeInfo {
 impl SessionRuntimeInfo {
     pub(super) fn suppress_arithmetic(&mut self, number: i32) -> bool {
         if !self.arithmetic_returns_null() { return false; }
-        if !self.arithignore {
-            self.arithmetic_notice = Some(if number == 8134 { 3607 } else { 3606 });
+        if number == 3623 {
+            self.arithmetic_notice |= 4;
+        } else if !self.arithignore {
+            self.arithmetic_notice |= if number == 8134 { 2 } else { 1 };
         }
         true
     }
@@ -485,6 +488,33 @@ where
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         f,
     )
+}
+
+/// A function of approximate numbers. Its errors give NULL and a message when
+/// the session suppresses arithmetic errors.
+pub(super) fn reg_math(
+    conn: &Connection,
+    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    name: &str,
+    n_arg: i32,
+    f: impl Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<Value> + Send + 'static,
+) -> rusqlite::Result<()> {
+    let runtime = Arc::clone(runtime);
+    reg_det(conn, name, n_arg, move |ctx| {
+        let result = match f(ctx) {
+            Ok(Value::Real(x)) if x.is_infinite() =>
+                Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type float.")),
+            other => other,
+        };
+        result.or_else(|error| {
+            let number = pockettsql_types::SqlError::from_storage_function(&error.to_string()).map_or(0, |fault| fault.number);
+            if matches!(number, 3623 | 8115 | 8134) && runtime.write().suppress_arithmetic(number) {
+                Ok(Value::Null)
+            } else {
+                Err(error)
+            }
+        })
+    })
 }
 
 const GENERATED: &str = "generated_";

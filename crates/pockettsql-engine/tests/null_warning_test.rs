@@ -20,7 +20,7 @@ fn shape(s: &mut Session, sql: &str) -> String {
     out.iter().filter_map(|o| match o {
         ExecOutput::ResultSet(_) => Some('S'),
         ExecOutput::RowCount { .. } => Some('C'),
-        o if o.is_null_eliminated() => Some('N'),
+        ExecOutput::Message(m) if m.number == 8153 => Some('N'),
         _ => None,
     }).collect()
 }

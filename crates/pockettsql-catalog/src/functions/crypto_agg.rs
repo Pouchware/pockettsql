@@ -789,7 +789,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
     conn.create_scalar_function("tsql_sin", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.sin())).unwrap_or(Value::Null)))?;
     conn.create_scalar_function("tsql_cos", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.cos())).unwrap_or(Value::Null)))?;
     conn.create_scalar_function("tsql_tan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.tan())).unwrap_or(Value::Null)))?;
-    conn.create_scalar_function("tsql_cot", 1, det, |ctx| {
+    reg_math(conn, &runtime, "tsql_cot", 1, |ctx| {
         let Some(x) = value_as_f64(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
@@ -801,7 +801,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         }
         Ok(Value::Real(1.0 / t))
     })?;
-    conn.create_scalar_function("tsql_acos", 1, det, |ctx| {
+    reg_math(conn, &runtime, "tsql_acos", 1, |ctx| {
         let Some(x) = value_as_f64(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
@@ -812,7 +812,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         }
         Ok(Value::Real(x.acos()))
     })?;
-    conn.create_scalar_function("tsql_asin", 1, det, |ctx| {
+    reg_math(conn, &runtime, "tsql_asin", 1, |ctx| {
         let Some(x) = value_as_f64(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
@@ -824,7 +824,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         Ok(Value::Real(x.asin()))
     })?;
     conn.create_scalar_function("tsql_atan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.atan())).unwrap_or(Value::Null)))?;
-    conn.create_scalar_function("tsql_atn2", 2, det, |ctx| {
+    reg_math(conn, &runtime, "tsql_atn2", 2, |ctx| {
         match (value_as_f64(ctx.get_raw(0)), value_as_f64(ctx.get_raw(1))) {
             (Some(y), Some(x)) => {
                 if y == 0.0 && x == 0.0 {
@@ -846,7 +846,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
 
     // The second argument is the type of the result.
     for (name, factor) in [("tsql_degrees", 180.0 / std::f64::consts::PI), ("tsql_radians", std::f64::consts::PI / 180.0)] {
-        reg_det(conn, name, 2, move |ctx| {
+        reg_math(conn, &runtime, name, 2, move |ctx| {
             let Some(number) = value_as_f64(ctx.get_raw(0)) else { return Ok(Value::Null) };
             let ty = SqlType::deserialize_spec(ctx.get_raw(1).as_str()?).unwrap_or(SqlType::Float);
             angle(number * factor, &ty).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))

@@ -579,7 +579,11 @@ impl Session {
         // Nested statements must not inherit or consume another statement's
         // suppressed arithmetic diagnostic.
         let track = pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort);
-        let saved = if track { self.runtime.write().arithmetic_notice.take() } else { None };
+        if track {
+            // A condition was evaluated before the statement that it guards.
+            let seen = std::mem::take(&mut self.runtime.write().arithmetic_notice);
+            outputs.extend(ExecOutput::arithmetic_notices(seen));
+        }
         let first = outputs.len();
         let nulls = Arc::clone(&self.runtime.read().null_eliminated);
         let earlier = nulls.swap(false, Ordering::Relaxed);
@@ -611,12 +615,18 @@ impl Session {
             }
         }
         if track {
-            let notice = std::mem::replace(&mut self.runtime.write().arithmetic_notice, saved);
-            if let (Err(error), Some(number)) = (&mut res, notice)
-                && error.number == 515 && error.trailing_info.is_none()
-            {
-                let message = if number == 3607 { "Divide by zero occurred." } else { "Arithmetic overflow occurred." };
-                error.trailing_info = Some(Box::new(SqlError::new(number, 0, 0, message)));
+            let seen = std::mem::take(&mut self.runtime.write().arithmetic_notice);
+            let mut notices = ExecOutput::arithmetic_notices(seen);
+            match &mut res {
+                Ok(_) => {
+                    let last = matches!(outputs.last(), Some(ExecOutput::RowCount { .. } | ExecOutput::Uncounted | ExecOutput::Done));
+                    let at = if last && outputs.len() > first { outputs.len() - 1 } else { outputs.len() };
+                    outputs.splice(at..at, notices);
+                }
+                Err(error) if error.trailing_info.is_none() => if let Some(ExecOutput::Message(message)) = notices.next() {
+                    error.trailing_info = Some(message);
+                },
+                Err(_) => {}
             }
         }
         if executes && res.is_ok() && stmt_is_ddl_like(stmt) {

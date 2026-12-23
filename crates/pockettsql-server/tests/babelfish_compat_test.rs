@@ -245,7 +245,7 @@ fn babelfish_set_options_and_session_semantics() {
         )
         .unwrap(),
     );
-    assert_eq!(rs0.rows[0][0], SqlValue::Int(5496));
+    assert_eq!(rs0.rows[0][0], SqlValue::Int(5432));
     assert_eq!(rs0.rows[0][1], SqlValue::TinyInt(7));
     assert_eq!(rs0.rows[0][2], SqlValue::Int(-1));
     assert!(matches!(rs0.rows[0][3], SqlValue::Int(v) if v > 0));

@@ -106,9 +106,16 @@ impl ExecOutput {
         Self::info(8153, 0, 1, "Warning: Null value is eliminated by an aggregate or other SET operation.")
     }
 
+    /// The messages of suppressed arithmetic errors, one of each kind.
+    pub fn arithmetic_notices(seen: u8) -> impl Iterator<Item = Self> {
+        [(1, 3606, "Arithmetic overflow occurred."), (2, 3607, "Division by zero occurred."),
+            (4, 3622, "Warning: An invalid floating point operation occurred.")].into_iter()
+            .filter(move |(bit, ..)| seen & bit != 0).map(|(_, number, text)| Self::info(number, 0, 0, text))
+    }
+
     /// It stands between the rows and the end of their result set.
-    pub fn is_null_eliminated(&self) -> bool {
-        matches!(self, Self::Message(message) if message.number == 8153)
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Self::Message(message) if matches!(message.number, 3606 | 3607 | 3622 | 8153))
     }
 
     pub fn info(number: i32, severity: u8, state: u8, text: impl Into<String>) -> Self {

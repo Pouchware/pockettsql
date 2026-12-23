@@ -826,7 +826,6 @@ impl Session {
         !self.ansi_nulls
             || !self.concat_null_yields_null
             || !self.quoted_identifier
-            || !self.arithabort
             || self.arithignore
             || !self.ansi_warnings
             || self.rowcount_limit > 0

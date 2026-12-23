@@ -1757,7 +1757,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                         sw.flush_full_packets().await?;
                     }
                 }
-                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_null_eliminated())) {
+                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {
@@ -2037,7 +2037,7 @@ fn encode_traced(
                     }
                 }
                 // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
-                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_null_eliminated())) {
+                if needs_result_done(outputs[idx + 1..].iter().find(|o| !o.is_notice())) {
                     let status = if is_rpc || has_more || has_ret_vals {
                         0x0011
                     } else {

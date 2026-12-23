@@ -1247,6 +1247,7 @@ fn bind_row_assignment(
     for _ in 0..width { ctx.push_param(SqlValue::Null); }
     let mut values = Vec::with_capacity(width);
     let mut fields = Vec::with_capacity(width);
+    let mut conversions = Vec::new();
     for (i, (col, src)) in targets.iter().zip(source).enumerate() {
         col.validate_insert_value(false, || meta.full_name(&ctx.vars.current_database()))?;
         fields.push(sqlite_ident(&col.name));
@@ -1257,12 +1258,24 @@ fn bind_row_assignment(
         };
         let assigned = if origin == RowSource::Procedure && physical.is_some() {
             // The rows of EXECUTE get message 8152, without the names.
-            let state = if matches!(col.sql_type, SqlType::Binary(_) | SqlType::VarBinary(_)) { 11 } else { 14 };
+            let unicode = |ty: &SqlType| matches!(ty, SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NText);
+            let state = match (src.sql_type.is_binary(), unicode(&src.sql_type), col.sql_type.is_binary(), unicode(&col.sql_type)) {
+                (true, _, true, _) => 11,
+                (true, _, _, true) => 5,
+                (true, ..) => 8,
+                (_, true, _, true) => 13,
+                (_, true, ..) => 2,
+                (.., true) => 4,
+                _ => 14,
+            };
             assignment_sql(expr, &col.sql_type, col.code_page(), "", "", -state, &mut ctx)?
         } else {
             checked_assignment(expr, &col.sql_type, col.code_page(), obj.schema_name().unwrap_or("dbo"),
                 obj.table_name(), &col.name, &mut ctx)?
         };
+        if origin == RowSource::Procedure && physical.is_some() {
+            conversions.push((assigned.clone(), src.sql_type.clone(), col.sql_type.clone()));
+        }
         if matches!(origin, RowSource::Bulk { keep_nulls: false })
             && let Some(default) = column_default(col, meta, &mut ctx)?
         {
@@ -1322,6 +1335,7 @@ fn bind_row_assignment(
         }))
     } else { None };
     Ok(BoundOutputInto {
+        conversions,
         diagnostic_input,
         insert_flow: None,
         generates_identity: physical.is_some() && columns.iter().any(|c| c.is_identity)

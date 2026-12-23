@@ -1007,7 +1007,7 @@ fn v061_set_options_and_table_var_rollback_survival() {
         )
         .unwrap(),
     );
-    assert_eq!(rs_def.rows[0][0], SqlValue::Int(5496));
+    assert_eq!(rs_def.rows[0][0], SqlValue::Int(5432));
     assert_eq!(rs_def.rows[0][1], SqlValue::TinyInt(7));
     assert_eq!(rs_def.rows[0][2], SqlValue::Int(-1));
     assert_eq!(rs_def.rows[0][3], SqlValue::Int(0x1000_03E8));

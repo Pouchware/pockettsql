@@ -5333,3 +5333,20 @@ message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a const
 converted against a NULL in `INSERT … SELECT` and `UPDATE … FROM`; a column with `DEFAULT @@TRANCOUNT`.
 A SELECT without `ORDER BY` returns rows in the order of insertion, and the server mostly in the order
 of the clustered key.
+
+## Suppressed arithmetic errors, silent truncation and INSERT … EXEC
+
+Measured with SQL Server 2022 and SqlClient.
+
+- A new session has `ARITHABORT OFF`, so `@@OPTIONS` is 5432. SQL Server Management Studio turns it on.
+- With `ANSI_WARNINGS OFF` and `ARITHABORT OFF` an arithmetic error gives NULL. After the rows the client
+  gets message 3606 (overflow), 3607 (division by zero) or 3622 (floating point operation), one of each
+  for a statement. `ARITHIGNORE ON` hides 3606 and 3607.
+- With `ANSI_WARNINGS OFF` text and binary values are cut to the length of the column without an error.
+- `INSERT … EXEC` reports a value that does not fit with message 8114, or 8152 for text and binary. A
+  conversion that is not allowed (257) ends the statement only. A wrong number of columns (213) ends the
+  batch. `TRY` catches both.
+
+Known differences: `INSERT … EXEC` with `ANSI_WARNINGS OFF` stores NULL for an overflow, and the server
+gives 8114; the messages of the executed batch are lost after 257; 257 does not name the procedure; an
+INSERT into a table with computed columns can send 3606 or 3607 for them.

@@ -817,6 +817,8 @@ pub struct BoundOutputInto {
     pub sql: String,
     pub width: usize,
     pub diagnostics: Vec<SqlValue>,
+    /// The values of INSERT … EXEC, with their types in the source and the table.
+    pub conversions: Vec<(String, SqlType, SqlType)>,
 }
 
 #[derive(Debug, Clone)]

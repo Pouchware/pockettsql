@@ -183,7 +183,7 @@ GO
     );
     assert_eq!(rs_reset.rows[0][0], SqlValue::TinyInt(7));
     assert_eq!(rs_reset.rows[0][1], SqlValue::Null);
-    assert_eq!(rs_reset.rows[0][2], SqlValue::Int(5496));
+    assert_eq!(rs_reset.rows[0][2], SqlValue::Int(5432));
 
     // 3. Full API Cursor RPCs: sp_cursorprepare -> sp_cursorexecute -> sp_cursorfetch -> sp_cursor_list -> sp_describe_cursor -> sp_cursor (UPDATE/DELETE/INSERT/REFRESH) -> close -> unprepare
     let out_prep = sess

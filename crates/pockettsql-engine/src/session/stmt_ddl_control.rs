@@ -1714,6 +1714,10 @@ impl Session {
         if seen && self.ansi_warnings {
             outputs.push(ExecOutput::null_eliminated());
         }
+        if !self.ansi_warnings {
+            let seen = std::mem::take(&mut self.runtime.write().arithmetic_notice);
+            outputs.extend(ExecOutput::arithmetic_notices(seen));
+        }
     }
 
     pub(super) fn eval_condition(&self, cond: &Expr) -> Result<bool, SqlError> {

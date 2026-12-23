@@ -694,6 +694,33 @@ impl Session {
         Ok(())
     }
 
+    /// The server converts the rows of EXECUTE before it inserts them, with one
+    /// message for every value that does not fit the type of its column.
+    fn executed_row_error(
+        &self, target: &pockettsql_binder::binder::BoundOutputInto, args: &[rusqlite::types::Value], error: rusqlite::Error,
+    ) -> SqlError {
+        use pockettsql_types::error::ErrorOrigin;
+        for (value, source, column) in &target.conversions {
+            let converted = self.conn.prepare(&format!("SELECT {value}")).and_then(|mut stmt| {
+                let used = stmt.parameter_count().min(args.len());
+                stmt.query_row(rusqlite::params_from_iter(&args[..used]), |_| Ok(()))
+            });
+            let Err(e) = converted else { continue };
+            let fault = self.map_sqlite_err(e);
+            return match fault.number {
+                8152 => fault.with_origin(ErrorOrigin::ExecutedRow),
+                210 | 220..=295 | 517 | 8114 | 8115 | 8169 | 8170 => SqlError::new(8114, 16, 1, format!(
+                    "Error converting data type {} to {}.", if source.is_decimal() && !matches!(source, SqlType::Money | SqlType::SmallMoney) {
+                        "numeric"
+                    } else {
+                        source.sql_server_name()
+                    }, column.sql_server_name())).with_origin(ErrorOrigin::ExecutedRow),
+                _ => fault,
+            };
+        }
+        self.map_sqlite_err(error)
+    }
+
     pub(super) fn exec_insert_with_triggers_inner(
         &mut self,
         ins: &InsertStmt,
@@ -740,7 +767,13 @@ impl Session {
                 // Bind each result independently, even an empty one. Later result
                 // sets may have the same width but different conversion rules.
                 let target = pockettsql_binder::binder::bind_row_insert(
-                    &ins.table, &ins.columns, &rs.columns, &self.conn, self)?;
+                    &ins.table, &ins.columns, &rs.columns, &self.conn, self)
+                    .map_err(|e| {
+                        if !matches!(e.number, 213 | 257) { return e }
+                        // The statement has run already, so TRY catches the error.
+                        self.rowcount = 0;
+                        e.leaves_execution_scope().with_origin(pockettsql_types::error::ErrorOrigin::ExecutedRow)
+                    })?;
                 total = total.checked_add(rs.rows.len()).ok_or_else(|| SqlError::internal("Too many rows."))?;
                 batches.push((target, rs.rows));
             }
@@ -769,11 +802,11 @@ impl Session {
                 for row in rows {
                     if written == i64::from(rowcount) { break; }
                     let generated = range.as_ref().map(|r| r.at(written).map(SqlValue::BigInt)).transpose()?;
-                    let args = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
-                    let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+                    let args: Vec<_> = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param).collect();
+                    let mut result = stmt.query(rusqlite::params_from_iter(&args)).map_err(|e| self.map_sqlite_err(e))?;
                     written += 1;
                     // A key with IGNORE_DUP_KEY can skip the row.
-                    let Some(inserted) = result.next().map_err(|e| self.map_sqlite_err(e))? else {
+                    let Some(inserted) = result.next().map_err(|e| self.executed_row_error(&target, &args, e))? else {
                         skipped += 1;
                         continue;
                     };

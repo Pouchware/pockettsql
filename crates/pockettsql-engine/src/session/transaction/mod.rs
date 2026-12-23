@@ -196,7 +196,7 @@ impl Session {
         self.ansi_nulls = true;
         self.concat_null_yields_null = true;
         self.quoted_identifier = true;
-        self.arithabort = true;
+        self.arithabort = false;
         self.arithignore = false;
         self.ansi_warnings = true;
         self.ansi_padding = true;

@@ -1306,7 +1306,7 @@ fn insert_exec_checks_every_result_shape_and_assignment() {
         ("WideRows", "SELECT 2,N'ok',4",213),
         ("ShortRows", "SELECT 2",213),
         ("EmptyWide", "SELECT 2,N'ok',4 WHERE 1=0",213),
-        ("OverRows", "SELECT 300,N'ok'",220),
+        ("OverRows", "SELECT 300,N'ok'",8114),
         ("LongRows", "SELECT 2,N'long'",8152),
     ] {
         s.execute_batch(&format!("CREATE PROCEDURE {name} AS BEGIN INSERT Calls VALUES(1);

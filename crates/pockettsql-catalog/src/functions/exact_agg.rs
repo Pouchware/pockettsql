@@ -103,6 +103,17 @@ impl ExactAggregate {
     }
 }
 
+impl SessionAggregate {
+    /// An overflow that gives NULL sends a message.
+    fn noted(&self, state: Option<&Accumulator>) -> rusqlite::Result<Value> {
+        let value = self.kind.result(state)?;
+        if value == Value::Null && state.is_some_and(|s| s.null_on_error && s.count > 0) {
+            self.runtime.write().suppress_arithmetic(8115);
+        }
+        Ok(value)
+    }
+}
+
 impl Aggregate<Accumulator, Value> for SessionAggregate {
     fn init(&self, _: &mut FnContext<'_>) -> rusqlite::Result<Accumulator> {
         Ok(Accumulator {
@@ -120,13 +131,13 @@ impl Aggregate<Accumulator, Value> for SessionAggregate {
         _: &mut FnContext<'_>,
         state: Option<Accumulator>,
     ) -> rusqlite::Result<Value> {
-        self.kind.result(state.as_ref())
+        self.noted(state.as_ref())
     }
 }
 
 impl WindowAggregate<Accumulator, Value> for SessionAggregate {
     fn value(&self, state: Option<&mut Accumulator>) -> rusqlite::Result<Value> {
-        self.kind.result(state.as_deref())
+        self.noted(state.as_deref())
     }
     fn inverse(&self, ctx: &mut FnContext<'_>, state: &mut Accumulator) -> rusqlite::Result<()> {
         self.kind.update(ctx, state, true)

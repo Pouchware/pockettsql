@@ -513,7 +513,7 @@ pub(super) fn register_string_and_convert_udfs(
             _ => Ok(Value::Null),
         }
     })?;
-    reg_det(conn, "tsql_power", 2, |ctx| {
+    reg_math(conn, &runtime, "tsql_power", 2, |ctx| {
         let Some((b, e)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
             return Ok(Value::Null);
         };
@@ -529,7 +529,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Real(power))
     })?;
-    reg_det(conn, "tsql_sqrt", 1, |ctx| {
+    reg_math(conn, &runtime, "tsql_sqrt", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -538,7 +538,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Real(x.sqrt()))
     })?;
-    reg_det(conn, "tsql_log", -1, |ctx| {
+    reg_math(conn, &runtime, "tsql_log", -1, |ctx| {
         if ctx.is_empty() {
             return Err(rusqlite::Error::UserFunctionError("LOG requires at least 1 arg".into()));
         }
@@ -560,7 +560,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Real(x.ln()))
         }
     })?;
-    reg_det(conn, "tsql_log10", 1, |ctx| {
+    reg_math(conn, &runtime, "tsql_log10", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -569,7 +569,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Real(x.log10()))
     })?;
-    reg_det(conn, "tsql_exp", 1, |ctx| {
+    reg_math(conn, &runtime, "tsql_exp", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -1018,7 +1018,8 @@ pub(super) fn register_string_and_convert_udfs(
                 return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
                     Ok(value) => Ok(value),
                     Err(e) if is_try && e.number != 529 => Ok(Value::Null),
-                    Err(e) if matches!(e.number, 220 | 232 | 237 | 248 | 294 | 8115) && rt_conv.write().suppress_arithmetic(8115) => Ok(Value::Null),
+                    Err(e) if matches!(e.number, 220 | 232 | 237 | 242 | 244 | 248 | 294 | 8115)
+                        && rt_conv.write().suppress_arithmetic(8115) => Ok(if target == "REAL" && spec == "FLOAT" { Value::Real(0.0) } else { Value::Null }),
                     Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
                 };
             }
@@ -1214,6 +1215,8 @@ pub(super) fn register_string_and_convert_udfs(
         };
         let assigned = match checked {
             Ok(text) => text,
+            // ANSI_WARNINGS OFF cuts the text.
+            Err(trunc) if !rt_width.read().ansi_warnings => return Ok(Owned(Value::Text(trunc.to_owned()))),
             Err(trunc) => {
                 let table = target_name(&rt_width.read(), &value_ref_to_string(ctx.get_raw(2)));
                 let col = value_ref_to_string(ctx.get_raw(3));
@@ -1258,6 +1261,9 @@ pub(super) fn register_string_and_convert_udfs(
                 ValueRef::Null => return Ok(Arg(0)),
             };
 
+            if bytes.len() > max_len && !runtime.read().ansi_warnings {
+                bytes.truncate(max_len);
+            }
             if bytes.len() > max_len {
                 let table = target_name(&runtime.read(), &value_ref_to_string(ctx.get_raw(3)));
                 let col = value_ref_to_string(ctx.get_raw(4));

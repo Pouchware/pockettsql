@@ -19,6 +19,8 @@ pub enum ErrorOrigin {
     StorageLock,
     ColumnRewrite,
     Projection,
+    /// A row of INSERT … EXEC. The server sends no message 3621 after it.
+    ExecutedRow,
     RaiseError,
     Throw,
 }
@@ -99,7 +101,7 @@ impl SqlError {
     /// Whether the statement failed before it ran. CATCH sees that only from
     /// outside the procedure or batch of the statement.
     pub fn is_local_compile_error(&self) -> bool {
-        !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection)
+        !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow)
             && matches!(self.number,
                 102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 2705 | 2715 | 2744
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)

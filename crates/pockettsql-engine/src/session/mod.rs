@@ -981,7 +981,7 @@ impl Session {
             ansi_nulls: true,
             concat_null_yields_null: true,
             quoted_identifier: true,
-            arithabort: true,
+            arithabort: false,
             arithignore: false,
             ansi_warnings: true,
             ansi_padding: true,

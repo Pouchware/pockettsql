@@ -5331,8 +5331,6 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
 Known differences, which depend on the plan of the server: in rare cases the repeated key that the
 message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a constant that cannot be
 converted against a NULL in `INSERT … SELECT` and `UPDATE … FROM`; a column with `DEFAULT @@TRANCOUNT`.
-A SELECT without `ORDER BY` returns rows in the order of insertion, and the server mostly in the order
-of the clustered key.
 
 ## Suppressed arithmetic errors, silent truncation and INSERT … EXEC
 
@@ -5350,3 +5348,19 @@ Measured with SQL Server 2022 and SqlClient.
 Known differences: `INSERT … EXEC` with `ANSI_WARNINGS OFF` stores NULL for an overflow, and the server
 gives 8114; the messages of the executed batch are lost after 257; 257 does not name the procedure; an
 INSERT into a table with computed columns can send 3606 or 3607 for them.
+
+## Row order without ORDER BY
+
+SQL Server promises no order without `ORDER BY`, but `TOP`, `STRING_AGG` and `SELECT @s += …` depend on
+it. Measured with SQL Server 2022 on small tables, and applied to queries without `ORDER BY`:
+
+- A scan of one table follows the clustered index, or the narrowest index that holds every column that
+  the query reads. A view, a derived table, a common table expression and an inline function pass the
+  order on.
+- Rows with window functions follow the last window of the select list.
+- `DISTINCT` sorts by all columns, and `ROLLUP` puts each total after its groups.
+- `GROUP BY a, b` with an aggregate sorts by `b, a`. Other numbers of keys keep their order.
+
+Known differences: joins, `UNION`, `CUBE` and `GROUPING SETS`; tables of some thousand rows, where the
+server uses hashing; an index hint; a table whose clustered index was dropped. `TOP` with a condition on
+an index can be slower than before, because the rows are sorted first.

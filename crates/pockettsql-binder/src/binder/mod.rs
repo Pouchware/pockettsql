@@ -33,6 +33,7 @@ mod group_windows;
 mod indexed_views;
 mod management_functions;
 mod module_names;
+mod natural_order;
 pub use module_names::{Home, moved_statement, statement_home};
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
@@ -379,6 +380,8 @@ pub struct BindContext<'a> {
     repeated_params: Option<std::ops::Range<usize>>,
     pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
     pub order_by_consumed: bool,
+    /// The next query gives the order of the rows that the statement returns.
+    pub(crate) natural_order: bool,
     pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
     pub force_column_aliases: bool,
@@ -443,6 +446,7 @@ impl<'a> BindContext<'a> {
             repeated_params: None,
             window_defs: HashMap::new(),
             order_by_consumed: false,
+            natural_order: true,
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
             force_column_aliases: false,

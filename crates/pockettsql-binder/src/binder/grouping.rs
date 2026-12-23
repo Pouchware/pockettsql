@@ -120,7 +120,7 @@ fn is_aggregate(e: &Expr) -> bool {
 }
 
 /// Every expression of the block below this one, with those of a window.
-fn parts(e: &mut Expr) -> Vec<&mut Expr> {
+pub(super) fn parts(e: &mut Expr) -> Vec<&mut Expr> {
     if let Expr::FunctionCall { name, args, over, within_group, .. } = e {
         let skipped = usize::from(name.parts.len() == 1 && takes_datepart(name.table_name()));
         let mut found: Vec<&mut Expr> = args.iter_mut().skip(skipped)

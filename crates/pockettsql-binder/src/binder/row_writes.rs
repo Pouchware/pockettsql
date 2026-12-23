@@ -667,7 +667,7 @@ impl Statement<'_> {
             Some(column) => format!("{row}.{}", sqlite_ident(column)),
             None => format!("{row}.{}", access.base.table.storage_rowid()?),
         };
-        let (prefix, _) = lower_ctes_into_prefix(&ctes, ctx)?;
+        let (prefix, _) = lower_ctes_into_prefix(&ctes, None, ctx)?;
         let first = ctx.table_aliases.len();
         let (mut parts, mut scope) = (Vec::new(), Vec::new());
         for entry in &from {

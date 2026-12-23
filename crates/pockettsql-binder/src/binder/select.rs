@@ -231,6 +231,7 @@ fn check_recursive_types(
 
 pub(super) fn lower_ctes_into_prefix(
     ctes: &[Cte],
+    reader: Option<&SelectStmt>,
     ctx: &mut BindContext<'_>,
 ) -> Result<(String, bool), SqlError> {
     if ctes.is_empty() {
@@ -319,6 +320,7 @@ pub(super) fn lower_ctes_into_prefix(
             }
             arms.into_iter().fold(lsql, |sql, arm| format!("{sql} UNION ALL {arm}"))
         } else {
+            ctx.natural_order = reader.is_some_and(|stmt| super::natural_order::passes_order(stmt, Some(&cte.name)));
             let sub = lower_select_with_ctx(&cte.query, ctx)?;
             let names = relation_names(&cte.name, &cte.columns, &sub.columns)?;
             let cols: Vec<ScopeColumn> = sub
@@ -415,7 +417,11 @@ fn lower_select(
     } else {
         stmt
     };
-    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, ctx)?;
+    let matters = std::mem::replace(&mut ctx.natural_order, false);
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, matters.then_some(stmt), ctx)?;
+    let scanned = super::natural_order::with_scan_order(stmt, matters, ctx)?;
+    let stmt = scanned.as_ref().unwrap_or(stmt);
+    ctx.natural_order = matters && super::natural_order::passes_order(stmt, None);
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
@@ -429,6 +435,7 @@ fn lower_select(
     for (column, info) in columns.iter_mut().zip(&projection_semantics) {
         *column = std::mem::replace(column, ColumnMeta::new("", SqlType::Null, true, false)).with_collation(info.collation);
     }
+    ctx.natural_order = false;
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
 

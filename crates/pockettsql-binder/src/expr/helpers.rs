@@ -900,6 +900,7 @@ pub fn lower_correlated_subquery(
     combined.extend(prev.iter().cloned());
     ctx.outer_scope = combined;
     ctx.outer_semantics.push(ctx.relation_semantics.clone());
+    ctx.natural_order = false;
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
     ctx.outer_semantics.pop();
     ctx.outer_widths.pop();

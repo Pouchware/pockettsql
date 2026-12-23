@@ -227,6 +227,9 @@ impl<'a> Relations<'a> {
         match stmt {
             Stmt::Select(q) => r.select(q),
             Stmt::Insert(i) => {
+                if let Some(written) = &i.written {
+                    r.statement(&written.stmt);
+                }
                 r.names.push(&i.table);
                 r.top(&i.top);
                 r.output(&i.output);
@@ -375,6 +378,7 @@ impl<'a> Relations<'a> {
                 self.names.push(name);
             }
             self.within(11720, |r| r.items(&o.items));
+            self.within(11720, |r| r.items(&o.client));
         }
     }
     fn items(&mut self, items: &'a [SelectItem]) {

@@ -5418,7 +5418,8 @@ The server does not evaluate the constants
   unless its first is a column that is NOT NULL or that a condition such as `c > 7` keeps from being NULL;
 - that a condition on the rows of `VALUES` or of a `SELECT` without FROM removes, since the server computes these rows;
 - in the select list of `EXISTS`, and in columns of a derived table, CTE or view that nothing reads;
-- in the arguments of aggregates without `GROUP BY`;
+- in the arguments of aggregates without `GROUP BY`. `COUNT(1/0)` then gives the number of rows, because the constant
+  cannot be NULL. `COUNT(ABS(1/0))` fails;
 - in the conditions of `IF` and `WHILE`;
 - that an `UPDATE TOP (1)` assigns, and in an `INSERT TOP (1)`;
 - that only convert a value, such as `'x'` for an `int` column, in an UPDATE of a column of a foreign key or of the key
@@ -5426,10 +5427,28 @@ The server does not evaluate the constants
   gives a column of a unique index a value computed from a column, or a column of the clustered key a number.
 
 Known differences: a `MERGE` with one action, the `OUTPUT` list of a write, `APPLY (VALUES …)` and a conversion that `UNION`
-adds do not evaluate their constants first. `COUNT(1/0)` fails, and the server counts the rows. The server gives 8152 for some
+adds do not evaluate their constants first. The server gives 8152 for some
 constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A condition
 on the rows of `VALUES` can still fail for a constant next to it, and never fails before the first row. A cursor
 fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true.
+
+## Two OUTPUT clauses and nested writes
+
+Measured with SQL Server 2022.
+
+A write can have `OUTPUT … INTO t OUTPUT …`. The first list is stored and the second goes to the client. The other order is a
+syntax error. As with one list for the client, the table must not have an enabled trigger (334).
+
+`INSERT t SELECT … FROM (UPDATE … OUTPUT …) AS x WHERE …` stores the rows of a nested INSERT, UPDATE, DELETE or MERGE. Both
+writes succeed or neither does, and `@@ROWCOUNT` counts the rows of the INSERT. The nested write can have triggers. The
+target cannot be a view (354), have a trigger (355) or a foreign key in either direction (356). The query has no TOP, ORDER BY, GROUP BY,
+HAVING, DISTINCT, aggregate, window function, subquery, join or UNION (5322, 5323, 5329, 10716 to 10732).
+
+An OUTPUT list reads a column only through `inserted`, `deleted` or the name of another table of the statement. A name alone is
+error 207, a subquery is 10705 and `*` is 102.
+
+Known differences: some errors that the server finds before the batch starts come from the statement itself, such as a wrong
+list for a temporary table. The server sends the columns of the list, and the rows before the one that fails, before an error.
 
 ## GENERATE_SERIES
 

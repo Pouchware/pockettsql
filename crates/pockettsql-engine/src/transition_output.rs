@@ -179,7 +179,7 @@ impl TransitionOutput {
         let Some(out) = output else {
             return Ok(None);
         };
-        if out.into_table.is_none() {
+        if out.into_table.is_none() && !session.nested_write {
             return Err(output_without_into(shown));
         }
         Self::bind(session, out, meta, None, Some(event), joined, joined.and_then(|p| p.visible.as_deref())).map(Some)

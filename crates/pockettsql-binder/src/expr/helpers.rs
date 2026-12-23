@@ -1172,7 +1172,9 @@ pub(super) fn lower_ident_expr(
     scope: &[ScopeColumn],
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
-    match resolve_scope_col(None, name, scope, ctx) {
+    // An OUTPUT list reads a column only through the name of its table.
+    let found = if ctx.output_object.is_some() { Err(SqlError::invalid_column(name)) } else { resolve_scope_col(None, name, scope, ctx) };
+    match found {
         Ok(col) => {
             ctx.check_output_column(col.qualifier.as_deref())?;
             *identity = col.is_identity;

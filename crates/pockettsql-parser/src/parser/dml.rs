@@ -27,6 +27,7 @@ impl<'a> Parser<'a> {
 
         let output = self.parse_output_clause()?;
 
+        let mut written = None;
         let source = if self.eat_kw("VALUES") {
             let mut rows = Vec::new();
             loop {
@@ -64,10 +65,14 @@ impl<'a> Parser<'a> {
             }
             InsertSource::Exec(exec)
         } else {
-            InsertSource::Select(Box::new(self.parse_select()?))
+            let start = self.pos;
+            let query = self.parse_select()?;
+            written = self.take_nested_write(&query, top.is_some(), output.as_ref(), start)?;
+            InsertSource::Select(Box::new(query))
         };
 
         Ok(InsertStmt {
+            written,
             hints,
             ctes: Vec::new(),
             table,

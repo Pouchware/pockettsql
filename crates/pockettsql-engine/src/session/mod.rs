@@ -82,6 +82,7 @@ mod table_access;
 mod bulk_order;
 mod transaction;
 mod write_target;
+mod write_outputs;
 mod write_candidate;
 mod insert_flow;
 mod cursors;
@@ -345,6 +346,8 @@ pub struct Session {
     compiled: RefCell<Option<compile_check::Compiled>>,
     known_texts: RefCell<compile_check::KnownTexts>,
     trigger_depth: u8,
+    /// An INSERT reads the OUTPUT rows of the current write.
+    pub(crate) nested_write: bool,
     /// Savepoints of statements that have not ended.
     open_boundaries: u32,
     /// The table functions whose bodies run now.
@@ -904,6 +907,7 @@ impl Session {
             compiled: RefCell::new(None),
             known_texts: RefCell::default(),
             trigger_depth: 0,
+            nested_write: false,
             open_boundaries: 0,
             function_depth: 0,
             nestlevel: 0,
@@ -1767,18 +1771,21 @@ impl SessionVarsView for Session {
                 self.current_user_name(), oid, "INSERT", self.ownership_chain_schema.as_deref())?;
         }
         if self.triggers_for_table_cached(oid)?.iter().any(|t| !t.is_disabled) {
-            return Err(SqlError::new(331, 16, 1, format!("OUTPUT INTO target '{display}' has enabled triggers.")));
+            return Err(SqlError::new(331, 16, 1, format!(
+                "The target table '{display}' of the OUTPUT INTO clause cannot have any enabled triggers.")));
         }
-        let (fk, check): (bool, bool) = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 OR referenced_object_id=?1),
-                    EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=0)",
+        let (key, check): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT (SELECT name FROM __sys_fks WHERE ?1 IN (parent_object_id, referenced_object_id) AND is_disabled=0 LIMIT 1),
+                    (SELECT name FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=0 LIMIT 1)",
             [oid], |r| Ok((r.get(0)?, r.get(1)?)),
         ).map_err(|e| self.map_sqlite_err(e))?;
-        if fk {
-            return Err(SqlError::new(332, 15, 1, format!("OUTPUT INTO target '{display}' participates in a foreign key relationship.")));
+        if let Some(key) = key {
+            return Err(SqlError::new(332, 16, 1, format!(
+                "The target table '{display}' of the OUTPUT INTO clause cannot be on either side of a (primary key, foreign key) relationship. Found reference constraint '{key}'.")));
         }
-        if check {
-            return Err(SqlError::new(333, 15, 1, format!("OUTPUT INTO target '{display}' has an enabled check constraint.")));
+        if let Some(check) = check {
+            return Err(SqlError::new(333, 16, 1, format!(
+                "The target table '{display}' of the OUTPUT INTO clause cannot have any enabled check constraints or any enabled rules. Found check constraint or rule '{check}'.")));
         }
         Ok(())
     }

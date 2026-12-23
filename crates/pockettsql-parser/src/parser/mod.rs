@@ -7,6 +7,7 @@ use crate::lexer::{Token, TokenKind, tokenize, tokenize_with_options};
 use crate::variables::{Marks, Role, Variables};
 
 
+mod nested_write;
 mod alter_tsql;
 mod ddl;
 mod dml;
@@ -153,6 +154,7 @@ struct Parser<'a> {
     open_cases: usize,
     /// Indexes of the last column definition.
     column_indexes: Vec<TableConstraint>,
+    nested: nested_write::Nested,
 }
 
 impl<'a> Parser<'a> {
@@ -170,6 +172,7 @@ impl<'a> Parser<'a> {
             module: None,
             open_cases: 0,
             column_indexes: Vec::new(),
+            nested: Default::default(),
         }
     }
 
@@ -430,6 +433,7 @@ impl<'a> Parser<'a> {
         let outer = std::mem::take(&mut self.sequences_used);
         let line = self.current_line();
         let stmt = self.parse_stmt_kind()?;
+        self.refuse_nested_write(&stmt)?;
         if self.sequences_used {
             stmt.check_sequence_use().map_err(|error| error.with_line(line))?;
         }
@@ -529,6 +533,15 @@ impl<'a> Parser<'a> {
                     let mut ins = self.parse_insert()?;
                     if ins.table.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(ins.table.table_name())) {
                         ins.ctes.clone_from(&ctes);
+                    }
+                    if let Some(written) = &mut ins.written {
+                        match &mut written.stmt {
+                            Stmt::Insert(i) => i.ctes.clone_from(&ctes),
+                            Stmt::Update(u) => u.ctes.clone_from(&ctes),
+                            Stmt::Delete(d) => d.ctes.clone_from(&ctes),
+                            Stmt::Merge(m) => m.ctes.clone_from(&ctes),
+                            _ => {}
+                        }
                     }
                     if let InsertSource::Select(ref mut sel) = ins.source {
                         let mut combined = ctes;

@@ -317,14 +317,14 @@ impl Describer<'_> {
 
     /// The columns of OUTPUT are those of a query over both row images.
     fn output(&mut self, output: Option<&OutputClause>, target: &ObjectName) -> Result<Flow, DescribeFailure> {
-        let Some(output) = output.filter(|o| o.into_table.is_none()) else { return Ok(Flow::Next) };
+        let Some(output) = output.filter(|o| o.into_table.is_none() || !o.client.is_empty()) else { return Ok(Flow::Next) };
         let image = |alias: &str| format!("{} AS {alias}", target.parts.iter()
             .map(|p| format!("[{}]", p.replace(']', "]]"))).collect::<Vec<_>>().join("."));
         let text = format!("SELECT 1 FROM {}, {}", image("inserted"), image("deleted"));
         let mut batch = pockettsql_parser::parse_batch(&text)?.statements.to_vec();
         let Some(Stmt::Select(mut select)) = batch.pop() else { return Ok(Flow::Next) };
         if let SetExpr::Query(query) = &mut select.body {
-            query.projection = output.items.clone();
+            query.projection = if output.client.is_empty() { output.items.clone() } else { output.client.clone() };
         }
         self.select(&select).map(Flow::Shape)
     }

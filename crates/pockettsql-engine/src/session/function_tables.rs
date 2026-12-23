@@ -511,7 +511,7 @@ impl ScalarUdfVm<'_> {
     pub(super) fn output_into(
         &mut self, source: &str, output: Option<&OutputClause>, changes: &[Change],
     ) -> Result<(), SqlError> {
-        let Some(OutputClause { items, into_table: Some((target, names)) }) = output else { return Ok(()) };
+        let Some(OutputClause { items, into_table: Some((target, names)), .. }) = output else { return Ok(()) };
         if changes.is_empty() {
             return Ok(());
         }

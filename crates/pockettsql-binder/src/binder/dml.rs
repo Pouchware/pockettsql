@@ -1196,8 +1196,8 @@ pub fn bind_output_into(
     let ctx = BindContext::new(conn, vars);
     let synonym = ctx.resolve_synonym_target(obj)?;
     let dest = synonym.as_ref().unwrap_or(obj);
-    let view_error = || SqlError::new(330, 15, 1,
-        format!("OUTPUT INTO target '{}' cannot be a view or common table expression.", obj.display()));
+    let view_error = || SqlError::new(330, 16, 1,
+        format!("The target '{}' of the OUTPUT INTO clause cannot be a view or common table expression.", obj.display()));
     let (phys, _, meta) = match ctx.resolve_table_or_view(dest) {
         Ok(resolved) => resolved,
         Err(e) if e.number == 208 && ctx.find_named_module(dest, Some("V"))?.is_some() => return Err(view_error()),

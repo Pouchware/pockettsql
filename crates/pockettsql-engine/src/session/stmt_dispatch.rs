@@ -714,6 +714,9 @@ impl Session {
     }
 
     fn exec_checked_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        if let Some(result) = self.exec_divided_write(stmt, outputs) {
+            return result;
+        }
         match stmt {
             Stmt::UpdateStatistics { target } => {
                 let meta = self.resolve_user_table(target).map_err(|e| if e.number == 208 {

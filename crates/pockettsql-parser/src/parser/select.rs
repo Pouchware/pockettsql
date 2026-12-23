@@ -1276,6 +1276,9 @@ impl<'a> Parser<'a> {
             return Ok(TableFactor::Nested(Box::new(inner)));
         }
         if self.eat_tok(&TokenKind::LParen) {
+            if ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|verb| self.check_kw(verb)) {
+                return self.parse_nested_write();
+            }
             if self.eat_kw("VALUES") {
                 let mut rows = Vec::new();
                 loop {
@@ -1750,13 +1753,27 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    fn parse_output_item(&mut self) -> Result<SelectItem, SqlError> {
+        let start = self.pos;
+        if self.check_tok(&TokenKind::Star) {
+            return Err(self.unexpected());
+        }
+        let item = self.parse_select_item()?;
+        if let Some(token) = self.tokens[start..self.pos].iter()
+            .find(|t| matches!(&t.kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("SELECT")) && t.lexeme.eq_ignore_ascii_case("SELECT"))
+        {
+            return Err(SqlError::new(10705, 15, 1, "Subqueries are not allowed in the OUTPUT clause.").with_line(token.span.line));
+        }
+        Ok(item)
+    }
+
     pub(super) fn parse_output_clause(&mut self) -> Result<Option<OutputClause>, SqlError> {
         if !self.eat_kw("OUTPUT") {
             return Ok(None);
         }
         let mut items = Vec::new();
         loop {
-            items.push(self.parse_select_item()?);
+            items.push(self.parse_output_item()?);
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
@@ -1774,7 +1791,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Some(OutputClause { items, into_table }))
+        let mut client = Vec::new();
+        if into_table.is_some() && self.eat_kw("OUTPUT") {
+            loop {
+                client.push(self.parse_output_item()?);
+                if !self.eat_tok(&TokenKind::Comma) { break }
+            }
+        }
+        Ok(Some(OutputClause { items, into_table, client }))
     }
 
 

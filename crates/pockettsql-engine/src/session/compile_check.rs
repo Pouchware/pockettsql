@@ -10,9 +10,9 @@ use pockettsql_types::collation::Name;
 /// other error can come from the state of the session, which the batch can
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
-    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 162, 174, 195, 205, 206, 207, 209, 213, 257,
-    264, 306, 313, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
-    8121, 8127, 8144, 8155, 8156,
+    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 257,
+    264, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
+    8121, 8127, 8144, 8155, 8156, 8158, 8159,
 ];
 
 /// What the check of one batch or module knows and finds out.
@@ -168,7 +168,13 @@ impl Session {
                     true
                 }
                 _ => {
-                    self.check(stmt, || self.bind_statement(stmt), errors);
+                    if let Stmt::Insert(InsertStmt { table, written: Some(written), .. }) = stmt {
+                        self.check(&written.stmt, || self.bind_statement(&written.stmt).and_then(|()| self.check_output(&written.stmt, false)), errors);
+                        if errors.len() == start && let Err(error) = self.check_nested_target(table) {
+                            errors.push(error);
+                        }
+                    }
+                    self.check(stmt, || self.bind_statement(stmt).and_then(|()| self.check_output(stmt, true)), errors);
                     true
                 }
             };
@@ -266,6 +272,41 @@ fn has_several_statements(statements: &StmtList) -> bool {
         _ if statements.len() > 1 => true,
         Some(Stmt::SelectAssign(_) | Stmt::Merge(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::BeginEnd(_) | Stmt::TryCatch { .. }) => true,
         _ => false,
+    }
+}
+
+impl Session {
+    /// The lists of OUTPUT. Rows cannot go to the client if the table has a trigger.
+    fn check_output(&self, stmt: &Stmt, to_client: bool) -> Result<(), SqlError> {
+        let (output, target, events) = match stmt {
+            Stmt::Insert(i) => (&i.output, &i.table, vec![TriggerEvent::Insert]),
+            Stmt::Update(u) => (&u.output, &u.target, vec![TriggerEvent::Update]),
+            Stmt::Delete(d) => (&d.output, &d.target, vec![TriggerEvent::Delete]),
+            Stmt::Merge(m) => (&m.output, &m.target, crate::merge::action_events(m)),
+            _ => return Ok(()),
+        };
+        let Some(out) = output else { return Ok(()) };
+        if target.table_name().starts_with(['#', '@']) || target.db_name().is_some() { return Ok(()) }
+        let Some(table) = self.find_table_cached(target.schema_name().unwrap_or("dbo"), target.table_name())? else { return Ok(()) };
+        let reads_target = match stmt {
+            Stmt::Insert(_) => true,
+            Stmt::Update(u) => u.from.is_empty() && u.ctes.is_empty(),
+            Stmt::Delete(d) => d.from.is_empty() && d.ctes.is_empty(),
+            _ => false,
+        };
+        if reads_target {
+            for items in [&out.items, &out.client] {
+                let list = pockettsql_parser::OutputClause { items: items.clone(), into_table: None, client: Vec::new() };
+                if !items.is_empty() {
+                    crate::transition_output::TransitionOutput::bind(self, &list, &table, None, events.first().copied(), None, None)?;
+                }
+            }
+        }
+        if to_client && (out.into_table.is_none() || !out.client.is_empty()) {
+            let alias = match stmt { Stmt::Merge(m) => m.target_alias.clone(), _ => None };
+            self.merge_trigger_events(&table, events, true, &alias.unwrap_or_else(|| target.display()))?;
+        }
+        Ok(())
     }
 }
 

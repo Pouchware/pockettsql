@@ -996,7 +996,7 @@ impl Session {
                 if trigger.is_instead_of {
                     return Err(SqlError::internal("MERGE with an enabled INSTEAD OF trigger is unsupported."));
                 }
-                if direct_output {
+                if direct_output && !self.nested_write {
                     return Err(crate::transition_output::output_without_into(shown));
                 }
                 if !active.contains(&event) {
@@ -1098,6 +1098,7 @@ impl Session {
         let prev_scope_id = self.scope_identity.take();
         self.trigger_depth += 1;
         self.nestlevel += 1;
+        let nested_write = std::mem::take(&mut self.nested_write);
 
         let counted = std::mem::replace(&mut self.trancount_shown, TranCount::Depth);
         let entry_count = self.rowcount;
@@ -1191,6 +1192,7 @@ impl Session {
 
         self.rowcount = entry_count;
         self.trancount_shown = counted;
+        self.nested_write = nested_write;
         self.nestlevel -= 1;
         self.trigger_depth -= 1;
         self.scope_identity = prev_scope_id;

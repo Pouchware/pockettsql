@@ -350,7 +350,7 @@ impl ModuleNames<'_> {
             if let Some((name, _)) = &mut output.into_table {
                 self.table(name);
             }
-            for item in &mut output.items {
+            for item in output.items.iter_mut().chain(&mut output.client) {
                 if let SelectItem::Expr { expr, .. } = item {
                     self.expr(expr);
                 }
@@ -369,6 +369,9 @@ impl ModuleNames<'_> {
         match stmt {
             Stmt::Select(query) => self.select(query),
             Stmt::Insert(i) => {
+                if let Some(written) = &mut i.written {
+                    self.statement(&mut written.stmt);
+                }
                 self.with(&mut i.ctes);
                 self.table(&mut i.table);
                 self.output(&mut i.output);

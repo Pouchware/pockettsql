@@ -1287,7 +1287,7 @@ fn output_rejects_non_scalar_work_before_mutation() {
         ("INSERT Totals OUTPUT COUNT(*) VALUES(4)",158),
         ("UPDATE Totals SET v=4 OUTPUT ROW_NUMBER() OVER(ORDER BY inserted.v)",4108),
         ("MERGE Totals AS t USING (VALUES(1)) AS s(k) ON t.v=s.k WHEN MATCHED THEN DELETE OUTPUT AVG(deleted.v);",158),
-        ("UPDATE Totals SET v=5 OUTPUT (SELECT MAX(v) FROM Totals)",1046),
+        ("UPDATE Totals SET v=5 OUTPUT (SELECT MAX(v) FROM Totals)",10705),
     ] {
         let err = s.execute_batch(sql).expect_err(sql);
         assert_eq!(err.number,number,"{sql}: {err:?}");
@@ -1387,7 +1387,11 @@ fn output_rejects_ineligible_destinations_even_without_matches() {
         let err = s.execute_batch(&sql).expect_err(&sql);
         assert_eq!(err.number,number,"{dest}: {err:?}");
     }
-    s.execute_batch("DISABLE TRIGGER SinkLog ON TriggerK; INSERT Src OUTPUT inserted.k INTO TriggerK VALUES(4)").unwrap();
+    // The server compiles the whole batch while the trigger is enabled.
+    let batch = "DISABLE TRIGGER SinkLog ON TriggerK; INSERT Src OUTPUT inserted.k INTO TriggerK VALUES(4)";
+    assert_eq!(s.execute_batch(batch).unwrap_err().number, 331);
+    s.execute_batch("DISABLE TRIGGER SinkLog ON TriggerK").unwrap();
+    s.execute_batch("INSERT Src OUTPUT inserted.k INTO TriggerK VALUES(4)").unwrap();
 }
 
 #[test]

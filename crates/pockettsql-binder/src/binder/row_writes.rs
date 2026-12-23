@@ -607,7 +607,7 @@ fn base_output(out: &OutputClause, access: &Access) -> Result<OutputClause, SqlE
             other => items.push(other.clone()),
         }
     }
-    Ok(OutputClause { items, into_table: out.into_table.clone() })
+    Ok(OutputClause { items, into_table: out.into_table.clone(), client: out.client.clone() })
 }
 
 /// The rows that a statement reads.

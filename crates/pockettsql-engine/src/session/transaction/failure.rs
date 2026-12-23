@@ -127,7 +127,7 @@ impl Session {
     pub(in crate::session) fn ends_scope_only(&self, error: &SqlError) -> bool {
         let ends_batch = matches!(error.number, 0 | 1088 | 2760 | 4701 | 50000..);
         self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
-            && matches!(error.origin, ErrorOrigin::Engine) && !ends_batch && !self.xact_abort
+            && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml) && !ends_batch && !self.xact_abort
             && (error.number == 2714 || self.statement_failure(error, false).disposition == Disposition::EndBatch)
     }
 

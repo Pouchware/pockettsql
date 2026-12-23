@@ -1215,6 +1215,21 @@ pub struct OrderByExpr {
 pub struct OutputClause {
     pub items: Vec<SelectItem>,
     pub into_table: Option<(ObjectName, Vec<String>)>,
+    /// The list for the client in a second clause, after one with INTO.
+    pub client: Vec<SelectItem>,
+}
+
+/// A write in the FROM clause of INSERT ... SELECT. The query reads its OUTPUT
+/// rows from a table with the name `NestedWrite::TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedWrite {
+    pub stmt: Stmt,
+    pub alias: String,
+    pub columns: Vec<String>,
+}
+
+impl NestedWrite {
+    pub const TABLE: &str = "#__pql_written";
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1228,6 +1243,7 @@ pub struct InsertStmt {
     pub columns: Vec<String>,
     pub output: Option<OutputClause>,
     pub source: InsertSource,
+    pub written: Option<Box<NestedWrite>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

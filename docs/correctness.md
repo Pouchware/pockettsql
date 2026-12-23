@@ -5228,3 +5228,34 @@ SQL Server 2022 with all pairs of 43 types.
 They find alias types and table types, with a schema or in the default schema. Before,
 `TYPE_ID('dbo.name')` was always NULL. Known differences: a table type has a number of its
 own sequence; `TYPE_ID(' int')` ignores the space.
+
+## Argument types of the built-in functions
+
+Measured on SQL Server 2022 with 159 calls and 29 argument types.
+
+- `STRING_SPLIT` returns `ordinal` only when the third argument is 1. Before, `SELECT *` always
+  had the column, and `INSERT … SELECT * FROM STRING_SPLIT(…)` failed with error 213.
+- `<<` and `>>` are operators with the precedence of `+`. The shift, `GET_BIT`, `SET_BIT` and
+  `BIT_COUNT` work on the bits of the declared type or on the bytes of a binary value. Before,
+  `RIGHT_SHIFT(-1, 1)` was -1. These functions, `GREATEST`, `LEAST`, `DATE_BUCKET` and
+  `IS DISTINCT FROM` depend on the server version, not on the compatibility level.
+- Text becomes a `float` for the mathematical functions, so `SIN('x')` is error 8114 instead of
+  NULL. `DEGREES` and `RADIANS` return the type of an integer, `money` or decimal argument.
+- `STR` rounds 17 digits half away from zero. `POWER(0, -1)` is error 8134.
+- `CONVERT` from text to text ignores the style. Before, `CONVERT(varchar(30), '2024-02-29', 101)`
+  returned `02/29/2024`.
+- `SOUNDEX` ends at the first character that is no letter, and `H` and `W` separate equal codes.
+- A decimal, `money` or binary argument of a date function is a `datetime` first. Empty text is
+  1900-01-01.
+- `AT TIME ZONE` keeps all seven digits. A time that the clock skips moves to the summer time, and
+  a time that occurs twice is the first one.
+- `sql_variant` converts by the rules of its base type, with error 529 also in `TRY_CAST`.
+- Positions and lengths are `int`, or `bigint` for text of the type max.
+
+At levels below 160 the server also refuses `TRIM(LEADING …)` and `WINDOW`, and at level 100
+`STRING_SPLIT`, `TRY_CONVERT` and `WITHIN GROUP`. PocketTSQL accepts them.
+
+Known differences: the last digit of `TAN`, `COS` and `COT` comes from the mathematical library of
+the platform; `CHECKSUM` of decimals and Unicode text; `NCHAR` of half a surrogate pair is NULL;
+the constant-folded nullability of some calls; the text of error 13609; `CONVERT` of XML with a
+style (6358); error 242 for a day that does not exist is 241.

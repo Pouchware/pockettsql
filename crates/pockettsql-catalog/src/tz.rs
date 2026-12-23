@@ -166,10 +166,9 @@ pub const WINDOWS_TIME_ZONES: &[TimeZoneSpec] = &[
 ];
 
 pub fn lookup_windows_tz(name: &str) -> Option<&'static TimeZoneSpec> {
-    let trimmed = name.trim();
     WINDOWS_TIME_ZONES
         .iter()
-        .find(|tz| tz.name.eq_ignore_ascii_case(trimmed))
+        .find(|tz| tz.name.eq_ignore_ascii_case(name))
 }
 
 fn nth_weekday_of_month(year: i32, month: u32, wd: Weekday, nth: i32) -> NaiveDate {
@@ -356,12 +355,14 @@ pub fn format_subsec_fraction(dt: NaiveDateTime, scale: u32) -> (NaiveDateTime, 
     (rounded, format!(".{:0width$}", ticks, width = s as usize))
 }
 
+/// Three digits are the usual form. More of them appear only if they say more.
 pub fn format_datetimeoffset(dt: NaiveDateTime, offset_minutes: i16) -> String {
+    let format = if dt.nanosecond().is_multiple_of(1_000_000) { "%Y-%m-%d %H:%M:%S%.3f" } else { "%Y-%m-%d %H:%M:%S%.9f" };
     let sign = if offset_minutes >= 0 { '+' } else { '-' };
     let abs = offset_minutes.abs();
     format!(
         "{} {}{:02}:{:02}",
-        dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+        dt.format(format),
         sign,
         abs / 60,
         abs % 60
@@ -396,6 +397,29 @@ fn value_str(v: ValueRef<'_>) -> String {
     }
 }
 
+/// The offset that SWITCHOFFSET and TODATETIMEOFFSET take: minutes, or text such
+/// as `+05:30`. The state of an error is one higher for minutes.
+fn given_offset(raw: ValueRef<'_>, function: &str, state: u8) -> rusqlite::Result<i16> {
+    let offset = match raw {
+        ValueRef::Integer(minutes) => i16::try_from(minutes).ok().filter(|m| (-840..=840).contains(m)),
+        other => {
+            let text = value_str(other);
+            let text = text.trim_end();
+            if text.len() == 6 && text.starts_with(['+', '-']) { parse_offset_spec(text) } else { None }
+        }
+    };
+    offset.ok_or_else(|| crate::functions::tsql_udf_err(9812, 16, state + u8::from(matches!(raw, ValueRef::Integer(_))),
+        format!("The timezone provided to builtin function {function} is invalid.")))
+}
+
+fn check_range(times: [NaiveDateTime; 2], raw: ValueRef<'_>, function: &str, state: u8) -> rusqlite::Result<()> {
+    if times.iter().all(|dt| (1..=9999).contains(&dt.year())) {
+        return Ok(());
+    }
+    Err(crate::functions::tsql_udf_err(9813, 16, state + u8::from(matches!(raw, ValueRef::Integer(_))), format!(
+        "The timezone provided to builtin function {function} would cause the datetimeoffset to overflow the range of valid date range in either UTC or local time.")))
+}
+
 pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(
         "tsql_at_time_zone",
@@ -412,9 +436,8 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
             let is_dto = ctx.get::<i64>(2).unwrap_or(0) != 0;
 
             let spec = lookup_windows_tz(&tz_name).ok_or_else(|| {
-                rusqlite::Error::UserFunctionError(
-                    format!("The time zone parameter '{tz_name}' provided to AT TIME ZONE clause is invalid.").into(),
-                )
+                crate::functions::tsql_udf_err(9820, 16, 1,
+                    format!("The time zone parameter '{tz_name}' provided to AT TIME ZONE clause is invalid."))
             })?;
 
             if is_dto {
@@ -429,9 +452,13 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 let wall_dt = parse_datetime_any(&s).ok_or_else(|| {
                     rusqlite::Error::UserFunctionError(format!("Invalid datetime '{s}'").into())
                 })?;
-                let approx_utc = wall_dt - Duration::minutes(spec.base_offset_minutes as i64);
-                let off = effective_tz_offset_minutes(spec, approx_utc);
-                Ok(Value::Text(format_datetimeoffset(wall_dt, off)))
+                let base = spec.base_offset_minutes;
+                // A time that occurs twice is the first one. A time that the
+                // clock skips moves on to the summer time.
+                let (local, off) = [base + 60, base].into_iter()
+                    .find(|off| effective_tz_offset_minutes(spec, wall_dt - Duration::minutes((*off).into())) == *off)
+                    .map_or((wall_dt + Duration::minutes(60), base + 60), |off| (wall_dt, off));
+                Ok(Value::Text(format_datetimeoffset(local, off)))
             }
         },
     )?;
@@ -450,14 +477,10 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
             let (local_dt, src_off) = parse_datetimeoffset_any(&s).ok_or_else(|| {
                 rusqlite::Error::UserFunctionError(format!("Invalid datetimeoffset '{s}'").into())
             })?;
-            let new_off = match off_raw {
-                ValueRef::Integer(i) => (i as i16).clamp(-840, 840),
-                other => parse_offset_spec(&value_str(other)).ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError("Invalid timezone offset in SWITCHOFFSET".into())
-                })?,
-            };
+            let new_off = given_offset(off_raw, "switchoffset", 0)?;
             let utc_dt = local_dt - Duration::minutes(src_off as i64);
             let new_local = utc_dt + Duration::minutes(new_off as i64);
+            check_range([utc_dt, new_local], off_raw, "switchoffset", 0)?;
             Ok(Value::Text(format_datetimeoffset_with_scale(new_local, new_off, 7)))
         },
     )?;
@@ -476,12 +499,8 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
             let (dt, _) = parse_datetimeoffset_any(&s).ok_or_else(|| {
                 rusqlite::Error::UserFunctionError(format!("Invalid datetime '{s}'").into())
             })?;
-            let off = match off_raw {
-                ValueRef::Integer(i) => (i as i16).clamp(-840, 840),
-                other => parse_offset_spec(&value_str(other)).ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError("Invalid timezone offset in TODATETIMEOFFSET".into())
-                })?,
-            };
+            let off = given_offset(off_raw, "todatetimeoffset", 2)?;
+            check_range([dt, dt - Duration::minutes(off.into())], off_raw, "todatetimeoffset", 2)?;
             Ok(Value::Text(format_datetimeoffset_with_scale(dt, off, 7)))
         },
     )?;

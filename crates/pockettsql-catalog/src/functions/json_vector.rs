@@ -107,16 +107,15 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     reg_det(conn, "tsql_split_json", -1, |ctx| {
-        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+        let separator = value_ref_to_string(ctx.get_raw(1));
+        if matches!(ctx.get_raw(1), ValueRef::Null) || separator.encode_utf16().count() != 1 {
+            return Err(tsql_udf_err(214, 16, 11, "Procedure expects parameter 'separator' of type 'nchar(1)/nvarchar(1)'."));
+        }
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let sep = value_ref_to_string(ctx.get_raw(1));
-        let parts: Vec<serde_json::Value> = if sep.is_empty() {
-            vec![serde_json::Value::String(s)]
-        } else {
-            s.split(&sep).map(|p| serde_json::Value::String(p.to_string())).collect()
-        };
+        let text = value_ref_to_string(ctx.get_raw(0));
+        let parts = text.split(&separator).map(|part| serde_json::Value::String(part.to_owned())).collect();
         Ok(Value::Text(serde_json::Value::Array(parts).to_string()))
     })?;
 
@@ -169,12 +168,12 @@ pub(super) fn register_json_format_udfs(
             return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
         };
         let offset = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
-            ctx.get::<i64>(1).unwrap_or(0)
+            ctx.get::<i64>(1)?
         } else {
             0
         };
         let shifted = apply_dateadd("month", offset, dt)
-            .ok_or_else(|| rusqlite::Error::UserFunctionError("Date overflow in EOMONTH".into()))?;
+            .ok_or_else(|| tsql_udf_err(517, 16, 1, "Adding a value to a 'date' column caused an overflow."))?;
         let d = shifted.date();
         let last_day = days_in_month(d.year(), d.month());
         let eo = NaiveDate::from_ymd_opt(d.year(), d.month(), last_day)

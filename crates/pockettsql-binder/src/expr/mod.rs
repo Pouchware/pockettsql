@@ -13,6 +13,7 @@ use crate::binder::{BindContext, ScopeColumn};
 use crate::lower::{sql_value_to_sqlite_param, sqlite_ident};
 use crate::subst::subst_expr;
 
+mod argument_types;
 mod arity;
 mod functions;
 mod helpers;
@@ -445,6 +446,11 @@ impl BoundExpr {
 }
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
+/// An implicit conversion that always takes place.
+pub(crate) fn convert_sql(sql: String, source: &SqlType, target: &SqlType) -> String {
+    format!("tsql_convert('{}', {sql}, 0, 0{})", target.serialize_spec(), conversion_source(source, target))
+}
+
 pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
     // Integers of any width share one storage form.
     let plain = source == target || (source.is_integer() && target.is_integer());
@@ -1166,7 +1172,7 @@ fn lower_value(
             right,
             negated,
         } => {
-            if ctx.vars.compat_level() < 160 {
+            if ctx.vars.server_level() < 160 {
                 return Err(SqlError::invalid_syntax("Incorrect syntax near 'DISTINCT'."));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
@@ -1602,18 +1608,16 @@ fn lower_value(
                     nullable: true,
                 });
             }
-            // The bytes depend on the base type, so keep the variant packed.
-            let variant_bytes = inner.sql_type == SqlType::SqlVariant
-                && matches!(sql_type, SqlType::Binary(_) | SqlType::VarBinary(_));
-            let inner_sql = if inner.sql_type == SqlType::SqlVariant && !sql_type.is_string() && !variant_bytes {
-                format!("tsql_variant_unwrap({})", inner.sql)
-            } else {
-                inner.sql
-            };
+            // The conversion depends on the base type, so keep the variant packed.
+            let packed = inner.sql_type == SqlType::SqlVariant && !sql_type.is_string();
+            let inner_sql = inner.sql;
             let page = helpers::code_page(input, ctx);
             let wide = inner.sql_type.is_string() && !inner.sql_type.is_ansi();
             let inner_sql = if sql_type.is_ansi() && wide { format!("tsql_fit({inner_sql}, {page})") } else { inner_sql };
+            // A style has no meaning between two texts.
+            let plain = inner.sql_type.is_string() && sql_type.is_string();
             let style_sql = match style {
+                Some(Expr::Int(_)) if plain => "0".into(),
                 Some(s) => {
                     let bound = lower_expr(s, ctx, scope)?;
                     if !matches!(bound.sql_type, SqlType::Null | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt) {
@@ -1622,7 +1626,7 @@ fn lower_value(
                             bound.sql_type.sql_server_name()
                         )));
                     }
-                    bound.sql
+                    if plain { format!("({} * 0)", bound.sql) } else { bound.sql }
                 }
                 None => "0".into(),
             };
@@ -1630,11 +1634,11 @@ fn lower_value(
             let try_flag = if *is_try { 1 } else { 0 };
             let source = if sql_type.is_binary() && inner.sql_type.is_ansi() && page != 1252 {
                 format!(", 'cp{page}'")
-            } else if variant_bytes {
+            } else if packed {
                 format!(", '~{}'", inner.sql_type.serialize_spec())
             } else {
                 let source = conversion_source(&inner.sql_type, sql_type);
-                if style.is_some() { source.replacen('~', "=", 1) } else { source }
+                if style.is_some() && !plain { source.replacen('~', "=", 1) } else { source }
             };
             Ok(BoundExpr {
                 sql: format!(
@@ -1705,8 +1709,17 @@ fn lower_value(
             })
         }
         Expr::AtTimeZone { expr, tz } => {
+            const NAME: &str = "AT TIME ZONE";
             let inner = lower_expr(expr, ctx, scope)?;
             let tz_be = lower_expr(tz, ctx, scope)?;
+            if !matches!(inner.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_)
+                | SqlType::DateTimeOffset(_) | SqlType::Null)
+            {
+                return Err(invalid_argument(&inner.sql_type, 0, NAME));
+            }
+            if !tz_be.sql_type.is_string() && tz_be.sql_type != SqlType::Null {
+                return Err(invalid_argument(&tz_be.sql_type, 1, NAME));
+            }
             let is_dto = i32::from(matches!(inner.sql_type, SqlType::DateTimeOffset(_)));
             Ok(BoundExpr {
                 sql: format!("tsql_at_time_zone({}, {}, {is_dto})", inner.sql, tz_be.sql),

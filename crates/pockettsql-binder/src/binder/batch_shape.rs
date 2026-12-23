@@ -98,6 +98,9 @@ impl SessionVarsView for DescribeVars<'_> {
     fn compat_level(&self) -> i32 {
         self.session.compat_level()
     }
+    fn server_level(&self) -> i32 {
+        self.session.server_level()
+    }
     fn current_database(&self) -> String {
         self.session.current_database()
     }

@@ -359,7 +359,10 @@ pub(super) fn register_string_and_convert_udfs(
             return Ok(Value::Null);
         }
         let s = value_ref_to_string(ctx.get_raw(0));
-        let qc = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
+        if s.contains('\0') || s.encode_utf16().count() > 128 || (ctx.len() >= 2 && matches!(ctx.get_raw(1), ValueRef::Null)) {
+            return Ok(Value::Null);
+        }
+        let qc = if ctx.len() >= 2 {
             value_ref_to_string(ctx.get_raw(1)).chars().next().unwrap_or('[')
         } else {
             '['
@@ -503,10 +506,10 @@ pub(super) fn register_string_and_convert_udfs(
                     Ok(Value::Text(round_exact(d, i64::from(digits), trunc)?.to_string()))
                 } else {
                     let f: f64 = s.parse().map_err(|_| rusqlite::Error::UserFunctionError("Invalid number in ROUND".into()))?;
-                    Ok(Value::Real(round_f64(f, digits, trunc)))
+                    Ok(Value::Real(round_f64(f, digits, trunc) + 0.0))
                 }
             }
-            ValueRef::Real(f) => Ok(Value::Real(round_f64(f, digits, trunc))),
+            ValueRef::Real(f) => Ok(Value::Real(round_f64(f, digits, trunc) + 0.0)),
             _ => Ok(Value::Null),
         }
     })?;
@@ -514,7 +517,17 @@ pub(super) fn register_string_and_convert_udfs(
         let Some((b, e)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
             return Ok(Value::Null);
         };
-        Ok(Value::Real(b.powf(e)))
+        if b == 0.0 && e < 0.0 {
+            return Err(tsql_udf_err(8134, 16, 1, "Divide by zero error encountered."));
+        }
+        let power = b.powf(e);
+        if power.is_nan() {
+            return Err(tsql_udf_err(3623, 16, 1, "An invalid floating point operation occurred."));
+        }
+        if power.is_infinite() {
+            return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type float."));
+        }
+        Ok(Value::Real(power))
     })?;
     reg_det(conn, "tsql_sqrt", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
@@ -999,7 +1012,7 @@ pub(super) fn register_string_and_convert_udfs(
                 };
                 return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
                     Ok(value) => Ok(value),
-                    Err(_) if is_try => Ok(Value::Null),
+                    Err(e) if is_try && e.number != 529 => Ok(Value::Null),
                     Err(e) if matches!(e.number, 220 | 232 | 237 | 248 | 294 | 8115) && rt_conv.write().suppress_arithmetic(8115) => Ok(Value::Null),
                     Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
                 };
@@ -1338,6 +1351,18 @@ pub(super) fn typed_convert(
         let (base, value) = SqlValue::decode_variant_json(&value_ref_to_string(val)).ok_or_else(invalid)?;
         if matches!(value, SqlValue::Null) {
             return Ok(Value::Null);
+        }
+        if !matches!(to, SqlType::Binary(_) | SqlType::VarBinary(_)) {
+            // TRY_CAST does not hide this error.
+            base.validate_explicit_conversion(&to).map_err(|mut e| { e.state = 3; e })?;
+            let stored = super::system::variant_storage(&base, value);
+            let typed = convert::applies(&base, &to) || to.is_datetime() && (base.is_datetime() || base.is_string());
+            return if typed {
+                typed_convert(target, ValueRef::from(&stored), &base.serialize_spec(), style, dateformat, round_abort)
+            } else {
+                convert_value_with_style_fmt(target, ValueRef::from(&stored), style, "ymd", round_abort, "")
+                    .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)))
+            };
         }
         if convert::applies(&base, &to)
             && let SqlValue::Binary(bytes) = convert::convert(&value, &base, &to, round_abort)?
@@ -2236,38 +2261,30 @@ fn soundex_code_char(c: char) -> char {
     }
 }
 
+/// The first letter and the codes of the letters after it. The text ends at the
+/// first character that is no letter. Letters without a code separate two equal codes.
 pub(super) fn compute_soundex(s: &str) -> String {
-    let mut chars = s.chars().filter(|c| c.is_ascii_alphabetic());
-    let Some(first) = chars.next() else {
+    let mut letters = s.chars().take_while(|c| c.is_alphabetic());
+    let Some(first) = letters.next() else {
         return "0000".into();
     };
-    let mut out = String::with_capacity(4);
-    out.push(first.to_ascii_uppercase());
+    let mut out: String = first.to_uppercase().collect();
     let mut prev = soundex_code_char(first);
-    for c in s.chars().skip_while(|ch| !ch.is_ascii_alphabetic()).skip(1) {
-        if !c.is_ascii_alphabetic() {
-            prev = '0';
-            continue;
-        }
-        let uc = c.to_ascii_uppercase();
-        if matches!(uc, 'H' | 'W') {
-            continue;
-        }
-        let code = soundex_code_char(uc);
+    let mut count = 1;
+    for c in letters {
+        let code = soundex_code_char(c);
         if code != '0' && code != prev {
             out.push(code);
-            if out.len() == 4 {
+            count += 1;
+            if count == 4 {
                 break;
             }
         }
         prev = code;
     }
-    while out.len() < 4 {
-        out.push('0');
-    }
+    out.extend(std::iter::repeat_n('0', 4 - count));
     out
 }
-
 
 // Empty intermediate qualifiers are significant (tempdb..#t).
 fn multipart_identifier(input: &str) -> Option<Vec<String>> {

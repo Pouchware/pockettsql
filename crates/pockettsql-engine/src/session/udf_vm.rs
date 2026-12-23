@@ -472,6 +472,10 @@ impl SessionVarsView for ScalarUdfVm<'_> {
         self.runtime.read().compat_level
     }
 
+    fn server_level(&self) -> i32 {
+        self.runtime.read().server_version.default_compat_level()
+    }
+
     fn arithabort(&self) -> bool {
         self.runtime.read().arithabort
     }

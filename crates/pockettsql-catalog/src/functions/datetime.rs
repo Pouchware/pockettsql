@@ -558,11 +558,14 @@ pub(super) fn register_datetime_udfs(
         if let ValueRef::Text(_) = ctx.get_raw(0) {
             let text = value_ref_to_string(ctx.get_raw(0));
             let dateformat = rt_text.read().dateformat.clone();
+            if text.trim().is_empty() {
+                return Ok(Value::Text("1900-01-01 00:00:00.000".into()));
+            }
             let unreadable = || tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.");
             let order = date_text_order(&text, ctx.get::<bool>(1)?, 0, &dateformat).ok_or_else(unreadable)?;
             let date = text.split(':').next().unwrap_or_default();
+            let (value, offset, zoned, date_only) = parse_datetime_val_fmt(ctx.get_raw(0), order).ok_or_else(unreadable)?;
             if order != "mdy" && date.contains(['-', '/', '.']) {
-                let (value, offset, zoned, date_only) = parse_datetime_val_fmt(ctx.get_raw(0), order).ok_or_else(unreadable)?;
                 return Ok(Value::Text(if zoned {
                     crate::tz::format_datetimeoffset(value, offset)
                 } else if date_only {

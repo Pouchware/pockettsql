@@ -1880,6 +1880,10 @@ impl SessionVarsView for Session {
         self.runtime.read().compat_level
     }
 
+    fn server_level(&self) -> i32 {
+        self.runtime.read().server_version.default_compat_level()
+    }
+
     fn ansi_nulls(&self) -> bool {
         self.ansi_nulls
     }

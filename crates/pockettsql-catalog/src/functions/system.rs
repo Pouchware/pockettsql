@@ -1104,27 +1104,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 ValueRef::Text(t) => {
                     let s = String::from_utf8_lossy(t);
                     if let Some((bt, inner)) = SqlValue::decode_variant_json(&s) {
-                        Ok(match inner {
-                            SqlValue::Null => Value::Null,
-                            SqlValue::Bit(b) => Value::Integer(if b { 1 } else { 0 }),
-                            SqlValue::TinyInt(v) => Value::Integer(v as i64),
-                            SqlValue::SmallInt(v) => Value::Integer(v as i64),
-                            SqlValue::Int(v) => Value::Integer(v as i64),
-                            SqlValue::BigInt(v) => Value::Integer(v),
-                            SqlValue::Real(f) => Value::Real(f as f64),
-                            SqlValue::Float(f) => Value::Real(f),
-                            SqlValue::Binary(b) => Value::Blob(b),
-                            SqlValue::Guid(g) => Value::Blob(g.to_vec()),
-                            SqlValue::DateTime2(dt) if matches!(bt, SqlType::Time(_)) =>
-                                Value::Text(dt.format("%H:%M:%S%.f").to_string()),
-                            _ if matches!(
-                                bt,
-                                SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney
-                            ) => {
-                                Value::Text(inner.to_display_string())
-                            }
-                            _ => Value::Text(inner.to_display_string()),
-                        })
+                        Ok(variant_storage(&bt, inner))
                     } else {
                         Ok(Value::Text(s.into_owned()))
                     }
@@ -1134,6 +1114,24 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     Ok(())
+}
+
+/// The value of a variant in the form that its base type has in storage.
+pub(super) fn variant_storage(base: &SqlType, value: SqlValue) -> Value {
+    match value {
+        SqlValue::Null => Value::Null,
+        SqlValue::Bit(b) => Value::Integer(i64::from(b)),
+        SqlValue::TinyInt(v) => Value::Integer(v.into()),
+        SqlValue::SmallInt(v) => Value::Integer(v.into()),
+        SqlValue::Int(v) => Value::Integer(v.into()),
+        SqlValue::BigInt(v) => Value::Integer(v),
+        SqlValue::Real(f) => Value::Real(f.into()),
+        SqlValue::Float(f) => Value::Real(f),
+        SqlValue::Binary(b) => Value::Blob(b),
+        SqlValue::Guid(g) => Value::Blob(g.to_vec()),
+        SqlValue::DateTime2(dt) if matches!(base, SqlType::Time(_)) => Value::Text(dt.format("%H:%M:%S%.f").to_string()),
+        value => Value::Text(value.to_display_string()),
+    }
 }
 
 /// Class, server, database, schema, name, caller dependent and ambiguous.

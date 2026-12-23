@@ -86,6 +86,11 @@ pub trait SessionVarsView {
     fn compat_level(&self) -> i32 {
         160
     }
+    /// The highest compatibility level of the emulated server. It decides which
+    /// functions exist, whatever the level of the database.
+    fn server_level(&self) -> i32 {
+        160
+    }
     fn ansi_nulls(&self) -> bool {
         true
     }

@@ -81,7 +81,8 @@ fn part(raw: ValueRef<'_>, spec: &str, collation: &str, binary: bool) -> Result<
         },
         SqlValue::Float(f) if ty == SqlType::Real => (f as f32).to_bits(),
         SqlValue::Float(f) => halves(f.to_bits() as i64),
-        SqlValue::Decimal(d) if matches!(ty, SqlType::Money | SqlType::SmallMoney) =>
+        SqlValue::Decimal(d) if ty == SqlType::SmallMoney => d.rescale(4)?.unscaled as u32,
+        SqlValue::Decimal(d) if ty == SqlType::Money =>
             halves(i64::try_from(d.rescale(4)?.unscaled).unwrap_or_default()),
         SqlValue::Decimal(d) => {
             let mut digits = d.unscaled;

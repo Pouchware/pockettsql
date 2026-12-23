@@ -59,23 +59,16 @@ fn all_six_sql_server_profiles_and_compat_gates() {
     )
     .unwrap();
 
-    // At 120: OPENJSON blocked (208), GREATEST blocked (195), IS DISTINCT FROM blocked (102), REGEXP_LIKE blocked (195), truncation is 8152
+    // At 120: OPENJSON blocked (208), truncation is 8152. GREATEST and IS DISTINCT FROM depend on the server version only.
     assert_eq!(
         sess.execute_batch("SELECT * FROM OPENJSON(N'[1]');")
             .unwrap_err()
             .number,
         208
     );
-    assert_eq!(
-        sess.execute_batch("SELECT GREATEST(1, 2);").unwrap_err().number,
-        195
-    );
-    assert_eq!(
-        sess.execute_batch("SELECT 1 WHERE 1 IS DISTINCT FROM 2;")
-            .unwrap_err()
-            .number,
-        102
-    );
+    for sql in ["SELECT GREATEST(1, 2);", "SELECT 1 WHERE 1 IS DISTINCT FROM 2;"] {
+        assert!(sess.execute_batch(sql).is_ok(), "{sql}");
+    }
     assert_eq!(
         sess.execute_batch("INSERT INTO T VALUES (N'abcd');")
             .unwrap_err()

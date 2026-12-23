@@ -526,6 +526,73 @@ fn value_as_f64(raw: ValueRef<'_>) -> Option<f64> {
     }
 }
 
+/// DEGREES and RADIANS compute a float, and then cut or round it to the type.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn angle(value: f64, ty: &SqlType) -> Result<Value, pockettsql_types::SqlError> {
+    let overflow = || pockettsql_types::SqlError::new(8115, 16, 2, format!(
+        "Arithmetic overflow error converting expression to data type {}.",
+        if ty.is_decimal() && !matches!(ty, SqlType::Money) { "numeric" } else { ty.sql_server_name() }));
+    match ty {
+        SqlType::Int | SqlType::BigInt => {
+            let whole = value.trunc();
+            let limit = if *ty == SqlType::Int { 2_147_483_648.0 } else { i64::MAX as f64 };
+            if whole < -limit || whole >= limit { Err(overflow()) } else { Ok(Value::Integer(whole as i64)) }
+        }
+        SqlType::Money | SqlType::Decimal { .. } | SqlType::Numeric { .. } => {
+            let (scale, limit) = match ty {
+                SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => (*scale, 10f64.powi(i32::from(precision - scale))),
+                _ => (4, 922_337_203_685_477.6),
+            };
+            if value.abs() >= limit { Err(overflow()) } else { Ok(Value::Text(format!("{value:.*}", usize::from(scale)))) }
+        }
+        _ => Ok(Value::Real(value)),
+    }
+}
+
+/// The digits of STR. The number has 17 of them and is rounded once more, half
+/// away from zero.
+fn str_text(number: f64, length: usize, decimals: usize) -> String {
+    let stars = || "*".repeat(length);
+    let shown = format!("{:.16e}", number.abs());
+    let Some((digits, exponent)) = shown.split_once('e') else { return stars() };
+    let mut digits: Vec<u8> = digits.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+    let mut point = exponent.parse::<i64>().unwrap_or(0) + 1;
+    let sign = usize::from(number.is_sign_negative());
+    let whole = usize::try_from(point.max(1)).unwrap_or(1) + sign;
+    if whole > length {
+        return stars();
+    }
+    let decimals = decimals.min((length - whole).saturating_sub(1));
+    // The number of digits that stay, counted from the first one.
+    let kept = point + decimals as i64;
+    if kept < 0 {
+        digits.clear();
+    } else if let Some(next) = digits.get(kept as usize).copied() {
+        digits.truncate(kept as usize);
+        if next >= 5 {
+            let mut at = digits.len();
+            loop {
+                if at == 0 {
+                    digits.insert(0, 1);
+                    point += 1;
+                    break;
+                }
+                at -= 1;
+                digits[at] = (digits[at] + 1) % 10;
+                if digits[at] != 0 { break; }
+            }
+        }
+    }
+    let digit = |at: i64| usize::try_from(at).ok().and_then(|at| digits.get(at)).map_or('0', |d| char::from(b'0' + d));
+    let mut text = String::from(if sign == 1 { "-" } else { "" });
+    if point < 1 { text.push('0') } else { text.extend((0..point).map(digit)) }
+    if decimals > 0 {
+        text.push('.');
+        text.extend((0..decimals as i64).map(|i| digit(point + i)));
+    }
+    if text.len() > length { stars() } else { format!("{text:>length$}") }
+}
+
 fn value_as_i64(raw: ValueRef<'_>) -> Option<i64> {
     match raw {
         ValueRef::Null => None,
@@ -540,40 +607,19 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
     let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
     conn.create_scalar_function("tsql_str", -1, det, |ctx| {
-        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let Some(num) = value_as_f64(ctx.get_raw(0)) else {
+        let Some(number) = value_as_f64(ctx.get_raw(0)) else {
             return Ok(Value::Null);
         };
-        let len = if ctx.len() >= 2 {
-            value_as_i64(ctx.get_raw(1)).unwrap_or(10).max(0) as usize
-        } else {
-            10
+        let part = |i: usize, default: i64| match ctx.len() {
+            n if n > i => value_as_i64(ctx.get_raw(i)),
+            _ => Some(default),
         };
-        let dec = if ctx.len() >= 3 {
-            value_as_i64(ctx.get_raw(2)).unwrap_or(0).clamp(0, 16) as usize
-        } else {
-            0
-        };
-        if len == 0 {
+        let Some(length) = part(1, 10) else { return Ok(Value::Null) };
+        let decimals = part(2, 0).unwrap_or(0);
+        if !(1..=8000).contains(&length) || decimals < 0 {
             return Ok(Value::Null);
         }
-        let formatted = format!("{num:.dec$}");
-        if formatted.len() > len {
-            let int_part = formatted.split('.').next().unwrap_or("");
-            if int_part.len() > len {
-                return Ok(Value::Text("*".repeat(len)));
-            }
-            let avail_dec = len.saturating_sub(int_part.len() + 1);
-            let s2 = if avail_dec > 0 && formatted.contains('.') {
-                format!("{num:.avail_dec$}")
-            } else {
-                int_part.to_string()
-            };
-            return Ok(Value::Text(format!("{s2:>len$}")));
-        }
-        Ok(Value::Text(format!("{formatted:>len$}")))
+        Ok(Value::Text(str_text(number, length as usize, decimals.min(16) as usize)))
     })?;
 
     conn.create_scalar_function("tsql_difference", 2, det, |ctx| {
@@ -582,7 +628,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         }
         let s1 = compute_soundex(&value_ref_to_string(ctx.get_raw(0)));
         let s2 = compute_soundex(&value_ref_to_string(ctx.get_raw(1)));
-        let matches = s1.bytes().zip(s2.bytes()).filter(|(a, b)| a == b).count() as i64;
+        let matches = s1.chars().zip(s2.chars()).filter(|(a, b)| a == b).count() as i64;
         Ok(Value::Integer(matches))
     })?;
 
@@ -687,14 +733,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             "SHA2_512" => Sha512::digest(&bytes).to_vec(),
             "SHA1" | "SHA" => compute_sha1(&bytes).to_vec(),
             "MD5" => compute_md5(&bytes).to_vec(),
-            other => {
-                return Err(tsql_udf_err(
-                    8116,
-                    16,
-                    1,
-                    format!("Argument data type varchar is invalid for argument 1 of hashbytes function ('{other}')."),
-                ));
-            }
+            _ => return Ok(Value::Null),
         };
         Ok(Value::Blob(digest))
     })?;
@@ -805,6 +844,16 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.to_radians())).unwrap_or(Value::Null))
     })?;
 
+    // The second argument is the type of the result.
+    for (name, factor) in [("tsql_degrees", 180.0 / std::f64::consts::PI), ("tsql_radians", std::f64::consts::PI / 180.0)] {
+        reg_det(conn, name, 2, move |ctx| {
+            let Some(number) = value_as_f64(ctx.get_raw(0)) else { return Ok(Value::Null) };
+            let ty = SqlType::deserialize_spec(ctx.get_raw(1).as_str()?).unwrap_or(SqlType::Float);
+            angle(number * factor, &ty).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
+        })?;
+    }
+
+    // Computed columns of older files still use the forms without a width.
     conn.create_scalar_function("tsql_left_shift", 2, det, |ctx| {
         match (value_as_i64(ctx.get_raw(0)), value_as_i64(ctx.get_raw(1))) {
             (Some(v), Some(n)) => Ok(Value::Integer(if n < 0 { v.wrapping_shr((-n) as u32) } else { v.wrapping_shl(n as u32) })),

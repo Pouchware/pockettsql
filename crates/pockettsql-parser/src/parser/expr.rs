@@ -97,6 +97,24 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            if let Some(shift) = self.peek_shift() {
+                if 50 < min_bp {
+                    break;
+                }
+                self.advance();
+                self.advance();
+                let count = self.parse_expr_bp(51)?;
+                lhs = Expr::FunctionCall {
+                    name: ObjectName::single(shift),
+                    distinct: false,
+                    args: vec![FunctionArg::Expr(lhs), FunctionArg::Expr(count)],
+                    within_group: None,
+                    over: None,
+                    ignore_nulls: false,
+                };
+                continue;
+            }
+
             let Some((op, l_bp, r_bp)) = self.peek_infix_op() else {
                 break;
             };
@@ -206,6 +224,17 @@ impl<'a> Parser<'a> {
             });
         }
         Err(self.unexpected())
+    }
+
+    /// `<<` or `>>`, written without a space. They have the precedence of + and -.
+    fn peek_shift(&self) -> Option<&'static str> {
+        let (first, second) = (self.peek()?, self.peek_n(1)?);
+        let shift = match (&first.kind, &second.kind) {
+            (TokenKind::Lt, TokenKind::Lt) => "<<",
+            (TokenKind::Gt, TokenKind::Gt) => ">>",
+            _ => return None,
+        };
+        (first.span.end == second.span.start).then_some(shift)
     }
 
     pub(super) fn peek_infix_op(&self) -> Option<(BinaryOp, u8, u8)> {

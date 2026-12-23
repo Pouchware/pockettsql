@@ -297,6 +297,8 @@ impl Writer {
                 };
                 format!("{function}({} AS {ty}{culture})", self.expr(value)?)
             }
+            ("<<", args) => format!("left_shift({})", self.list(args.iter().copied(), ",")?),
+            (">>", args) => format!("right_shift({})", self.list(args.iter().copied(), ",")?),
             ("trim", [text]) => format!("Trim({})", self.expr(text)?),
             ("trim", [text, characters]) => format!("Trim({} FROM {})", self.expr(characters)?, self.expr(text)?),
             ("current_timestamp", []) => "getdate()".into(),

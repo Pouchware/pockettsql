@@ -1087,18 +1087,24 @@ fn lower_table_function(
         "OPENJSON" => lower_openjson_tvf(args, with_schema, &qual, ctx, outer_scope),
         "STRING_SPLIT" => {
             if args.len() < 2 {
-                return Err(SqlError::invalid_syntax("STRING_SPLIT requires string and separator arguments."));
+                return Err(SqlError::new(313, 16, 3,
+                    "An insufficient number of arguments were supplied for the procedure or function STRING_SPLIT."));
             }
-            if args.len() >= 3 && ctx.vars.compat_level() < 160 {
-                return Err(SqlError::new(
-                    8144,
-                    16,
-                    10,
-                    "Procedure or function STRING_SPLIT has too many arguments specified.",
-                ));
+            let most = if ctx.vars.server_level() < 160 { 2 } else { 3 };
+            if args.len() > most {
+                return Err(SqlError::new(8144, 16, 3, "Procedure or function STRING_SPLIT has too many arguments specified."));
             }
             let text = lower_expr(&args[0], ctx, outer_scope)?;
             let separator = lower_expr(&args[1], ctx, outer_scope)?;
+            for (at, ty) in [&text.sql_type, &separator.sql_type].into_iter().enumerate() {
+                if !ty.is_string() && *ty != SqlType::Null {
+                    return Err(crate::expr::invalid_argument(ty, at, "string_split"));
+                }
+            }
+            let with_ordinal = match args.get(2) {
+                Some(flag) => split_ordinal(flag, ctx, outer_scope)?,
+                None => false,
+            };
             let unicode = is_unicode(&text.sql_type) || is_unicode(&separator.sql_type);
             let length = match text.sql_type {
                 SqlType::Char(n) | SqlType::NChar(n) | SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => Some(n),
@@ -1108,15 +1114,10 @@ fn lower_table_function(
             let value_type = if unicode { SqlType::NVarChar(length) } else { SqlType::VarChar(length) };
             ctx.record_projection(&qual, &["value".into()], &[crate::expr::text_semantics(&args[0], ctx)]);
             let (s_sql, sep_sql) = (text.sql, separator.sql);
-            let call_sql = if let Some(ord_arg) = args.get(2) {
-                let ord_sql = lower_expr(ord_arg, ctx, outer_scope)?.sql;
-                format!("tsql_split_json({s_sql}, {sep_sql}, {ord_sql})")
-            } else {
-                format!("tsql_split_json({s_sql}, {sep_sql})")
-            };
+            let call_sql = format!("tsql_split_json({s_sql}, {sep_sql})");
             let q_ident = sqlite_ident(&qual);
             let sql = format!("json_each({call_sql}) AS {q_ident}");
-            let scope = vec![
+            let mut scope = vec![
                 ScopeColumn {
                     qualifier: Some(qual.clone()),
                     display_name: "value".into(),
@@ -1140,6 +1141,8 @@ fn lower_table_function(
                     computed_sql: Some(format!("(CAST({q_ident}.\"key\" AS INTEGER) + 1)")),
                 },
             ];
+            // The column exists only if the third argument asks for it.
+            if !with_ordinal { scope.pop(); }
             Ok((sql, scope))
         }
         "MAX_CONNECTIONS" => {
@@ -2079,4 +2082,23 @@ fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, o
         pk_selects.join("")
     );
     Ok((sql, scope))
+}
+
+/// The third argument of STRING_SPLIT, a constant 0 or 1.
+fn split_ordinal(flag: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<bool, SqlError> {
+    let bound = lower_expr(flag, ctx, scope)?;
+    if !bound.sql_type.is_integer() && !matches!(bound.sql_type, SqlType::Bit | SqlType::Null) {
+        return Err(crate::expr::invalid_argument(&bound.sql_type, 2, "string_split"));
+    }
+    if matches!(flag, Expr::Null) {
+        return Ok(false);
+    }
+    let mut inner = flag;
+    while let Expr::Cast { expr, .. } | Expr::Convert { expr, .. } = inner { inner = expr; }
+    match crate::expr::known_int(inner) {
+        Some(value @ (0 | 1)) => Ok(value == 1),
+        Some(value) => Err(SqlError::new(4199, 16, 1, format!("Argument value {value} is invalid for argument 3 of string_split function."))),
+        None => Err(SqlError::new(8748, 16, 1,
+            "The enable_ordinal argument for STRING_SPLIT only supports constant values (not variables or columns).")),
+    }
 }

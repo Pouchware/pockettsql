@@ -433,12 +433,13 @@ fn charindex_respects_collation_position_and_width() {
         ("SELECT CHARINDEX(N'aaab', N'aaaaab', 2)", I(3)),
         ("SELECT CHARINDEX(N'x', N'xx', NULL)", Null),
         ("SELECT CHARINDEX(N'x', N'xx', -4)", I(1)),
-        ("SELECT CHARINDEX(N'x', N'xx', CAST(9223372036854775807 AS BIGINT))", I(0)),
+        ("SELECT CHARINDEX(N'x', CAST(N'xx' AS NVARCHAR(MAX)), CAST(9223372036854775807 AS BIGINT))", BigInt(0)),
         ("SELECT CHARINDEX(N'a', CAST(N'ba' AS NVARCHAR(MAX)))", BigInt(2)),
         ("SELECT CHARINDEX(0xFF, CAST(0x00FF AS VARBINARY(MAX)))", BigInt(2)),
     ] {
         assert_eq!(rows(&mut s, sql), vec![vec![expected]], "{sql}");
     }
+    assert_eq!(s.execute_batch("SELECT CHARINDEX(N'x', N'xx', CAST(9223372036854775807 AS BIGINT))").unwrap_err().number, 8115);
 }
 
 #[test]
@@ -669,8 +670,9 @@ fn substring_preserves_binary_and_text_domains() {
         DATALENGTH(SUBSTRING(CAST(0x0102 AS VARBINARY(MAX)),0,2)),SUBSTRING('abc',2,NULL)"),
         vec![vec![Binary(vec![0,255]), Binary(vec![]), Int(2), Int(4), BigInt(1), Null]]);
     assert_eq!(rows(&mut s, "SELECT SUBSTRING(N'😀x' COLLATE Latin1_General_100_CI_AS,3,1),
-        SUBSTRING(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,1,1),SUBSTRING('abc','2',1)"),
+        SUBSTRING(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,1,1),SUBSTRING('abc',2,1)"),
         vec![vec![S("x".into()), S("😀".into()), S("b".into())]]);
+    assert_eq!(s.execute_batch("SELECT SUBSTRING('abc','2',1)").unwrap_err().number, 8116);
     assert_eq!(s.execute_batch("SELECT SUBSTRING('x',1,-1)").unwrap_err().number, 536);
     assert_eq!(s.execute_batch("SELECT SUBSTRING(N'😀' COLLATE Latin1_General_100_CI_AS,1,1)").unwrap_err().number, 40510);
 }

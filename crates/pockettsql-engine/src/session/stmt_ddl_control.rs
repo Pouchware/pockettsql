@@ -222,6 +222,7 @@ impl Session {
                 let sch = table.schema_name().unwrap_or("dbo").to_string();
                 let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());
                 let cmd_txt = format!("ALTER INDEX {target_nm} ON {}", table.display());
+                let mut warnings = Vec::new();
                 self.run_with_ddl_trigger(
                     "ALTER_INDEX",
                     &sch,
@@ -229,8 +230,12 @@ impl Session {
                     "INDEX",
                     &cmd_txt,
                     outputs,
-                    |s| s.exec_alter_index(index_name.as_deref(), table, *action, *ignore_dup_key),
+                    |s| {
+                        warnings = s.exec_alter_index(index_name.as_deref(), table, *action, *ignore_dup_key)?;
+                        Ok(())
+                    },
                 )?;
+                outputs.append(&mut warnings);
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }

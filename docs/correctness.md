@@ -5159,3 +5159,26 @@ Known differences:
 - `ALTER COLUMN` from `xml` to a binary type fails with error 50000.
 - Error 3621 is missing after 295 and 8169 of `ALTER COLUMN`.
 - A binary value that is not XML gives error 9420 instead of 9403.
+
+## Disabled constraints and indexes
+
+Measured on SQL Server 2022.
+
+- Storage holds only enabled constraints. `NOCHECK CONSTRAINT` removes the clause from the
+  stored table and `CHECK CONSTRAINT` declares it again from the catalog. Before, a write to
+  a table with a disabled constraint failed with error 50000 in a transaction, with a trigger
+  and in `MERGE`. A file of an older version still uses that path until the constraint
+  changes its state.
+- `ALTER INDEX ... DISABLE` works for `UNIQUE` constraints and nonclustered primary keys. It
+  disables the foreign keys that use the index (message 1992). A disabled clustered index
+  also disables the other indexes of the table (message 3750).
+- `CREATE TABLE` numbers constraints and indexes from the last to the first. An `INSERT` that
+  repeats several keys names the one with the lowest number.
+
+Known differences:
+
+- `NOCHECK` and `CHECK CONSTRAINT` copy the rows of the table.
+- When an `UPDATE` or a `MERGE` repeats several keys, the error can name another key.
+- When several constraints fail in `WITH CHECK CHECK CONSTRAINT ALL`, the error can name
+  another constraint.
+- A constraint that stands between two columns of `CREATE TABLE` counts as one after them.

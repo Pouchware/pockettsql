@@ -1118,10 +1118,12 @@ impl Session {
         table: &ObjectName,
         action: AlterIndexAction,
         ignore_dup_key: Option<bool>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Vec<ExecOutput>, SqlError> {
+        let mut warnings = Vec::new();
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
-            self.alter_index_inner(index_name, table, action, ignore_dup_key)
-        })
+            self.alter_index_inner(index_name, table, action, ignore_dup_key, &mut warnings)
+        })?;
+        Ok(warnings)
     }
 
     fn alter_index_inner(
@@ -1130,6 +1132,7 @@ impl Session {
         table: &ObjectName,
         action: AlterIndexAction,
         ignore_dup_key: Option<bool>,
+        warnings: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tm = self.resolve_user_table(table).map_err(|e| ddl_target_error(e, table, 9))?;
         if is_temp_or_var_obj(table) {
@@ -1161,12 +1164,12 @@ impl Session {
             .map_err(|e| SqlError::internal(e.to_string()))?;
         drop(stmt);
 
+        // The other indexes depend on the clustered one.
+        let whole = action == AlterIndexAction::Disable && all_idxs.iter()
+            .any(|(_, nm, .., clustered, _)| *clustered && index_name.is_none_or(|target| nm.same_name(target)));
         let matching: Vec<_> = all_idxs
             .into_iter()
-            .filter(|(_, nm, ..)| match index_name {
-                Some(target) => nm.same_name(target),
-                None => true,
-            })
+            .filter(|(_, nm, ..)| whole || index_name.is_none_or(|target| nm.same_name(target)))
             .collect();
         if index_name.is_some() && matching.is_empty() {
             return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{}'.", index_name.unwrap_or(""))));
@@ -1195,13 +1198,23 @@ impl Session {
                 ),
                 None => (sqlite_ident(&idx_phys), sqlite_ident(&tm.physical_name)),
             };
-            if is_unique && matches!(action, AlterIndexAction::Disable) {
-                pockettsql_catalog::schema::require_unreferenced_key(&self.conn, tm.object_id, &nm)?;
-                if primary && !clustered {
-                    return Err(SqlError::internal("Disabling a nonclustered primary key is unsupported."));
+            if is_unique && !is_disabled && matches!(action, AlterIndexAction::Disable) {
+                for (i, (key, child)) in pockettsql_binder::ddl::disable_references(&self.conn, tm.object_id, idx_id)?.into_iter().enumerate() {
+                    warnings.push(ExecOutput::info(1992, 0, if i == 0 { 1 } else { 2 }, format!(
+                        "Warning: Foreign key '{key}' on table '{child}' referencing table '{}' was disabled as a result of disabling the index '{nm}'.",
+                        tm.table_name)));
                 }
-                if constraint {
-                    return Err(SqlError::internal("Disabling a UNIQUE constraint index is unsupported."));
+            }
+            if whole && !clustered && !is_disabled {
+                warnings.push(ExecOutput::info(3750, 0, 1, format!(
+                    "Warning: Index '{nm}' on table '{}' was disabled as a result of disabling the clustered index on the table.",
+                    tm.table_name)));
+            }
+            if (primary || constraint) && !clustered {
+                match action {
+                    AlterIndexAction::Disable if !is_disabled => pockettsql_binder::ddl::disable_key(&self.conn, &tm, &nm, primary)?,
+                    AlterIndexAction::Rebuild if is_disabled => pockettsql_binder::ddl::enable_key(&self.conn, &tm, &nm, idx_id, primary)?,
+                    _ => {}
                 }
             }
             if is_unique && !constraint && !clustered && !primary && matches!(action, AlterIndexAction::Disable | AlterIndexAction::Rebuild) {
@@ -1215,14 +1228,14 @@ impl Session {
                             params![tm.object_id, idx_id],
                         )
                         .map_err(|e| SqlError::internal(e.to_string()))?;
-                    if !clustered && !primary {
+                    if !clustered && !primary && !constraint {
                         self.conn
                             .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
                             .map_err(|e| SqlError::internal(e.to_string()))?;
                     }
                 }
                 AlterIndexAction::Rebuild => {
-                    if !clustered && !primary && stored {
+                    if !clustered && !primary && !constraint && stored {
                         self.conn
                             .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
                             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1301,15 +1314,7 @@ impl Session {
                                         _
                                     )
                                 ) {
-                                    return Err(SqlError::new(
-                                        1505,
-                                        16,
-                                        1,
-                                        format!(
-                                            "The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name '{}' and the index name '{nm}'.",
-                                            table.display()
-                                        ),
-                                    ));
+                                    return Err(pockettsql_binder::ddl::duplicate_index_key(&self.conn, &tm, &nm, idx_id, filter_def.as_deref()));
                                 }
                                 return Err(self.map_sqlite_err(e));
                             }

@@ -1304,6 +1304,9 @@ impl Session {
                 ((NOT ?2 AND parent_object_id=?1) OR ((?2 OR ?3) AND referenced_object_id=?1)))",
             params![oid, delete, update], |r| Ok((r.get(0)?, r.get(1)?))
         ).map_err(|e| self.map_sqlite_err(e))?;
+        // Only files of older versions still store what is disabled.
+        let stored = if disable_check || disable_fk { pockettsql_binder::ddl::stored_while_disabled(&self.conn, oid)? } else { (false, false) };
+        let (disable_check, disable_fk) = (disable_check && stored.0, disable_fk && stored.1);
         if !disable_check && !disable_fk {
             return self.with_write_scope(multi_step, outputs, execute);
         }

@@ -21,6 +21,8 @@ mod alter_index;
 mod column_properties;
 pub use column_properties::check_column_properties;
 mod constraint_names;
+mod constraint_state;
+pub use constraint_state::{disable_key, disable_references, duplicate_index_key, enable_key, stored_while_disabled};
 mod declaration;
 pub use declaration::{check_indexes, check_batch, check_statement, refused_substitution};
 mod dependents;
@@ -628,7 +630,6 @@ fn create_table_inner(
         partitions::place_table(conn, &meta, stmt)?;
     }
 
-    // The server numbers the indexes from the last to the first.
     if declaration::inline_indexes(&stmt.constraints).next().is_some() {
         let meta = find_table(conn, schema_name, table_name)?
             .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
@@ -636,6 +637,7 @@ fn create_table_inner(
             execute_create_index_on_meta(conn, &meta, &inline.on(stmt.name.clone()), true)?;
         }
     }
+    number_indexes(conn, object_id, stmt, &pk_custom_name)?;
 
     if stmt.period_system_time.is_some() {
         let find = || find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name));
@@ -654,6 +656,47 @@ fn create_table_inner(
         let table = find_table(conn, schema_name, table_name)?
             .ok_or_else(|| SqlError::invalid_object(table_name))?;
         refresh_ignored_keys(conn, &table)?;
+    }
+    Ok(())
+}
+
+/// Number the nonclustered indexes like the server: the constraints and the
+/// indexes of the statement together, from the last to the first.
+fn number_indexes(conn: &Connection, object_id: i64, stmt: &CreateTableStmt, primary: &Option<String>) -> Result<(), SqlError> {
+    let mut names: Vec<&str> = Vec::new();
+    for column in &stmt.columns {
+        if column.is_primary_key {
+            names.extend(primary.as_deref());
+        } else if column.is_unique {
+            names.extend(column.uq_constraint_name.as_deref());
+        }
+        names.extend(declaration::inline_indexes(&stmt.constraints)
+            .filter(|inline| inline.column.as_deref() == Some(column.name.as_str())).map(|inline| inline.index.name.as_str()));
+    }
+    names.extend(stmt.constraints.iter().filter_map(|constraint| match constraint {
+        TableConstraint::PrimaryKey { .. } => primary.as_deref(),
+        TableConstraint::Unique { name, .. } => name.as_deref(),
+        TableConstraint::Index(inline) if inline.column.is_none() => Some(inline.index.name.as_str()),
+        _ => None,
+    }));
+    let mut stmt = conn.prepare("SELECT index_id, name FROM __sys_indexes WHERE object_id=?1 AND index_id>1 ORDER BY index_id")
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let mut current = stmt.query_map([object_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(Iterator::collect::<Result<Vec<(i64, String)>, _>>).map_err(|e| SqlError::internal(e.to_string()))?;
+    let ids: Vec<i64> = current.iter().map(|(id, _)| *id).collect();
+    current.sort_by_key(|(_, name)| std::cmp::Reverse(names.iter().position(|known| known.same_name(name))));
+    let moved: Vec<(i64, i64)> = current.iter().zip(ids).map(|((old, _), new)| (*old, new)).filter(|(old, new)| old != new).collect();
+    // The ids are unique, so that they move over negative numbers.
+    let steps = moved.iter().map(|(old, new)| (*old, -new)).chain(moved.iter().map(|(_, new)| (-new, *new)));
+    for (from, to) in steps {
+        for (table, object, index) in [
+            ("__sys_indexes", "object_id", "index_id"),
+            ("__sys_index_columns", "object_id", "index_id"),
+            ("__sys_fks", "referenced_object_id", "key_index_id"),
+        ] {
+            conn.execute(&format!("UPDATE {table} SET {index}=?3 WHERE {object}=?1 AND {index}=?2"), params![object_id, from, to])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
     }
     Ok(())
 }

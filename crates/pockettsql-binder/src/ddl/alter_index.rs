@@ -524,61 +524,10 @@ fn alter_table_inner(
                 if let Some(name) = constraint {
                     require_toggle_target(conn, &meta, name)?;
                 }
-                if !*enable {
-                    if let Some(cname) = constraint {
-                        conn.execute(
-                            "UPDATE __sys_check_constraints SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                            params![meta.object_id, cname],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                        conn.execute(
-                            "UPDATE __sys_fks SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                            params![meta.object_id, cname],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    } else {
-                        conn.execute(
-                            "UPDATE __sys_check_constraints SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1",
-                            params![meta.object_id],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                        conn.execute(
-                            "UPDATE __sys_fks SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1",
-                            params![meta.object_id],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    }
+                if *enable {
+                    constraint_state::enable(conn, database, &meta, constraint.as_deref(), *with_check == Some(true))?;
                 } else {
-                    let validate_existing = *with_check == Some(true);
-                    if validate_existing {
-                        validate_table_constraints_in_conn(
-                            conn, database, &meta, constraint.as_deref(), false,
-                        )?;
-                    }
-                    let not_trusted_val = i32::from(!validate_existing);
-                    if let Some(cname) = constraint {
-                        conn.execute(
-                            "UPDATE __sys_check_constraints SET is_disabled = 0, is_not_trusted = CASE WHEN ?3 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                            params![meta.object_id, cname, not_trusted_val],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                        conn.execute(
-                            "UPDATE __sys_fks SET is_disabled = 0, is_not_trusted = CASE WHEN ?3 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                            params![meta.object_id, cname, not_trusted_val],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    } else {
-                        conn.execute(
-                            "UPDATE __sys_check_constraints SET is_disabled = 0, is_not_trusted = CASE WHEN ?2 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1",
-                            params![meta.object_id, not_trusted_val],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                        conn.execute(
-                            "UPDATE __sys_fks SET is_disabled = 0, is_not_trusted = CASE WHEN ?2 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1",
-                            params![meta.object_id, not_trusted_val],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    }
+                    constraint_state::disable(conn, &meta, constraint.as_deref())?;
                 }
             }
             AlterTableAction::DropConstraint { name: cname, if_exists } => {
@@ -604,7 +553,14 @@ fn alter_table_inner(
                     meta = reload(conn, stmt)?;
                     continue;
                 }
-                let dropped_index = matches!(kind.as_str(), "PK" | "UQ")
+                // Storage does not hold what is disabled.
+                let disabled: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                         AND is_disabled=1 AND COALESCE(is_clustered,is_primary_key)=0)
+                     OR EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND is_disabled=1)
+                     OR EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND is_disabled=1)",
+                    params![meta.object_id, cname], |r| r.get(0)).map_err(storage_error)?;
+                let dropped_index = matches!(kind.as_str(), "PK" | "UQ") && !disabled
                     && keys::drop_key(conn, &meta, cname, kind == "PK")?;
 
                 if !dropped_index {
@@ -613,7 +569,7 @@ fn alter_table_inner(
                     let prefix = format!("CONSTRAINT {} ", sqlite_ident(cname)).to_ascii_uppercase();
                     if !rebuild_sqlite_table(conn, &meta.physical_name, None, None, |clause| {
                         !clause.trim_start().to_ascii_uppercase().starts_with(&prefix)
-                    })? {
+                    })? && !disabled {
                         return Err(SqlError::internal("Cannot safely identify the physical constraint."));
                     }
                 }
@@ -937,61 +893,14 @@ pub fn validate_table_constraints_in_conn(
     let phys = sqlite_table_ref(&meta.physical_name);
     let enabled_cond = if only_enabled { " AND is_disabled = 0" } else { "" };
 
-    // 1. Validate CHECK constraints
-    let ck_sql = if target_constraint.is_some() {
-        format!(
-            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS{enabled_cond}"
-        )
-    } else {
-        format!(
-            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1{enabled_cond}"
-        )
-    };
-    let mut ck_rows = Vec::new();
-    {
-        let mut st = conn.prepare(&ck_sql).map_err(|e| SqlError::internal(e.to_string()))?;
-        if let Some(cname) = target_constraint {
-            let mut it = st
-                .query(params![meta.object_id, cname])
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
-                ck_rows.push((
-                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
-                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
-                ));
-            }
-        } else {
-            let mut it = st
-                .query(params![meta.object_id])
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
-                ck_rows.push((
-                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
-                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
-                ));
-            }
-        }
-    }
-    for (ck_name, def) in ck_rows {
-        let probe = format!("SELECT COUNT(*) FROM {phys} WHERE ({def}) = 0");
-        let bad: i64 = conn
-            .query_row(&probe, [], |r| r.get(0))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        if bad > 0 {
-            let used = dependents::used_columns(meta, &def)?;
-            return Err(alter_conflict("CHECK", &ck_name, database, &format!("{}.{}", meta.schema_name, meta.table_name),
-                (used.len() == 1).then(|| used[0])));
-        }
-    }
-
-    // 2. Validate FOREIGN KEY constraints
+    // 1. Validate FOREIGN KEY constraints
     // Resolve key components using catalog IDs, never comma-separated names.
     let mut fk_stmt = conn.prepare(
         "SELECT f.object_id, f.name, t.physical_name, s.name||'.'||t.name FROM __sys_fks f
          JOIN __sys_tables t ON t.object_id=f.referenced_object_id
          JOIN __sys_schemas s ON s.schema_id=t.schema_id
          WHERE f.parent_object_id=?1 AND (?2 IS NULL OR f.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS)
-         AND (?3=0 OR f.is_disabled=0)"
+         AND (?3=0 OR f.is_disabled=0) ORDER BY f.object_id DESC"
     ).map_err(storage_error)?;
     let mut key_stmt = conn.prepare(
         "SELECT p.name, r.name FROM __sys_fk_columns k
@@ -1035,6 +944,53 @@ pub fn validate_table_constraints_in_conn(
         if bad > 0 {
             return Err(alter_conflict("FOREIGN KEY", &fk_name, database, &ref_name,
                 (rcols.len() == 1).then(|| rcols[0].as_str())));
+        }
+    }
+
+    // 2. Validate CHECK constraints
+    let ck_sql = if target_constraint.is_some() {
+        format!(
+            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS{enabled_cond}"
+        )
+    } else {
+        format!(
+            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1{enabled_cond}"
+        )
+    };
+    let mut ck_rows = Vec::new();
+    {
+        let mut st = conn.prepare(&ck_sql).map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(cname) = target_constraint {
+            let mut it = st
+                .query(params![meta.object_id, cname])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                ck_rows.push((
+                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                ));
+            }
+        } else {
+            let mut it = st
+                .query(params![meta.object_id])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                ck_rows.push((
+                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                ));
+            }
+        }
+    }
+    for (ck_name, def) in ck_rows {
+        let probe = format!("SELECT COUNT(*) FROM {phys} WHERE ({def}) = 0");
+        let bad: i64 = conn
+            .query_row(&probe, [], |r| r.get(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if bad > 0 {
+            let used = dependents::used_columns(meta, &def)?;
+            return Err(alter_conflict("CHECK", &ck_name, database, &format!("{}.{}", meta.schema_name, meta.table_name),
+                (used.len() == 1).then(|| used[0])));
         }
     }
     Ok(())

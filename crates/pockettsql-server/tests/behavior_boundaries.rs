@@ -617,7 +617,7 @@ fn disabled_fk_cannot_suspend_other_writes_or_leak_into_transaction() {
         ALTER TABLE SoftChild NOCHECK CONSTRAINT fk_soft;").unwrap();
     s.execute_batch("DELETE FROM GuardParent WHERE id=1").unwrap_err();
     s.execute_batch("BEGIN TRAN").unwrap();
-    s.execute_batch("INSERT SoftChild VALUES (8)").unwrap_err();
+    s.execute_batch("INSERT SoftChild VALUES (8)").unwrap();
     assert_eq!(s.execute_batch("INSERT HardChild VALUES (9)").unwrap_err().number, 547);
     s.execute_batch("ROLLBACK; INSERT SoftChild VALUES(8);").unwrap();
     assert_eq!(s.execute_batch("INSERT HardChild VALUES (9)").unwrap_err().number, 547);
@@ -665,10 +665,14 @@ fn referenced_index_identity_survives_reopen_and_blocks_destructive_ddl() {
         let engine = Engine::new(Instance::open_dir(&dir).unwrap());
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch("DROP INDEX duplicate_a ON P; INSERT P VALUES(1,2,3);").unwrap();
-        for (sql, number) in [("DROP INDEX ix_a ON P", 3723), ("ALTER INDEX ix_a ON P DISABLE", 3725),
-                    ("ALTER TABLE P DROP CONSTRAINT uq_b", 3725), ("ALTER INDEX ALL ON P DISABLE", 3725)] {
+        for (sql, number) in [("DROP INDEX ix_a ON P", 3723), ("ALTER TABLE P DROP CONSTRAINT uq_b", 3725)] {
             assert_eq!(s.execute_batch(sql).expect_err(sql).number, number, "{sql}");
             s.execute_batch("SELECT id FROM P").unwrap();
+        }
+        // The server disables the references instead of refusing. A rollback restores them.
+        for sql in ["ALTER INDEX ix_a ON P DISABLE", "ALTER INDEX ALL ON P DISABLE"] {
+            let out = s.execute_batch(&format!("BEGIN TRAN; {sql}; ROLLBACK")).unwrap();
+            assert!(out.iter().any(|o| matches!(o, ExecOutput::Message(m) if m.number == 1992)), "{sql}");
         }
         s.execute_batch("INSERT C VALUES(2,3)").unwrap();
         assert_eq!(s.execute_batch("INSERT C VALUES(4,3)").unwrap_err().number, 547);

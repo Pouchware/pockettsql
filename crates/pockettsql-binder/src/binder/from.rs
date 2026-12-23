@@ -1766,7 +1766,10 @@ fn lower_pivot_factor(
             over: None,
             ignore_nulls: false,
         };
-        let bound = lower_in(Clause::Select, &aggregate, ctx, &src_scope)?;
+        let quiet = std::mem::replace(&mut ctx.quiet_nulls, true);
+        let bound = lower_in(Clause::Select, &aggregate, ctx, &src_scope);
+        ctx.quiet_nulls = quiet;
+        let bound = bound?;
         proj_parts.push(format!("{} AS {}", bound.sql, sqlite_ident(val)));
         out_scope.push(ScopeColumn {
             qualifier: Some(qual.clone()),

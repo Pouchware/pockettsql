@@ -566,6 +566,9 @@ impl Session {
         // suppressed arithmetic diagnostic.
         let track = pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort);
         let saved = if track { self.runtime.write().arithmetic_notice.take() } else { None };
+        let first = outputs.len();
+        let nulls = Arc::clone(&self.runtime.read().null_eliminated);
+        let earlier = nulls.swap(false, Ordering::Relaxed);
         let indexed = match stmt {
             Stmt::CreateTable(table) => Some(&table.name),
             Stmt::AlterTable(table) => Some(&table.name),
@@ -579,6 +582,19 @@ impl Session {
         };
         if res.is_err() {
             self.observe_storage_error();
+        }
+        if nulls.swap(earlier, Ordering::Relaxed) && self.ansi_warnings {
+            match &mut res {
+                Ok(_) => {
+                    let last = matches!(outputs.last(), Some(ExecOutput::RowCount { .. } | ExecOutput::Uncounted | ExecOutput::Done));
+                    let at = if last && outputs.len() > first { outputs.len() - 1 } else { outputs.len() };
+                    outputs.insert(at, ExecOutput::null_eliminated());
+                }
+                Err(error) if error.trailing_info.is_none() => if let ExecOutput::Message(message) = ExecOutput::null_eliminated() {
+                    error.trailing_info = Some(message);
+                },
+                Err(_) => {}
+            }
         }
         if track {
             let notice = std::mem::replace(&mut self.runtime.write().arithmetic_notice, saved);

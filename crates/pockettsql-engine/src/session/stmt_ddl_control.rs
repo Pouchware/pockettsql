@@ -947,6 +947,7 @@ impl Session {
                 else_branch,
             } => {
                 let holds = self.eval_condition(condition)?;
+                self.note_condition(outputs);
                 self.rowcount = 0;
                 if holds {
                     self.exec_stmt_list(then_branch, outputs)
@@ -962,6 +963,7 @@ impl Session {
                     self.lock_reads(&stmt.read_queries())?;
                     self.store_writes_for(stmt)?;
                     let holds = self.eval_condition(condition)?;
+                    self.note_condition(outputs);
                     self.rowcount = 0;
                     if !holds {
                         break;
@@ -1704,6 +1706,14 @@ impl Session {
             return coerce_value(decoded, exp);
         }
         sqlite_value_to_sql_value(raw, target_ty)
+    }
+
+    /// The warning of a condition comes before the output of its statements.
+    fn note_condition(&self, outputs: &mut Vec<ExecOutput>) {
+        let seen = self.runtime.read().null_eliminated.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if seen && self.ansi_warnings {
+            outputs.push(ExecOutput::null_eliminated());
+        }
     }
 
     pub(super) fn eval_condition(&self, cond: &Expr) -> Result<bool, SqlError> {

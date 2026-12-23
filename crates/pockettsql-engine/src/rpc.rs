@@ -53,6 +53,8 @@ pub trait CompiledRowSink {
     /// A fully decoded row can now be retained if a later row fails.
     fn on_row_end(&mut self) {}
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>);
+    /// Text for the client that comes after the rows.
+    fn on_message(&mut self, _message: &pockettsql_types::SqlError) {}
     /// A rejected row without an error requests buffered execution. A failed
     /// encoder must propagate its error instead of replaying the SELECT.
     fn take_error(&mut self) -> Option<pockettsql_types::SqlError> {

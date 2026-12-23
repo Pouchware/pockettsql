@@ -196,19 +196,42 @@ pub(super) fn lower_function_call(
     // Aggregate arguments are evaluated before the grouping projection.
     let saved = (row_aggregate && over.is_none())
         .then(|| (ctx.grouping.take(), std::mem::take(&mut ctx.ungrouped)));
+    let grouped = over.is_some() || distinct || !matches!(&saved, Some((None, _)));
     let outer = ctx.clause;
     if over.is_some() {
         ctx.clause = Clause::Window;
     } else if row_aggregate {
         ctx.clause = Clause::Aggregate;
     }
-    let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper);
+    let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper, grouped);
     ctx.clause = outer;
     if let Some((group, ungrouped)) = saved {
         ctx.grouping = group;
         ctx.ungrouped = ungrouped;
     }
     result
+}
+
+/// The aggregates that report message 8153.
+fn notes_null(function: &str) -> bool {
+    matches!(function, "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG" | "APPROX_COUNT_DISTINCT" | "CHECKSUM_AGG"
+        | "STDEV" | "STDEVP" | "VAR" | "VARP")
+}
+
+/// MIN and MAX of the whole table read one end of an index on the column, and
+/// so they never meet a NULL. Any other form of the argument would read all rows.
+fn leads_index(expr: &Expr, ctx: &BindContext<'_>) -> bool {
+    let (Some(name), [(_, table)]) = (match expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name),
+        Expr::CompoundIdent(parts) => parts.last(),
+        _ => None,
+    }, ctx.table_aliases.as_slice()) else {
+        return false;
+    };
+    ctx.conn.prepare_cached("SELECT 1 FROM pragma_index_list(?1) l, pragma_index_info(l.name) i \
+        WHERE l.partial = 0 AND i.seqno = 0 AND i.name = ?2 COLLATE NOCASE")
+        .and_then(|mut found| found.exists([table.physical_name.as_str(), name.as_str()]))
+        .unwrap_or(false)
 }
 
 /// The error state of a function that only exists with OVER.
@@ -257,6 +280,7 @@ fn lower_call_body(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
     fn_upper: String,
+    grouped: bool,
 ) -> Result<BoundExpr, SqlError> {
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
@@ -501,6 +525,17 @@ fn lower_call_body(
                     be
                 };
                 argument_types::check(&fn_upper, position, args.len(), &be.sql_type)?;
+                let mut be = be;
+                if position == 0 && be.nullable && !ctx.quiet_nulls && notes_null(&fn_upper)
+                    && (grouped || !matches!(fn_upper.as_str(), "MIN" | "MAX") || !leads_index(e, ctx))
+                {
+                    be.sql = format!("IFNULL({}, tsql_null_seen())", be.sql);
+                    // A function hides the collation of a column.
+                    if be.sql_type.is_string() {
+                        let name = projected_collation(e, ctx).unwrap_or_else(|| pockettsql_types::Collation::of_database().name());
+                        be.sql = format!("{} COLLATE {}", be.sql, pockettsql_types::collation::comparison_name(name, &be.sql_type));
+                    }
+                }
                 let text = takes_text(&fn_upper, position);
                 let concat = matches!(fn_upper.as_str(), "CONCAT" | "CONCAT_WS");
                 if be.sql_type == SqlType::SqlVariant && !concat && (text || fn_upper == "SUBSTRING" && position == 0) {

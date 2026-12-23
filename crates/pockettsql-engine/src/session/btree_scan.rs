@@ -678,6 +678,7 @@ pub(super) fn try_direct_btree_parallel_int_scan(
                             for (acc, &(op, col_opt)) in
                                 accs.iter_mut().zip(out_specs.iter()).take(n_out)
                             {
+                                acc.null_seen |= op != ParallelAggOp::GroupKey && col_opt.is_some_and(|ci| col_vals[ci].is_none());
                                 match op {
                                     ParallelAggOp::GroupKey => {}
                                     ParallelAggOp::Count => match col_opt {

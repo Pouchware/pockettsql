@@ -1480,7 +1480,11 @@ fn lower_value(
                 }
                 subquery.to_mut().body = pockettsql_parser::SetExpr::Query(q);
             }
-            let sub = lower_correlated_subquery(&subquery, ctx, scope)?;
+            // Nobody reads the select list of EXISTS.
+            let quiet = std::mem::replace(&mut ctx.quiet_nulls, true);
+            let sub = lower_correlated_subquery(&subquery, ctx, scope);
+            ctx.quiet_nulls = quiet;
+            let sub = sub?;
             let kw = if *negated { "NOT EXISTS" } else { "EXISTS" };
             Ok(BoundExpr {
                 sql: format!("({kw} ({}))", sub.sql),

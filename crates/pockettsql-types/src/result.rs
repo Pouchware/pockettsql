@@ -101,6 +101,16 @@ impl ExecOutput {
         Self::info(0, 0, 1, text)
     }
 
+    /// Message 8153, once for each statement whose aggregates have read a NULL.
+    pub fn null_eliminated() -> Self {
+        Self::info(8153, 0, 1, "Warning: Null value is eliminated by an aggregate or other SET operation.")
+    }
+
+    /// It stands between the rows and the end of their result set.
+    pub fn is_null_eliminated(&self) -> bool {
+        matches!(self, Self::Message(message) if message.number == 8153)
+    }
+
     pub fn info(number: i32, severity: u8, state: u8, text: impl Into<String>) -> Self {
         Self::Message(Box::new(SqlError::new(number, severity, state, text)))
     }

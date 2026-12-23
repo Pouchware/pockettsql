@@ -91,6 +91,8 @@ pub trait SessionVarsView {
     fn server_level(&self) -> i32 {
         160
     }
+    /// An aggregate outside SQLite has read a NULL (message 8153).
+    fn note_null_eliminated(&self) {}
     fn ansi_nulls(&self) -> bool {
         true
     }
@@ -366,6 +368,8 @@ pub struct BindContext<'a> {
     pub(crate) skip_locked: Vec<(String, String)>,
     pub active_rls_objects: Vec<i64>,
     pub(crate) grouping: Option<select::Grouping>,
+    /// The aggregates of PIVOT leave out NULLs without message 8153.
+    pub(crate) quiet_nulls: bool,
     /// The row of a VALUES list with several rows, from 1.
     pub(crate) value_row: i64,
     /// The sequences that the statement has used, each with its OVER clause.
@@ -429,6 +433,7 @@ impl<'a> BindContext<'a> {
             ungrouped: Vec::new(),
             table_aliases: Vec::new(),
             skip_locked: Vec::new(),
+            quiet_nulls: false,
             active_rls_objects: Vec::new(),
             grouping: None,
             value_row: 0,            sequences: Vec::new(),

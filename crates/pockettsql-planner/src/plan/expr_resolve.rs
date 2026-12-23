@@ -891,8 +891,8 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
         Expr::FunctionCall { name, args, .. } => {
             let up = name.table_name().to_ascii_uppercase();
             match up.as_str() {
-                "COUNT" => (SqlType::Int, false),
-                "COUNT_BIG" => (SqlType::BigInt, false),
+                "COUNT" => (SqlType::Int, true),
+                "COUNT_BIG" => (SqlType::BigInt, true),
                 "SUM" | "AVG" | "MIN" | "MAX" => {
                     let input = match args.first() {
                         Some(FunctionArg::Expr(e)) => infer_expr_type(e, rels).0,

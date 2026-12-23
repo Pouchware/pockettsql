@@ -117,7 +117,10 @@ pub(super) struct VarsSnapshot {
     db_name: String,
     user_name: String,
     compat: i32,
+    server_level: i32,
     unmask: bool,
+    /// An aggregate has read a NULL.
+    nulls: std::sync::Arc<AtomicBool>,
 }
 
 impl SessionVarsView for VarsSnapshot {
@@ -141,6 +144,9 @@ impl SessionVarsView for VarsSnapshot {
     }
     fn compat_level(&self) -> i32 {
         self.compat
+    }
+    fn server_level(&self) -> i32 {
+        self.server_level
     }
     fn current_database(&self) -> String {
         self.db_name.clone()
@@ -241,6 +247,8 @@ pub(super) fn snapshot_vars(plan: &PhysicalPlan, vars: &dyn SessionVarsView) -> 
         db_name: vars.current_database(),
         user_name: vars.current_user().to_string(),
         compat: vars.compat_level(),
+        server_level: vars.server_level(),
+        nulls: std::sync::Arc::default(),
         unmask: vars.has_unmask(),
     };
     fn walk(p: &PhysicalPlan, src: &dyn SessionVarsView, snap: &mut VarsSnapshot) {
@@ -390,15 +398,23 @@ pub fn execute_plan(
     cfg: &PlannerConfig,
 ) -> Result<ResultSet, SqlError> {
     let vars_snap = snapshot_vars(plan, vars);
+    let result = execute_with(plan, conn, &vars_snap, cfg);
+    if vars_snap.nulls.load(AtomicOrdering::Relaxed) {
+        vars.note_null_eliminated();
+    }
+    result
+}
+
+fn execute_with(plan: &PhysicalPlan, conn: &Connection, vars_snap: &VarsSnapshot, cfg: &PlannerConfig) -> Result<ResultSet, SqlError> {
     match plan {
         PhysicalPlan::Project { child, items, .. } => {
             let child_schema = RowSchema::from_vec(child.output_schema());
-            let child_rows = execute_node(child, conn, &vars_snap, cfg, None)?;
+            let child_rows = execute_node(child, conn, vars_snap, cfg, None)?;
             let mut out_rows = Vec::with_capacity(child_rows.len());
             for r in &child_rows {
                 let mut proj = Vec::with_capacity(items.len());
                 for (expr, _) in items {
-                    proj.push(eval_expr(expr, r, &child_schema, &vars_snap)?);
+                    proj.push(eval_expr(expr, r, &child_schema, vars_snap)?);
                 }
                 out_rows.push(proj);
             }
@@ -410,7 +426,7 @@ pub fn execute_plan(
         }
         other => {
             let schema = other.output_schema();
-            let rows = execute_node(other, conn, &vars_snap, cfg, None)?;
+            let rows = execute_node(other, conn, vars_snap, cfg, None)?;
             let columns = schema
                 .into_iter()
                 .map(|m| ColumnMeta::new(m.col_name, m.sql_type, m.nullable, false))

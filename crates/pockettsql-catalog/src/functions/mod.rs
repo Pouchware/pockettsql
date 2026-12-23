@@ -67,6 +67,8 @@ pub struct SessionRuntimeInfo {
     pub arithabort: bool,
     pub arithignore: bool,
     pub arithmetic_notice: Option<i32>,
+    /// An aggregate of the current statement has read a NULL.
+    pub null_eliminated: Arc<std::sync::atomic::AtomicBool>,
     /// The current INSERT skips rows that repeat a key with IGNORE_DUP_KEY.
     pub ignore_duplicates: bool,
     /// The rows that the current INSERT has skipped.
@@ -162,6 +164,7 @@ impl Default for SessionRuntimeInfo {
             arithabort: true,
             arithignore: false,
             arithmetic_notice: None,
+            null_eliminated: Arc::default(),
             ignore_duplicates: false,
             duplicates_ignored: 0,
             clock: Arc::default(),
@@ -233,11 +236,21 @@ impl SessionRuntimeInfo {
     }
 }
 
+/// The binder gives this function to an aggregate in place of a NULL. It is not
+/// deterministic, so SQLite calls it only when there is one.
+pub fn register_null_notice(conn: &Connection, seen: Arc<std::sync::atomic::AtomicBool>) -> rusqlite::Result<()> {
+    conn.create_scalar_function("tsql_null_seen", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+        seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(Value::Null)
+    })
+}
+
 pub fn register_sqlite_extensions(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     stamps::register(conn)?;
+    register_null_notice(conn, Arc::clone(&runtime.read().null_eliminated))?;
     let capture = Arc::clone(&runtime);
     conn.create_scalar_function("__pql_candidate", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if !ctx.is_empty()

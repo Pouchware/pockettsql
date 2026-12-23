@@ -45,8 +45,32 @@ pub fn try_plan_and_execute(
     let Some((plan, _rels)) = build_plan_internal(eff, conn, vars, &cfg) else {
         return Ok(None);
     };
-    let rs = execute_plan(&plan, conn, vars, &cfg)?;
+    // The types of a computed column come from the binder. A plan that would
+    // send another type leaves the statement to the regular path.
+    let bound = if computes_columns(eff) {
+        let Ok(bound) = pockettsql_binder::bind_select(eff, conn, vars) else { return Ok(None) };
+        let PhysicalPlan::Project { items, .. } = &plan else { return Ok(None) };
+        if bound.columns.len() != items.len()
+            || bound.columns.iter().zip(items).any(|(column, (_, planned))| column.sql_type != planned.sql_type)
+        {
+            return Ok(None);
+        }
+        Some(bound.columns)
+    } else {
+        None
+    };
+    let mut rs = execute_plan(&plan, conn, vars, &cfg)?;
+    for (column, bound) in rs.columns.iter_mut().zip(bound.into_iter().flatten()) {
+        column.nullable = bound.nullable;
+    }
     Ok(Some(rs))
+}
+
+/// Whether the select list has more than columns and stars.
+fn computes_columns(sel: &SelectStmt) -> bool {
+    let pockettsql_parser::SetExpr::Query(query) = &sel.body else { return true };
+    query.projection.iter().any(|item| matches!(item, pockettsql_parser::SelectItem::Expr { expr, .. }
+        if !matches!(expr, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_))))
 }
 
 pub(super) fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {

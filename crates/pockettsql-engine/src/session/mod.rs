@@ -1880,6 +1880,10 @@ impl SessionVarsView for Session {
         self.runtime.read().compat_level
     }
 
+    fn note_null_eliminated(&self) {
+        self.runtime.read().null_eliminated.store(true, Ordering::Relaxed);
+    }
+
     fn server_level(&self) -> i32 {
         self.runtime.read().server_version.default_compat_level()
     }

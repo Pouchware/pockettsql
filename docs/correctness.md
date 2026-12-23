@@ -4163,8 +4163,8 @@ Known differences: the text after a syntax error is not checked; `sql:variable()
   now end the batch, and only a TRY block outside the procedure or dynamic batch
   sees them.
 
-Known differences: 207 has the line of the statement, not of the column; message
-8153 (NULL eliminated by an aggregate) is not sent; a failed statement in TRY sends no DONE.
+Known differences: 207 has the line of the statement, not of the column;
+a failed statement in TRY sends no DONE.
 
 ## Names of objects
 
@@ -5259,3 +5259,20 @@ Known differences: the last digit of `TAN`, `COS` and `COT` comes from the mathe
 the platform; `CHECKSUM` of decimals and Unicode text; `NCHAR` of half a surrogate pair is NULL;
 the constant-folded nullability of some calls; the text of error 13609; `CONVERT` of XML with a
 style (6358); error 242 for a day that does not exist is 241.
+
+## Message 8153
+
+An aggregate that reads a NULL sends "Null value is eliminated by an aggregate or other SET
+operation." once for each statement, after the rows and before the end of the result set. It does
+not appear with `ANSI_WARNINGS OFF`, for `COUNT(*)`, `STRING_AGG` and `PIVOT`, or for `MIN` and
+`MAX` of a whole table that read one end of an index. Measured on SQL Server 2022.
+
+Known differences: `SELECT MIN(a), MAX(a)` with an index on `a` sends no message. A plan of the
+server that stops early, such as `TOP 1` over groups, or that aggregates below a `LEFT JOIN`, can
+leave the message out.
+
+## Column types of joined queries
+
+The join planner had its own rules for the type of a computed column. `COALESCE(int, bigint)` was
+an `int`, `UPPER` of a `varchar(10)` was `nvarchar(max)`, and `ISNULL(x, 0)` was nullable. Now the
+binder gives the types, as for any other query. Measured with 100 expressions in both kinds of join.

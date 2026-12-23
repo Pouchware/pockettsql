@@ -69,7 +69,18 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
+        let nulls = Arc::clone(&self.runtime.read().null_eliminated);
+        nulls.store(false, Ordering::Relaxed);
         let mut result = self.compiled_select_inner(sql, pdef, rpc_args, client_ce, sink);
+        if nulls.swap(false, Ordering::Relaxed) && self.ansi_warnings
+            && let ExecOutput::Message(message) = ExecOutput::null_eliminated()
+        {
+            match &mut result {
+                Ok(Some(_)) => sink.on_message(&message),
+                Err(error) if error.trailing_info.is_none() => error.trailing_info = Some(message),
+                _ => {}
+            }
+        }
         // A failed read cannot lend a stale snapshot to a retry. The inner
         // statement guard has reset the statement before the snapshot ends.
         match &mut result {
@@ -876,6 +887,10 @@ impl Session {
                         Stmt::Delete(del) => bind_delete(del, &self.conn, self)?,
                         _ => return Ok(None),
                     };
+                    // This path has no place for a message.
+                    if bound.sql.contains("tsql_null_seen()") {
+                        return Ok(None);
+                    }
                     // A duplicate secondary key must consume the generated identity.
                     // The dispatcher knows the target and whether the value was implicit.
                     if bound.track_identity && self.conn.query_row(
@@ -2881,6 +2896,7 @@ fn build_parallel_group_by_plan(
 pub(super) struct RawIntAcc {
     pub(super) val: i64,
     pub(super) has_val: bool,
+    pub(super) null_seen: bool,
 }
 
 impl RawIntAcc {
@@ -2890,28 +2906,34 @@ impl RawIntAcc {
             crate::engine::ParallelAggOp::Count => Self {
                 val: 0,
                 has_val: true,
+                null_seen: false,
             },
             crate::engine::ParallelAggOp::Sum => Self {
                 val: 0,
                 has_val: false,
+                null_seen: false,
             },
             crate::engine::ParallelAggOp::Min => Self {
                 val: i64::MAX,
                 has_val: false,
+                null_seen: false,
             },
             crate::engine::ParallelAggOp::Max => Self {
                 val: i64::MIN,
                 has_val: false,
+                null_seen: false,
             },
             crate::engine::ParallelAggOp::GroupKey => Self {
                 val: 0,
                 has_val: false,
+                null_seen: false,
             },
         }
     }
 
     #[inline]
     fn merge(&mut self, op: crate::engine::ParallelAggOp, other: Self) -> Option<()> {
+        self.null_seen |= other.null_seen;
         if !other.has_val {
             return Some(());
         }
@@ -2944,6 +2966,7 @@ pub(super) fn empty_raw_accs(
     let mut accs = [RawIntAcc {
         val: 0,
         has_val: false,
+        null_seen: false,
     }; 8];
     for (i, &(op, _)) in out_specs.iter().enumerate() {
         accs[i] = RawIntAcc::empty(op);
@@ -3033,6 +3056,8 @@ unsafe extern "C" fn pql_raw_agg_step(
                         }
                         if ffi::sqlite3_value_type(*argv.add(ci)) != ffi::SQLITE_NULL {
                             acc.val += 1;
+                        } else {
+                            acc.null_seen = true;
                         }
                     }
                 },
@@ -3054,6 +3079,8 @@ unsafe extern "C" fn pql_raw_agg_step(
                     } else if ty != ffi::SQLITE_NULL {
                         st.aborted = true;
                         return;
+                    } else {
+                        acc.null_seen = true;
                     }
                 }
                 ParallelAggOp::Min => {
@@ -3073,6 +3100,8 @@ unsafe extern "C" fn pql_raw_agg_step(
                     } else if ty != ffi::SQLITE_NULL {
                         st.aborted = true;
                         return;
+                    } else {
+                        acc.null_seen = true;
                     }
                 }
                 ParallelAggOp::Max => {
@@ -3092,6 +3121,8 @@ unsafe extern "C" fn pql_raw_agg_step(
                     } else if ty != ffi::SQLITE_NULL {
                         st.aborted = true;
                         return;
+                    } else {
+                        acc.null_seen = true;
                     }
                 }
             }
@@ -3105,6 +3136,7 @@ unsafe extern "C" fn pql_raw_agg_final(ctx: *mut rusqlite::ffi::sqlite3_context)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     plan: &CompiledSelectPlan,
     par: &crate::engine::ParallelGroupByPlan,
@@ -3113,6 +3145,7 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     range: (i64, i64),
     client_ce: bool,
     sink: &mut S,
+    nulls: &std::sync::atomic::AtomicBool,
 ) -> Option<u64> {
     use crate::engine::ParallelAggOp;
     use rusqlite::ffi;
@@ -3278,7 +3311,7 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     if !ok {
         return None;
     }
-    emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink)
+    emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink, nulls)
 }
 
 fn emit_raw_int_groups<S: CompiledRowSink>(
@@ -3288,6 +3321,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
     all_groups: Vec<(Option<i64>, [RawIntAcc; 8])>,
     client_ce: bool,
     sink: &mut S,
+    nulls: &std::sync::atomic::AtomicBool,
 ) -> Option<u64> {
     use crate::engine::ParallelAggOp;
     let out_specs = &*raw.out_specs;
@@ -3335,6 +3369,10 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
         }
         vec![(None, acc)]
     };
+
+    if par.partial_sql.contains("tsql_null_seen()") && final_rows.iter().any(|(_, accs)| accs[..n_out].iter().any(|a| a.null_seen)) {
+        nulls.store(true, Ordering::Relaxed);
+    }
 
     // A partial plan may fall back only before writing metadata or rows.
     for (key, accs) in &final_rows {
@@ -3489,6 +3527,7 @@ impl Session {
             return Ok(None);
         }
 
+        let nulls = Arc::clone(&self.runtime.read().null_eliminated);
         // Fastest path: direct zero-unsafe parallel SQLite B-tree leaf scanner (bypasses VDBE
         // bytecode completely while holding a WAL-consistent BEGIN DEFERRED snapshot).
         if let Some(ref raw) = par.raw_int_scan {
@@ -3500,7 +3539,7 @@ impl Session {
                 raw,
                 workers,
             ) {
-                return Ok(emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink));
+                return Ok(emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink, &nulls));
             }
         }
 
@@ -3537,6 +3576,7 @@ impl Session {
                 (min_id, max_id),
                 client_ce,
                 sink,
+                &nulls,
             ) {
                 return Ok(Some(emitted));
             }
@@ -3545,6 +3585,12 @@ impl Session {
 
         let ncols = plan.columns.len();
         let partial_sql = &*par.partial_sql;
+        // The connections belong to the plan, which other sessions use too.
+        for conn in &work_conns {
+            if pockettsql_catalog::functions::register_null_notice(conn, Arc::clone(&nulls)).is_err() {
+                return Ok(None);
+            }
+        }
         let step = (span / workers as i64).max(1);
 
         type ParWorkerOut = (rusqlite::Connection, Result<Vec<Vec<Value>>, rusqlite::Error>);
@@ -3711,8 +3757,8 @@ mod parallel_gb_tests {
         }
         use crate::engine::ParallelAggOp::Sum;
         use rusqlite::types::Value;
-        let mut acc = RawIntAcc { val: i64::MAX, has_val: true };
-        assert!(acc.merge(Sum, RawIntAcc { val: 1, has_val: true }).is_none());
+        let mut acc = RawIntAcc { val: i64::MAX, has_val: true, null_seen: false };
+        assert!(acc.merge(Sum, RawIntAcc { val: 1, has_val: true, null_seen: false }).is_none());
         let mut partial = Value::Integer(i64::MIN);
         assert!(merge_sqlite_agg(Sum, &mut partial, Value::Integer(-1)).is_none());
     }

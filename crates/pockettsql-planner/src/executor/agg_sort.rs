@@ -263,6 +263,7 @@ pub(super) fn exec_parallel_hash_agg(
                     | AggFuncKind::Min(e)
                     | AggFuncKind::Max(e) => {
                         let v = eval_expr(e, row, &in_schema, vars)?;
+                        if v.is_null() { vars.nulls.store(true, AtomicOrdering::Relaxed); }
                         entry.1[ai].update(&v, agg_collations[ai], 1)?;
                     }
                 }

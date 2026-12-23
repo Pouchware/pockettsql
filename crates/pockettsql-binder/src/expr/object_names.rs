@@ -76,6 +76,13 @@ pub(super) fn type_property(name: &str, property: &str, ctx: &mut BindContext<'_
 pub(super) fn object_id(
     name: &Expr, kind: Option<&Expr>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
+    Ok(find_object(name, kind, ctx, scope)?.0)
+}
+
+/// The id of an object, and the prefix of the tables in its catalog.
+fn find_object(
+    name: &Expr, kind: Option<&Expr>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<(BoundExpr, String), SqlError> {
     ctx.mark_storage_statement();
     let database: Option<String> = match known_text(name, ctx) {
         Some(text) if text.matches('.').count() >= 2 => ctx.conn
@@ -123,7 +130,81 @@ pub(super) fn object_id(
         find("object_id", "__sys_tables", "t", "'U'"),
         find("object_id", "__sys_modules", "m", "m.object_type"),
         find("object_id", "__view_sys_objects", "o", "RTRIM(o.type)"));
-    Ok(BoundExpr { sql, sql_type: SqlType::Int, nullable: true })
+    Ok((BoundExpr { sql, sql_type: SqlType::Int, nullable: true }, at))
+}
+
+/// `INDEX_COL(table, index id, key id)`
+pub(super) fn index_column(
+    table: &Expr, index: &Expr, key: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    let (id, at) = find_object(table, None, ctx, scope)?;
+    let index = lower_expr(index, ctx, scope)?.sql;
+    let key = lower_expr(key, ctx, scope)?.sql;
+    Ok(BoundExpr {
+        sql: format!("(SELECT c.name FROM {at}__sys_index_columns ic
+            JOIN {at}__sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+            WHERE ic.object_id = {} AND ic.index_id = ({index}) AND ic.key_ordinal = ({key}) AND ic.is_included_column = 0 LIMIT 1)", id.sql),
+        sql_type: SqlType::NVarChar(Some(128)),
+        nullable: true,
+    })
+}
+
+/// `COL_LENGTH(table, column)`, `IDENT_CURRENT(table)`, `IDENT_SEED(table)` and
+/// `IDENT_INCR(table)`.
+pub(super) fn table_property(
+    function: &str, name: &Expr, column: Option<&Expr>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    let known = known_text(name, ctx).and_then(|text| pockettsql_parser::parse_object_name(&text).ok());
+    let (id, at) = find_object(name, None, ctx, scope)?;
+    let bound = |sql: String| BoundExpr {
+        sql,
+        sql_type: if column.is_some() { SqlType::SmallInt } else { SqlType::Decimal { precision: 38, scale: 0 } },
+        nullable: true,
+    };
+    let temporary = known.as_ref().filter(|name| name.table_name().starts_with('#'));
+    if let Some(column) = column {
+        let wanted = lower_expr(column, ctx, scope)?.sql;
+        // The catalog tables have neither temporary tables nor system views.
+        let columns = match &known {
+            Some(name) if temporary.is_some() => name.db_name().filter(|db| db.same_name("tempdb"))
+                .and_then(|_| ctx.vars.find_temp_table(name.table_name())).map(|table| table.columns),
+            Some(name) if name.parts.len() == 2 => name.schema_name()
+                .and_then(|schema| pockettsql_catalog::schema::resolve_system_view(schema, name.table_name())).map(|(_, columns)| columns),
+            _ => None,
+        };
+        if let Some(columns) = columns {
+            ctx.has_volatile_sysvar |= temporary.is_some();
+            let mut lengths = String::new();
+            for column in columns {
+                let name = ctx.push_param(SqlValue::String(column.name));
+                lengths.push_str(&format!(" WHEN ?{name} THEN {}", column.sql_type.max_length_bytes()));
+            }
+            return Ok(bound(format!("(CASE ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS{lengths} END)")));
+        }
+        return Ok(bound(format!("(SELECT c.max_length FROM {at}__sys_columns c WHERE c.object_id = {}
+            AND c.name = ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)", id.sql)));
+    }
+    if let Some(name) = temporary {
+        // Another table can have this name when the statement runs again.
+        ctx.has_volatile_sysvar = true;
+        let table = ctx.vars.find_temp_table(name.table_name());
+        let identity = table.as_ref().and_then(|t| t.columns.iter().find(|c| c.is_identity).map(|c| (t.object_id, c)));
+        return Ok(bound(match (identity, function) {
+            (None, _) => "NULL".into(),
+            (Some((_, c)), "IDENT_SEED") => c.identity_seed.to_string(),
+            (Some((_, c)), "IDENT_INCR") => c.identity_increment.to_string(),
+            (Some((id, c)), _) => format!(
+                "COALESCE((SELECT last_value FROM temp.__pql_temp_identity_state WHERE object_id = {id}), {})", c.identity_seed),
+        }));
+    }
+    Ok(bound(match function {
+        "IDENT_CURRENT" => format!("(SELECT COALESCE(CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END, c.identity_seed)
+            FROM {at}__sys_tables t JOIN {at}__sys_columns c ON c.object_id = t.object_id AND c.is_identity = 1
+            LEFT JOIN {at}sqlite_sequence sq ON sq.name = t.physical_name
+            LEFT JOIN {at}__sys_identity_state i ON i.object_id = t.object_id WHERE t.object_id = {} LIMIT 1)", id.sql),
+        _ => format!("(SELECT c.{} FROM {at}__sys_columns c WHERE c.object_id = {} AND c.is_identity = 1 LIMIT 1)",
+            if function == "IDENT_SEED" { "identity_seed" } else { "identity_increment" }, id.sql),
+    }))
 }
 
 /// `OBJECT_NAME` or `OBJECT_SCHEMA_NAME`. The name of another database is

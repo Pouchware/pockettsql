@@ -211,6 +211,7 @@ impl Session {
         self.context_info = None;
         self.proc_stack.clear();
         self.module_name = None;
+        self.module_schema = None;
         self.last_catch_procedure = None;
         self.active_trigger_stack.clear();
         self.ownership_chain_schema = None;

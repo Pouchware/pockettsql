@@ -69,8 +69,8 @@ impl BindContext<'_> {
         let Some(mut definition) = batch.statements.first().cloned() else { return Ok(None) };
         let foreign = self.is_other_database(name);
         let database = name.db_name().filter(|_| foreign);
-        if database.is_some() || !self.ctes.is_empty() {
-            let mut names = ModuleNames { ctx: self, database, ctes: Vec::new() };
+        if database.is_some() || !self.ctes.is_empty() || !meta.schema_name.same_name("dbo") {
+            let mut names = ModuleNames { ctx: self, database, schema: &meta.schema_name, ctes: Vec::new() };
             match &mut definition {
                 Stmt::CreateView(view) => names.select(&mut view.query),
                 Stmt::CreateFunction(function) => match &mut function.kind {
@@ -154,33 +154,98 @@ pub fn statement_home(stmt: &Stmt, conn: &Connection, vars: &dyn SessionVarsView
 pub fn moved_statement(stmt: &Stmt, conn: &Connection, vars: &dyn SessionVarsView) -> Stmt {
     let ctx = BindContext::new(conn, vars);
     let database = vars.current_database();
-    let mut names = ModuleNames { ctx: &ctx, database: Some(&database), ctes: Vec::new() };
+    let mut names = ModuleNames { ctx: &ctx, database: Some(&database), schema: "dbo", ctes: Vec::new() };
     let mut stmt = stmt.clone();
     names.statement(&mut stmt);
     stmt
+}
+
+/// A statement of a module in `schema`. The server looks for the tables, views,
+/// functions and sequences of a query there first, and then in `dbo`. EXECUTE
+/// and DDL statements do not look there. Returns None if nothing changes.
+pub fn module_statement(stmt: &Stmt, schema: Option<&str>, conn: &Connection, vars: &dyn SessionVarsView) -> Option<Stmt> {
+    let schema = schema.filter(|schema| !schema.same_name("dbo"))?;
+    let queries = matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+        | Stmt::Merge(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::SetVar { .. } | Stmt::Return(Some(_)) | Stmt::Print(_)
+        | Stmt::DeclareCursor { .. } | Stmt::SetCursorVar { .. })
+        || matches!(stmt, Stmt::Declare(items) if items.iter().any(|item| item.init.is_some()));
+    queries.then(|| {
+        let ctx = BindContext::new(conn, vars);
+        let mut stmt = stmt.clone();
+        ModuleNames { ctx: &ctx, database: None, schema, ctes: Vec::new() }.statement(&mut stmt);
+        stmt
+    })
+}
+
+/// The query of the view or inline function `module`.
+pub fn module_query<'q>(
+    query: &'q SelectStmt, module: &ObjectName, conn: &Connection, vars: &dyn SessionVarsView,
+) -> std::borrow::Cow<'q, SelectStmt> {
+    use std::borrow::Cow;
+    let Some(schema) = module.schema_name().filter(|schema| !schema.same_name("dbo")) else { return Cow::Borrowed(query) };
+    let ctx = BindContext::new(conn, vars);
+    let mut query = query.clone();
+    ModuleNames { ctx: &ctx, database: None, schema, ctes: Vec::new() }.select(&mut query);
+    Cow::Owned(query)
 }
 
 /// Give the names in a module the parts that they need outside of it.
 struct ModuleNames<'a> {
     ctx: &'a BindContext<'a>,
     database: Option<&'a str>,
+    /// The schema of the module.
+    schema: &'a str,
     ctes: Vec<String>,
 }
 
 impl ModuleNames<'_> {
+    /// Whether the schema of the module, if it is not `dbo`, has this object.
+    fn owns(&self, name: &str) -> bool {
+        if self.schema.same_name("dbo") {
+            return false;
+        }
+        let ctx = self.ctx;
+        let Some(database) = self.database else {
+            return ctx.find_table_cached(self.schema, name).is_ok_and(|t| t.is_some())
+                || ctx.find_module_cached(self.schema, name, None).is_ok_and(|m| m.is_some())
+                || ctx.find_synonym_cached(self.schema, name).is_ok_and(|s| s.is_some());
+        };
+        let full = ObjectName { parts: vec![database.to_owned(), self.schema.to_owned(), name.to_owned()] };
+        ctx.other_catalog(&full).is_some_and(|alias|
+            pockettsql_catalog::schema::find_table_in_catalog(ctx.conn, &alias, self.schema, name).is_ok_and(|t| t.is_some()))
+            || ctx.find_named_module(&full, None).is_ok_and(|m| m.is_some())
+            || ctx.find_named_synonym(&full).is_ok_and(|s| s.is_some())
+    }
+
     fn table(&self, name: &mut ObjectName) {
         let table = name.table_name();
         if name.parts.len() == 1 {
             if table.starts_with(['#', '@']) || self.ctes.iter().any(|cte| cte.same_name(table)) {
                 return;
             }
-            if self.database.is_some() || self.ctx.ctes.contains_key(&table.name_key()) {
+            if self.ctx.vars.find_temp_table(table).is_none() && self.owns(table) {
+                name.parts.insert(0, self.schema.to_owned());
+            } else if self.database.is_some() || self.ctx.ctes.contains_key(&table.name_key()) {
                 name.parts.insert(0, "dbo".into());
             }
         }
         if let (2, Some(database)) = (name.parts.len(), self.database) {
             name.parts.insert(0, database.to_owned());
         }
+    }
+
+    fn table_function(&self, name: &mut ObjectName) {
+        if name.parts.len() == 1 && self.owns(name.table_name()) {
+            name.parts.insert(0, self.schema.to_owned());
+        }
+        self.function(name);
+    }
+
+    fn sequence(&self, name: &mut ObjectName) {
+        if name.parts.len() == 1 && !self.schema.same_name("dbo") && self.ctx.has_sequence(self.schema, name.table_name()) {
+            name.parts.insert(0, self.schema.to_owned());
+        }
+        self.table(name);
     }
 
     /// Built-in functions and methods of columns keep their names.
@@ -210,6 +275,9 @@ impl ModuleNames<'_> {
                 && let Ok(mut object) = pockettsql_parser::parse_object_name(value)
                 && object.parts.len() < 3 && !object.table_name().starts_with('#')
             {
+                if object.parts.len() == 1 {
+                    object.parts.insert(0, "dbo".into());
+                }
                 self.table(&mut object);
                 *value = object.quoted();
             },
@@ -280,7 +348,7 @@ impl ModuleNames<'_> {
             TableFactor::Derived { query, .. } => self.select(query),
             TableFactor::Values { rows, .. } => self.exprs(rows.iter_mut().flatten()),
             TableFactor::TableFunction { name, args, .. } => {
-                self.function(name);
+                self.table_function(name);
                 self.exprs(args);
             }
             TableFactor::XmlNodes { source, xpath, .. } => self.exprs([source, xpath]),
@@ -320,7 +388,7 @@ impl ModuleNames<'_> {
                 }
             }
             Expr::NextValueFor { name, over } => {
-                self.table(name);
+                self.sequence(name);
                 if let Some(window) = over {
                     self.window(window);
                 }
@@ -368,6 +436,22 @@ impl ModuleNames<'_> {
     fn statement(&mut self, stmt: &mut Stmt) {
         match stmt {
             Stmt::Select(query) => self.select(query),
+            Stmt::Print(e) | Stmt::Return(Some(e)) | Stmt::SetVar { value: e, .. }
+            | Stmt::If { condition: e, .. } | Stmt::While { condition: e, .. } => self.expr(e),
+            Stmt::Declare(items) => self.exprs(items.iter_mut().filter_map(|item| item.init.as_mut())),
+            Stmt::DeclareCursor { cursor, .. } | Stmt::SetCursorVar { cursor, .. } => self.select(&mut cursor.query),
+            Stmt::SelectAssign(q) => {
+                self.with(&mut q.ctes);
+                self.exprs(q.top.iter_mut().map(|top| top.expr.as_mut()));
+                self.exprs(q.assignments.iter_mut().map(|(_, value)| value));
+                for table in &mut q.from {
+                    self.source(table);
+                }
+                self.exprs(q.where_clause.iter_mut().chain(&mut q.group_by)
+                    .chain(q.group_by_sets.iter_mut().flatten().flatten()).chain(&mut q.having)
+                    .chain(&mut q.offset).chain(&mut q.fetch));
+                self.order(&mut q.order_by);
+            }
             Stmt::Insert(i) => {
                 if let Some(written) = &mut i.written {
                     self.statement(&mut written.stmt);
@@ -435,9 +519,14 @@ impl ModuleNames<'_> {
         *body = body.iter().cloned().map(|mut stmt| {
             match &mut stmt {
                 Stmt::BeginEnd(inner) => self.body(inner),
-                Stmt::Declare(items) => self.exprs(items.iter_mut().filter_map(|item| item.init.as_mut())),
-                Stmt::SetVar { value, .. } | Stmt::Return(Some(value)) => self.expr(value),
-                _ => {}
+                Stmt::If { condition, then_branch, else_branch } => {
+                    self.expr(condition);
+                    self.body(then_branch);
+                    if let Some(list) = else_branch {
+                        self.body(list);
+                    }
+                }
+                other => self.statement(other),
             }
             stmt
         }).collect();

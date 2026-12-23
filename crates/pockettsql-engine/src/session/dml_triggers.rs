@@ -241,6 +241,7 @@ impl Session {
             self.nestlevel + 1,
             HashMap::new(),
             body,
+            cf.name.schema_name(),
         );
         self.runtime.write().proc_id = prev_proc_id;
         let (sig, _) = run_res?;
@@ -411,12 +412,14 @@ impl Session {
         let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.transaction.depth();
         let caller = self.module_name.replace(called.into());
+        let schema = std::mem::replace(&mut self.module_schema, cp.name.schema_name().map(Arc::from));
         let exec_res = self.with_module_options(|session| {
             session.check_procedure(definition, cp, called)?;
             session.exec_stmt_list(&cp.body, outputs)
         });
         self.ownership_chain_schema = prev_chain;
         self.module_name = caller;
+        self.module_schema = schema;
         self.proc_id_stack.pop();
         self.runtime.write().proc_id = *self.proc_id_stack.last().unwrap_or(&0);
         self.proc_stack.pop();
@@ -541,7 +544,8 @@ impl Session {
             if let Some(vm) = vm_opt {
                 let batch = parse_batch(&vm.definition)?;
                 if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
-                    let bound = bind_select(&cv.query, &self.conn, self)?;
+                    let bound = bind_select(
+                        &pockettsql_binder::binder::module_query(&cv.query, &cv.name, &self.conn, self), &self.conn, self)?;
                     let cols: Vec<ColumnCatalogMeta> = bound
                         .columns
                         .into_iter()
@@ -1133,12 +1137,14 @@ impl Session {
             {
                 self.hoist_declares(&ct.body);
                 let caller = self.module_name.replace(t.name.as_str().into());
+                let schema = self.module_schema.replace(t.schema_name.as_str().into());
                 // A trigger starts with XACT_ABORT ON whatever its caller set.
                 let result = self.with_module_options(|session| {
                     session.xact_abort = true;
                     session.exec_stmt_list(&ct.body, outputs)
                 });
                 self.module_name = caller;
+                self.module_schema = schema;
                 let result = result.map_err(SqlError::leaves_execution_scope);
                 match result {
                     Ok(FlowSignal::Goto(label)) => {

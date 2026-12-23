@@ -1,4 +1,5 @@
 use super::row_locks::WrittenRows;
+use pockettsql_binder::binder::{module_query, module_statement};
 use pockettsql_catalog::storage_wait::StorageWait;
 use pockettsql_types::collation::Name;
 use pockettsql_parser::CreateTriggerStmt;
@@ -316,6 +317,8 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         pockettsql_types::stack::check()?;
+        let own = module_statement(stmt, self.module_schema.as_deref(), &self.conn, self);
+        let stmt = own.as_ref().unwrap_or(stmt);
         let result = match self.home_of(stmt)? {
             Some(database) => self.exec_in_database(&database, stmt, outputs),
             None => self.exec_stmt_or_wait(stmt, outputs),
@@ -1131,7 +1134,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateView(cv) => {
-                let source = bind_select(&cv.query, &self.conn, self)?;
+                let source = bind_select(&module_query(&cv.query, &cv.name, &self.conn, self), &self.conn, self)?;
                 pockettsql_binder::binder::validate_view_projection(cv, &source.columns)?;
                 let columns = view_columns(cv, source.columns);
                 let bound = self.bind_to_schema(stmt)?;
@@ -1216,7 +1219,8 @@ impl Session {
                         validate_function_body(body)?;
                     }
                     FunctionKind::InlineTable { query } => {
-                        pockettsql_binder::binder::validate_inline_function(cf, query, &self.conn, self)?;
+                        pockettsql_binder::binder::validate_inline_function(
+                            cf, &module_query(query, &cf.name, &self.conn, self), &self.conn, self)?;
                     }
                 }
                 let bound = self.bind_to_schema(stmt)?;

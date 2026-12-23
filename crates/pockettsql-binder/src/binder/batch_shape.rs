@@ -115,6 +115,8 @@ struct Describer<'a> {
     browse: bool,
     single: bool,
     depth: usize,
+    /// The schema of the procedure.
+    schema: Option<&'a str>,
 }
 
 pub fn describe_batch(
@@ -168,6 +170,7 @@ fn describe_text(
     }
     let mut describer = Describer {
         conn, vars: DescribeVars { known, tables: HashMap::new(), session }, undeclared, text, browse, single: batch.statements.len() == 1, depth,
+        schema: None,
     };
     describer.run(&batch.statements)
 }
@@ -186,7 +189,7 @@ fn describe_procedure(
         .collect();
     let mut describer = Describer {
         conn, vars: DescribeVars { known, tables: HashMap::new(), session }, undeclared: Vec::new(), text: definition, browse,
-        single: procedure.body.len() == 1, depth,
+        single: procedure.body.len() == 1, depth, schema: procedure.name.schema_name(),
     };
     describer.run(&procedure.body)
 }
@@ -222,7 +225,8 @@ impl Describer<'_> {
     }
 
     fn statement(&mut self, stmt: &Stmt) -> Result<Flow, DescribeFailure> {
-        match stmt {
+        let own = super::module_statement(stmt, self.schema, self.conn, &self.vars);
+        match own.as_ref().unwrap_or(stmt) {
             Stmt::Declare(decls) => {
                 for decl in decls {
                     self.vars.known.insert(decl.name.trim_start_matches('@').name_key(), decl.sql_type.clone());
@@ -501,7 +505,8 @@ impl Describer<'_> {
                 let module = find_module(self.conn, schema, name.table_name(), Some("V")).ok().flatten()?;
                 let batch = pockettsql_parser::parse_batch(&module.definition).ok()?;
                 let Some(Stmt::CreateView(view)) = batch.statements.first() else { return None };
-                Some((shown, inner(&view.query, &[], &view.columns, true)?))
+                let query = super::module_query(&view.query, &view.name, self.conn, &self.vars);
+                Some((shown, inner(&query, &[], &view.columns, true)?))
             }
             TableFactor::Derived { query: subquery, alias, columns } => {
                 Some((alias.clone(), inner(subquery, ctes, columns, false)?))

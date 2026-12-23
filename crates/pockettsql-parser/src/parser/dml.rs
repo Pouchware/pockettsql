@@ -467,6 +467,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Unlike other statements, a MERGE needs its semicolon.
+    pub(super) fn parse_merge_statement(&mut self) -> Result<MergeStmt, SqlError> {
+        let merge = self.parse_merge()?;
+        match self.peek() {
+            Some(token) if token.kind == TokenKind::Semicolon => Ok(merge),
+            Some(token) if !super::is_reserved_word(&token.lexeme) && !self.check_kw("GO") => Err(self.unexpected()),
+            _ => Err(SqlError::new(10713, 15, 1, "A MERGE statement must be terminated by a semi-colon (;).").with_line(self.current_line())),
+        }
+    }
+
     /// Each action can appear once for each kind of WHEN clause.
     fn check_merge_action(
         &self, clause: &'static str, seen: &mut Vec<(&'static str, &'static str)>,

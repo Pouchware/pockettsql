@@ -5387,6 +5387,21 @@ server uses hashing; an index hint; a table whose clustered index was dropped. T
 DELETE q` can take another row if `t` has a narrower index, because the server reads only the columns it needs. `TOP` with a condition on
 an index can be slower than before, because the rows are sorted first.
 
+## Names in modules of another schema
+
+Measured with SQL Server 2022. A name without a schema in a view, procedure, function or trigger of the schema
+`x` means `x.name` if that object exists, and then `dbo.name`. This holds for tables, views, table functions,
+synonyms and sequences in queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE`. It does not hold for `EXECUTE`, DDL,
+`TRUNCATE TABLE`, `OBJECT_ID` and similar functions, and dynamic SQL, which look only in `dbo`. This engine read
+`dbo.name` everywhere before.
+
+- `COL_LENGTH`, `INDEX_COL`, `IDENT_CURRENT`, `IDENT_SEED`, `IDENT_INCR` and `HAS_PERMS_BY_NAME` accept every form of
+  a name, such as `[dbo].[t]`, `db..t` and `#t`. A name without a schema means `dbo`, not any schema.
+- A `MERGE` without its semicolon fails with 10713. This engine accepted it.
+
+Known differences: `IDENT_SEED` and similar functions of a view give the values of its table on the server;
+`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there; `sys.all_columns` has no columns of system views here.
+
 ## Random queries compared with the server
 
 8,000 random queries (joins, `APPLY`, subqueries, grouping sets, windows and set operators, all with

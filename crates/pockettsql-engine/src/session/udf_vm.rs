@@ -146,6 +146,7 @@ pub(super) fn bind_and_run_udf<'c>(
     nestlevel: i32,
     init_table_vars: FunctionTables,
     body: &[Stmt],
+    schema: Option<&str>,
 ) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
     let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
     for (i, p) in params.iter().enumerate() {
@@ -175,6 +176,7 @@ pub(super) fn bind_and_run_udf<'c>(
         last_catch_error: None,
         return_type,
         nestlevel,
+        schema: schema.map(Into::into),
     };
     vm.hoist_declares(body);
     let sig = vm.exec_stmt_list(body)?;
@@ -257,6 +259,7 @@ pub(super) fn eval_scalar_udf_on_conn(
         nestlevel,
         HashMap::new(),
         body,
+        cf.name.schema_name(),
     );
     runtime.write().proc_id = prev_proc_id;
     let (sig, _) = run_res?;
@@ -317,6 +320,7 @@ pub(super) fn eval_mstvf_json_on_conn(
         nestlevel,
         init_tvs,
         body,
+        cf.name.schema_name(),
     );
     runtime.write().proc_id = prev_proc_id;
     let (_, mut vm) = run_res?;
@@ -379,6 +383,8 @@ pub(super) struct ScalarUdfVm<'c> {
     last_catch_error: Option<SqlError>,
     return_type: SqlType,
     nestlevel: i32,
+    /// The schema of the function.
+    schema: Option<Box<str>>,
 }
 
 impl SessionVarsView for ScalarUdfVm<'_> {
@@ -715,7 +721,8 @@ impl ScalarUdfVm<'_> {
     }
 
     pub(super) fn exec_stmt(&mut self, stmt: &Stmt) -> Result<FlowSignal, SqlError> {
-        match stmt {
+        let own = pockettsql_binder::binder::module_statement(stmt, self.schema.as_deref(), self.conn, self);
+        match own.as_ref().unwrap_or(stmt) {
             Stmt::NoOp | Stmt::SetOption(_) | Stmt::Label(_) => Ok(FlowSignal::None),
             Stmt::Goto(lbl) => Ok(FlowSignal::Goto(lbl.clone())),
             Stmt::Break => Ok(FlowSignal::Break),

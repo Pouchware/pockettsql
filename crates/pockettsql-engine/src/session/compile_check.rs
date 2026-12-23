@@ -18,6 +18,8 @@ const COMPILE_ERRORS: &[i32] = &[
 /// What the check of one batch or module knows and finds out.
 pub(super) struct Compiled {
     variables: HashMap<String, SqlType>,
+    /// The schema of the module that is checked.
+    schema: Option<Arc<str>>,
     /// A module that runs again can make its own temporary tables.
     temps: bool,
     /// The result depends on tables that only this session has.
@@ -48,13 +50,13 @@ impl Session {
         if !has_several_statements(statements) || self.parseonly || self.fmtonly {
             return Ok(());
         }
-        self.check_once(sql, statements, parameters, true)
+        self.check_once(sql, statements, parameters, true, None)
     }
 
     /// Check a procedure before its first statement. Its tables can have
     /// changed since its creation.
     pub(super) fn check_procedure(&self, definition: &str, procedure: &CreateProcedureStmt, called: &str) -> Result<(), SqlError> {
-        self.check_once(definition, &procedure.body, parameter_types(&procedure.params), false)
+        self.check_once(definition, &procedure.body, parameter_types(&procedure.params), false, procedure.name.schema_name())
             .map_err(|error| error.in_module(Some(called.into())))
     }
 
@@ -70,12 +72,17 @@ impl Session {
             },
             _ => return Ok(()),
         };
-        self.check_compiled(body, parameter_types(parameters), true).map(drop)
+        let schema = match stmt {
+            Stmt::CreateTrigger(trigger) => trigger.name.schema_name().or(trigger.table.schema_name()),
+            _ => name.schema_name(),
+        };
+        self.check_compiled(body, parameter_types(parameters), true, schema).map(drop)
             .map_err(|error| error.in_module(Some(name.table_name().into())))
     }
 
     fn check_once(
         &self, text: &str, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>, temps: bool,
+        schema: Option<&str>,
     ) -> Result<(), SqlError> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
@@ -90,7 +97,7 @@ impl Session {
                 return Ok(());
             }
         }
-        if !self.check_compiled(statements, parameters, temps)? {
+        if !self.check_compiled(statements, parameters, temps, schema)? {
             self.known_texts.borrow_mut().keys.insert(key);
         }
         Ok(())
@@ -100,6 +107,7 @@ impl Session {
     /// where the result depends on temporary tables.
     fn check_compiled(
         &self, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>, temps: bool,
+        schema: Option<&str>,
     ) -> Result<bool, SqlError> {
         // A log only has statements that ran.
         if self.archiving_suppressed && self.replication_suppressed {
@@ -111,7 +119,7 @@ impl Session {
                 variables.insert(name.trim_start_matches('@').name_key(), ty);
             }
         }
-        let compiled = Compiled { variables, temps, private: std::cell::Cell::new(false) };
+        let compiled = Compiled { variables, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
         let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
         let mut errors = Vec::new();
         self.check_statements(statements, &mut errors);
@@ -131,6 +139,9 @@ impl Session {
     fn check_statements(&self, statements: &StmtList, errors: &mut Vec<SqlError>) -> bool {
         for (i, stmt) in statements.iter().enumerate() {
             let start = errors.len();
+            let schema = self.compiled.borrow().as_ref().and_then(|c| c.schema.clone());
+            let own = pockettsql_binder::binder::module_statement(stmt, schema.as_deref(), &self.conn, self);
+            let stmt = own.as_ref().unwrap_or(stmt);
             let same_database = match stmt {
                 Stmt::UseDatabase { .. } => return false,
                 Stmt::If { condition, then_branch, else_branch } => {

@@ -379,6 +379,15 @@ fn lower_call_body(
         };
         return super::object_names::object_id(name, kind, ctx, scope);
     }
+    match (fn_upper.as_str(), args) {
+        ("COL_LENGTH", [FunctionArg::Expr(table), FunctionArg::Expr(column)]) =>
+            return super::object_names::table_property(&fn_upper, table, Some(column), ctx, scope),
+        ("INDEX_COL", [FunctionArg::Expr(table), FunctionArg::Expr(index), FunctionArg::Expr(key)]) =>
+            return super::object_names::index_column(table, index, key, ctx, scope),
+        ("IDENT_CURRENT" | "IDENT_SEED" | "IDENT_INCR", [FunctionArg::Expr(table)]) =>
+            return super::object_names::table_property(&fn_upper, table, None, ctx, scope),
+        _ => {}
+    }
 
     // T-SQL scalar UDF calls require a schema. An unqualified built-in
     // must not depend on a same-named UDF in the default schema.
@@ -1008,14 +1017,6 @@ fn lower_call_body(
             sql: format!(
                 "(SELECT name FROM __sys_columns WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
                 arg_sqls[0], arg_sqls[1]
-            ),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
-        "INDEX_COL" if arg_sqls.len() >= 3 => BoundExpr {
-            sql: format!(
-                "(SELECT c.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id JOIN __sys_index_columns ic ON ic.object_id = t.object_id JOIN __sys_columns c ON c.object_id = t.object_id AND c.column_id = ic.column_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND ic.index_id = ({1}) AND ic.key_ordinal = ({2}) AND ic.is_included_column = 0 LIMIT 1)",
-                arg_sqls[0], arg_sqls[1], arg_sqls[2]
             ),
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
@@ -2117,26 +2118,24 @@ fn lower_call_body(
                     .map(|(i, sql)| format!("({sql}) AS a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let found = match args.first() {
+                    Some(FunctionArg::Expr(name)) => super::object_names::object_id(name, None, ctx, scope)?.sql,
+                    _ => "NULL".into(),
+                };
                 BoundExpr {
                     sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
                         SELECT CASE WHEN a2 IS NULL OR (a1 IS NULL) <> (a0 IS NULL)
-                        THEN NULL ELSE 1 END FROM __perms)"),
+                        THEN NULL WHEN UPPER(RTRIM(a1)) = 'OBJECT' AND {found} IS NULL THEN 0 ELSE 1 END FROM __perms)"),
                     sql_type: SqlType::Int,
                     nullable: true,
                 }
             } else {
                 let sec_expr = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
                 let perm_expr = arg_sqls.get(2).map(|s| s.as_str()).unwrap_or("''");
-                let obj_lookup = format!(
-                    "COALESCE(\
-                       (SELECT t.object_id FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id \
-                        WHERE (s.name || '.' || t.name) = ({sec_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS \
-                           OR t.name = ({sec_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1),\
-                       (SELECT m.object_id FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id \
-                        WHERE (s.name || '.' || m.name) = ({sec_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS \
-                           OR m.name = ({sec_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1),\
-                       0)"
-                );
+                let obj_lookup = match args.first() {
+                    Some(FunctionArg::Expr(name)) => format!("COALESCE({}, 0)", super::object_names::object_id(name, None, ctx, scope)?.sql),
+                    _ => "0".into(),
+                };
                 let cur_idx = ctx.push_param(SqlValue::String(cur));
                 BoundExpr {
                     sql: format!(
@@ -2205,47 +2204,6 @@ fn lower_call_body(
                 }
             }
         }
-        "COL_LENGTH" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!(
-                "(SELECT c.max_length FROM __sys_columns c JOIN (SELECT object_id, name, schema_id FROM __sys_tables UNION ALL SELECT object_id, name, schema_id FROM __sys_modules WHERE object_type = 'V') t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
-                arg_sqls[0], arg_sqls[1]
-            ),
-            sql_type: SqlType::SmallInt,
-            nullable: true,
-        },
-        "IDENT_CURRENT" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT COALESCE(CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END, c.identity_seed) FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id JOIN __sys_columns c ON c.object_id = t.object_id AND c.is_identity = 1 LEFT JOIN sqlite_sequence sq ON sq.name = t.physical_name LEFT JOIN __sys_identity_state i ON i.object_id=t.object_id WHERE (s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::Decimal {
-                precision: 38,
-                scale: 0,
-            },
-            nullable: true,
-        },
-        "IDENT_SEED" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT c.identity_seed FROM __sys_columns c JOIN __sys_tables t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.is_identity = 1 LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::Decimal {
-                precision: 38,
-                scale: 0,
-            },
-            nullable: true,
-        },
-        "IDENT_INCR" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT c.identity_increment FROM __sys_columns c JOIN __sys_tables t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.is_identity = 1 LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::Decimal {
-                precision: 38,
-                scale: 0,
-            },
-            nullable: true,
-        },
         "SQL_VARIANT_PROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0], false)?, arg_sqls[1]),
             sql_type: SqlType::SqlVariant,

@@ -67,7 +67,9 @@ pub fn statement_sources<'a>(input: &'a str, quoted: bool, expected: &[Stmt]) ->
             return Err(SqlError::internal("Archive statement differs from parsed batch"));
         }
         let start = p.tokens[before].span.start;
-        let end = p.tokens[p.pos - 1].span.end;
+        // A MERGE is not valid without its semicolon.
+        let last = if p.check_tok(&TokenKind::Semicolon) { p.pos } else { p.pos - 1 };
+        let end = p.tokens[last].span.end;
         result.push(input.get(start..end).ok_or_else(|| SqlError::internal("Invalid statement span"))?);
     }
     Ok(result)
@@ -562,7 +564,7 @@ impl<'a> Parser<'a> {
                     return Ok(Stmt::Delete(del));
                 }
                 if self.check_kw("MERGE") {
-                    let mut m = self.parse_merge()?;
+                    let mut m = self.parse_merge_statement()?;
                     m.ctes = ctes;
                     return Ok(Stmt::Merge(m));
                 }
@@ -596,7 +598,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Delete(self.parse_delete()?));
         }
         if self.check_kw("MERGE") {
-            return Ok(Stmt::Merge(self.parse_merge()?));
+            return Ok(Stmt::Merge(self.parse_merge_statement()?));
         }
         if self.check_kw("CREATE") {
             return self.parse_create();

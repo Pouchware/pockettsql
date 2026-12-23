@@ -450,6 +450,8 @@ pub struct Session {
     /// The running procedure as the caller wrote it, or the trigger. A
     /// dynamic batch has none.
     module_name: Option<Arc<str>>,
+    /// The schema of the running module. Its queries look for names there first.
+    module_schema: Option<Arc<str>>,
     last_catch_procedure: Option<String>,
     active_trigger_stack: Vec<(i64, bool)>,
     ownership_chain_schema: Option<String>,
@@ -1005,6 +1007,7 @@ impl Session {
             context_info: None,
             proc_stack: Vec::new(),
             module_name: None,
+            module_schema: None,
             last_catch_procedure: None,
             active_trigger_stack: Vec::new(),
             ownership_chain_schema: None,

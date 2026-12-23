@@ -1798,6 +1798,13 @@ pub(crate) fn next_value(
 }
 
 impl BindContext<'_> {
+    pub(crate) fn has_sequence(&self, schema: &str, name: &str) -> bool {
+        self.conn.prepare_cached(
+            "SELECT 1 FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id
+             WHERE q.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND s.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS")
+            .and_then(|mut stmt| stmt.exists([name, schema])).unwrap_or(false)
+    }
+
     /// The statement binds and runs once for every row.
     pub fn bind_single_row(&mut self) {
         self.value_row = NEXT_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

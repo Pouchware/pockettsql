@@ -1617,6 +1617,7 @@ impl Session {
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let caller = self.module_name.take();
+        let module_schema = self.module_schema.take();
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
         let entry_trancount = self.transaction.depth();
@@ -1656,6 +1657,7 @@ impl Session {
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
         self.module_name = caller;
+        self.module_schema = module_schema;
 
         let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed) && sources.is_none();
         if let Err(err) = last_res {

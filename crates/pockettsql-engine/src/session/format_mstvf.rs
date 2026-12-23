@@ -1507,7 +1507,9 @@ impl Session {
                 self.nestlevel += 1;
                 self.function_depth += 1;
                 let mut discard = Vec::new();
+                let schema = std::mem::replace(&mut self.module_schema, cf.name.schema_name().map(Into::into));
                 let body_res = self.exec_stmt_list(body, &mut discard);
+                self.module_schema = schema;
                 self.function_depth -= 1;
                 self.nestlevel -= 1;
                 std::mem::swap(&mut self.vars, &mut tf_vars);

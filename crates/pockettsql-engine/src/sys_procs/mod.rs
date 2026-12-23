@@ -536,7 +536,8 @@ impl Session {
     pub(crate) fn refresh_view(&self, m: &pockettsql_catalog::ModuleMeta) -> Result<(), SqlError> {
         let batch = parse_batch(&m.definition)?;
         if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
-            let columns = crate::session::view_columns(cv, bind_select(&cv.query, &self.conn, self)?.columns);
+            let columns = crate::session::view_columns(cv, bind_select(
+                &pockettsql_binder::binder::module_query(&cv.query, &cv.name, &self.conn, self), &self.conn, self)?.columns);
             pockettsql_catalog::schema::save_view_columns(&self.conn, m.object_id, &columns)?;
         }
         Ok(())

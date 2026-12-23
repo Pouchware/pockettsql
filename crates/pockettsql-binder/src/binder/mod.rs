@@ -35,7 +35,7 @@ mod management_functions;
 mod module_names;
 mod natural_order;
 pub use natural_order::ScanIndex;
-pub use module_names::{Home, moved_statement, statement_home};
+pub use module_names::{Home, module_query, module_statement, moved_statement, statement_home};
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 mod row_limit;

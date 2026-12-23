@@ -129,6 +129,11 @@ impl Session {
             let values = bound.params.iter().map(sql_value_to_sqlite_param).collect::<Vec<_>>();
             // A sequence or a variable must not change again.
             let repeats = !["tsql_next_seq", "tsql_running_set"].iter().any(|name| bound.sql.contains(name));
+            if repeats && bound.single_input.is_none() && (is_unique_failure(&err) || is_check_failure(&err))
+                && let Some(error) = self.earlier_foreign_key(&bound.sql, &values)
+            {
+                return error;
+            }
             return self.write_failure(err, repeats.then_some((bound.sql.as_str(), values.as_slice())),
                 bound.single_input.as_deref().map(|input| (input, values.as_slice())));
         }

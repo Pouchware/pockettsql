@@ -1193,7 +1193,7 @@ impl Session {
             // It also keeps the identity value of the row that failed.
             if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error)
                 || super::security_ddl::is_check_failure(&error) || plan.identity_table.is_some()
-                || (plan.tds_cur_cmd == 0x00C4 && super::security_ddl::is_unique_failure(&error)) {
+                || ((plan.tds_cur_cmd == 0x00C4 || plan.single_input.is_none()) && super::security_ddl::is_unique_failure(&error)) {
                 return Ok(None);
             }
             let mut values = Vec::new();
@@ -1322,7 +1322,7 @@ impl Session {
                 self.attach_shard_conn()?;
                 self.release_read_snapshot();
                 if is_storage_lock(&sqlite_err) || super::security_ddl::is_check_failure(&sqlite_err)
-                    || (cur_cmd == 0x00C4 && super::security_ddl::is_unique_failure(&sqlite_err))
+                    || ((cur_cmd == 0x00C4 || single_input.is_none()) && super::security_ddl::is_unique_failure(&sqlite_err))
                     // The general path counts the rows before the one that failed.
                     || (identity_table.is_some() && single_input.is_none()) {
                     return Ok(None);

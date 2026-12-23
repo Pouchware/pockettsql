@@ -158,3 +158,35 @@ fn a_failed_insert_uses_the_identity_values_up_to_the_failed_row() {
     }
     assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM dbo.i"), ["0"]);
 }
+
+/// The server checks a row completely, with its foreign keys, before the next.
+#[test]
+fn the_first_row_that_fails_gives_the_error() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.fp(id int PRIMARY KEY); INSERT dbo.fp VALUES (1);
+        CREATE TABLE dbo.fc(id int PRIMARY KEY, p int NULL REFERENCES dbo.fp(id), q smallint NULL, n int NOT NULL DEFAULT 1);
+        INSERT dbo.fc(id, p) VALUES (5, 1), (6, 1);
+        CREATE TABLE dbo.fi(id int IDENTITY(100, 1) PRIMARY KEY, p int NULL REFERENCES dbo.fp(id), u int NULL UNIQUE);
+        INSERT dbo.fi(p, u) VALUES (1, 77);").unwrap();
+    let mut number = |sql: &str| match s.execute_batch(sql) {
+        Err(e) => e.number,
+        Ok(out) => out.iter().find_map(|o| match o {
+            pockettsql_types::ExecOutput::Error(e) => Some(e.number),
+            pockettsql_types::ExecOutput::ResultSet(set) => set.rows[0][0].as_i64().unwrap().map(|n| i32::try_from(n).unwrap()),
+            _ => None,
+        }).unwrap_or(0),
+    };
+    for (sql, expected) in [
+        ("INSERT dbo.fc(id, p) VALUES (1, 7), (5, 1)", 547),
+        ("INSERT dbo.fc(id, p) VALUES (5, 1), (1, 7)", 2627),
+        ("INSERT dbo.fc(id, p) VALUES (5, 7)", 2627),
+        ("UPDATE dbo.fc SET id = 9, p = 7", 547),
+        ("INSERT dbo.fc(id, p, q) VALUES (1, 7, 1), (2, 1, 99999)", 547),
+        ("INSERT dbo.fc(id, p, q) VALUES (1, 1, 99999), (2, 7, 1)", 220),
+        ("INSERT dbo.fc(id, p, n) VALUES (1, 7, 1), (2, 1, NULL)", 547),
+        ("INSERT dbo.fi(p, u) VALUES (7, 1), (1, 77)", 547),
+        ("SELECT CAST(IDENT_CURRENT('dbo.fi') AS int)", 101),
+    ] {
+        assert_eq!(number(sql), expected, "{sql}");
+    }
+}

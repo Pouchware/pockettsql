@@ -57,7 +57,10 @@ impl Session {
     /// SQLite does not name the foreign key that a statement breaks. Repeat the
     /// write with deferred checks, look for new orphans and undo it.
     pub(super) fn foreign_key_conflict(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
-        let references = self.references(self.current_dml_target_oid).ok()?;
+        self.broken_reference(sql, params, &self.references(self.current_dml_target_oid).ok()?)
+    }
+
+    fn broken_reference(&self, sql: &str, params: &[Value], references: &[Reference]) -> Option<SqlError> {
         self.conn.execute_batch("SAVEPOINT __pql_references").ok()?;
         let count = || references.iter().map(|r| r.orphans(&self.conn)).collect::<rusqlite::Result<Vec<_>>>();
         let found = (|| {
@@ -65,7 +68,14 @@ impl Session {
             self.conn.pragma_update(None, "defer_foreign_keys", true)?;
             let mut stmt = self.conn.prepare(sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-            while rows.next()?.is_some() {}
+            loop {
+                match rows.next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) if sql.contains(" OR FAIL ") && e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) => break,
+                    Err(e) => return Err(e),
+                }
+            }
             drop(rows);
             let after = count()?;
             Ok::<_, rusqlite::Error>(before.iter().zip(&after).position(|(before, after)| after > before))
@@ -79,6 +89,31 @@ impl Session {
             _ => true,
         };
         Some(reference.error(self.current_dml_verb, &self.current_db(), self.current_dml_target_oid, stored))
+    }
+
+    pub(super) fn has_foreign_key(&self, table: &TableMeta) -> Result<bool, SqlError> {
+        self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 AND is_disabled = 0)")
+            .and_then(|mut stmt| stmt.query_row([table.object_id], |row| row.get(0))).map_err(|e| self.map_sqlite_err(e))
+    }
+
+    /// The server checks each row completely before it writes the next one, and
+    /// SQLite checks foreign keys at the end. After another broken constraint,
+    /// look for a foreign key that a row before the failed one breaks. The
+    /// references to the written table come last on the server too.
+    pub(super) fn earlier_foreign_key(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
+        let target = self.current_dml_target_oid?;
+        let mut references = self.references(Some(target)).ok()?;
+        references.retain(|r| r.child.oid == target);
+        if references.is_empty() { return None }
+        // OR FAIL keeps the rows before the failed one.
+        let sql = ["INSERT", "UPDATE"].iter().find_map(|verb| {
+            let at = sql.find(&format!("{verb} "))? + verb.len();
+            Some(format!("{} OR FAIL{}", &sql[..at], &sql[at..]))
+        })?;
+        let candidates = self.runtime.read().write_candidates.clone();
+        let found = self.broken_reference(&sql, params, &references);
+        self.runtime.write().write_candidates = candidates;
+        found
     }
 
     /// Leave the checks of a statement that writes row by row to its end.

@@ -5320,6 +5320,8 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
   value.
 - A row is checked for NULL first (515), then for a repeated key (2627, 2601), for `CHECK` (547) and for
   references (547). NULL and the conversion of values follow the order of the column list.
+- The rows are checked one after another, so the first row that fails gives the error, and it is the last one that
+  uses an identity value. References to the written table come after all rows.
 - `MERGE` refuses the same action twice for one kind of `WHEN` (10714), a clause after one without a
   condition (5324), and an action that does not belong to the clause (10710, 10711).
 - `MERGE … WHEN MATCHED THEN DELETE` accepts a target row that several source rows match.
@@ -5330,6 +5332,8 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
 
 Known differences, which depend on the plan of the server: in rare cases the repeated key that the
 message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a column with `DEFAULT @@TRANCOUNT`.
+A value of a later row that cannot be converted hides the broken foreign key of an earlier row in an `UPDATE`, and in an
+`INSERT` into a table with a trigger.
 
 ## Suppressed arithmetic errors, silent truncation and INSERT … EXEC
 

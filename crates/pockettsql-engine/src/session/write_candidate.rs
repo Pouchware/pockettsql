@@ -75,7 +75,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let mut attempts = Some(0);
         let result = self.observed_insert(ins, target, allocate, &mut attempts, outputs);
-        let Err(error) = result else { return Ok(()) };
+        let Err(mut error) = result else { return Ok(()) };
         let table = match target {
             Some(table) if ins.table.db_name().is_none() => Some(table.clone()),
             Some(_) => None,
@@ -84,8 +84,18 @@ impl Session {
         if let (Some(table), Some(attempts)) = (table, attempts)
             && fails_on_a_row(&error)
             && !ins.columns.iter().any(|name| table.columns.iter().any(|c| c.is_identity && c.name.same_name(name)))
+            && (table.columns.iter().any(|c| c.is_identity) || !stops_at_constraint(&error) && self.has_foreign_key(&table)?)
         {
-            let attempts = if attempts == 0 { self.rows_until_error(ins, &table)? } else { attempts };
+            // A foreign key breaks in a row before the one that stopped the write.
+            let refers = error.number == 547 && error.message.contains("FOREIGN KEY");
+            let attempts = if attempts == 0 || refers || !stops_at_constraint(&error) && self.has_foreign_key(&table)? {
+                let (count, first) = self.rows_until_error(ins, &table)?;
+                // The server checks each row completely before the next one.
+                if let Some(first) = first { error = first }
+                count
+            } else {
+                attempts
+            };
             let exhausted = error.number == 8115 && error.message.contains("converting IDENTITY");
             self.retain_failed_identity(&table, if exhausted { i64::MAX } else { attempts.max(1) })?;
         }
@@ -93,8 +103,9 @@ impl Session {
     }
 
     /// Nothing has counted the rows of the failed INSERT. Repeat it with TOP
-    /// to find the row that fails. A trigger or a sequence must not run again.
-    fn rows_until_error(&mut self, ins: &InsertStmt, table: &TableMeta) -> Result<i64, SqlError> {
+    /// to find the row that fails, and its error if an earlier foreign key
+    /// breaks. A trigger or a sequence must not run again.
+    fn rows_until_error(&mut self, ins: &InsertStmt, table: &TableMeta) -> Result<(i64, Option<SqlError>), SqlError> {
         // A later row costs more time than its exact number is worth.
         const LIMIT: i64 = 4096;
         let rows = match &ins.source {
@@ -106,8 +117,9 @@ impl Session {
             || self.cascade_fires_triggers(table.object_id)? || format!("{ins:?}").contains("NextValueFor")
             || table.columns.iter().any(|c| c.default_expr.as_ref().is_some_and(|d| d.contains("NEXT VALUE FOR")))
         {
-            return Ok(1);
+            return Ok((1, None));
         }
+        let mut first = None;
         let mut fails = |count: i64| -> Result<bool, SqlError> {
             let part = InsertStmt { top: Some(TopClause { expr: Box::new(Expr::Int(count.to_string())), percent: false, with_ties: false }), ..ins.clone() };
             let mut stored = false;
@@ -117,13 +129,14 @@ impl Session {
                 Err(SqlError::internal("Undo a repeated INSERT."))
             });
             debug_assert!(undone.is_err());
+            if !stored { first = undone.err().filter(|e| e.number == 547) }
             Ok(!stored)
         };
         let (mut good, mut bad) = (0, 1);
         while !fails(bad)? {
             good = bad;
             if bad >= rows {
-                return Ok(rows);
+                return Ok((rows, None));
             }
             bad = (bad * 2).min(rows);
         }
@@ -131,7 +144,7 @@ impl Session {
             let middle = good + (bad - good) / 2;
             if fails(middle)? { bad = middle } else { good = middle }
         }
-        Ok(bad)
+        Ok((bad, first))
     }
 
     /// A row that fails has used its identity value, like the rows before it.
@@ -442,6 +455,11 @@ impl Session {
             Some((row.values.get(index)?.clone(), row.columns[index].1.clone()))
         }).collect()
     }
+}
+
+/// The write has already looked for a foreign key in an earlier row.
+fn stops_at_constraint(error: &SqlError) -> bool {
+    matches!(error.number, 547 | 2601 | 2627)
 }
 
 /// Errors that a value or a constraint of one row gives.

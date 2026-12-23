@@ -205,6 +205,30 @@ fn recursion_sources<'a>(step: &'a SetExpr, cte: &str) -> Vec<&'a str> {
     }).collect()
 }
 
+/// A recursive member has exactly the types and collations of the anchor.
+fn check_recursive_types(
+    cte: &str, anchor: &[ScopeColumn], anchor_info: &[ProjectionSemantics],
+    member: &[ColumnMeta], member_info: &[ProjectionSemantics],
+) -> Result<(), SqlError> {
+    if anchor.len() != member.len() {
+        return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
+    }
+    // An untyped NULL is an int.
+    let typed = |ty: &SqlType| if *ty == SqlType::Null { SqlType::Int } else { ty.clone() };
+    let collation = |info: Option<&ProjectionSemantics>| info.and_then(|info| info.collation)
+        .unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
+    for (i, (a, b)) in anchor.iter().zip(member).enumerate() {
+        // An untyped NULL also takes any type of the anchor.
+        let same = b.sql_type == SqlType::Null || typed(&a.sql_type) == b.sql_type
+            && (!b.sql_type.is_string() || collation(anchor_info.get(i)) == collation(member_info.get(i)));
+        if !same {
+            return Err(SqlError::new(240, 16, 1, format!(
+                "Types don't match between the anchor and the recursive part in column \"{}\" of recursive query \"{cte}\".", a.display_name)));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn lower_ctes_into_prefix(
     ctes: &[Cte],
     ctx: &mut BindContext<'_>,
@@ -245,7 +269,7 @@ pub(super) fn lower_ctes_into_prefix(
             let sources: Option<Vec<&str>> = steps.iter().map(|step| recursion_sources(step, &cte.name).first().copied()).collect();
             let limit = ctx.max_recursion.zip(sources);
             ctx.ctes.insert(cte.name.name_key(), cols.clone());
-            ctx.cte_semantics.insert(cte.name.name_key(), left_info);
+            ctx.cte_semantics.insert(cte.name.name_key(), left_info.clone());
             let mut arms = Vec::with_capacity(steps.len());
             if let Some((max, sources)) = limit {
                 hidden_depth_col = true;
@@ -280,12 +304,17 @@ pub(super) fn lower_ctes_into_prefix(
                         },
                         alias: Some(DEPTH.into()),
                     });
-                    arms.push(lower_query_spec(&step, ctx, &[], false)?.0);
+                    let mut arm = lower_query_spec(&step, ctx, &[], false)?;
+                    arm.1.pop();
+                    check_recursive_types(&cte.name, &cols, &left_info, &arm.1, &arm.4)?;
+                    arms.push(arm.0);
                 }
                 ctx.ctes.insert(cte.name.name_key(), cols);
             } else {
                 for step in &steps {
-                    arms.push(lower_set_expr(step, ctx, &[])?.0);
+                    let arm = lower_set_expr(step, ctx, &[])?;
+                    check_recursive_types(&cte.name, &cols, &left_info, &arm.1, &arm.4)?;
+                    arms.push(arm.0);
                 }
             }
             arms.into_iter().fold(lsql, |sql, arm| format!("{sql} UNION ALL {arm}"))
@@ -742,9 +771,10 @@ fn normalize_set_operand(
     sql: String, source: &[ColumnMeta], output: &[ColumnMeta],
     input_info: &[ProjectionSemantics], output_info: &[ProjectionSemantics],
 ) -> String {
+    // Computed values of these types have no declared collation to compare by.
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
-        src.sql_type != dst.sql_type && (
-            dst.sql_type == SqlType::Xml
+        matches!(dst.sql_type, SqlType::SqlVariant | SqlType::DateTimeOffset(_)) || src.sql_type != dst.sql_type && (
+            matches!(dst.sql_type, SqlType::Xml | SqlType::UniqueIdentifier)
                 || (matches!(dst.sql_type, SqlType::Char(_) | SqlType::NChar(_)) && src.sql_type.is_string())
                 || dst.sql_type.common_temporal(&src.sql_type).is_some()
                 || (dst.sql_type.is_datetime() && src.sql_type.is_numeric())

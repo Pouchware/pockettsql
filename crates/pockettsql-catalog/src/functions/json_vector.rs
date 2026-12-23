@@ -661,12 +661,16 @@ pub(super) fn register_json_format_udfs(
             60 => "money",
             61 => "datetime",
             62 => "float",
+            98 => "sql_variant",
             99 => "ntext",
             104 => "bit",
             106 => "decimal",
             108 => "numeric",
             122 => "smallmoney",
             127 => "bigint",
+            128 => "hierarchyid",
+            129 => "geometry",
+            130 => "geography",
             165 => "varbinary",
             167 => "varchar",
             173 => "binary",
@@ -675,61 +679,10 @@ pub(super) fn register_json_format_udfs(
             231 => "nvarchar",
             239 => "nchar",
             241 => "xml",
+            256 => "sysname",
             _ => return Ok(Value::Null),
         };
         Ok(Value::Text(name.into()))
-    })?;
-
-    reg_det(conn, "tsql_type_id", 1, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let raw = value_ref_to_string(ctx.get_raw(0));
-        let clean = raw
-            .trim()
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c| c == '[' || c == ']' || c == '"')
-            .to_ascii_lowercase();
-        let id: i64 = match clean.as_str() {
-            "image" => 34,
-            "text" => 35,
-            "uniqueidentifier" => 36,
-            "date" => 40,
-            "time" => 41,
-            "datetime2" => 42,
-            "datetimeoffset" => 43,
-            "tinyint" => 48,
-            "smallint" => 52,
-            "int" | "integer" => 56,
-            "smalldatetime" => 58,
-            "real" => 59,
-            "money" => 60,
-            "datetime" => 61,
-            "float" => 62,
-            "sql_variant" => 98,
-            "ntext" => 99,
-            "bit" => 104,
-            "decimal" | "dec" => 106,
-            "numeric" => 108,
-            "smallmoney" => 122,
-            "bigint" => 127,
-            "hierarchyid" => 128,
-            "geometry" => 129,
-            "geography" => 130,
-            "varbinary" => 165,
-            "varchar" => 167,
-            "binary" => 173,
-            "char" => 175,
-            "timestamp" | "rowversion" => 189,
-            "nvarchar" => 231,
-            "nchar" => 239,
-            "xml" => 241,
-            "sysname" => 256,
-            _ => return Ok(Value::Null),
-        };
-        Ok(Value::Integer(id))
     })?;
 
     reg_det(conn, "tsql_sid_binary", 1, |ctx| {

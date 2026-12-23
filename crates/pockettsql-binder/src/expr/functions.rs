@@ -481,9 +481,10 @@ fn lower_call_body(
                     be
                 };
                 let text = takes_text(&fn_upper, position);
-                if be.sql_type == SqlType::SqlVariant && (text || fn_upper == "SUBSTRING" && position == 0) {
+                let concat = matches!(fn_upper.as_str(), "CONCAT" | "CONCAT_WS");
+                if be.sql_type == SqlType::SqlVariant && !concat && (text || fn_upper == "SUBSTRING" && position == 0) {
                     return Err(match fn_upper.as_str() {
-                        "CONCAT" | "CONCAT_WS" | "CHARINDEX" | "PATINDEX" => SqlError::implicit_variant("varchar"),
+                        "CHARINDEX" | "PATINDEX" => SqlError::implicit_variant("varchar"),
                         "TRIM" => super::invalid_variant_argument(position, "Trim"),
                         _ => super::invalid_variant_argument(position, &fn_upper.to_ascii_lowercase()),
                     });
@@ -500,7 +501,8 @@ fn lower_call_body(
                     check_large_argument(&fn_upper, position, &be.sql_type, text, distinct)?;
                 }
                 if position == 0 { first_type = be.sql_type.clone(); }
-                let be = if text { be.text_argument() } else { be };
+                let kept = concat && (be.sql_type == SqlType::SqlVariant || super::is_binary_value(&be.sql_type));
+                let be = if text && !kept { be.text_argument() } else { be };
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
             }
@@ -994,10 +996,11 @@ fn lower_call_body(
                 return Err(SqlError::new(4127, 16, 1,
                     "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
             }
+            let packed = arg_types.contains(&SqlType::SqlVariant) && arg_types.iter().any(|ty| *ty != SqlType::SqlVariant);
             super::convert_branches(&mut arg_sqls, &mut arg_types)?;
             let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
             let result = conditional_result(
-                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, fitted || coalesce_nullable.unwrap_or(true),
+                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, packed || fitted || coalesce_nullable.unwrap_or(true),
             );
             let values = args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None,
@@ -1107,6 +1110,17 @@ fn lower_call_body(
                 FunctionArg::Expr(e) => Some(e), _ => None,
             });
             let coll = comparison_collation(operands, "concat", ctx)?;
+            let unicode = arg_types.iter().any(super::is_unicode);
+            if arg_types.contains(&SqlType::SqlVariant) {
+                return Err(SqlError::implicit_variant(if unicode { "nvarchar" } else { "varchar" }));
+            }
+            // The bytes of a binary value are characters of the result type.
+            for (sql, ty) in arg_sqls.iter_mut().zip(&mut arg_types).filter(|(_, ty)| super::is_binary_value(ty)) {
+                let width = match ty { SqlType::Binary(n) => Some(*n), SqlType::VarBinary(n) => *n, _ => Some(8) };
+                let text = if unicode { SqlType::NVarChar(width.map(|n| n.div_ceil(2))) } else { SqlType::VarChar(width) };
+                *sql = branch_sql(std::mem::take(sql), ty, &text);
+                *ty = text;
+            }
             let sql_type = SqlType::concat_result(&arg_types, separated);
             let binary: String = arg_types.iter().map(|t| if t.is_binary() { '1' } else { '0' }).collect();
             BoundExpr {
@@ -1386,11 +1400,7 @@ fn lower_call_body(
             sql_type: SqlType::SqlVariant,
             nullable: true,
         },
-        "TYPEPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_typeproperty({}, {})", arg_sqls[0], arg_sqls[1]),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
+        "TYPEPROPERTY" if arg_sqls.len() >= 2 => super::object_names::type_property(&arg_sqls[0], &arg_sqls[1], ctx),
         "ASSEMBLYPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_assemblyproperty({}, {})", arg_sqls[0], arg_sqls[1]),
             sql_type: SqlType::NVarChar(Some(256)),
@@ -1454,19 +1464,8 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "TYPE_NAME" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!("tsql_type_name({})", arg_sqls[0]),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
-        "TYPE_ID" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "COALESCE((SELECT user_type_id FROM __sys_types WHERE LOWER(name) = LOWER(TRIM(({0}), '[]\" ')) LIMIT 1), tsql_type_id({0}))",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
+        "TYPE_NAME" if !arg_sqls.is_empty() => super::object_names::type_name(&arg_sqls[0], ctx),
+        "TYPE_ID" if !arg_sqls.is_empty() => super::object_names::type_id(&arg_sqls[0], ctx),
         "FILE_NAME" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
                 "(CASE CAST(({0}) AS INTEGER) WHEN 1 THEN 'PRIMARY' WHEN 2 THEN 'LOG' ELSE NULL END)",
@@ -1790,6 +1789,8 @@ fn lower_call_body(
                 "decimal"
             } else if matches!(ret_ty, SqlType::DateTimeOffset(_)) {
                 "DateTimeOffset_UTC"
+            } else if ret_ty == SqlType::SqlVariant {
+                "TSQL_VARIANT"
             } else if ret_ty.is_datetime() {
                 "Latin1_General_BIN2"
             } else {
@@ -1797,7 +1798,7 @@ fn lower_call_body(
             };
             let normalized = arg_sqls.into_iter().zip(&arg_types).map(|(sql, ty)| {
                 if ret_ty == SqlType::UniqueIdentifier {
-                    format!("tsql_guid_key({sql})")
+                    format!("tsql_guid_key({})", branch_sql(sql, ty, &ret_ty))
                 } else {
                     branch_sql(sql, ty, &ret_ty)
                 }
@@ -2399,26 +2400,19 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
         ty = match (&ty, next) {
             (SqlType::Null, _) => next.clone(),
             (a,b) if a == b => a.clone(),
-            (a,b) if a.is_string() && *b == SqlType::UniqueIdentifier => b.clone(),
-            (a,b) if b.is_string() && *a == SqlType::UniqueIdentifier => a.clone(),
-            (a,b) if (a.is_datetime() || b.is_datetime()) && !super::is_binary_value(a) && !super::is_binary_value(b) => a.common_temporal(b)
-                .ok_or_else(|| SqlError::internal("Unsupported temporal comparison."))?,
-            (a,b) if (a.is_string() || a.is_numeric()) && (b.is_string() || b.is_numeric()) =>
-                widen_branch_type(ty, next),
             (a,b) if a.is_binary() && b.is_binary() => {
                 let size = a.max_length_bytes().max(b.max_length_bytes());
                 SqlType::VarBinary(if a.max_length_bytes() < 0 || b.max_length_bytes() < 0 {
                     None
                 } else { u16::try_from(size).ok() })
             }
-            (a,b) if super::is_binary_value(a) != super::is_binary_value(b) => {
-                widen_branch_type(ty, next)
-            }
-            _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
+            _ => widen_branch_type(ty, next),
         };
     }
     if ty == SqlType::Null { return Ok(SqlType::Int); }
-    if ty.is_numeric() || ty.is_string() || ty.is_binary() || ty.is_datetime() || ty == SqlType::UniqueIdentifier {
+    if ty.is_numeric() || ty.is_string() || ty.is_binary() || ty.is_datetime()
+        || matches!(ty, SqlType::UniqueIdentifier | SqlType::SqlVariant)
+    {
         return Ok(ty);
     }
     Err(SqlError::internal("Unsupported GREATEST or LEAST argument type."))

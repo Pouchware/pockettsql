@@ -387,11 +387,15 @@ impl SqlType {
         if self.is_string() && other.is_datetime() { return Some(other.clone()); }
         if self.is_datetime() && other.is_string() { return Some(self.clone()); }
         if !self.is_datetime() || !other.is_datetime() { return None; }
+        let digits = |ty: &Self| match ty {
+            DateTimeOffset(n) | DateTime2(n) | Time(n) => *n,
+            DateTime => 3,
+            _ => 0,
+        };
+        let scale = digits(self).max(digits(other));
         Some(match (self, other) {
-            (DateTimeOffset(a), DateTimeOffset(b)) => DateTimeOffset(*a.max(b)),
-            (DateTimeOffset(s), _) | (_, DateTimeOffset(s)) => DateTimeOffset(*s),
-            (DateTime2(a), DateTime2(b)) => DateTime2(*a.max(b)),
-            (DateTime2(s), _) | (_, DateTime2(s)) => DateTime2(*s),
+            (DateTimeOffset(_), _) | (_, DateTimeOffset(_)) => DateTimeOffset(scale),
+            (DateTime2(_), _) | (_, DateTime2(_)) => DateTime2(scale),
             (DateTime, _) | (_, DateTime) => DateTime,
             (SmallDateTime, _) | (_, SmallDateTime) => SmallDateTime,
             (Date, Date) => Date,

@@ -825,55 +825,6 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    reg_det(conn, "tsql_typeproperty", 2, |ctx| {
-            let t_raw = ctx.get_raw(0);
-            let p_raw = ctx.get_raw(1);
-            if matches!(t_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
-                return Ok(Value::Null);
-            }
-            let typ = value_ref_to_string(t_raw)
-                .trim()
-                .split('.')
-                .next_back()
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            let prop = value_ref_to_string(p_raw).trim().to_ascii_uppercase();
-            let info: Option<(i64, i64, i64, i64)> = match typ.as_str() {
-                "BIT" => Some((1, 0, 1, 0)),
-                "TINYINT" => Some((3, 0, 1, 0)),
-                "SMALLINT" => Some((5, 0, 1, 0)),
-                "INT" | "INTEGER" => Some((10, 0, 1, 0)),
-                "BIGINT" => Some((19, 0, 1, 0)),
-                "DECIMAL" | "NUMERIC" => Some((38, 0, 1, 0)),
-                "MONEY" => Some((19, 4, 1, 0)),
-                "SMALLMONEY" => Some((10, 4, 1, 0)),
-                "FLOAT" => Some((53, 0, 1, 0)),
-                "REAL" => Some((24, 0, 1, 0)),
-                "DATE" => Some((10, 0, 1, 0)),
-                "TIME" => Some((16, 7, 1, 0)),
-                "DATETIME" => Some((23, 3, 1, 0)),
-                "DATETIME2" => Some((27, 7, 1, 0)),
-                "DATETIMEOFFSET" => Some((34, 7, 1, 0)),
-                "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" => Some((0, 0, 1, 1)),
-                "BINARY" | "VARBINARY" => Some((0, 0, 1, 1)),
-                "UNIQUEIDENTIFIER" => Some((36, 0, 1, 0)),
-                _ => None,
-            };
-            let Some((prec, scale, allows_null, ansi_trim)) = info else {
-                return Ok(Value::Null);
-            };
-            let out = match prop.as_str() {
-                "PRECISION" => Value::Integer(prec),
-                "SCALE" => Value::Integer(scale),
-                "ALLOWSNULL" => Value::Integer(allows_null),
-                "USESANSITRIM" => Value::Integer(ansi_trim),
-                "OWNERID" => Value::Integer(4), // sys schema owner_id
-                _ => Value::Null,
-            };
-            Ok(out)
-        },
-    )?;
-
     reg_det(conn, "tsql_assemblyproperty", 2, |_ctx| Ok(Value::Null),
     )?;
 
@@ -887,6 +838,20 @@ pub(super) fn register_system_udfs(
                     return Ok(Value::Null);
                 }
                 Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."))
+            }
+            _ => ctx.get::<Value>(0),
+        }
+    })?;
+
+    let options = Arc::clone(&runtime);
+    reg_det(conn, "tsql_checked_small", 2, move |ctx| {
+        let (name, range) = if ctx.get::<bool>(1)? { ("tinyint", 0..=255) } else { ("smallint", -32_768..=32_767) };
+        match ctx.get_raw(0) {
+            ValueRef::Integer(i) if !range.contains(&i) => {
+                if options.write().suppress_arithmetic(8115) {
+                    return Ok(Value::Null);
+                }
+                Err(tsql_udf_err(8115, 16, 2, format!("Arithmetic overflow error converting expression to data type {name}.")))
             }
             _ => ctx.get::<Value>(0),
         }

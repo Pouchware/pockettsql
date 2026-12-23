@@ -250,6 +250,19 @@ pub(super) fn register_datetime_udfs(
         })?;
         Ok(Value::Text(val))
     })?;
+    reg_det(conn, "tsql_legacy_sum", 4, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let target = if ctx.get::<bool>(3)? { SqlType::DateTime } else { SqlType::SmallDateTime };
+        let (Some((a, ..)), Some((b, ..))) = (parse_datetime_val(ctx.get_raw(0)), parse_datetime_val(ctx.get_raw(1))) else {
+            return Err(tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string."));
+        };
+        let sum = pockettsql_types::convert::legacy_sum(a, b, ctx.get(2)?, &target)
+            .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
+        Ok(Value::Text(sum.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+    })?;
+    // Computed columns of older files still use this form.
     reg_det(conn, "tsql_date_arith", 3, |ctx| {
         let lhs = ctx.get_raw(0);
         let rhs = ctx.get_raw(1);

@@ -253,7 +253,9 @@ SELECT name, system_type_id, user_type_id, schema_id, 1 AS principal_id,
        is_nullable, 0 AS is_user_defined, 0 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
 FROM (
-    SELECT name, system_type_id, user_type_id, 4 AS schema_id, max_length, precision, scale, is_nullable
+    SELECT name, system_type_id, user_type_id, 4 AS schema_id, max_length, precision,
+           CASE WHEN user_type_id IN (106, 108) THEN 38 ELSE scale END AS scale,
+           CASE WHEN user_type_id IN (189, 256) THEN 0 ELSE is_nullable END AS is_nullable
     FROM __sys_types
 )
 UNION ALL

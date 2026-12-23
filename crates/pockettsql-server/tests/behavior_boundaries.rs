@@ -210,10 +210,10 @@ fn integer_results_never_wrap_before_an_outer_expression() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
     for (expr, code) in [
-        ("CAST(200 AS TINYINT) + CAST(200 AS TINYINT)", 220),
-        ("CAST(1 AS TINYINT) - CAST(2 AS TINYINT)", 220),
-        ("CAST(30000 AS SMALLINT) * CAST(2 AS SMALLINT)", 220),
-        ("-CAST(-32768 AS SMALLINT)", 220),
+        ("CAST(200 AS TINYINT) + CAST(200 AS TINYINT)", 8115),
+        ("CAST(1 AS TINYINT) - CAST(2 AS TINYINT)", 8115),
+        ("CAST(30000 AS SMALLINT) * CAST(2 AS SMALLINT)", 8115),
+        ("-CAST(-32768 AS SMALLINT)", 8115),
         ("ABS(CAST(-2147483648 AS INT))", 8115),
         ("POWER(2,31)", 232),
         ("ROUND(748.58,-3)", 8115),

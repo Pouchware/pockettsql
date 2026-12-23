@@ -87,7 +87,7 @@ fn comparison_name<'a>(name: &'a str, op: &BinaryOp, left: &SqlType, right: &Sql
 
 fn checked_integer(sql: String, ty: &SqlType) -> String {
     match ty {
-        SqlType::TinyInt | SqlType::SmallInt => format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec()),
+        SqlType::TinyInt | SqlType::SmallInt => format!("tsql_checked_small({sql}, {})", u8::from(*ty == SqlType::TinyInt)),
         SqlType::Int => format!("tsql_checked_int({sql})"),
         SqlType::BigInt => format!("tsql_checked_bigint({sql})"),
         _ => sql,
@@ -113,11 +113,15 @@ fn compare_ciphertext<'a>(
 }
 
 /// A binary operand takes the type of the other operands.
-fn convert_binary_operands(values: &mut [BoundExpr]) -> Result<(), SqlError> {
+fn convert_binary_operands(values: &mut [BoundExpr], compared: bool) -> Result<(), SqlError> {
     if !values.iter().any(|v| is_binary_value(&v.sql_type)) {
         return Ok(());
     }
-    let ty = values.iter().map(|v| &v.sql_type).filter(|ty| !is_binary_value(ty)).fold(SqlType::Null, widen_branch_type);
+    let mut ty = values.iter().map(|v| &v.sql_type).filter(|ty| !is_binary_value(ty)).fold(SqlType::Null, widen_branch_type);
+    // A comparison does not cut the bytes to the width of a small integer.
+    if compared && matches!(ty, SqlType::TinyInt | SqlType::SmallInt) {
+        ty = SqlType::Int;
+    }
     for value in values.iter_mut().filter(|v| is_binary_value(&v.sql_type)) {
         let source = if value.sql_type == SqlType::RowVersion { SqlType::Binary(8) } else { value.sql_type.clone() };
         if ty.is_string() || pockettsql_types::convert::applies(&source, &ty) {
@@ -197,9 +201,9 @@ fn operator_name(op: &BinaryOp) -> &'static str {
     }
 }
 
-/// Give the binary branches of a conditional the type of the other branches,
-/// and the text and number branches the type of a date. The session decides how text is
-/// read as a date, but not how a date of another branch is.
+/// Give the branches of a conditional the common type where the conversion
+/// depends on the type of the branch. The session decides how text is read as
+/// a date, but not how a date of another branch is.
 fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
     let mut ty = SqlType::Null;
     for branch in types.iter() {
@@ -210,16 +214,22 @@ fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, 
     if ty == SqlType::Null || is_binary_value(&ty) {
         return Ok(converted);
     }
-    if ty.is_datetime() {
-        for (sql, source) in sqls.iter_mut().zip(types.iter_mut()).filter(|(_, ty)| ty.is_string() || ty.is_numeric()) {
+    let exact = |ty: &SqlType| matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. });
+    let bits = types.iter().all(|ty| matches!(ty, SqlType::Bit | SqlType::Null) || exact(ty));
+    for (sql, source) in sqls.iter_mut().zip(types) {
+        let typed = match &ty {
+            SqlType::SqlVariant => *source != SqlType::Null,
+            SqlType::UniqueIdentifier | SqlType::Char(_) | SqlType::NChar(_) => source.is_string(),
+            SqlType::Money | SqlType::SmallMoney => source.is_integer(),
+            ty if ty.is_datetime() => source.is_string() || source.is_numeric() || *source == SqlType::DateTime,
+            ty => *source == SqlType::Bit && bits && exact(ty),
+        };
+        let counted = is_binary_value(source) || ty == SqlType::SqlVariant;
+        if *source != ty && (typed || is_binary_value(source)) {
             *sql = branch_sql(std::mem::take(sql), source, &ty);
             *source = ty.clone();
+            converted |= counted;
         }
-    }
-    for (sql, source) in sqls.iter_mut().zip(types).filter(|(_, source)| is_binary_value(source)) {
-        *sql = branch_sql(std::mem::take(sql), source, &ty);
-        *source = ty.clone();
-        converted = true;
     }
     Ok(converted)
 }
@@ -240,7 +250,7 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         }
         return Ok(());
     }
-    convert_binary_operands(values)?;
+    convert_binary_operands(values, true)?;
     // Approximate numerics outrank exact numerics. SQLite compares INTEGER
     // and REAL without rounding the integer and stores DECIMAL as text.
     // Apply the common type before any predicate chooses its comparison key.
@@ -263,7 +273,7 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
                     let zone = if matches!(ty, SqlType::DateTimeOffset(_)) { " || ' +00:00'" } else { "" };
                     v.sql = format!("(tsql_datetime_instant({}){zone})", v.sql);
                     v.sql_type = ty.clone();
-                } else if ty.common_temporal(&v.sql_type).is_some() && v.sql_type != ty {
+                } else if v.sql_type != ty && (v.sql_type.is_numeric() || ty.common_temporal(&v.sql_type).is_some()) {
                     v.sql = branch_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
                     v.sql_type = ty.clone();
                 }
@@ -494,6 +504,12 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
     }
     if matches!(target, SqlType::Char(_) | SqlType::NChar(_)) && source.is_string() {
         return format!("tsql_convert('{}', {sql}, 0, 0{})", target.serialize_spec(), conversion_source(source, target));
+    }
+    if *target == SqlType::SqlVariant {
+        return format!("tsql_variant_pack('{}', {sql})", source.serialize_spec());
+    }
+    if *target == SqlType::UniqueIdentifier && source.is_string() {
+        return format!("tsql_convert('UNIQUEIDENTIFIER', {sql}, 0, 0{})", conversion_source(source, target));
     }
     if *target == SqlType::Xml && source.is_string() {
         return format!("tsql_convert('XML', {sql}, 0, 0{})", conversion_source(source, target));
@@ -804,7 +820,7 @@ fn lower_value(
                 && (numeric(&l.sql_type) || numeric(&r.sql_type))
             {
                 let mut operands = [l, r];
-                convert_binary_operands(&mut operands)?;
+                convert_binary_operands(&mut operands, false)?;
                 [l, r] = operands;
             }
             // Numeric operators can produce NULL on arithmetic failure.
@@ -874,6 +890,25 @@ fn lower_value(
                     }
                 }
             }
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub) && (is_dt_arith(&l.sql_type) || is_dt_arith(&r.sql_type))
+                && [&l, &r].iter().all(|side| is_dt_arith(&side.sql_type) || side.sql_type.is_numeric())
+            {
+                let ty = legacy_result(&l.sql_type, &r.sql_type);
+                let sql = format!("tsql_legacy_sum({}, {}, {}, {})",
+                    branch_sql(l.sql, &l.sql_type, &ty), branch_sql(r.sql, &r.sql_type, &ty),
+                    u8::from(*op == BinaryOp::Sub), u8::from(ty == SqlType::DateTime));
+                return Ok(BoundExpr { sql, sql_type: ty, nullable: true });
+            }
+            // A bit takes the type of a decimal operand.
+            let sides = [l.sql_type.clone(), r.sql_type.clone()];
+            for (bit, other) in [(&mut l, &sides[1]), (&mut r, &sides[0])] {
+                if bit.sql_type == SqlType::Bit && matches!(other, SqlType::Decimal { .. } | SqlType::Numeric { .. })
+                    && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
+                {
+                    bit.sql = branch_sql(std::mem::take(&mut bit.sql), &SqlType::Bit, other);
+                    bit.sql_type = other.clone();
+                }
+            }
             let arithmetic = |sql: String| {
                 let sql_type = widen_numeric(&l.sql_type, &r.sql_type);
                 let sql = if l.sql_type.is_integer() && r.sql_type.is_integer() {
@@ -885,17 +920,7 @@ fn lower_value(
             };
             match op {
                 BinaryOp::Add => {
-                    if (is_dt_arith(&l.sql_type)
-                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type)))
-                        || (is_dt_arith(&r.sql_type) && l.sql_type.is_numeric())
-                    {
-                        Ok(BoundExpr {
-                            sql: format!("tsql_convert('{}', tsql_date_arith(({}), ({}), 1), 0, 0)",
-                                legacy_result(&l.sql_type, &r.sql_type).serialize_spec(), l.sql, r.sql),
-                            sql_type: legacy_result(&l.sql_type, &r.sql_type),
-                            nullable: true,
-                        })
-                    } else if l.sql_type.is_string() || r.sql_type.is_string() {
+                    if l.sql_type.is_string() || r.sql_type.is_string() {
                         let sql = if !ctx.vars.concat_null_yields_null() {
                             format!(
                                 "(COALESCE(CAST(({}) AS TEXT), '') || COALESCE(CAST(({}) AS TEXT), ''))",
@@ -936,16 +961,7 @@ fn lower_value(
                     })
                 }
                 BinaryOp::Sub => {
-                    if is_dt_arith(&l.sql_type)
-                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type))
-                    {
-                        Ok(BoundExpr {
-                            sql: format!("tsql_convert('{}', tsql_date_arith(({}), ({}), -1), 0, 0)",
-                                legacy_result(&l.sql_type, &r.sql_type).serialize_spec(), l.sql, r.sql),
-                            sql_type: legacy_result(&l.sql_type, &r.sql_type),
-                            nullable: true,
-                        })
-                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                    if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else {
                         arithmetic(format!("(({}) - ({}))", l.sql, r.sql))

@@ -5193,3 +5193,38 @@ condition. The binder groups all rows and lets only the aggregates of the select
 
 - A variable assignment (`SELECT @x = COUNT(*) ... GROUP BY ALL`) with a `WHERE` clause fails
   with error 50000. The JSON aggregates also do.
+
+## Common types of two values
+
+Measured on SQL Server 2022: 15 expressions with values of 25 types on both sides (9375
+statements).
+
+- `sql_variant` outranks every type in `CASE`, `COALESCE`, `IIF`, `UNION`, `VALUES`,
+  `GREATEST` and `LEAST`. Before, the type of the first value won, and the client got the
+  stored form of the variant or a conversion error. `UNION`, `INTERSECT` and `EXCEPT` compare
+  variants by value.
+- `uniqueidentifier` outranks text.
+- A `datetime`, `time` or `datetime2` beside a type with fewer digits keeps its digits.
+- `number - datetime` is a `datetime`. The arithmetic counts ticks of 1/300 second.
+- A comparison of a `datetime` with a decimal, `money` or `bigint` converts the number.
+- A comparison of `tinyint` or `smallint` with a binary value uses `int`. Before, `7 = 0x0107`
+  was true.
+- A `bit` takes the type of a decimal operand, so `@bit * 0.5` fails for 1 (error 8115).
+- An overflow of `tinyint` or `smallint` arithmetic is error 8115 instead of 220.
+- `CONCAT` reads a binary value as UTF-16 when another argument is Unicode.
+
+Known differences: a conversion error in a later member of `UNION ALL` arrives after the rows
+of the first members; message 3606 is not sent.
+
+## Types of a recursive member
+
+Each column of a recursive member must have exactly the type of the anchor, with length,
+precision, scale and collation. Anything else is error 240, which earlier versions did not
+have. An untyped NULL is an `int`, and in the recursive member it takes any type. Measured on
+SQL Server 2022 with all pairs of 43 types.
+
+## TYPE_ID, TYPE_NAME and TYPEPROPERTY
+
+They find alias types and table types, with a schema or in the default schema. Before,
+`TYPE_ID('dbo.name')` was always NULL. Known differences: a table type has a number of its
+own sequence; `TYPE_ID(' int')` ignores the space.

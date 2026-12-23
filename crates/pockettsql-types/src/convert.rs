@@ -287,6 +287,19 @@ fn to_datetime(number: &Number, target: &SqlType) -> Result<SqlValue, SqlError> 
     rounded.map(SqlValue::DateTime2).map_err(|_| overflow())
 }
 
+/// The sum or difference of two values of type `target`, which counts ticks
+/// of 1/300 second or minutes.
+pub fn legacy_sum(a: NaiveDateTime, b: NaiveDateTime, subtract: bool, target: &SqlType) -> Result<NaiveDateTime, SqlError> {
+    let (a, b) = (datetime_ticks(a), datetime_ticks(b));
+    let ms = ((if subtract { a - b } else { a + b }) * 10 + 1).div_euclid(3);
+    let value = Duration::try_milliseconds(ms).and_then(|d| epoch().checked_add_signed(d)).ok_or_else(|| to_expression(target))?;
+    if *target == SqlType::DateTime {
+        crate::temporal::round_sql_datetime(value)
+    } else {
+        crate::temporal::round_smalldatetime(value)
+    }.map_err(|_| to_expression(target))
+}
+
 fn from_binary(bytes: &[u8], source: &SqlType, target: &SqlType) -> Result<SqlValue, SqlError> {
     let mut padded = [0u8; 8];
     let take = bytes.len().min(8);

@@ -691,6 +691,18 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
     if *next == SqlType::Null || cur == *next {
         return cur;
     }
+    if cur == SqlType::SqlVariant || *next == SqlType::SqlVariant {
+        return SqlType::SqlVariant;
+    }
+    if (cur == SqlType::UniqueIdentifier && next.is_string()) || (cur.is_string() && *next == SqlType::UniqueIdentifier) {
+        return SqlType::UniqueIdentifier;
+    }
+    // A bit takes the precision of a decimal, even when 1 does not fit.
+    match (&cur, next) {
+        (SqlType::Bit, ty @ (SqlType::Decimal { .. } | SqlType::Numeric { .. }))
+        | (ty @ (SqlType::Decimal { .. } | SqlType::Numeric { .. }), SqlType::Bit) => return ty.clone(),
+        _ => {}
+    }
     if (cur == SqlType::Xml && next.is_string()) || (cur.is_string() && *next == SqlType::Xml) {
         return SqlType::Xml;
     }

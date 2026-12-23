@@ -624,7 +624,7 @@ fn babelfish_builtin_functions_parity() {
     assert_eq!(rs_props.rows[0][0], SqlValue::Variant { base_type: Box::new(pockettsql_types::SqlType::Int), value: Box::new(SqlValue::Int(1252)) });
     assert_eq!(rs_props.rows[0][1], SqlValue::Variant { base_type: Box::new(pockettsql_types::SqlType::Int), value: Box::new(SqlValue::Int(196608)) });
     assert_eq!(rs_props.rows[0][2], SqlValue::Int(1));
-    assert_eq!(rs_props.rows[0][3], SqlValue::Int(0));
+    assert_eq!(rs_props.rows[0][3], SqlValue::Int(38));
     assert_eq!(rs_props.rows[0][4], SqlValue::Int(0));
     assert_eq!(rs_props.rows[0][5], SqlValue::Null);
 }

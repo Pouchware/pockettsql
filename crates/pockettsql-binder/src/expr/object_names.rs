@@ -26,6 +26,52 @@ fn other_database(database: &str, ctx: &mut BindContext<'_>) -> Option<String> {
     (alias != "main").then(|| format!("{}.", sqlite_ident(&alias)))
 }
 
+/// Look up a type by its name. `value` reads the row `v` of sys.types. A name
+/// without a schema is a system type or a type of the default schema.
+fn find_type(name: &str, value: &str, ctx: &mut BindContext<'_>) -> String {
+    ctx.mark_storage_statement();
+    let default_schema = ctx.push_param(SqlValue::String(ctx.default_schema.to_owned()));
+    format!("(WITH __pql_type_arg AS MATERIALIZED (SELECT ({name}) AS raw_name),
+        __pql_type_parts AS MATERIALIZED (
+            SELECT tsql_parsename(raw_name, 1) AS obj, tsql_parsename(raw_name, 2) AS sch,
+                   tsql_parsename(raw_name, 3) AS db FROM __pql_type_arg)
+        SELECT {value} FROM __pql_type_parts a
+          JOIN __view_sys_types v ON v.name = a.obj COLLATE SQL_Latin1_General_CP1_CI_AS
+          JOIN __sys_schemas s ON s.schema_id = v.schema_id
+         WHERE a.db IS NULL AND (s.name = a.sch COLLATE SQL_Latin1_General_CP1_CI_AS OR a.sch IS NULL
+           AND (v.schema_id = 4 OR s.name = ?{default_schema} COLLATE SQL_Latin1_General_CP1_CI_AS))
+         ORDER BY v.schema_id <> 4 LIMIT 1)")
+}
+
+/// `TYPE_ID(name)`
+pub(super) fn type_id(name: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
+    BoundExpr { sql: find_type(name, "v.user_type_id", ctx), sql_type: SqlType::Int, nullable: true }
+}
+
+/// `TYPE_NAME(id)`
+pub(super) fn type_name(id: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
+    ctx.mark_storage_statement();
+    let sql = format!("(WITH __pql_type_arg AS MATERIALIZED (SELECT ({id}) AS id)
+        SELECT COALESCE(tsql_type_name(a.id),
+            (SELECT v.name FROM __sys_alias_types v WHERE v.user_type_id = a.id),
+            (SELECT v.name FROM __sys_table_types v WHERE v.type_table_object_id = a.id)) FROM __pql_type_arg a)");
+    BoundExpr { sql, sql_type: SqlType::NVarChar(Some(128)), nullable: true }
+}
+
+/// `TYPEPROPERTY(name, property)`
+pub(super) fn type_property(name: &str, property: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
+    let value = format!("CASE UPPER(RTRIM({property}))
+        WHEN 'PRECISION' THEN CASE WHEN v.precision > 0 THEN v.precision
+            WHEN v.system_type_id IN (34, 35) THEN 2147483647 WHEN v.system_type_id = 99 THEN 1073741823
+            WHEN v.system_type_id IN (98, 243) THEN 0
+            WHEN v.system_type_id IN (231, 239) AND v.max_length > 0 THEN v.max_length / 2 ELSE v.max_length END
+        WHEN 'SCALE' THEN CASE WHEN v.system_type_id IN (40, 41, 42, 43, 48, 52, 56, 58, 60, 61, 106, 108, 122, 127) THEN v.scale END
+        WHEN 'ALLOWSNULL' THEN v.is_nullable
+        WHEN 'USESANSITRIM' THEN CASE WHEN v.system_type_id IN (98, 165, 167, 173, 175) THEN 1 END
+        WHEN 'OWNERID' THEN CASE WHEN v.schema_id = 4 THEN 4 ELSE 1 END END");
+    BoundExpr { sql: find_type(name, &value, ctx), sql_type: SqlType::Int, nullable: true }
+}
+
 /// `OBJECT_ID(name [, type])`
 pub(super) fn object_id(
     name: &Expr, kind: Option<&Expr>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],

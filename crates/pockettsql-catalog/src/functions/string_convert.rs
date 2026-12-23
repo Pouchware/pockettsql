@@ -1090,9 +1090,12 @@ pub(super) fn register_string_and_convert_udfs(
         let wide = ctx.get::<bool>(4)?;
         // An integer operand takes the money type before the operation.
         for i in 0..2 {
-            if small && !wide && let ValueRef::Integer(n) = ctx.get_raw(i) && !(-214_748..=214_748).contains(&n) {
+            if small && let ValueRef::Integer(n) = ctx.get_raw(i) && !(-214_748..=214_748).contains(&n) {
                 if options.write().suppress_arithmetic(8115) {
                     return Ok(Value::Null);
+                }
+                if wide {
+                    return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type smallmoney."));
                 }
                 return Err(tsql_udf_err(220, 16, 3, format!(
                     "Arithmetic overflow error for data type smallmoney, value = {n}.")));

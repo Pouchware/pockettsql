@@ -1870,6 +1870,10 @@ fn try_scan_sql_batch_sp_executesql<'a>(
         i = skip_ws(b, eq + 1);
     }
 
+    // The procedure refuses a text that is not Unicode.
+    if !matches!(b.get(i), Some(b'N' | b'n')) {
+        return None;
+    }
     let (stmt_sql, next) = parse_simple_quoted(sql, i)?;
     i = skip_ws(b, next);
 
@@ -1902,6 +1906,9 @@ fn try_scan_sql_batch_sp_executesql<'a>(
         i = skip_ws(b, eq + 1);
     }
 
+    if !matches!(b.get(i), Some(b'N' | b'n')) {
+        return None;
+    }
     let (pdef_sql, next) = parse_simple_quoted(sql, i)?;
     i = skip_ws(b, next);
 

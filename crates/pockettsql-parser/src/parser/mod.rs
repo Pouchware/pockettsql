@@ -149,6 +149,8 @@ struct Parser<'a> {
     errors: Option<SqlError>,
     /// The module whose definition is being parsed.
     module: Option<Arc<str>>,
+    /// How many CASE expressions, and functions that stand for one, are open.
+    open_cases: usize,
     /// Indexes of the last column definition.
     column_indexes: Vec<TableConstraint>,
 }
@@ -166,6 +168,7 @@ impl<'a> Parser<'a> {
             batch_list: false,
             errors: None,
             module: None,
+            open_cases: 0,
             column_indexes: Vec::new(),
         }
     }
@@ -210,7 +213,21 @@ impl<'a> Parser<'a> {
             self.input[end..].find('\n').map_or(end, |newline| end + newline + 1)
         });
         let from = from.min(self.tokens[start].span.start);
-        self.input.get(from..self.tokens[self.pos - 1].span.end).unwrap_or_default().to_owned()
+        self.input.get(from..self.module_end()).unwrap_or_default().to_owned()
+    }
+
+    /// The server keeps the whole batch: also the semicolon, a comment and
+    /// spaces after the definition.
+    fn module_end(&self) -> usize {
+        let mut next = self.pos;
+        while matches!(self.tokens.get(next), Some(Token { kind: TokenKind::Semicolon, .. })) {
+            next += 1;
+        }
+        match self.tokens.get(next) {
+            None => self.input.len(),
+            Some(Token { kind: TokenKind::Ident(word), span, .. }) if word.eq_ignore_ascii_case("GO") => span.start,
+            Some(_) => self.tokens[self.pos - 1].span.end,
+        }
     }
 
     fn slice_raw(&self, start_idx: usize, end_idx: usize) -> String {
@@ -400,6 +417,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, SqlError> {
+        pockettsql_types::stack::check_nesting()?;
         self.skip_semicolons();
         if self.is_eof() {
             return Err(self.unexpected());

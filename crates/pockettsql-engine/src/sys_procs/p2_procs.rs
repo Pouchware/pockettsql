@@ -1,5 +1,4 @@
 use pockettsql_types::collation::Name;
-use pockettsql_catalog::find_table;
 use pockettsql_types::{ExecOutput, ResultSet, SqlError, SqlType, SqlValue};
 use rusqlite::params;
 
@@ -9,98 +8,6 @@ use crate::session::{Session, find_param, split_two_part_name};
 use super::col;
 
 impl Session {
-    pub(crate) fn run_sp_helptrigger(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let tbl_raw = find_param(params, "tabname", 0)
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_default();
-        let (sch_opt, tname) = split_two_part_name(tbl_raw.trim());
-        let sch = sch_opt.unwrap_or("dbo");
-        let tm = find_table(&self.conn, sch, tname)?
-            .ok_or_else(|| SqlError::invalid_object(&tbl_raw))?;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT m.name, tr.is_instead_of, tr.on_update, tr.on_insert, tr.on_delete
-                 FROM __sys_triggers tr
-                 JOIN __sys_modules m ON m.object_id = tr.object_id
-                 WHERE tr.parent_object_id = ?1 ORDER BY m.name",
-            )
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let mut rows = Vec::new();
-        let mut q = stmt
-            .query(params![tm.object_id])
-            .map_err(|e| self.map_sqlite_err(e))?;
-        while let Some(r) = q.next().map_err(|e| self.map_sqlite_err(e))? {
-            let name: String = r.get(0).unwrap_or_default();
-            let iof: i32 = r.get(1).unwrap_or(0);
-            let upd: i32 = r.get(2).unwrap_or(0);
-            let ins: i32 = r.get(3).unwrap_or(0);
-            let del: i32 = r.get(4).unwrap_or(0);
-            rows.push(vec![
-                SqlValue::String(name),
-                SqlValue::String(sch.to_string()),
-                SqlValue::Int(upd),
-                SqlValue::Int(del),
-                SqlValue::Int(ins),
-                SqlValue::Int(if iof == 0 { 1 } else { 0 }),
-                SqlValue::Int(iof),
-                SqlValue::String(sch.to_string()),
-            ]);
-        }
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![
-                col("trigger_name", SqlType::NVarChar(Some(128)), false),
-                col("trigger_owner", SqlType::NVarChar(Some(128)), false),
-                col("isupdate", SqlType::Int, false),
-                col("isdelete", SqlType::Int, false),
-                col("isinsert", SqlType::Int, false),
-                col("isafter", SqlType::Int, false),
-                col("isinsteadof", SqlType::Int, false),
-                col("trigger_schema", SqlType::NVarChar(Some(128)), false),
-            ],
-            rows,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_helpstats(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let tbl_raw = find_param(params, "objname", 0)
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_default();
-        let (sch_opt, tname) = split_two_part_name(tbl_raw.trim());
-        let sch = sch_opt.unwrap_or("dbo");
-        let tm = find_table(&self.conn, sch, tname)?
-            .ok_or_else(|| SqlError::invalid_object(&tbl_raw))?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id")
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let mut rows = Vec::new();
-        let mut q = stmt
-            .query(params![tm.object_id])
-            .map_err(|e| self.map_sqlite_err(e))?;
-        while let Some(r) = q.next().map_err(|e| self.map_sqlite_err(e))? {
-            let name: String = r.get(0).unwrap_or_default();
-            rows.push(vec![SqlValue::String(name), SqlValue::String(String::new())]);
-        }
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![
-                col("statistics_name", SqlType::NVarChar(Some(128)), false),
-                col("statistics_keys", SqlType::NVarChar(Some(4000)), true),
-            ],
-            rows,
-        }));
-        Ok(())
-    }
-
     pub(crate) fn run_sp_helpfilegroup(&mut self, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![

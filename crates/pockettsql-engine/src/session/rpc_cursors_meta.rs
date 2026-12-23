@@ -697,94 +697,111 @@ impl Session {
     }
 
     pub(super) fn run_sp_set_session_context(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
-        let key = find_param(params, "key", 0)
-            .ok_or_else(|| SqlError::invalid_syntax("sp_set_session_context requires @key."))?
-            .value
-            .to_display_string();
-        let val = find_param(params, "value", 1)
-            .map(|p| p.value.clone())
-            .unwrap_or(SqlValue::Null);
-        let mut rt = self.runtime.write();
-        if val.is_null() {
-            rt.session_context.remove(&key);
+        let fail = |number, state, text: String| Err(SqlError::new(number, 16, state, text)
+            .with_line(1).in_module(Some("sp_set_session_context".into())));
+        let (Some(key), Some(value)) = (find_param(params, "key", 0), find_param(params, "value", 1)) else {
+            return fail(16903, 1, "The \"sp_set_connection_context\" procedure was called with an incorrect number of parameters.".into());
+        };
+        if key.value.is_null() {
+            return fail(225, 1, "The parameters supplied for the procedure \"sp_set_session_context\" are not valid.".into());
+        }
+        let key = key.value.to_display_string();
+        if key.is_empty() || key.encode_utf16().count() > 128 {
+            return fail(15666, 1, format!("Cannot set key '{key}' in the session context. The size of the key cannot exceed 256 bytes."));
+        }
+        let read_only = find_param(params, "read_only", 2).is_some_and(|p| p.value.as_i64().ok().flatten().is_some_and(|v| v != 0));
+        let entry = match &value.value {
+            SqlValue::Variant { base_type, value } => ContextEntry { sql_type: (**base_type).clone(), value: (**value).clone(), read_only },
+            other => ContextEntry {
+                sql_type: match &value.sql_type {
+                    SqlType::VarChar(None) => SqlType::VarChar(Some(8000)),
+                    SqlType::NVarChar(None) => SqlType::NVarChar(Some(4000)),
+                    ty => ty.clone(),
+                },
+                value: other.clone(), read_only,
+            },
+        };
+        let mut runtime = self.runtime.write();
+        if runtime.session_context.get(&key).is_some_and(|entry| entry.read_only) {
+            return fail(15664, 1, format!("Cannot set key '{key}' in the session context. The key has been set as read_only for this session."));
+        }
+        if entry.value.is_null() && !read_only {
+            runtime.session_context.remove(&key);
         } else {
-            rt.session_context.insert(key, val.to_display_string());
+            runtime.session_context.insert(key, entry);
         }
         Ok(())
     }
 
-    pub(super) fn run_sp_getapplock(&self, params: &[RpcParam]) -> Result<i32, SqlError> {
-        let resource = find_param(params, "Resource", 0)
-            .ok_or_else(|| SqlError::invalid_syntax("sp_getapplock requires @Resource."))?
-            .value
-            .to_display_string();
-        let lock_mode = find_param(params, "LockMode", 1)
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_else(|| "Exclusive".into());
-        let lock_owner_str = find_param(params, "LockOwner", 2)
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_else(|| "Transaction".into());
-        let timeout = match find_param(params, "LockTimeout", 3)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-        {
-            None | Some(-99) => self.lock_timeout_ms,
-            Some(t) if t < -1 => return Ok(-999),
-            Some(t) => t,
-        };
-        if !matches!(
-            lock_mode.trim().to_ascii_lowercase().as_str(),
-            "shared"
-                | "s"
-                | "exclusive"
-                | "x"
-                | "update"
-                | "u"
-                | "intentshared"
-                | "is"
-                | "intentexclusive"
-                | "ix"
-                | "sharedintentexclusive"
-                | "six"
-        ) {
-            return Ok(-999);
+    /// The resource, the principal and the owner that both lock procedures take.
+    fn lock_arguments(&self, params: &[RpcParam], owner_at: usize, principal_at: usize) -> Result<(String, String, LockOwner), SqlError> {
+        let text = |name: &str, at| find_param(params, name, at).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string());
+        let principal = text("DbPrincipal", principal_at).unwrap_or_else(|| "public".into());
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_principals WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+            [&principal], |row| row.get(0)).map_err(|e| self.map_sqlite_err(e))?;
+        if !known && !["public", "dbo", "guest", "db_owner"].iter().any(|name| principal.same_name(name)) {
+            return Err(lock_error(1202, 1, format!("The database-principal '{principal}' does not exist or user is not a member.")));
         }
-
-        let owner = if lock_owner_str.eq_ignore_ascii_case("Session") {
+        let resource = text("Resource", 0)
+            .ok_or_else(|| lock_error(1224, 5, "An invalid application lock resource was passed to xp_userlock."))?;
+        let owner = if text("LockOwner", owner_at).is_some_and(|owner| owner.trim_end().eq_ignore_ascii_case("session")) {
             LockOwner::Session(self.session_id)
-        } else {
-            if self.transaction.depth() <= 0 {
-                return Err(SqlError::new(
-                    3989,
-                    16,
-                    1,
-                    "Cannot acquire lock with Transaction owner outside an active transaction.",
-                ));
-            }
+        } else if self.transaction.depth() > 0 {
             LockOwner::Transaction(self.session_id)
+        } else {
+            return Err(lock_error(3918, 1, "The statement or function must be executed in the context of a user transaction."));
         };
-
-        let db = self.current_db();
-        Ok(self
-            .instance
-            .app_locks
-            .acquire(&db, &resource, &lock_mode, owner, timeout))
+        Ok((resource, principal, owner))
     }
 
-    pub(super) fn run_sp_releaseapplock(&self, params: &[RpcParam]) -> Result<i32, SqlError> {
-        let resource = find_param(params, "Resource", 0)
-            .ok_or_else(|| SqlError::invalid_syntax("sp_releaseapplock requires @Resource."))?
-            .value
-            .to_display_string();
-        let lock_owner_str = find_param(params, "LockOwner", 1)
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_else(|| "Transaction".into());
-        let owner = if lock_owner_str.eq_ignore_ascii_case("Session") {
-            LockOwner::Session(self.session_id)
-        } else {
-            LockOwner::Transaction(self.session_id)
+    pub(super) fn run_sp_getapplock(&self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>) -> Result<i32, SqlError> {
+        let mut notice = |number, text: String| {
+            let ExecOutput::Message(message) = ExecOutput::info(number, 0, 1, text) else { return Ok(-999) };
+            outputs.push(ExecOutput::Message(Box::new(message.with_line(1).in_module(Some("sp_getapplock".into())))));
+            Ok(-999)
         };
-        let db = self.current_db();
-        Ok(self.instance.app_locks.release(&db, &resource, owner))
+        let Some(mode) = find_param(params, "LockMode", 1) else {
+            return Err(SqlError::new(201, 16, 4, "Procedure or function 'sp_getapplock' expects parameter '@LockMode', which was not supplied.")
+                .with_line(0).in_module(Some("sp_getapplock".into())));
+        };
+        let mode = mode.value.to_display_string();
+        if !AppLockRegistry::is_mode(&mode) {
+            return notice(15625, format!("Option '{mode}' not recognized for '@LockMode' parameter."));
+        }
+        let owner = find_param(params, "LockOwner", 2).filter(|p| !p.value.is_null())
+            .map_or_else(|| "Transaction".into(), |p| p.value.to_display_string());
+        if !is_lock_owner(&owner) {
+            return notice(15625, format!("Option '{owner}' not recognized for '@LockOwner' parameter."));
+        }
+        if owner.trim_end().eq_ignore_ascii_case("transaction") && self.transaction.depth() == 0 {
+            return notice(15626, "You attempted to acquire a transactional application lock without an active transaction.".into());
+        }
+        let timeout = match find_param(params, "LockTimeout", 3).and_then(|p| p.value.as_i64().ok().flatten()) {
+            None | Some(-99) => self.lock_timeout_ms,
+            Some(timeout) if timeout < -1 =>
+                return Err(lock_error(1227, 2, "An invalid application lock time-out was passed to xp_userlock.")),
+            Some(timeout) => timeout,
+        };
+        let (resource, principal, owner) = self.lock_arguments(params, 2, 4)?;
+        Ok(self.instance.app_locks.acquire(&self.current_db(), &principal, &resource, &mode, owner, timeout))
+    }
+
+    pub(super) fn run_sp_releaseapplock(&self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>) -> Result<i32, SqlError> {
+        if let Some(owner) = find_param(params, "LockOwner", 1).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string())
+            && !is_lock_owner(&owner)
+        {
+            let mut message = SqlError::new(15625, 0, 1, format!("Option '{owner}' not recognized for '@LockOwner' parameter."));
+            message.locate(1, Some(&"sp_releaseapplock".into()));
+            outputs.push(ExecOutput::Message(Box::new(message)));
+            return Ok(-999);
+        }
+        let (resource, principal, owner) = self.lock_arguments(params, 1, 2)?;
+        if self.instance.app_locks.release(&self.current_db(), &principal, &resource, owner) {
+            return Ok(0);
+        }
+        Err(lock_error(1223, 1, format!(
+            "Cannot release the application lock (Database Principal: '{principal}', Resource: '{resource}') because it is not currently held.")))
     }
 
     pub(super) fn run_sp_describe_undeclared_parameters(
@@ -1256,4 +1273,13 @@ impl Session {
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
         Ok(())
     }
+}
+
+fn is_lock_owner(owner: &str) -> bool {
+    ["session", "transaction"].iter().any(|name| owner.trim_end().eq_ignore_ascii_case(name))
+}
+
+/// The procedures leave these checks to an extended procedure.
+fn lock_error(number: i32, state: u8, text: impl Into<String>) -> SqlError {
+    SqlError::new(number, 16, state, text).with_line(1).in_module(Some("sys.xp_userlock".into()))
 }

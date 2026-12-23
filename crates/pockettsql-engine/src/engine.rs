@@ -1198,7 +1198,7 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let eng = Arc::clone(self);
-        let handle = std::thread::spawn(move || {
+        let handle = pockettsql_types::stack::spawn(move || {
             let msdb_epoch = eng.instance.db_write_epoch_handle("msdb");
             // An existing database can already contain scheduled jobs at startup.
             let mut last_msdb_ep = None;
@@ -1227,7 +1227,7 @@ impl Engine {
         });
         AgentSchedulerGuard {
             stop,
-            handle: Some(handle),
+            handle: handle.ok(),
         }
     }
 }

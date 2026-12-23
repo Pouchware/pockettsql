@@ -16,7 +16,7 @@ use pockettsql_tds::{
     client::tds_query_plain, generate_self_signed_tls_config, handle_connection_with_limits,
     load_tls_config_from_pem,
 };
-use pockettsql_types::{ResultSet, SqlError, SqlServerVersion};
+use pockettsql_types::{ResultSet, SqlError, SqlServerVersion, stack};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -430,10 +430,14 @@ pub async fn start_server_with_shutdown(
                                     let shard_tls = Arc::clone(&shard_tls_base);
                                     if let Ok(jh) = std::thread::Builder::new()
                                         .name(format!("pockettsql-io-{idx}"))
+                                        .stack_size(stack::SIZE)
                                         .spawn(move || {
+                                            stack::started();
                                             pockettsql_tds::set_dedicated_io_shard(true);
                                             pockettsql_engine::set_shard_conn_pool_enabled(true);
                                             let rt = tokio::runtime::Builder::new_current_thread()
+                                                .thread_stack_size(stack::SIZE)
+                                                .on_thread_start(stack::started)
                                                 .enable_all()
                                                 .build()
                                                 .expect("build pockettsql I/O shard runtime");

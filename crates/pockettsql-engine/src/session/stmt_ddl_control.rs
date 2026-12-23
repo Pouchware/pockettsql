@@ -1165,7 +1165,8 @@ impl Session {
                         "Error number {err_num} is invalid. The number must be from 13000 through 2147483647 and it cannot be 50000."))
                         .with_origin(ErrorOrigin::RaiseError));
                 }
-                let custom = if is_msg_id { self.instance.lookup_custom_message(err_num) } else { None };
+                let custom = is_msg_id.then(|| message::system(err_num).map(|(severity, text)| (severity, text.to_owned()))
+                    .or_else(|| self.instance.lookup_custom_message(err_num))).flatten();
                 let def_sev_opt = custom.as_ref().map(|(severity, _)| *severity);
                 let sev_i64 = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?

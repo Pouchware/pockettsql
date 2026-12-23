@@ -18,7 +18,7 @@ use pockettsql_binder::{
 use pockettsql_catalog::schema::{PeriodEnd, Versioning};
 use pockettsql_catalog::{
     ColumnCatalogMeta, DbCatalogCache, DbQueryStore, Instance, IsolationLevel, LockKey, LockMode,
-    LockOwner, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo,
+    AppLockRegistry, ContextEntry, LockOwner, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo,
     TableMeta, TemporalMeta, TriggerMeta, create_alias_type, create_fulltext_catalog,
     create_fulltext_index_meta, create_synonym, create_table_type, drop_alias_type,
     drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
@@ -326,7 +326,7 @@ pub struct Session {
     last_catch_error: Option<SqlError>,
     prepared: HashMap<i32, rpc_dispatch::PreparedStatement>,
     next_prep_handle: i32,
-    temp_tables: HashMap<String, TableMeta>,
+    pub(crate) temp_tables: HashMap<String, TableMeta>,
     temp_counter: u64,
     /// The value of `temp_counter` when the batch began.
     batch_temp_mark: u64,
@@ -1246,13 +1246,6 @@ impl Session {
                 Err(undeclared) => undeclared.followed_by(error),
             }
         })
-    }
-
-    pub(crate) fn clear_parse_cache(&self) {
-        self.parse_cache.clear();
-        let mut l1 = self.local_parse_cache.borrow_mut();
-        l1.0 = self.parse_cache.epoch();
-        l1.1.clear();
     }
 
     /// Plans of this session can use a temporary table that has changed.

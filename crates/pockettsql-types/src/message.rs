@@ -150,6 +150,27 @@ impl<'a> Arguments<'a> {
     }
 }
 
+/// The severity and the text of a message that the system procedures raise.
+pub fn system(number: i32) -> Option<(i32, &'static str)> {
+    Some(match number {
+        15009 => (16, "The object '%s' does not exist in database '%s' or is invalid for this operation."),
+        15070 => (10, "Object '%s' was successfully marked for recompilation."),
+        15165 => (16, "Could not find object '%s' or you do not have permission."),
+        15197 => (16, "There is no text for object '%s'."),
+        15250 => (16, "The database name component of the object qualifier must be the name of the current database."),
+        15305 => (16, "The @TriggerType parameter value must be 'insert', 'update', or 'delete'."),
+        15469 => (10, "No constraints are defined on object '%s', or you do not have permissions."),
+        15470 => (10, "No foreign keys reference table '%s', or you do not have permissions on referencing tables."),
+        15472 => (10, "The object '%s' does not have any indexes, or you do not have permissions."),
+        15574 => (10, "This object does not have any statistics."),
+        15575 => (10, "This object does not have any statistics or indexes."),
+        15645 => (16, "Column '%s' does not exist."),
+        15646 => (16, "Column '%s' is not a computed column."),
+        15647 => (10, "No views with schema binding reference table '%s'."),
+        _ => return None,
+    })
+}
+
 /// Replace the specifications of RAISERROR, which follow printf.
 pub fn format(template: &str, values: &[Argument<'_>]) -> Result<String, SqlError> {
     let mut out = String::with_capacity(template.len());

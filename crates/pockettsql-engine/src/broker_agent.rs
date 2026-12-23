@@ -494,10 +494,11 @@ impl Session {
             if should_spawn {
                 let inst = Arc::clone(&self.instance);
                 let db = self.current_db();
-                let key_clone = notify_key;
+                let reader_guard = QueueReaderGuard { key: notify_key };
                 let sid = self.session_id.saturating_add(50_000);
-                std::thread::spawn(move || {
-                    let _reader_guard = QueueReaderGuard { key: key_clone };
+                // Without a thread the guard gives the reader's place back.
+                let _ = pockettsql_types::stack::spawn(move || {
+                    let _reader_guard = reader_guard;
                     if let Ok(mut s) = Session::new(inst, sid, &db, "sa") {
                         let _ = s.execute_batch(&format!("EXEC {proc_name}"));
                     }

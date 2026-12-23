@@ -55,7 +55,14 @@ impl<'a> Parser<'a> {
             self.expect_kw("VALUES")?;
             InsertSource::DefaultValues
         } else if self.check_kw("EXEC") || self.check_kw("EXECUTE") {
-            InsertSource::Exec(self.parse_exec()?)
+            let start = self.pos;
+            let exec = self.parse_exec()?;
+            if exec.result_sets.is_some()
+                && let Some(sets) = self.tokens[start..self.pos].iter().rfind(|t| matches!(&t.kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("SETS")))
+            {
+                return Err(SqlError::syntax(format!("Incorrect syntax near '{}'.", sets.lexeme), sets.span.line));
+            }
+            InsertSource::Exec(exec)
         } else {
             InsertSource::Select(Box::new(self.parse_select()?))
         };

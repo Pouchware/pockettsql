@@ -29,7 +29,7 @@ pub use cdc_ct::{
 };
 pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{
-    ClockScope, SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, parse_datetime_any,
+    ClockScope, ContextEntry, SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, parse_datetime_any,
     register_sqlite_extensions,
 };
 pub use instance::{

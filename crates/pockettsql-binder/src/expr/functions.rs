@@ -995,16 +995,16 @@ fn lower_call_body(
         },
         "APPLOCK_MODE" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
-                "tsql_applock_mode({}, {}, {})",
-                arg_sqls[0], arg_sqls[1], arg_sqls[2]
+                "tsql_applock_mode({}, {}, {}, {})",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2], principal_id(&arg_sqls[0])
             ),
             sql_type: SqlType::NVarChar(Some(32)),
             nullable: true,
         },
         "APPLOCK_TEST" if arg_sqls.len() >= 4 => BoundExpr {
             sql: format!(
-                "tsql_applock_test({}, {}, {}, {})",
-                arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3]
+                "tsql_applock_test({}, {}, {}, {}, {})",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3], principal_id(&arg_sqls[0])
             ),
             sql_type: SqlType::Int,
             nullable: false,
@@ -1679,9 +1679,7 @@ fn lower_call_body(
             super::object_names::object_name(fn_upper == "OBJECT_SCHEMA_NAME", args, &arg_sqls, ctx),
         "DATABASE_PRINCIPAL_ID" => {
             let sql = if let Some(arg) = arg_sqls.first() {
-                format!(
-                    "COALESCE((SELECT principal_id FROM __sys_principals WHERE name = TRIM(({arg})) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), CASE LOWER(TRIM(({arg}))) WHEN 'dbo' THEN 1 WHEN 'guest' THEN 2 WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 ELSE NULL END)"
-                )
+                principal_id(arg)
             } else {
                 let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
                 format!(
@@ -2534,7 +2532,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("CURRENT_REQUEST_ID", 0, true, "tsql_current_request_id()", SqlType::SmallInt, false),
         ("CURRENT_TRANSACTION_ID", 0, true, "tsql_current_transaction_id()", SqlType::BigInt, false),
         ("MIN_ACTIVE_ROWVERSION", 0, true, "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)", SqlType::VarBinary(Some(8)), false),
-        ("SESSION_CONTEXT", 0, false, "tsql_session_context", SqlType::NVarChar(None), true),
+        ("SESSION_CONTEXT", 0, false, "tsql_session_context", SqlType::SqlVariant, true),
         ("CONTEXT_INFO", 0, true, "tsql_context_info()", SqlType::VarBinary(Some(128)), true),
         ("SQUARE", 0, false, "tsql_square", SqlType::Float, true),
         ("CRYPT_GEN_RANDOM", 1, false, "tsql_crypt_gen_random", SqlType::VarBinary(Some(8000)), true),
@@ -2592,6 +2590,11 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         sql_type: ty.clone(),
         nullable: *nullable,
     })
+}
+
+/// The id of the database principal with this name.
+fn principal_id(name: &str) -> String {
+    format!("COALESCE((SELECT principal_id FROM __sys_principals WHERE name = TRIM(({name})) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), CASE LOWER(TRIM(({name}))) WHEN 'dbo' THEN 1 WHEN 'guest' THEN 2 WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 ELSE NULL END)")
 }
 
 fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {

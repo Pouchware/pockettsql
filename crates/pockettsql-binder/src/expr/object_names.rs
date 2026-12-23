@@ -115,7 +115,7 @@ pub(super) fn object_id(
         SELECT CASE
           WHEN srv IS NOT NULL OR obj IS NULL THEN NULL
           WHEN substr(obj,1,1) = '#' THEN
-            CASE WHEN (db IS NULL OR db = 'tempdb' COLLATE NOCASE)
+            CASE WHEN COALESCE(db, tsql_db_name()) = 'tempdb' COLLATE NOCASE
                    AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)
                  THEN tsql_temp_object_id(obj) END
           WHEN {in_database} THEN COALESCE({}, {}, {})

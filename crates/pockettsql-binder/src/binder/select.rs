@@ -398,6 +398,7 @@ fn lower_select(
     ctx: &mut BindContext<'_>,
     rc: i64,
 ) -> Result<BoundQuery, SqlError> {
+    pockettsql_types::stack::check()?;
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
@@ -761,6 +762,16 @@ type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, OrderScope, Vec
 
 // TOP belongs to the operand that owns it. Lower that operand as a complete
 // SELECT so PERCENT, ties and a plain LIMIT share the standalone implementation.
+/// How many operators run before the last one of a compound query.
+fn set_operators(mut query: &SetExpr) -> usize {
+    let mut count = 0;
+    while let SetExpr::SetOp { left, .. } = query {
+        count += 1;
+        query = left;
+    }
+    count
+}
+
 fn lower_set_operand(expr: &SetExpr, ctx: &mut BindContext<'_>) -> Result<LowerSetResult, SqlError> {
     if matches!(expr, SetExpr::Query(q) if q.top.is_some()) {
         let select = SelectStmt {
@@ -839,6 +850,7 @@ fn lower_set_expr(
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
 ) -> Result<LowerSetResult, SqlError> {
+    pockettsql_types::stack::check()?;
     match set_expr {
         SetExpr::Query(q) => {
             // Bare operands of a set operation do not pass through lower_select.
@@ -941,6 +953,8 @@ fn lower_set_expr(
                 }).collect::<Result<Vec<_>, SqlError>>()?;
             let lsql = normalize_set_operand(lsql, &left_cols, &lcols, &left_info, &output_info);
             let rsql = normalize_set_operand(rsql, &rcols, &lcols, &right_info, &output_info);
+            // SQLite takes 500 terms in one compound SELECT.
+            let lsql = if set_operators(left) % 400 == 399 { format!("SELECT * FROM ({lsql})") } else { lsql };
             // SQLite evaluates compound operators left-to-right. Keep
             // right-hand compound expressions intact through translation.
             let rsql = if matches!(right.as_ref(), SetExpr::SetOp { .. }) {

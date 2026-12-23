@@ -5411,3 +5411,51 @@ the arguments, and for decimals the precision and scale that hold all of them. A
 `SELECT IDENTITY(type, seed, increment) AS name, … INTO t` numbers the rows in the order of the query. The errors
 177, 1057, 2749, 2753, 8108 and 8109 are those of the server. Known differences: an overflow of the type sends
 message 3621 and not 3606, and a query that fails does not use up numbers.
+
+## Long and deep statements
+
+A statement that nests deeper than the stack of its thread gets an error. It
+never ends the process, which other sessions share.
+
+- The parser refuses deep parentheses, subqueries and blocks with 191, and later
+  stages refuse with 8631. The exact depth differs from the server.
+- A condition can have any number of terms joined by `AND` or `OR`. The parser
+  makes a balanced tree of a long one. More than 1000 terms joined by `AND` over
+  a derived table still give 8631.
+- About 500 operators in one arithmetic or text expression give 8631. The server
+  accepts some thousands.
+- A compound query can have more than 500 terms.
+- `CASE`, `IIF`, `COALESCE`, `NULLIF` and `CHOOSE` nest together to level 10, and
+  then give 125.
+- The threads of the server have 64 MB of stack. An embedded session that calls
+  a procedure from a thread of unknown size runs the batch on such a thread.
+
+## System procedures, application locks and the session context
+
+- `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_helpconstraint`, `sp_helpstats`,
+  `sp_helptrigger` and `sp_recompile` are T-SQL scripts of this project, written
+  from measured results. Their messages have other line numbers.
+- A procedure that reads the catalog runs in the database that its name gives,
+  as in `EXEC tempdb..sp_help '#t'`. Inside a transaction this gives 50000.
+- `OBJECT_ID('#t')` is NULL outside tempdb. `OBJECT_ID('tempdb..#t')` finds it.
+- The text of a module is the whole batch, with the last semicolon, comments and
+  spaces.
+- `EXEC ... WITH RECOMPILE` works, also together with `RESULT SETS`.
+- `EXEC('...' + @n)` joins strings and variables of any type, and a NULL adds
+  nothing. Other expressions give 102, as on the server.
+- `@@NESTLEVEL` counts the text of `EXEC(...)` as one level and `sp_executesql`
+  as two.
+- `SESSION_CONTEXT` returns a `sql_variant` with the type of the value, its keys
+  are case-sensitive, and a read-only key cannot change.
+- Application locks belong to a principal, their names are case-sensitive, a
+  weaker request does not lower the mode, and a rollback to a savepoint releases
+  the later ones. The procedures return -999 and go on after an error.
+
+Known differences: `sp_depends` and `sys.sql_dependencies` have no rows for
+columns; `sys.dm_sql_referenced_entities`, `sp_autostats`, `sp_procoption`,
+`sp_indexoption`, `sp_helpsort`, `sp_bindefault`, `sp_changeobjectowner` and
+`sp_estimate_data_compression_savings` are missing; message 2007 is not sent;
+`tempdb.sys.indexes` does not list the indexes of temporary tables; `sp_help`
+shows the base type of an alias type and no columns of a table function; `NOT
+FOR REPLICATION` of a foreign key is not stored; `sp_table_privileges` lists only
+explicit permissions; `sys.messages` has no texts.

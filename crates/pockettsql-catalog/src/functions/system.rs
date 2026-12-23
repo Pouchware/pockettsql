@@ -120,11 +120,8 @@ pub(super) fn register_system_udfs(
         }
         let key = value_ref_to_string(ctx.get_raw(0));
         let guard = rt_sc.read();
-        if let Some(val) = guard.session_context.get(&key) {
-            Ok(Value::Text(val.clone()))
-        } else {
-            Ok(Value::Null)
-        }
+        Ok(guard.session_context.get(&key)
+            .map_or(Value::Null, |entry| Value::Text(SqlValue::encode_variant_json(&entry.sql_type, &entry.value))))
     })?;
 
     // A cached expression must see the current session's temp catalog,
@@ -400,55 +397,18 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_appm = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_applock_mode", 3, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null)
-            || matches!(ctx.get_raw(1), ValueRef::Null)
-            || matches!(ctx.get_raw(2), ValueRef::Null)
-        {
-            return Ok(Value::Null);
-        }
-        let _principal = value_ref_to_string(ctx.get_raw(0));
-        let resource = value_ref_to_string(ctx.get_raw(1));
-        let owner_s = value_ref_to_string(ctx.get_raw(2));
-        let g = rt_appm.read();
-        let Some(ref locks) = g.app_locks else {
-            return Ok(Value::Text("NoLock".into()));
-        };
-        let owner = if owner_s.trim().eq_ignore_ascii_case("Session") {
-            crate::LockOwner::Session(g.spid)
-        } else {
-            crate::LockOwner::Transaction(g.spid)
-        };
-        Ok(Value::Text(locks.applock_mode(&g.db_name, &resource, owner).into()))
+    reg_fn(conn, "tsql_applock_mode", 4, move |ctx| {
+        let runtime = rt_appm.read();
+        let Some(call) = lock_call(ctx, &runtime, "applock_mode", ctx.get_raw(2))? else { return Ok(Value::Null) };
+        Ok(Value::Text(call.locks.applock_mode(&runtime.db_name, &call.principal, &call.resource, call.owner).into()))
     })?;
     let rt_appt = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_applock_test", 4, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null)
-            || matches!(ctx.get_raw(1), ValueRef::Null)
-            || matches!(ctx.get_raw(2), ValueRef::Null)
-            || matches!(ctx.get_raw(3), ValueRef::Null)
-        {
-            return Ok(Value::Null);
-        }
-        let _principal = value_ref_to_string(ctx.get_raw(0));
-        let resource = value_ref_to_string(ctx.get_raw(1));
-        let mode_s = value_ref_to_string(ctx.get_raw(2));
-        let owner_s = value_ref_to_string(ctx.get_raw(3));
-        let g = rt_appt.read();
-        let Some(ref locks) = g.app_locks else {
-            return Ok(Value::Integer(1));
-        };
-        let owner = if owner_s.trim().eq_ignore_ascii_case("Session") {
-            crate::LockOwner::Session(g.spid)
-        } else {
-            crate::LockOwner::Transaction(g.spid)
-        };
-        Ok(Value::Integer(i64::from(locks.applock_test(
-            &g.db_name,
-            &resource,
-            &mode_s,
-            owner,
-        ))))
+    reg_fn(conn, "tsql_applock_test", 5, move |ctx| {
+        let runtime = rt_appt.read();
+        let Some(call) = lock_call(ctx, &runtime, "applock_test", ctx.get_raw(3))? else { return Ok(Value::Null) };
+        call.locks.applock_test(&runtime.db_name, &call.principal, &call.resource, &value_ref_to_string(ctx.get_raw(2)), call.owner)
+            .map(|free| Value::Integer(free.into()))
+            .ok_or_else(|| tsql_udf_err(1225, 16, 3, "An invalid application lock mode was passed to applock_test."))
     })?;
     reg_fn(conn, "tsql_crypt_gen_random", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -1117,6 +1077,34 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     Ok(())
+}
+
+struct LockCall<'a> {
+    locks: &'a crate::AppLockRegistry,
+    principal: String,
+    resource: String,
+    owner: crate::LockOwner,
+}
+
+/// The arguments that both lock functions have. The last one of the call says
+/// whether the principal exists.
+fn lock_call<'a>(ctx: &FnContext<'_>, runtime: &'a SessionRuntimeInfo, function: &str, owner: ValueRef<'_>) -> rusqlite::Result<Option<LockCall<'a>>> {
+    let Some(locks) = &runtime.app_locks else { return Ok(None) };
+    if (0..ctx.len() - 1).any(|i| ctx.get_raw(i) == ValueRef::Null) {
+        return Ok(None);
+    }
+    let principal = value_ref_to_string(ctx.get_raw(0));
+    if ctx.get_raw(ctx.len() - 1) == ValueRef::Null {
+        return Err(tsql_udf_err(1202, 16, 1, format!("The database-principal '{principal}' does not exist or user is not a member.")));
+    }
+    let owner = match value_ref_to_string(owner).trim_end().to_ascii_lowercase().as_str() {
+        "session" => crate::LockOwner::Session(runtime.spid),
+        "transaction" if runtime.trancount == 0 => return Err(tsql_udf_err(3918, 16, 2,
+            "The statement or function must be executed in the context of a user transaction.")),
+        "transaction" => crate::LockOwner::Transaction(runtime.spid),
+        _ => return Err(tsql_udf_err(1226, 16, 1, format!("An invalid application lock owner was passed to {function}."))),
+    };
+    Ok(Some(LockCall { locks, principal, resource: value_ref_to_string(ctx.get_raw(1)), owner }))
 }
 
 /// The value of a variant in the form that its base type has in storage.

@@ -52,13 +52,21 @@ pub struct WriteCandidate {
     pub values: Vec<Value>,
 }
 
+/// A value of sp_set_session_context.
+#[derive(Debug, Clone)]
+pub struct ContextEntry {
+    pub sql_type: SqlType,
+    pub value: SqlValue,
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionRuntimeInfo {
     pub db_name: String,
     pub temp_object_ids: HashMap<String, i32>,
     pub login_name: String,
     pub spid: u64,
-    pub session_context: HashMap<String, String>,
+    pub session_context: HashMap<String, ContextEntry>,
     pub server_version: SqlServerVersion,
     pub compat_level: i32,
     /// The collation of the current database.

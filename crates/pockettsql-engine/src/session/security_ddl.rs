@@ -183,6 +183,9 @@ impl Session {
             return if self.lock_timeout_ms == 0 { SqlError::lock_timeout(false) } else { SqlError::storage_lock() };
         }
         let msg = err.to_string();
+        if msg.contains("Recursion limit") || msg.contains("Expression tree is too large") {
+            return pockettsql_types::stack::limit_reached();
+        }
         if msg == "integer overflow" {
             return SqlError::arithmetic_overflow("Arithmetic overflow in integer aggregate.");
         }

@@ -88,7 +88,7 @@ impl Session {
             columns: vec![
                 col("PROCEDURE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("PROCEDURE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), false),
+                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), true),
                 col("NUM_INPUT_PARAMS", SqlType::Int, true),
                 col("NUM_OUTPUT_PARAMS", SqlType::Int, true),
                 col("NUM_RESULT_SETS", SqlType::Int, true),
@@ -193,27 +193,32 @@ impl Session {
                 {
                     continue;
                 }
+                let shape = super::columns::Source {
+                    type_id: sid.into(), type_name: tname.unwrap_or_else(|| "nvarchar".into()), max_length: max_len.into(),
+                    precision: prec.into(), scale: scale.into(), nullable: true,
+                }.shape(false, false);
+                let int = |value: i64| SqlValue::Int(value as i32);
                 rows.push(vec![
                     SqlValue::String(db.clone()),
                     SqlValue::String(owner.clone()),
                     SqlValue::String(format!("{pname};1")),
                     SqlValue::String(cname),
                     SqlValue::SmallInt(if is_out != 0 { 2 } else { 1 }),
-                    SqlValue::SmallInt(odbc_data_type(sid)),
-                    SqlValue::String(tname.unwrap_or_else(|| "nvarchar".into())),
-                    SqlValue::Int(if prec > 0 { prec } else { max_len }),
-                    SqlValue::Int(max_len),
-                    SqlValue::SmallInt(scale as i16),
-                    SqlValue::SmallInt(10),
+                    SqlValue::SmallInt(shape.data_type),
+                    SqlValue::String(shape.type_name),
+                    int(shape.precision),
+                    int(shape.length),
+                    shape.scale.map_or(SqlValue::Null, |v| SqlValue::SmallInt(v as i16)),
+                    shape.radix.map_or(SqlValue::Null, SqlValue::SmallInt),
                     SqlValue::SmallInt(1),
                     SqlValue::Null,
                     SqlValue::Null,
-                    SqlValue::SmallInt(odbc_data_type(sid)),
-                    SqlValue::Null,
-                    SqlValue::Int(max_len),
+                    SqlValue::SmallInt(shape.sql_data_type),
+                    shape.datetime_sub.map_or(SqlValue::Null, SqlValue::SmallInt),
+                    if shape.octets { int(shape.length) } else { SqlValue::Null },
                     SqlValue::Int(pid),
                     SqlValue::String("YES".into()),
-                    SqlValue::TinyInt(sid as u8),
+                    SqlValue::TinyInt(shape.ss_data_type),
                 ]);
             }
         }
@@ -221,22 +226,22 @@ impl Session {
             columns: vec![
                 col("PROCEDURE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("PROCEDURE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), false),
-                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
-                col("COLUMN_TYPE", SqlType::SmallInt, false),
-                col("DATA_TYPE", SqlType::SmallInt, false),
-                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), true),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), true),
+                col("COLUMN_TYPE", SqlType::SmallInt, true),
+                col("DATA_TYPE", SqlType::SmallInt, true),
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), true),
                 col("PRECISION", SqlType::Int, true),
                 col("LENGTH", SqlType::Int, true),
                 col("SCALE", SqlType::SmallInt, true),
                 col("RADIX", SqlType::SmallInt, true),
-                col("NULLABLE", SqlType::SmallInt, false),
+                col("NULLABLE", SqlType::SmallInt, true),
                 col("REMARKS", SqlType::VarChar(Some(254)), true),
                 col("COLUMN_DEF", SqlType::NVarChar(Some(4000)), true),
-                col("SQL_DATA_TYPE", SqlType::SmallInt, false),
+                col("SQL_DATA_TYPE", SqlType::SmallInt, true),
                 col("SQL_DATETIME_SUB", SqlType::SmallInt, true),
                 col("CHAR_OCTET_LENGTH", SqlType::Int, true),
-                col("ORDINAL_POSITION", SqlType::Int, false),
+                col("ORDINAL_POSITION", SqlType::Int, true),
                 col("IS_NULLABLE", SqlType::VarChar(Some(254)), true),
                 col("SS_DATA_TYPE", SqlType::TinyInt, true),
             ],
@@ -276,14 +281,14 @@ impl Session {
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
-                col("spid", SqlType::SmallInt, false),
-                col("dbid", SqlType::SmallInt, false),
-                col("ObjId", SqlType::Int, false),
-                col("IndId", SqlType::SmallInt, false),
-                col("Type", SqlType::Char(4), false),
-                col("Resource", SqlType::Char(32), false),
-                col("Mode", SqlType::NVarChar(Some(8)), false),
-                col("Status", SqlType::NVarChar(Some(5)), false),
+                col("spid", SqlType::SmallInt, true),
+                col("dbid", SqlType::SmallInt, true),
+                col("ObjId", SqlType::Int, true),
+                col("IndId", SqlType::SmallInt, true),
+                col("Type", SqlType::Char(4), true),
+                col("Resource", SqlType::Char(32), true),
+                col("Mode", SqlType::NVarChar(Some(8)), true),
+                col("Status", SqlType::NVarChar(Some(5)), true),
             ],
             rows,
         }));
@@ -308,8 +313,8 @@ impl Session {
             .collect();
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
-                col("DATABASE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("DATABASE_SIZE", SqlType::Int, false),
+                col("DATABASE_NAME", SqlType::NVarChar(Some(128)), true),
+                col("DATABASE_SIZE", SqlType::Int, true),
                 col("REMARKS", SqlType::VarChar(Some(254)), true),
             ],
             rows,
@@ -334,8 +339,8 @@ impl Session {
                     15010,
                     16,
                     1,
-                    format!("The database '{fname}' does not exist."),
-                ));
+                    format!("The database '{fname}' does not exist. Supply a valid database name. To see available databases, use sys.databases."),
+                ).with_line(1).in_module(Some("sp_helpdb".into())));
             }
             list
         } else {
@@ -453,212 +458,6 @@ impl Session {
                 col("maxsize", SqlType::NVarChar(Some(18)), false),
                 col("growth", SqlType::NVarChar(Some(18)), false),
                 col("usage", SqlType::NVarChar(Some(9)), false),
-            ],
-            rows,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_helpindex(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::invalid_syntax("sp_helpindex requires @objname."))?;
-        let clean = obj_raw.replace(['[', ']'], "");
-        let (schema_opt, tname) = split_two_part_name(&clean);
-        let schema = schema_opt.unwrap_or("dbo");
-        let Some(tm) = find_table(&self.conn, schema, tname)? else {
-            return Err(SqlError::new(15009, 16, 1, format!(
-                "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()))
-                .with_line(41).in_module(Some("sp_helpindex".into())));
-        };
-        let mut stmt = self
-            .conn
-            .prepare(
-                r#"
-                SELECT i.index_id, i.name,
-                       CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END
-                           || CASE WHEN i.kind IS NULL THEN '' ELSE ', COLUMNSTORE' END AS type_desc,
-                       i.is_unique + 2 * i.ignore_dup_key, i.is_primary_key + 2 * i.is_unique_constraint
-                FROM __sys_indexes i
-                WHERE i.object_id = ?1 AND i.kind IS NOT 3
-                ORDER BY i.name
-                "#,
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let idx_list: Vec<(i64, String, String, i64, i64)> = stmt
-            .query_map(params![tm.object_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .map_err(|e| SqlError::internal(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let mut rows = Vec::with_capacity(idx_list.len());
-        for (iid, iname, tdesc, uniq, pk) in idx_list {
-            let mut kstmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT c.name, ic.is_descending_key
-                    FROM __sys_index_columns ic
-                    JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-                    WHERE ic.object_id = ?1 AND ic.index_id = ?2 AND ic.is_included_column = 0
-                    ORDER BY ic.key_ordinal
-                    "#,
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            let keys: Vec<String> = kstmt
-                .query_map(params![tm.object_id, iid], |r| {
-                    let cname: String = r.get(0)?;
-                    let desc: i64 = r.get(1)?;
-                    Ok(if desc != 0 {
-                        format!("{cname}(-)")
-                    } else {
-                        cname
-                    })
-                })
-                .map_err(|e| SqlError::internal(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            let mut desc_parts = vec![tdesc.to_ascii_lowercase()];
-            if uniq & 2 != 0 {
-                desc_parts.push("ignore duplicate keys".into());
-            }
-            if uniq & 1 != 0 {
-                desc_parts.push("unique".into());
-            }
-            match pk {
-                0 => {}
-                1 => desc_parts.push("primary key".into()),
-                _ => desc_parts.push("unique key".into()),
-            }
-            rows.push(vec![
-                SqlValue::String(iname),
-                SqlValue::String(format!("{} located on PRIMARY", desc_parts.join(", "))),
-                if keys.is_empty() { SqlValue::Null } else { SqlValue::String(keys.join(", ")) },
-            ]);
-        }
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![
-                col("index_name", SqlType::NVarChar(Some(128)), false),
-                col("index_description", SqlType::VarChar(Some(210)), true),
-                col("index_keys", SqlType::NVarChar(Some(2126)), true),
-            ],
-            rows,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_helpconstraint(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::invalid_syntax("sp_helpconstraint requires @objname."))?;
-        let clean = obj_raw.replace(['[', ']'], "");
-        let (schema_opt, tname) = split_two_part_name(&clean);
-        let schema = schema_opt.unwrap_or("dbo");
-        let tm = find_table(&self.conn, schema, tname)?
-            .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![col("Object Name", SqlType::NVarChar(Some(256)), false)],
-            rows: vec![vec![SqlValue::String(format!("{schema}.{tname}"))]],
-        }));
-        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
-        // Primary key & unique constraints
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT index_id, name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND (is_primary_key = 1 OR is_unique_constraint = 1)",
-        ) && let Ok(mut idx_rows) = stmt.query(params![tm.object_id])
-        {
-            while let Ok(Some(r)) = idx_rows.next() {
-                if let (Ok(iid), Ok(cname), Ok(pk), Ok(_uq)) = (
-                    r.get::<_, i64>(0),
-                    r.get::<_, String>(1),
-                    r.get::<_, i64>(2),
-                    r.get::<_, i64>(3),
-                ) {
-                    let mut cols = Vec::new();
-                    if let Ok(mut cs) = self.conn.prepare(
-                        "SELECT c.name FROM __sys_index_columns ic JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = ?1 AND ic.index_id = ?2 ORDER BY ic.key_ordinal",
-                    ) && let Ok(mut cr) = cs.query(params![tm.object_id, iid])
-                    {
-                        while let Ok(Some(crow)) = cr.next() {
-                            if let Ok(cn) = crow.get::<_, String>(0) {
-                                cols.push(cn);
-                            }
-                        }
-                    }
-                    let ctype = if pk != 0 {
-                        "PRIMARY KEY (clustered)"
-                    } else {
-                        "UNIQUE (non-clustered)"
-                    };
-                    rows.push(vec![
-                        SqlValue::String(ctype.into()),
-                        SqlValue::String(cname),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String(cols.join(", ")),
-                    ]);
-                }
-            }
-        }
-        // Check constraints
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT name, COALESCE(tsql_definition, definition), is_disabled FROM __sys_check_constraints WHERE parent_object_id = ?1",
-        ) && let Ok(mut ck_rows) = stmt.query(params![tm.object_id])
-        {
-            while let Ok(Some(r)) = ck_rows.next() {
-                if let (Ok(cname), Ok(def), Ok(dis)) = (
-                    r.get::<_, String>(0),
-                    r.get::<_, String>(1),
-                    r.get::<_, i64>(2),
-                ) {
-                    rows.push(vec![
-                        SqlValue::String("CHECK on table".into()),
-                        SqlValue::String(cname),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String("(n/a)".into()),
-                        SqlValue::String(if dis == 0 { "Enabled" } else { "Disabled" }.into()),
-                        SqlValue::String("Is_For_Replication".into()),
-                        SqlValue::String(def),
-                    ]);
-                }
-            }
-        }
-        // Foreign keys
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT name FROM __sys_fks WHERE parent_object_id = ?1",
-        ) && let Ok(mut fk_rows) = stmt.query(params![tm.object_id])
-        {
-            while let Ok(Some(r)) = fk_rows.next() {
-                if let Ok(cname) = r.get::<_, String>(0) {
-                    rows.push(vec![
-                        SqlValue::String("FOREIGN KEY".into()),
-                        SqlValue::String(cname),
-                        SqlValue::String("No Action".into()),
-                        SqlValue::String("No Action".into()),
-                        SqlValue::String("Enabled".into()),
-                        SqlValue::String("Is_For_Replication".into()),
-                        SqlValue::String(String::new()),
-                    ]);
-                }
-            }
-        }
-        outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![
-                col("constraint_type", SqlType::NVarChar(Some(146)), true),
-                col("constraint_name", SqlType::NVarChar(Some(128)), false),
-                col("delete_action", SqlType::NVarChar(Some(9)), true),
-                col("update_action", SqlType::NVarChar(Some(9)), true),
-                col("status_enabled", SqlType::NVarChar(Some(8)), true),
-                col("status_for_replication", SqlType::NVarChar(Some(19)), true),
-                col("constraint_keys", SqlType::NVarChar(Some(2078)), true),
             ],
             rows,
         }));
@@ -836,7 +635,7 @@ impl Session {
         let (schema_opt, mname) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
         if find_module(&self.conn, schema, mname, None)?.is_none() {
-            return Err(SqlError::invalid_object(&name));
+            return Err(unknown_module(&name));
         }
         if let Some(view) = find_module(&self.conn, schema, mname, Some("V"))? {
             self.refresh_view(&view)?;
@@ -867,15 +666,15 @@ impl Session {
             }
             rows.push(vec![
                 SqlValue::String(rname),
-                SqlValue::SmallInt(pid as i16),
-                SqlValue::SmallInt(0),
+                SqlValue::Int(pid as i32),
+                SqlValue::Int(0),
             ]);
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
                 col("RoleName", SqlType::NVarChar(Some(128)), false),
-                col("RoleId", SqlType::SmallInt, false),
-                col("IsAppRole", SqlType::SmallInt, false),
+                col("RoleId", SqlType::Int, false),
+                col("IsAppRole", SqlType::Int, false),
             ],
             rows,
         }));
@@ -999,6 +798,17 @@ impl Session {
         let cval_opt = find_param(params, "configvalue", 1)
             .filter(|p| !p.value.is_null())
             .and_then(|p| p.value.as_i64().ok().flatten());
+        let cfgs = self.instance.list_configurations();
+        let show_adv = cfgs
+            .iter()
+            .find(|(_, n, ..)| n.eq_ignore_ascii_case("show advanced options"))
+            .is_some_and(|(_, _, v, ..)| *v != 0);
+        let error = |number, text| SqlError::new(number, 16, 1, text).with_line(1).in_module(Some("sp_configure".into()));
+        let wanted: Option<Vec<_>> = cname_opt.as_ref().map(|name| cfgs.iter()
+            .filter(|(_, n, _, _, _, _, _, _, advanced)| (show_adv || !advanced) && n.name_key().contains(&name.name_key())).collect());
+        if let (Some(name), Some([])) = (&cname_opt, wanted.as_deref()) {
+            return Err(error(15123, format!("The configuration option '{name}' does not exist, or it may be an advanced option.")));
+        }
         if let (Some(cname), Some(cval)) = (&cname_opt, cval_opt) {
             if !self.is_current_principal_sysadmin() {
                 return Err(SqlError::new(
@@ -1008,25 +818,18 @@ impl Session {
                     "User does not have permission to perform this action.",
                 ));
             }
-            self.instance.set_configuration(cname, cval as i32)?;
-            outputs.push(ExecOutput::message(format!(
-                "Configuration option '{cname}' changed from 0 to {cval}. Run the RECONFIGURE statement to install."
-            )));
+            let old = wanted.as_deref().and_then(|found| found.first()).map_or(0, |option| option.2);
+            self.instance.set_configuration(cname, cval as i32).map_err(|e| error(e.number, e.message))?;
+            let mut message = SqlError::new(15457, 0, 1, format!(
+                "Configuration option '{cname}' changed from {old} to {cval}. Run the RECONFIGURE statement to install."));
+            message.locate(1, Some(&"sp_configure".into()));
+            outputs.push(ExecOutput::Message(Box::new(message)));
             return Ok(());
         }
-        let cfgs = self.instance.list_configurations();
-        let show_adv = cfgs
-            .iter()
-            .find(|(_, n, ..)| n.eq_ignore_ascii_case("show advanced options"))
-            .is_some_and(|(_, _, v, ..)| *v != 0);
         let rows = cfgs
             .into_iter()
             .filter(|(_, n, _, _, _, _, _, _, is_adv)| {
-                if let Some(ref pat) = cname_opt {
-                    n.name_key().contains(&pat.name_key())
-                } else {
-                    !is_adv || show_adv
-                }
+                (show_adv || !is_adv) && cname_opt.as_ref().is_none_or(|pat| n.name_key().contains(&pat.name_key()))
             })
             .map(|(_, name, val, mn, mx, vu, _, _, _)| {
                 vec![
@@ -1041,10 +844,10 @@ impl Session {
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
                 col("name", SqlType::NVarChar(Some(35)), false),
-                col("minimum", SqlType::Int, false),
-                col("maximum", SqlType::Int, false),
-                col("config_value", SqlType::Int, false),
-                col("run_value", SqlType::Int, false),
+                col("minimum", SqlType::Int, true),
+                col("maximum", SqlType::Int, true),
+                col("config_value", SqlType::Int, true),
+                col("run_value", SqlType::Int, true),
             ],
             rows,
         }));

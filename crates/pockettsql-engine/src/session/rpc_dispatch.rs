@@ -160,6 +160,12 @@ impl Session {
         }
         let mut outputs = Vec::new();
         let rpc_res: Result<(), SqlError> = (|| {
+            if let Some(definition) = crate::sys_procs::scripts::definition(&name_upper, call.params.len()) {
+                return self.run_user_procedure(definition, &call.params, 0, &call.proc_name, &mut outputs).map_err(|mut error| {
+                    error.locate(0, Some(&call.proc_name.as_str().into()));
+                    error
+                });
+            }
             match name_upper.as_str() {
                 "XP_REGREAD" | "DBO.XP_REGREAD" | "MASTER.DBO.XP_REGREAD" => {
                     let val_name = find_param(&call.params, "value_name", 2)
@@ -251,20 +257,25 @@ impl Session {
                 "SP_SET_SESSION_CONTEXT" | "DBO.SP_SET_SESSION_CONTEXT" | "SYS.SP_SET_SESSION_CONTEXT" => {
                     self.run_sp_set_session_context(&call.params)?;
                 }
-                "SP_GETAPPLOCK" | "DBO.SP_GETAPPLOCK" => {
-                    let rc = self.run_sp_getapplock(&call.params)?;
+                "SP_GETAPPLOCK" | "SP_RELEASEAPPLOCK" => {
+                    let result = if name_upper == "SP_GETAPPLOCK" {
+                        self.run_sp_getapplock(&call.params, &mut outputs)
+                    } else {
+                        self.run_sp_releaseapplock(&call.params, &mut outputs)
+                    };
+                    let returned = match result {
+                        Ok(code) => code,
+                        // The procedure goes on after the error and returns.
+                        Err(error) if error.number != 201 && self.try_depth == 0 && !self.xact_abort => {
+                            outputs.push(ExecOutput::Error(error));
+                            -999
+                        }
+                        Err(error) => return Err(error),
+                    };
                     outputs.push(ExecOutput::ReturnValue {
                         name: "RETURN_VALUE".into(),
                         sql_type: SqlType::Int,
-                        value: SqlValue::Int(rc),
-                    });
-                }
-                "SP_RELEASEAPPLOCK" | "DBO.SP_RELEASEAPPLOCK" => {
-                    let rc = self.run_sp_releaseapplock(&call.params)?;
-                    outputs.push(ExecOutput::ReturnValue {
-                        name: "RETURN_VALUE".into(),
-                        sql_type: SqlType::Int,
-                        value: SqlValue::Int(rc),
+                        value: SqlValue::Int(returned),
                     });
                 }
                 "SP_DESCRIBE_UNDECLARED_PARAMETERS" | "SYS.SP_DESCRIBE_UNDECLARED_PARAMETERS" => {
@@ -326,10 +337,7 @@ impl Session {
                     self.invalidate_db_schema();
                 }
                 "SP_HELP" | "DBO.SP_HELP" | "SYS.SP_HELP" => {
-                    self.run_sp_help(&call.params, &mut outputs)?;
-                }
-                "SP_HELPTEXT" | "DBO.SP_HELPTEXT" | "SYS.SP_HELPTEXT" => {
-                    self.run_sp_helptext(&call.params, &mut outputs)?;
+                    self.run_sp_help(&mut outputs)?;
                 }
                 "SP_ADDROLEMEMBER" | "DBO.SP_ADDROLEMEMBER" | "SYS.SP_ADDROLEMEMBER" => {
                     crate::security::check_security_admin(
@@ -438,12 +446,6 @@ impl Session {
                 }
                 "SP_HELPDB" | "DBO.SP_HELPDB" | "SYS.SP_HELPDB" => {
                     self.run_sp_helpdb(&call.params, &mut outputs)?;
-                }
-                "SP_HELPINDEX" | "DBO.SP_HELPINDEX" | "SYS.SP_HELPINDEX" => {
-                    self.run_sp_helpindex(&call.params, &mut outputs)?;
-                }
-                "SP_HELPCONSTRAINT" | "DBO.SP_HELPCONSTRAINT" | "SYS.SP_HELPCONSTRAINT" => {
-                    self.run_sp_helpconstraint(&call.params, &mut outputs)?;
                 }
                 "SP_HELPFILE" | "DBO.SP_HELPFILE" | "SYS.SP_HELPFILE" => {
                     self.run_sp_helpfile(&call.params, &mut outputs)?;
@@ -727,9 +729,6 @@ impl Session {
                     let _ = self.instance.sync_connection_servers_cache(&self.conn);
                     self.invalidate_db_schema();
                 }
-                "SP_RECOMPILE" | "DBO.SP_RECOMPILE" | "SYS.SP_RECOMPILE" => {
-                    self.run_sp_recompile(&call.params, &mut outputs)?;
-                }
                 "SP_DEPENDS" | "DBO.SP_DEPENDS" | "SYS.SP_DEPENDS" => {
                     self.run_sp_depends(&call.params, &mut outputs)?;
                 }
@@ -948,12 +947,6 @@ impl Session {
                 "XP_QV" | "DBO.XP_QV" | "SYS.XP_QV" | "MASTER.DBO.XP_QV" => {
                     self.run_xp_qv(&mut outputs)?;
                 }
-                "SP_HELPTRIGGER" | "DBO.SP_HELPTRIGGER" | "SYS.SP_HELPTRIGGER" => {
-                    self.run_sp_helptrigger(&call.params, &mut outputs)?;
-                }
-                "SP_HELPSTATS" | "DBO.SP_HELPSTATS" | "SYS.SP_HELPSTATS" => {
-                    self.run_sp_helpstats(&call.params, &mut outputs)?;
-                }
                 "SP_HELPFILEGROUP" | "DBO.SP_HELPFILEGROUP" | "SYS.SP_HELPFILEGROUP" => {
                     self.run_sp_helpfilegroup(&mut outputs)?;
                 }
@@ -1080,7 +1073,17 @@ impl Session {
                 "Slow RPC execution"
             );
         }
-        out_vec.extend(outputs);
+        if crate::sys_procs::scripts::sends_no_counts(&name_upper) {
+            for output in outputs {
+                let rows = matches!(output, ExecOutput::ResultSet(_));
+                out_vec.push(output);
+                if rows {
+                    out_vec.push(ExecOutput::Uncounted);
+                }
+            }
+        } else {
+            out_vec.extend(outputs);
+        }
         if let Err(e) = rpc_res {
             self.metrics.record_error(e.number);
             return Err(e);
@@ -1114,7 +1117,7 @@ impl Session {
         let Some(database) = name.db_name().filter(|db| !db.is_empty() && !db.same_name(&self.current_db_cached))
         else { return Ok(None) };
         // The other system procedures do not depend on the database here.
-        if bare != "sp_executesql" && (bare.starts_with("sp_") || bare.starts_with("xp_")) {
+        if !reads_database(&bare) && (bare.starts_with("sp_") || bare.starts_with("xp_")) {
             return Ok(None);
         }
         if self.instance.resolve_database_name(database)?.is_none() {
@@ -1271,9 +1274,12 @@ impl Session {
                 rpc_params.push(param);
                 continue;
             }
-            let text = exec_stmt.dynamic.then(|| unicode_text(&arg.value));
-            let value = text.as_ref().unwrap_or(&arg.value);
-            let val = self.eval_expr_typed(value, None)?;
+            let value = &arg.value;
+            let val = if exec_stmt.dynamic && idx == 0 {
+                self.dynamic_text(value)?
+            } else {
+                self.eval_expr_typed(value, None)?
+            };
             if arg.is_output
                 && let Expr::Var(v) = &arg.value {
                     caller_var_refs.push((idx, v.clone()));
@@ -1292,8 +1298,19 @@ impl Session {
         }
 
         let proc_name = exec_stmt.proc_name.display();
-        if !exec_stmt.dynamic && exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql") {
+        // The text is a level of its own, below that of sp_executesql.
+        let levels = if exec_stmt.dynamic {
+            1
+        } else if exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql") {
             check_statement_types(&rpc_params)?;
+            2
+        } else {
+            0
+        };
+        if levels > 0 && self.nestlevel + levels > 32 {
+            return Err(SqlError::new(217, 16, 1,
+                "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32)."))
+                .map_err(|e: SqlError| if levels == 2 { e.with_line(1).in_module(Some("sp_executesql".into())) } else { e });
         }
         // The procedure of another database runs in that database.
         let database = self.current_db();
@@ -1307,6 +1324,7 @@ impl Session {
         let parent_base = self.transaction_trace.as_mut().map(|trace| {
             std::mem::replace(&mut trace.base, trace.position)
         });
+        self.nestlevel += levels;
         let rpc_res = self.execute_rpc_into(
             RpcCall {
                 proc_name,
@@ -1315,6 +1333,7 @@ impl Session {
             },
             &mut rpc_outputs,
         );
+        self.nestlevel -= levels;
         let returned = if self.transaction.depth() == 0 && self.current_db() != database {
             self.switch_database(&database)
         } else {
@@ -1414,7 +1433,11 @@ impl Session {
         }
 
         if let Some(rs_spec) = &exec_stmt.result_sets {
-            self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)?;
+            self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)
+                .map_err(|e| {
+                    let is_text = exec_stmt.proc_name.table_name().eq_ignore_ascii_case("sp_executesql");
+                    if is_text { e } else { e.with_line(1).in_module(Some(exec_stmt.proc_name.display().into())) }
+                })?;
         }
         outputs.extend(rpc_outputs);
 
@@ -1788,15 +1811,34 @@ fn ends_batch(mut error: SqlError) -> SqlError {
     error
 }
 
-/// The text of `EXEC(...)` is Unicode, so its literals keep every character.
-/// A `varchar` variable in it has lost the others before.
-fn unicode_text(expr: &Expr) -> Expr {
-    match expr {
-        Expr::String { value, .. } => Expr::String { value: value.clone(), is_unicode: true },
-        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
-            op: *op, left: Box::new(unicode_text(left)), right: Box::new(unicode_text(right)),
-        },
-        _ => expr.clone(),
+impl Session {
+    /// The text of `EXEC(...)`: strings and variables of any type, joined. A
+    /// NULL adds nothing.
+    fn dynamic_text(&mut self, expr: &Expr) -> Result<SqlValue, SqlError> {
+        let mut terms = Vec::new();
+        let mut rest = expr;
+        while let Expr::BinaryOp { op: pockettsql_parser::BinaryOp::Add, left, right } = rest {
+            terms.push(&**right);
+            rest = left;
+        }
+        terms.push(rest);
+        let mut text = String::new();
+        for term in terms.into_iter().rev() {
+            // A literal keeps every character, also without the N.
+            if let Expr::String { value, .. } = term {
+                text.push_str(value);
+                continue;
+            }
+            let mut value = self.eval_expr_typed(term, None)?;
+            if !matches!(value, SqlValue::Null | SqlValue::String(_)) {
+                let cast = Expr::Cast { expr: Box::new(term.clone()), sql_type: SqlType::VarChar(None), is_try: false };
+                value = self.eval_expr_typed(&cast, None)?;
+            }
+            if !value.is_null() {
+                text.push_str(&value.to_display_string());
+            }
+        }
+        Ok(SqlValue::String(text))
     }
 }
 
@@ -1804,7 +1846,7 @@ fn unicode_text(expr: &Expr) -> Expr {
 fn check_statement_types(params: &[RpcParam]) -> Result<(), SqlError> {
     for (param, name, state) in [(params.first(), "@statement", 2), (params.get(1), "@params", 3)] {
         let Some(param) = param else { continue };
-        if !param.value.is_null() && !matches!(param.sql_type, SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::NText) {
+        if (state == 2 || !param.value.is_null()) && !matches!(param.sql_type, SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::NText) {
             let mut error = SqlError::new(214, 16, state, format!(
                 "Procedure expects parameter '{name}' of type 'ntext/nchar/nvarchar'."));
             error.locate(1, Some(&"sp_executesql".into()));
@@ -1825,4 +1867,13 @@ fn requested_text(call: &RpcCall) -> String {
         }
         _ => call.proc_name.clone(),
     }
+}
+
+/// The system procedures that read or change the database they are called in.
+fn reads_database(name: &str) -> bool {
+    matches!(name, "sp_executesql" | "sp_columns" | "sp_columns_100" | "sp_tables" | "sp_pkeys" | "sp_fkeys" | "sp_statistics"
+        | "sp_statistics_100" | "sp_special_columns" | "sp_stored_procedures" | "sp_sproc_columns" | "sp_spaceused" | "sp_rename"
+        | "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" | "sp_refreshview" | "sp_refreshsqlmodule"
+        | "sp_helpuser" | "sp_helprole" | "sp_helprolemember" | "sp_addrolemember" | "sp_droprolemember" | "sp_depends")
+        || crate::sys_procs::scripts::definition(&name.to_ascii_uppercase(), 1).is_some()
 }

@@ -635,6 +635,7 @@ fn lower_value(
     scope: &[ScopeColumn],
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
+    pockettsql_types::stack::check()?;
     if ctx.grouping.as_ref().and_then(|group| group.omitted(expr)) == Some(true) {
         // Bind once against input scope to keep type, errors and placeholders.
         // SQLite's lazy CASE suppresses evaluation of the absent key.
@@ -1239,7 +1240,7 @@ fn lower_value(
             Ok(BoundExpr {
                 sql: format!("tsql_json_object_typed({})", fn_args.join(", ")),
                 sql_type: SqlType::Json,
-                nullable: false,
+                nullable: true,
             })
         }
         Expr::JsonArray {
@@ -1258,7 +1259,7 @@ fn lower_value(
             Ok(BoundExpr {
                 sql: format!("tsql_json_array_typed({})", fn_args.join(", ")),
                 sql_type: SqlType::Json,
-                nullable: false,
+                nullable: true,
             })
         }
         Expr::JsonObjectAgg {

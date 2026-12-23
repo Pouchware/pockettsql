@@ -20,6 +20,26 @@ impl<'a> Parser<'a> {
         self.parse_expr_bp(31)
     }
 
+    /// AND and OR are associative. A generated condition can have thousands of
+    /// terms, so a long one becomes a balanced tree and not a deep one.
+    fn join_conditions(op: BinaryOp, mut terms: Vec<Expr>) -> Expr {
+        let join = |left: Expr, right: Expr| Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right) };
+        while terms.len() > 32 {
+            let mut pairs = Vec::with_capacity(terms.len().div_ceil(2));
+            let mut rest = terms.into_iter();
+            while let Some(left) = rest.next() {
+                pairs.push(match rest.next() {
+                    Some(right) => join(left, right),
+                    None => left,
+                });
+            }
+            terms = pairs;
+        }
+        let mut terms = terms.into_iter();
+        let first = terms.next().expect("a condition has terms");
+        terms.fold(first, join)
+    }
+
     fn is_condition(e: &Expr) -> bool {
         match e {
             Expr::BinaryOp { op, .. } => matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le
@@ -52,6 +72,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, SqlError> {
+        pockettsql_types::stack::check_nesting()?;
         let mut lhs = self.parse_prefix()?;
 
         loop {
@@ -156,10 +177,21 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            let rhs = self.parse_expr_bp(r_bp)?;
             if logical {
-                self.require_condition(&rhs)?;
+                let mut terms = vec![lhs];
+                loop {
+                    let term = self.parse_expr_bp(r_bp)?;
+                    self.require_condition(&term)?;
+                    terms.push(term);
+                    if !matches!(self.peek_infix_op(), Some((next, ..)) if next == op) {
+                        break;
+                    }
+                    self.advance();
+                }
+                lhs = Self::join_conditions(op, terms);
+                continue;
             }
+            let rhs = self.parse_expr_bp(r_bp)?;
             lhs = Expr::BinaryOp {
                 op,
                 left: Box::new(lhs),
@@ -318,8 +350,35 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    /// The state of error 125 if the next expression is a CASE or a function
+    /// that the server turns into one.
+    fn case_state(&self) -> Option<u8> {
+        if self.check_kw("CASE") {
+            return Some(4);
+        }
+        if !self.check_tok_at(1, &TokenKind::LParen) {
+            return None;
+        }
+        if self.check_kw("NULLIF") {
+            return Some(1);
+        }
+        ["IIF", "COALESCE", "CHOOSE"].iter().any(|name| self.check_kw(name)).then_some(2)
+    }
+
     pub(super) fn parse_primary(&mut self) -> Result<Expr, SqlError> {
-        let mut expr = self.parse_primary_atom()?;
+        let mut expr = match self.case_state() {
+            Some(state) => {
+                self.open_cases += 1;
+                let case = if self.open_cases > 10 {
+                    Err(SqlError::new(125, 15, state, "Case expressions may only be nested to level 10.").with_line(self.current_line()))
+                } else {
+                    self.parse_primary_atom()
+                };
+                self.open_cases -= 1;
+                case?
+            }
+            None => self.parse_primary_atom()?,
+        };
         loop {
             if self.eat_tok(&TokenKind::ColonColon) {
                 let method = self.parse_identifier()?;

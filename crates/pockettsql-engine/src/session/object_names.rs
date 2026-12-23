@@ -350,6 +350,13 @@ impl Session {
                 {
                     return Err(SqlError::new(4508, 16, 1, "Views or functions are not allowed on temporary tables. Table names that begin with '#' denote temporary tables."));
                 }
+                if view.check_option
+                    && let Some(old) = find_module(&self.conn, view.name.schema_name().unwrap_or("dbo"), view.name.table_name(), Some("V"))?
+                    && self.triggers_for_table_cached(old.object_id)?.iter().any(|trigger| trigger.is_instead_of)
+                {
+                    return Err(SqlError::new(4510, 16, 2, "Could not perform CREATE VIEW because WITH CHECK OPTION was specified and the view is not updatable.")
+                        .in_module(Some(view.name.table_name().into())));
+                }
                 Ok(())
             }
             Stmt::CreateProcedure(procedure) if procedure.name.table_name().starts_with('#') => Ok(()),
@@ -369,7 +376,18 @@ impl Session {
                             trigger.table.display()))),
                         _ => Ok(()),
                     },
-                    Some(Kind::View) if trigger.is_instead_of => Ok(()),
+                    Some(Kind::View) if trigger.is_instead_of => {
+                        let schema = trigger.table.schema_name().unwrap_or("dbo");
+                        let view = find_module(&self.conn, schema, trigger.table.table_name(), Some("V"))?;
+                        let checked = view.and_then(|view| pockettsql_parser::parse_batch(&view.definition).ok())
+                            .is_some_and(|batch| matches!(batch.statements.first(), Some(Stmt::CreateView(view)) if view.check_option));
+                        if !checked {
+                            return Ok(());
+                        }
+                        Err(SqlError::new(2112, 16, 1, format!(
+                            "Cannot create trigger '{}' on view '{}' because the view is defined with CHECK OPTION.",
+                            trigger.name.display(), trigger.table.display())))
+                    }
                     Some(_) => invalid(6),
                     None => invalid(4),
                 }

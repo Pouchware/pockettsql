@@ -903,6 +903,7 @@ impl Session {
         } else {
             self.tx_resources.staged_ops.push(StagedTxOp::Savepoint(slot));
         }
+        self.instance.app_locks.mark_savepoint(self.session_id, slot as u64);
         self.transaction.save(name);
         self.journal_control("SAVE TRANSACTION", Some(name))
     }
@@ -1159,6 +1160,7 @@ impl Session {
                 self.transaction.rolled_back_to(slot);
             }
             self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
+            self.instance.app_locks.rollback_savepoint(self.session_id, slot as u64);
             return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
         }
         let mut retained = Ok(());
@@ -1236,6 +1238,12 @@ impl Session {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
+        // An application that embeds the engine can call from a small stack,
+        // and procedures nest.
+        let is_deep = sql.len() > 4096 || ["exec", "sp_"].iter().any(|word| contains_ascii_ignore_case(sql, word));
+        if is_deep && !pockettsql_types::stack::is_checked() {
+            return pockettsql_types::stack::with_room(|| self.execute_batch(sql));
+        }
         let _collation = self.enter_database_collation();
         self.reset_clean = false;
         self.release_read_snapshot();

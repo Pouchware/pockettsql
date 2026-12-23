@@ -313,6 +313,7 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        pockettsql_types::stack::check()?;
         let result = match self.home_of(stmt)? {
             Some(database) => self.exec_in_database(&database, stmt, outputs),
             None => self.exec_stmt_or_wait(stmt, outputs),

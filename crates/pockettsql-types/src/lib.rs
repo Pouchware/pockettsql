@@ -4,6 +4,7 @@ pub use numeric::{IdentityRange, arithmetic_returns_null, integer_div_rem};
 pub mod code_page;
 pub mod collation;
 mod sort_order;
+pub mod stack;
 mod binary;
 pub mod convert;
 pub mod culture;

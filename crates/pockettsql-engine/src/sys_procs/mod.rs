@@ -19,6 +19,7 @@ mod who;
 mod catalog_admin;
 mod columns;
 mod p2_procs;
+pub(crate) mod scripts;
 mod security_linked;
 
 pub(super) fn col(name: &str, sql_type: SqlType, nullable: bool) -> ColumnMeta {
@@ -39,294 +40,40 @@ pub(super) fn sql_like_match(pattern: &str, text: &str) -> bool {
 }
 
 impl Session {
+    /// The list of all objects. The script describes one object.
     pub(crate) fn run_sp_help(
         &mut self,
-        params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let obj_opt = s_opt(find_param(params, "objname", 0));
-        let Some(obj_raw) = obj_opt else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    r#"
-                    SELECT o.name, s.name AS owner, o.type_desc
-                    FROM __view_sys_objects o
-                    JOIN __sys_schemas s ON s.schema_id = o.schema_id
-                    ORDER BY o.type_desc, s.name, o.name
-                    "#,
-                )
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows_iter = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows = Vec::new();
-            while let Some(r) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                let n: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
-                let o: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
-                let td: String = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
-                rows.push(vec![
-                    SqlValue::String(n),
-                    SqlValue::String(o),
-                    SqlValue::String(td),
-                ]);
-            }
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("Name", SqlType::NVarChar(Some(128)), false),
-                    col("Owner", SqlType::NVarChar(Some(128)), false),
-                    col("Object_type", SqlType::NVarChar(Some(64)), false),
-                ],
-                rows,
-            }));
-            return Ok(());
-        };
-
-        let clean = obj_raw.replace(['[', ']'], "");
-        let (schema_opt, name) = split_two_part_name(&clean);
-        let schema = schema_opt.unwrap_or("dbo");
-
-        let tbl_opt = find_table(&self.conn, schema, name)?.or_else(|| {
-            if schema_opt.is_none() {
-                find_table(&self.conn, "dbo", name).ok().flatten()
-            } else {
-                None
-            }
-        });
-
-        if let Some(tm) = tbl_opt {
-            let create_date: String = self
-                .conn
-                .query_row(
-                    "SELECT create_date FROM __sys_tables WHERE object_id = ?1",
-                    params![tm.object_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| "2026-01-01 00:00:00.000".into());
-
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("Name", SqlType::NVarChar(Some(128)), false),
-                    col("Owner", SqlType::NVarChar(Some(128)), false),
-                    col("Type", SqlType::NVarChar(Some(64)), false),
-                    col("Created_datetime", SqlType::NVarChar(Some(64)), false),
-                ],
-                rows: vec![vec![
-                    SqlValue::String(tm.table_name.clone()),
-                    SqlValue::String(tm.schema_name.clone()),
-                    SqlValue::String("user table".into()),
-                    SqlValue::String(create_date),
-                ]],
-            }));
-
-            let mut col_rows = Vec::with_capacity(tm.columns.len());
-            let mut id_rows = Vec::new();
-            for c in &tm.columns {
-                let len = c.sql_type.max_length_bytes() as i32;
-                let (prec, scale) = match &c.sql_type {
-                    SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
-                        (precision.to_string(), scale.to_string())
-                    }
-                    SqlType::Int => ("10".into(), "0".into()),
-                    SqlType::BigInt => ("19".into(), "0".into()),
-                    SqlType::SmallInt => ("5".into(), "0".into()),
-                    SqlType::TinyInt => ("3".into(), "0".into()),
-                    _ => (String::new(), String::new()),
-                };
-                col_rows.push(vec![
-                    SqlValue::String(c.name.clone()),
-                    SqlValue::String(c.sql_type.serialize_spec()),
-                    SqlValue::String(if c.is_computed { "yes" } else { "no" }.into()),
-                    SqlValue::Int(len),
-                    SqlValue::String(prec),
-                    SqlValue::String(scale),
-                    SqlValue::String(if c.nullable { "yes" } else { "no" }.into()),
-                    SqlValue::String("no".into()),
-                    SqlValue::String("no".into()),
-                    SqlValue::String(
-                        c.collation_name
-                            .clone()
-                            .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".into()),
-                    ),
-                ]);
-                if c.is_identity {
-                    id_rows.push(vec![
-                        SqlValue::String(c.name.clone()),
-                        SqlValue::BigInt(c.identity_seed),
-                        SqlValue::BigInt(c.identity_increment),
-                        SqlValue::Int(0),
-                    ]);
-                }
-            }
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("Column_name", SqlType::NVarChar(Some(128)), false),
-                    col("Type", SqlType::NVarChar(Some(128)), false),
-                    col("Computed", SqlType::VarChar(Some(35)), false),
-                    col("Length", SqlType::Int, false),
-                    col("Prec", SqlType::VarChar(Some(10)), true),
-                    col("Scale", SqlType::VarChar(Some(10)), true),
-                    col("Nullable", SqlType::VarChar(Some(35)), false),
-                    col("TrimTrailingBlanks", SqlType::VarChar(Some(35)), false),
-                    col("FixedLenNullInSource", SqlType::VarChar(Some(35)), false),
-                    col("Collation", SqlType::NVarChar(Some(128)), true),
-                ],
-                rows: col_rows,
-            }));
-            if id_rows.is_empty() {
-                id_rows.push(vec![
-                    SqlValue::String("No identity column defined.".into()),
-                    SqlValue::Null,
-                    SqlValue::Null,
-                    SqlValue::Null,
-                ]);
-            }
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("Identity", SqlType::NVarChar(Some(128)), false),
-                    col("Seed", SqlType::BigInt, true),
-                    col("Increment", SqlType::BigInt, true),
-                    col("Not For Replication", SqlType::Int, true),
-                ],
-                rows: id_rows,
-            }));
-
-            // Indexes
-            let mut idx_stmt = self
-                .conn
-                .prepare(
-                    "SELECT name, is_unique, is_primary_key, columns_json FROM __sys_indexes WHERE object_id = ?1",
-                )
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut idx_iter = idx_stmt
-                .query(params![tm.object_id])
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut idx_rows = Vec::new();
-            while let Some(r) = idx_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                let iname: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
-                let uniq: i32 = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
-                let pk: i32 = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
-                let cjson: String = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
-                let mut desc = if pk != 0 {
-                    "nonclustered, unique, primary key".to_string()
-                } else if uniq != 0 {
-                    "nonclustered, unique".to_string()
-                } else {
-                    "nonclustered".to_string()
-                };
-                desc.push_str(" located on PRIMARY");
-                idx_rows.push(vec![
-                    SqlValue::String(iname),
-                    SqlValue::String(desc),
-                    SqlValue::String(cjson),
-                ]);
-            }
-            if !idx_rows.is_empty() {
-                outputs.push(ExecOutput::ResultSet(ResultSet {
-                    columns: vec![
-                        col("index_name", SqlType::NVarChar(Some(128)), false),
-                        col("index_description", SqlType::VarChar(Some(256)), false),
-                        col("index_keys", SqlType::NVarChar(Some(512)), false),
-                    ],
-                    rows: idx_rows,
-                }));
-            }
-            return Ok(());
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT o.name, s.name AS owner, o.type_desc
+                FROM __view_sys_objects o
+                JOIN __sys_schemas s ON s.schema_id = o.schema_id
+                ORDER BY o.type_desc, s.name, o.name
+                "#,
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut rows_iter = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
+        let mut rows = Vec::new();
+        while let Some(r) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+            let n: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
+            let o: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
+            let td: String = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
+            rows.push(vec![
+                SqlValue::String(n),
+                SqlValue::String(o),
+                SqlValue::String(td),
+            ]);
         }
-
-        let mod_opt = find_module(&self.conn, schema, name, None)?.or_else(|| {
-            if schema_opt.is_none() {
-                find_module(&self.conn, "dbo", name, None).ok().flatten()
-            } else {
-                None
-            }
-        });
-        if let Some(m) = mod_opt {
-            let tlabel = match m.object_type.as_str() {
-                "P" => "stored procedure",
-                "V" => "view",
-                "FN" => "scalar function",
-                "IF" | "TF" => "table function",
-                _ => m.object_type.as_str(),
-            };
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: vec![
-                    col("Name", SqlType::NVarChar(Some(128)), false),
-                    col("Owner", SqlType::NVarChar(Some(128)), false),
-                    col("Type", SqlType::NVarChar(Some(64)), false),
-                    col("Created_datetime", SqlType::NVarChar(Some(64)), false),
-                ],
-                rows: vec![vec![
-                    SqlValue::String(m.name),
-                    SqlValue::String(m.schema_name),
-                    SqlValue::String(tlabel.into()),
-                    SqlValue::String("2026-01-01 00:00:00.000".into()),
-                ]],
-            }));
-            return Ok(());
-        }
-
-        Err(SqlError::new(
-            15009,
-            16,
-            1,
-            format!(
-                "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.",
-                self.current_db()
-            ),
-        ))
-    }
-
-    pub(crate) fn run_sp_helptext(
-        &mut self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::invalid_syntax("sp_helptext requires @objname."))?;
-        let clean = obj_raw.replace(['[', ']'], "");
-        let (schema_opt, name) = split_two_part_name(&clean);
-        let schema = schema_opt.unwrap_or("dbo");
-
-        let def_opt: Option<String> = if let Some(m) = find_module(&self.conn, schema, name, None)? {
-            Some(m.definition)
-        } else if schema_opt.is_none()
-            && let Some(m) = find_module(&self.conn, "dbo", name, None)?
-        {
-            Some(m.definition)
-        } else {
-            self.conn
-                .query_row(
-                    r#"
-                    SELECT t.definition
-                    FROM __sys_triggers t
-                    JOIN __sys_schemas s ON s.schema_id = t.schema_id
-                    WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-                      AND t.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                    "#,
-                    params![schema, name],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| self.map_sqlite_err(e))?
-        };
-
-        let Some(definition) = def_opt else {
-            return Err(SqlError::new(
-                15009,
-                16,
-                1,
-                format!(
-                    "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.",
-                    self.current_db()
-                ),
-            ));
-        };
-
-        let rows: Vec<Vec<SqlValue>> = definition
-            .lines()
-            .map(|l| vec![SqlValue::String(format!("{l}\r\n"))])
-            .collect();
         outputs.push(ExecOutput::ResultSet(ResultSet {
-            columns: vec![col("Text", SqlType::NVarChar(Some(255)), true)],
+            columns: vec![
+                col("Name", SqlType::NVarChar(Some(128)), false),
+                col("Owner", SqlType::NVarChar(Some(128)), false),
+                col("Object_type", SqlType::NVarChar(Some(64)), false),
+            ],
             rows,
         }));
         Ok(())
@@ -393,7 +140,7 @@ impl Session {
             columns: vec![
                 col("TABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("TABLE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("TABLE_NAME", SqlType::NVarChar(Some(128)), true),
                 col("TABLE_TYPE", SqlType::VarChar(Some(32)), true),
                 col("REMARKS", SqlType::VarChar(Some(254)), true),
             ],
@@ -437,9 +184,9 @@ impl Session {
             columns: vec![
                 col("TABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("TABLE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("TABLE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
-                col("KEY_SEQ", SqlType::SmallInt, false),
+                col("TABLE_NAME", SqlType::NVarChar(Some(128)), true),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), true),
+                col("KEY_SEQ", SqlType::SmallInt, true),
                 col("PK_NAME", SqlType::NVarChar(Some(128)), true),
             ],
             rows,
@@ -538,13 +285,13 @@ impl Session {
             columns: vec![
                 col("PKTABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("PKTABLE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("PKTABLE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("PKCOLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+                col("PKTABLE_NAME", SqlType::NVarChar(Some(128)), true),
+                col("PKCOLUMN_NAME", SqlType::NVarChar(Some(128)), true),
                 col("FKTABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
                 col("FKTABLE_OWNER", SqlType::NVarChar(Some(128)), true),
-                col("FKTABLE_NAME", SqlType::NVarChar(Some(128)), false),
-                col("FKCOLUMN_NAME", SqlType::NVarChar(Some(128)), false),
-                col("KEY_SEQ", SqlType::SmallInt, false),
+                col("FKTABLE_NAME", SqlType::NVarChar(Some(128)), true),
+                col("FKCOLUMN_NAME", SqlType::NVarChar(Some(128)), true),
+                col("KEY_SEQ", SqlType::SmallInt, true),
                 col("UPDATE_RULE", SqlType::SmallInt, true),
                 col("DELETE_RULE", SqlType::SmallInt, true),
                 col("FK_NAME", SqlType::NVarChar(Some(128)), true),
@@ -566,8 +313,12 @@ impl Session {
             let clean = obj_raw.replace(['[', ']'], "");
             let (schema_opt, name) = split_two_part_name(&clean);
             let schema = schema_opt.unwrap_or("dbo");
-            let tm = find_table(&self.conn, schema, name)?
-                .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
+            let temporary = name.starts_with('#') && self.current_db().same_name("tempdb");
+            let mut tm = if temporary { self.temp_tables.get(&name.name_key()).cloned() } else { find_table(&self.conn, schema, name)? }
+                .ok_or_else(|| self.unknown_object(&obj_raw, "sp_spaceused"))?;
+            if temporary {
+                tm.table_name = pockettsql_catalog::schema::temp_internal_name(&tm.table_name, tm.object_id);
+            }
             let count: i64 = self
                 .conn
                 .query_row(
@@ -579,16 +330,16 @@ impl Session {
             let data_kb = ((count * 64 + 1023) / 1024).max(if count > 0 { 8 } else { 0 });
             outputs.push(ExecOutput::ResultSet(ResultSet {
                 columns: vec![
-                    col("name", SqlType::NVarChar(Some(128)), false),
-                    col("rows", SqlType::VarChar(Some(20)), false),
-                    col("reserved", SqlType::VarChar(Some(18)), false),
-                    col("data", SqlType::VarChar(Some(18)), false),
-                    col("index_size", SqlType::VarChar(Some(18)), false),
-                    col("unused", SqlType::VarChar(Some(18)), false),
+                    col("name", SqlType::NVarChar(Some(128)), true),
+                    col("rows", SqlType::Char(20), true),
+                    col("reserved", SqlType::VarChar(Some(18)), true),
+                    col("data", SqlType::VarChar(Some(18)), true),
+                    col("index_size", SqlType::VarChar(Some(18)), true),
+                    col("unused", SqlType::VarChar(Some(18)), true),
                 ],
                 rows: vec![vec![
                     SqlValue::String(tm.table_name),
-                    SqlValue::String(count.to_string()),
+                    SqlValue::String(format!("{count:<20}")),
                     SqlValue::String(format!("{data_kb} KB")),
                     SqlValue::String(format!("{data_kb} KB")),
                     SqlValue::String("0 KB".into()),
@@ -608,9 +359,9 @@ impl Session {
             let mb = format!("{:.2} MB", (kb as f64) / 1024.0);
             outputs.push(ExecOutput::ResultSet(ResultSet {
                 columns: vec![
-                    col("database_name", SqlType::NVarChar(Some(128)), false),
-                    col("database_size", SqlType::VarChar(Some(18)), false),
-                    col("unallocated space", SqlType::VarChar(Some(18)), false),
+                    col("database_name", SqlType::NVarChar(Some(128)), true),
+                    col("database_size", SqlType::VarChar(Some(18)), true),
+                    col("unallocated space", SqlType::VarChar(Some(18)), true),
                 ],
                 rows: vec![vec![
                     SqlValue::String(self.current_db()),
@@ -620,10 +371,10 @@ impl Session {
             }));
             outputs.push(ExecOutput::ResultSet(ResultSet {
                 columns: vec![
-                    col("reserved", SqlType::VarChar(Some(18)), false),
-                    col("data", SqlType::VarChar(Some(18)), false),
-                    col("index_size", SqlType::VarChar(Some(18)), false),
-                    col("unused", SqlType::VarChar(Some(18)), false),
+                    col("reserved", SqlType::VarChar(Some(18)), true),
+                    col("data", SqlType::VarChar(Some(18)), true),
+                    col("index_size", SqlType::VarChar(Some(18)), true),
+                    col("unused", SqlType::VarChar(Some(18)), true),
                 ],
                 rows: vec![vec![
                     SqlValue::String(format!("{kb} KB")),
@@ -634,6 +385,12 @@ impl Session {
             }));
         }
         Ok(())
+    }
+
+    fn unknown_object(&self, name: &str, procedure: &str) -> SqlError {
+        SqlError::new(15009, 16, 1, format!(
+            "The object '{name}' does not exist in database '{}' or is invalid for this operation.", self.current_db()))
+            .with_line(1).in_module(Some(procedure.into()))
     }
 
     pub(crate) fn run_sp_extendedproperty(
@@ -772,7 +529,7 @@ impl Session {
                     None
                 }
             })
-            .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
+            .ok_or_else(|| unknown_module(&obj_raw))?;
         self.refresh_view(&m)
     }
 
@@ -782,31 +539,6 @@ impl Session {
             let columns = crate::session::view_columns(cv, bind_select(&cv.query, &self.conn, self)?.columns);
             pockettsql_catalog::schema::save_view_columns(&self.conn, m.object_id, &columns)?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn run_sp_recompile(
-        &self,
-        params: &[RpcParam],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let obj_raw = s_opt(find_param(params, "objname", 0))
-            .ok_or_else(|| SqlError::invalid_syntax("sp_recompile requires @objname."))?;
-        let clean = obj_raw.replace(['[', ']'], "");
-        let (schema_opt, name) = split_two_part_name(&clean);
-        let schema = schema_opt.unwrap_or("dbo");
-        let found = find_table(&self.conn, schema, name)?.is_some()
-            || find_module(&self.conn, schema, name, None)?.is_some()
-            || (schema_opt.is_none()
-                && (find_table(&self.conn, "dbo", name)?.is_some()
-                    || find_module(&self.conn, "dbo", name, None)?.is_some()));
-        if !found {
-            return Err(SqlError::invalid_object(&obj_raw));
-        }
-        self.clear_parse_cache();
-        outputs.push(ExecOutput::message(format!(
-            "Object '{obj_raw}' was successfully marked for recompilation."
-        )));
         Ok(())
     }
 
@@ -1127,7 +859,7 @@ impl Session {
                 .conn
                 .prepare(
                     r#"
-                    SELECT c.name, c.system_type_id, tp.name, c.max_length, c.precision, c.scale
+                    SELECT c.name, c.system_type_id, tp.name, c.max_length, c.precision, c.scale, c.is_identity
                     FROM __sys_columns c
                     LEFT JOIN __sys_types tp ON tp.system_type_id = c.system_type_id AND tp.user_type_id = c.system_type_id
                     JOIN __sys_indexes i ON i.object_id = c.object_id AND i.is_primary_key = 1
@@ -1145,14 +877,22 @@ impl Session {
                 let max_len: i32 = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
                 let prec: i32 = r.get(4).map_err(|e| self.map_sqlite_err(e))?;
                 let scale: i32 = r.get(5).map_err(|e| self.map_sqlite_err(e))?;
+                let mut type_name = tname.unwrap_or_else(|| "int".into());
+                if r.get::<_, i64>(6).map_err(|e| self.map_sqlite_err(e))? != 0 {
+                    type_name.push_str(" identity");
+                }
+                let shape = columns::Source {
+                    type_id: sid.into(), type_name, max_length: max_len.into(),
+                    precision: prec.into(), scale: scale.into(), nullable: false,
+                }.shape(false, false);
                 rows.push(vec![
                     SqlValue::SmallInt(1),
                     SqlValue::String(cname),
-                    SqlValue::SmallInt(odbc_data_type(sid)),
-                    SqlValue::String(tname.unwrap_or_else(|| "int".into())),
-                    SqlValue::Int(if prec > 0 { prec } else { max_len }),
-                    SqlValue::Int(max_len),
-                    SqlValue::SmallInt(scale as i16),
+                    SqlValue::SmallInt(shape.data_type),
+                    SqlValue::String(shape.type_name),
+                    SqlValue::Int(shape.precision as i32),
+                    SqlValue::Int(shape.length as i32),
+                    shape.scale.map_or(SqlValue::Null, |v| SqlValue::SmallInt(v as i16)),
                     SqlValue::SmallInt(1),
                 ]);
             }
@@ -1160,9 +900,9 @@ impl Session {
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
                 col("SCOPE", SqlType::SmallInt, true),
-                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
-                col("DATA_TYPE", SqlType::SmallInt, false),
-                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), true),
+                col("DATA_TYPE", SqlType::SmallInt, true),
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), true),
                 col("PRECISION", SqlType::Int, true),
                 col("LENGTH", SqlType::Int, true),
                 col("SCALE", SqlType::SmallInt, true),
@@ -1199,4 +939,9 @@ pub(super) fn odbc_data_type(sys_id: i32) -> i16 {
         43 => -155,       // datetimeoffset
         _ => -9,
     }
+}
+
+pub(super) fn unknown_module(name: &str) -> SqlError {
+    SqlError::new(15165, 16, 1, format!("Could not find object '{name}' or you do not have permission."))
+        .with_line(1).in_module(Some("sys.sp_refreshsqlmodule_internal".into()))
 }

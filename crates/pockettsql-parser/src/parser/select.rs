@@ -150,6 +150,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_context(&mut self, nested: bool) -> Result<SelectStmt, SqlError> {
+        pockettsql_types::stack::check_nesting()?;
         let (xml_namespaces, ctes) = if self.eat_kw("WITH") {
             self.parse_with_prefix()?
         } else {

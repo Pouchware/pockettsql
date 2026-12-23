@@ -38,6 +38,8 @@ pub(super) fn check(function: &str, position: usize, count: usize, ty: &SqlType)
             return Err(error);
         }
         ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) | ("STRING_ESCAPE", 0) | ("TRANSLATE", 1 | 2) => text || null,
+        ("SESSION_CONTEXT", 0) => matches!(ty, SqlType::NVarChar(_) | SqlType::NChar(_)),
+        ("APPLOCK_MODE" | "APPLOCK_TEST", _) => !null,
         ("COMPRESS", 0) => text || bytes || null,
         ("DECOMPRESS", 0) => bytes || null,
         ("PATINDEX", 1) => text,

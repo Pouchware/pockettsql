@@ -1582,11 +1582,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `EXEC(...)` only takes strings and variables, joined with a plus.
+    fn parse_dynamic_text(&mut self) -> Result<Expr, SqlError> {
+        let mut text: Option<Expr> = None;
+        loop {
+            if !matches!(self.peek(), Some(Token { kind: TokenKind::Var(_) | TokenKind::SysVar(_) | TokenKind::StringLit { .. }, .. })) {
+                return Err(self.unexpected());
+            }
+            let term = self.parse_primary()?;
+            text = Some(match text {
+                Some(left) => Expr::BinaryOp { op: BinaryOp::Add, left: Box::new(left), right: Box::new(term) },
+                None => term,
+            });
+            if !self.eat_tok(&TokenKind::Plus) {
+                return text.ok_or_else(|| self.unexpected());
+            }
+        }
+    }
+
     pub(super) fn parse_exec(&mut self) -> Result<ExecStmt, SqlError> {
         self.advance(); // EXEC / EXECUTE
         if self.eat_tok(&TokenKind::LParen) {
             let mut args = Vec::new();
-            let sql_expr = self.parse_expr()?;
+            let sql_expr = self.parse_dynamic_text()?;
             args.push(ExecArg {
                 name: None,
                 value: sql_expr,
@@ -1619,6 +1637,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            self.refuse_execute_option(&["RESULT"])?;
             let result_sets = self.parse_optional_result_sets()?;
             return Ok(ExecStmt {
                 dynamic: true,
@@ -1666,7 +1685,7 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         let mut args = Vec::new();
-        if !(self.is_stmt_end() || (self.check_kw("WITH") && self.check_kw_at(1, "RESULT"))) {
+        if !(self.is_stmt_end() || self.check_kw("WITH")) {
             loop {
                 let name = if let Some(Token {
                     kind: TokenKind::Var(v),
@@ -1765,7 +1784,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let result_sets = self.parse_optional_result_sets()?;
+        let result_sets = self.parse_execute_options()?;
 
         Ok(ExecStmt {
             dynamic: false,
@@ -1779,18 +1798,61 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `WITH word` that begins no CTE is an unknown option of EXECUTE.
+    fn refuse_execute_option(&mut self, known: &[&str]) -> Result<(), SqlError> {
+        if self.check_kw("WITH")
+            && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Ident(_), .. }))
+            && !known.iter().any(|option| self.check_kw_at(1, option))
+            && !self.check_kw_at(2, "AS")
+            && !self.check_tok_at(2, &TokenKind::LParen)
+            && !self.check_tok_at(2, &TokenKind::Comma)
+        {
+            self.advance();
+            return Err(self.unexpected());
+        }
+        Ok(())
+    }
+
+    /// `WITH RECOMPILE` and `RESULT SETS`, each once and in any order.
+    fn parse_execute_options(&mut self) -> Result<Option<ResultSetsSpec>, SqlError> {
+        self.refuse_execute_option(&["RECOMPILE", "RESULT"])?;
+        // It can also begin the next statement.
+        if !(self.check_kw("WITH") && ["RECOMPILE", "RESULT"].iter().any(|option| self.check_kw_at(1, option))) {
+            return Ok(None);
+        }
+        self.advance();
+        let mut recompile = false;
+        let mut result_sets = None;
+        loop {
+            if !recompile && self.eat_kw("RECOMPILE") {
+                recompile = true;
+            } else if result_sets.is_none() && self.check_kw("RESULT") {
+                result_sets = Some(self.parse_result_sets()?);
+            } else {
+                return Err(self.unexpected());
+            }
+            if !self.eat_tok(&TokenKind::Comma) {
+                return Ok(result_sets);
+            }
+        }
+    }
+
     pub(super) fn parse_optional_result_sets(&mut self) -> Result<Option<ResultSetsSpec>, SqlError> {
         if !(self.check_kw("WITH") && self.check_kw_at(1, "RESULT")) {
             return Ok(None);
         }
         self.advance(); // WITH
+        self.parse_result_sets().map(Some)
+    }
+
+    fn parse_result_sets(&mut self) -> Result<ResultSetsSpec, SqlError> {
         self.expect_kw("RESULT")?;
         self.expect_kw("SETS")?;
         if self.eat_kw("NONE") {
-            return Ok(Some(ResultSetsSpec::None));
+            return Ok(ResultSetsSpec::None);
         }
         if self.eat_kw("UNDEFINED") {
-            return Ok(Some(ResultSetsSpec::Undefined));
+            return Ok(ResultSetsSpec::Undefined);
         }
         self.expect_tok(&TokenKind::LParen)?;
         let mut defs = Vec::new();
@@ -1825,7 +1887,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_tok(&TokenKind::RParen)?;
-        Ok(Some(ResultSetsSpec::Definitions(defs)))
+        Ok(ResultSetsSpec::Definitions(defs))
     }
 
     // ---- Expressions (Pratt parser) ----

@@ -1657,6 +1657,7 @@ fn lower_group_branch(
 
     let restricted = ungrouped.is_some();
     ctx.ungrouped.extend(ungrouped);
+    let saved_total = std::mem::replace(&mut ctx.one_total, q.group_by.is_empty() && keys.is_empty());
     let mut proj_sqls = Vec::new();
     let relations_end = ctx.startup.len();
     // Keep source expressions aligned with expanded wildcard columns.
@@ -1974,6 +1975,7 @@ fn lower_group_branch(
 
     let relations = std::mem::replace(&mut ctx.relation_semantics, saved_relations);
     ctx.window_defs = saved_windows;
+    ctx.one_total = saved_total;
     ctx.table_aliases.truncate(aliases_start);
     let order = OrderScope { columns: order_scope, relations, aliases: local_aliases };
     Ok((sql, out_cols, top_spec, order, projected))

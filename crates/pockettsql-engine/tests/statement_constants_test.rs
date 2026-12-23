@@ -144,3 +144,25 @@ fn a_later_value_is_evaluated_again() {
         assert_eq!(error(&mut s, &update(v)), number, "{v}");
     }
 }
+
+/// A total does not compute a constant that it only has to count.
+#[test]
+fn count_of_a_constant_counts_the_rows() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.cc(id int PRIMARY KEY, c int NULL); INSERT dbo.cc VALUES (1, 1), (2, NULL);").unwrap();
+    let mut value = |sql: &str| s.execute_batch(sql).map(|out| out.iter().find_map(|o| match o {
+        pockettsql_types::ExecOutput::ResultSet(set) => set.rows.first().map(|row| row[0].to_display_string()),
+        _ => None,
+    }).unwrap()).map_err(|e| e.number);
+    for sql in ["COUNT(1/0)", "COUNT_BIG(1.0/0)", "COUNT(CAST('x' AS int))", "COUNT(ALL 1/0)", "COUNT(ISNULL(NULL, 1/0))",
+        "COUNT(LEN('a')/0)", "COUNT(ALL id)"]
+    {
+        assert_eq!(value(&format!("SELECT {sql} FROM dbo.cc")).as_deref(), Ok("2"), "{sql}");
+    }
+    assert_eq!(value("SELECT COUNT(1/CAST(NULL AS int)) FROM dbo.cc").as_deref(), Ok("0"));
+    assert_eq!(value("SELECT SUM(ALL c) FROM dbo.cc").as_deref(), Ok("1"));
+    for sql in ["COUNT(DISTINCT 1/0)", "COUNT(id/0)", "COUNT(ABS(1/0))", "COUNT(1/0) OVER ()"] {
+        assert_eq!(value(&format!("SELECT {sql} FROM dbo.cc")), Err(8134), "{sql}");
+    }
+    assert_eq!(value("SELECT COUNT(1/0) FROM dbo.cc GROUP BY c"), Err(8134));
+}

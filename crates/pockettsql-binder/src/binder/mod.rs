@@ -404,6 +404,8 @@ pub struct BindContext<'a> {
     /// GROUP BY ALL moved a condition with a subquery into the aggregates.
     pub(crate) aggregates_filter: bool,
     pub(crate) startup: startup::Startup,
+    /// The current query gives one row for all rows that it reads.
+    pub(crate) one_total: bool,
 }
 
 impl<'a> BindContext<'a> {
@@ -462,6 +464,7 @@ impl<'a> BindContext<'a> {
             clause: Clause::Select,
             in_projection: false,
             startup: Default::default(),
+            one_total: false,
             aggregates_filter: false,
         }
     }

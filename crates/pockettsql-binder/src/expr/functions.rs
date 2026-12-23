@@ -203,7 +203,15 @@ pub(super) fn lower_function_call(
     } else if row_aggregate {
         ctx.clause = Clause::Aggregate;
     }
-    let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper, grouped);
+    // The server does not compute a constant that it only has to count.
+    let counts_rows = ctx.one_total && over.is_none() && !distinct && matches!(fn_upper.as_str(), "COUNT" | "COUNT_BIG")
+        && matches!(args, [FunctionArg::Expr(e)] if crate::binder::startup::never_null(e));
+    let first = ctx.params.len();
+    let mut result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper, grouped);
+    if counts_rows && let Ok(count) = &mut result {
+        ctx.drop_params(first);
+        count.sql = "COUNT(*)".into();
+    }
     ctx.clause = outer;
     if let Some((group, ungrouped)) = saved {
         ctx.grouping = group;

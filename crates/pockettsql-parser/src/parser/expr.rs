@@ -1,6 +1,17 @@
 use super::*;
 
 impl<'a> Parser<'a> {
+    /// ALL in an aggregate says what holds without it. The result is false,
+    /// because the values are not DISTINCT.
+    fn eat_all(&mut self, function: &str) -> bool {
+        if ["COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP", "CHECKSUM_AGG"]
+            .iter().any(|name| function.eq_ignore_ascii_case(name))
+        {
+            self.eat_kw("ALL");
+        }
+        false
+    }
+
     pub fn parse_expr(&mut self) -> Result<Expr, SqlError> {
         self.parse_expr_bp(0)
     }
@@ -856,7 +867,7 @@ impl<'a> Parser<'a> {
                             absent_on_null,
                         });
                     }
-                    let distinct = self.eat_kw("DISTINCT");
+                    let distinct = self.eat_kw("DISTINCT") || self.eat_all(obj.table_name());
                     let mut args = Vec::new();
                     if obj.table_name().eq_ignore_ascii_case("TRIM")
                         && !self.check_tok(&TokenKind::RParen)
@@ -1124,7 +1135,7 @@ impl<'a> Parser<'a> {
                             absent_on_null,
                         });
                     }
-                    let distinct = self.eat_kw("DISTINCT");
+                    let distinct = self.eat_kw("DISTINCT") || self.eat_all(obj.table_name());
                     let mut args = Vec::new();
                     if obj.table_name().eq_ignore_ascii_case("TRIM")
                         && !self.check_tok(&TokenKind::RParen)

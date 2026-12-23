@@ -616,7 +616,11 @@ fn lower_with_origin(
     scope: &[ScopeColumn],
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
-    let mut value = lower_value(expr, ctx, scope, identity)?;
+    let lazy = u32::from(crate::binder::startup::is_lazy(expr));
+    ctx.startup.lazy += lazy;
+    let value = lower_value(expr, ctx, scope, identity);
+    ctx.startup.lazy -= lazy;
+    let mut value = value?;
     if value.sql_type.is_string() && computes_text(expr) {
         let name = projected_collation(expr, ctx).unwrap_or_else(|| database_collation().name);
         value.sql = format!("({} COLLATE {name})", value.sql);
@@ -1498,6 +1502,7 @@ fn lower_value(
             }
             // Nobody reads the select list of EXISTS.
             let quiet = std::mem::replace(&mut ctx.quiet_nulls, true);
+            ctx.startup.unread = matches!(subquery.body, pockettsql_parser::SetExpr::Query(_));
             let sub = lower_correlated_subquery(&subquery, ctx, scope);
             ctx.quiet_nulls = quiet;
             let sub = sub?;

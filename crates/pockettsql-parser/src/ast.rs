@@ -1044,7 +1044,7 @@ pub enum MergeMatchedAction {
     Delete,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuerySpec {
     pub distinct: bool,
     pub top: Option<TopClause>,

@@ -1083,7 +1083,8 @@ fn lower_call_body(
                 arg_sqls[1].clone()
             };
             BoundExpr {
-                sql: format!("COALESCE({}, {fallback})", arg_sqls[0]),
+                // IFNULL is not lazy for the server, unlike COALESCE.
+                sql: format!("ifnull({}, {fallback})", arg_sqls[0]),
                 sql_type: target.clone(),
                 nullable: first_nullable && replacement_nullable(&args[1], replacement, target, nullable_iif_branch),
             }

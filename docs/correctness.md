@@ -5329,8 +5329,7 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
   with `TOP`, a trigger or a sequence, only one value is used if a value of the row is at fault.
 
 Known differences, which depend on the plan of the server: in rare cases the repeated key that the
-message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a constant that cannot be
-converted against a NULL in `INSERT … SELECT` and `UPDATE … FROM`; a column with `DEFAULT @@TRANCOUNT`.
+message names; in a `MERGE` with DELETE, `CHECK` against a repeated key; a column with `DEFAULT @@TRANCOUNT`.
 
 ## Suppressed arithmetic errors, silent truncation and INSERT … EXEC
 
@@ -5395,9 +5394,31 @@ depends on the order of the additions (1); an error that the server reports twic
   removes it.
 - `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
 
-Known differences: a constant that cannot be converted or that divides by zero fails on the server even if no row
-matches, as in `UPDATE t SET n = 'x' WHERE id > 7`, unless the condition compares a unique key for equality. An
-invalid `hierarchyid` gives 50000 and not 6522. `ROUND` of a decimal that overflows has state 8 and not 2.
+Known differences: an invalid `hierarchyid` gives 50000 and not 6522. `ROUND` of a decimal that overflows has state 8
+and not 2.
+
+## Constants of a statement
+
+Measured with SQL Server 2022.
+
+An expression without columns is evaluated once, before the statement reads a row. `SELECT 1/0 FROM t WHERE id > 7`
+and `UPDATE t SET n = 'x' WHERE id > 7` fail even if no row matches. This holds for literals, variables and functions
+such as `GETDATE` and `DB_NAME`. FROM comes first, then WHERE, then the select list. An UPDATE evaluates WHERE before SET.
+
+The server does not evaluate the constants
+
+- of a query that compares a unique key of every table with constants for equality;
+- of a query with a condition that is never true, such as `1 = 0`, `c = NULL` or `c = 1 AND c = 2`, or with `TOP 0`;
+- of a query without FROM, before a row needs it;
+- inside `CASE`, `COALESCE`, `NULLIF`, `IIF` and `CHOOSE` if the expression reads a column. `ISNULL` evaluates both arguments;
+- in the select list of `EXISTS`, and in columns of a derived table, CTE or view that nothing reads;
+- in the arguments of aggregates without `GROUP BY`;
+- in the conditions of `IF` and `WHILE`.
+
+Known differences: a `MERGE` with one action, the `OUTPUT` list of a write, `APPLY (VALUES …)` and a conversion that `UNION`
+adds do not evaluate their constants first. `COUNT(1/0)` fails, and the server counts the rows. The server gives 8152 for some
+constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A cursor
+fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true.
 
 ## GENERATE_SERIES
 

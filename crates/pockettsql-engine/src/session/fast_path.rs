@@ -334,6 +334,7 @@ impl Session {
                     let bound = bind_select(exec_sel, &self.conn, self)?;
                     if self.attachment_epoch.get() != before_bind
                         || bound.has_volatile_sysvar
+                        || !self.constants_hold(bound.startup.as_deref(), &bound.params, &bound.param_origins)
                         || bound.params.len() > 64
                         || bound.columns.iter().any(|c| c.crypto_meta.is_some())
                     {
@@ -917,6 +918,7 @@ impl Session {
                     }
                     if self.attachment_epoch.get() != before_bind
                         || bound.has_volatile_sysvar
+                        || !self.constants_hold(bound.startup.as_deref(), &bound.params, &bound.param_origins)
                         || bound.params.len() > 64
                         || !bound.output_columns.is_empty()
                         || bound.sql.contains(" RETURNING ")

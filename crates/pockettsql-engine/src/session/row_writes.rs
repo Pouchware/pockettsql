@@ -300,6 +300,7 @@ impl Session {
 
     /// Read every row, and store the new column values by the key of the target.
     fn evaluate_rows<'p>(&self, plan: &'p RowPlan) -> Result<Evaluated<'p>, SqlError> {
+        self.evaluate_constants(plan.startup.as_deref(), &plan.params, &self.conn)?;
         let capture = format!("__pql_rows_{}", uuid::Uuid::new_v4().simple());
         let width = plan.column_count() + plan.source.len();
         let columns: String = (0..width).map(|i| format!(", c{i}")).collect();
@@ -387,6 +388,7 @@ impl Session {
                 }
             };
         };
+        self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
         let images = match self.update_images(table, &bound) {
             Err(error) => self.update_again(upd, rows, &bound, error, cascades.is_empty())?,

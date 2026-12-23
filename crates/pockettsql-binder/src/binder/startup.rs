@@ -1,0 +1,667 @@
+//! Constants that a statement evaluates before it reads a row.
+//!
+//! The server computes an expression without columns once, when the statement
+//! starts. `SELECT 1 / 0 FROM t WHERE id > 7` fails even if no row matches.
+//! SQLite computes it with the first row. The binder therefore collects these
+//! expressions from the SQL text of each query, and the session evaluates them
+//! first. In this text every operation that can fail is a function call.
+//!
+//! The server does not evaluate the constants of a query that finds one row by
+//! a unique key, that has a condition that is never true, or that has no FROM,
+//! and not those inside CASE, COALESCE or NULLIF.
+use pockettsql_parser::JoinType;
+use pockettsql_types::collation::Name;
+use super::grouping::{has_aggregate, parts};
+use super::*;
+
+#[derive(Default)]
+pub(crate) struct Startup {
+    /// Above zero inside CASE and the like.
+    pub(crate) lazy: u32,
+    /// Another query decides whether it reads the next select list.
+    pub(crate) unread: bool,
+    found: Vec<String>,
+    /// Constants of a derived table: how a query reads the column, and the SQL.
+    columns: Vec<(String, String)>,
+    /// The select list of the last query. None is not constant.
+    projected: Vec<Option<String>>,
+    /// The derived columns that the last query could read, if its constants count.
+    last: Option<Vec<(String, String)>>,
+}
+
+/// The positions of the constants when the binding of a query started.
+pub(super) struct Mark {
+    unread: bool,
+    found: usize,
+    columns: usize,
+}
+
+pub(super) struct Level<'a> {
+    pub query: &'a QuerySpec,
+    pub tables: &'a [(String, TableMeta)],
+    pub scope: &'a [ScopeColumn],
+    pub from: &'a [String],
+    pub filter: &'a str,
+    pub projection: &'a [String],
+    /// GROUP BY and HAVING.
+    pub groups: &'a str,
+    /// Whether the caller can add constants of ORDER BY or SET.
+    pub more: bool,
+}
+
+/// Whether a function takes arguments that the server evaluates only when it
+/// needs them.
+pub(crate) fn is_lazy(expr: &Expr) -> bool {
+    match expr {
+        Expr::Case { .. } => true,
+        Expr::FunctionCall { name, .. } => name.parts.len() == 1
+            && ["COALESCE", "NULLIF", "IIF", "CHOOSE"].iter().any(|f| name.table_name().same_name(f)),
+        _ => false,
+    }
+}
+
+impl Startup {
+    pub(super) fn enter(&mut self) -> Mark {
+        Mark { unread: std::mem::take(&mut self.unread), found: self.found.len(), columns: self.columns.len() }
+    }
+
+    /// The constants of subqueries in the select list, which follow the others.
+    pub(super) fn split(&mut self, from: usize) -> Vec<String> {
+        self.found.split_off(from.min(self.found.len()))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.found.len()
+    }
+
+    /// The columns of a derived table have got their names.
+    pub(super) fn name_columns(&mut self, columns: &[ScopeColumn]) {
+        let projected = std::mem::take(&mut self.projected);
+        for (column, sql) in columns.iter().zip(projected) {
+            if let Some(sql) = sql && sql.contains('(') {
+                self.columns.push((column.sql_ref(), sql));
+            }
+        }
+    }
+
+    pub(super) fn add_order(&mut self, order: &str) {
+        if let Some(columns) = &self.last {
+            self.found.extend(constants(order));
+            self.found.extend(used(columns, &[order]));
+        }
+    }
+
+    /// Values that INSERT converts after it has read them from its query.
+    pub(super) fn add_converted(&mut self, aliases: &[String], values: &[String]) {
+        if self.last.is_none() { return }
+        for (alias, value) in aliases.iter().zip(values) {
+            let Some(Some(source)) = self.projected.iter().zip(aliases).find(|(_, a)| *a == alias).map(|(sql, _)| sql) else { continue };
+            // An operator binds less than the call around it.
+            self.found.extend(constants(&value.replace(alias, &format!("({source})"))));
+        }
+    }
+
+    /// One query that evaluates everything in order.
+    pub(super) fn finish(&mut self, params: &[SqlValue]) -> Option<Box<str>> {
+        let list: Vec<String> = std::mem::take(&mut self.found).into_iter()
+            .filter(|sql| !always_fits(sql, params) && last_slot(sql) <= params.len()).take(500).collect();
+        (!list.is_empty()).then(|| format!("SELECT {}", list.join(", ")).into())
+    }
+}
+
+impl BindContext<'_> {
+    /// Collect the constants of a query that has been lowered.
+    pub(super) fn end_level(&mut self, mark: Mark, level: &Level<'_>, projection_subqueries: Vec<String>) -> Result<(), SqlError> {
+        let columns = self.startup.columns.split_off(mark.columns.min(self.startup.columns.len()));
+        self.startup.last = None;
+        let lists: Vec<&str> = level.projection.iter().map(|item| item.rfind(" AS ").map_or(item.as_str(), |at| &item[..at])).collect();
+        self.startup.projected = lists.iter().map(|sql| is_constant(sql).then(|| (*sql).to_owned())).collect();
+        if self.startup.lazy > 0 || takes_no_row(level.query.top.as_ref()) {
+            self.startup.found.truncate(mark.found);
+            return Ok(());
+        }
+        let mut before = Vec::new();
+        for from in level.from {
+            before.extend(join_constants(from));
+        }
+        let texts: Vec<&str> = level.from.iter().map(String::as_str).chain([level.filter]).collect();
+        before.extend(used(&columns, &texts));
+        before.extend(constants(level.filter));
+        let mut after = Vec::new();
+        let grouped = !level.query.group_by.is_empty();
+        let total = !grouped && level.query.projection.iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if has_aggregate(&mut expr.clone())));
+        if !mark.unread && !total {
+            for list in &lists {
+                after.extend(constants(list));
+            }
+        }
+        if !mark.unread {
+            after.extend(used(&columns, &lists));
+        }
+        if grouped {
+            after.extend(constants(level.groups));
+        }
+        let conditions = conditions(level.query);
+        if never_true(&conditions, level.scope) {
+            self.startup.found.truncate(mark.found);
+            return Ok(());
+        }
+        let reads = !level.query.from.is_empty();
+        let mut counts = reads;
+        let converted = self.startup.projected.iter().any(Option::is_some);
+        if reads && (!before.is_empty() || !after.is_empty() || level.more || converted || !columns.is_empty()) {
+            counts = !finds_one_row(level.query, level.tables, &conditions, self.conn)?;
+        }
+        if counts {
+            let end = self.startup.found.len();
+            self.startup.found.splice(end..end, before);
+            self.startup.last = Some(columns);
+        }
+        self.startup.found.extend(projection_subqueries);
+        if counts {
+            self.startup.found.extend(after);
+        }
+        Ok(())
+    }
+
+    /// Collect the constants of an UPDATE or DELETE of one table.
+    pub(super) fn end_write(
+        &mut self, table: &TableMeta, qualifier: &str, scope: &[ScopeColumn], filter: Option<&Expr>, texts: &[&str], subqueries: Vec<String>,
+    ) -> Result<(), SqlError> {
+        let own: Vec<String> = texts.iter().flat_map(|sql| constants(sql)).collect();
+        let mut list = Vec::new();
+        split(filter, &mut list);
+        if never_true(&list, scope) {
+            self.startup.found.clear();
+            return Ok(());
+        }
+        if !own.is_empty() && !one_row_each(&[(qualifier.to_owned(), table.clone())], &list, self.conn)? {
+            self.startup.found.extend(own);
+        }
+        self.startup.found.extend(subqueries);
+        Ok(())
+    }
+}
+
+pub(super) fn takes_no_row(top: Option<&TopClause>) -> bool {
+    top.is_some_and(|top| matches!(&*top.expr, Expr::Int(n) if n == "0"))
+}
+
+fn used(columns: &[(String, String)], texts: &[&str]) -> Vec<String> {
+    columns.iter().filter(|(read, _)| texts.iter().any(|text| text.contains(read.as_str())))
+        .flat_map(|(_, sql)| constants(sql)).collect()
+}
+
+/// Every condition that a row has to meet.
+fn conditions(query: &QuerySpec) -> Vec<&Expr> {
+    let mut list = Vec::new();
+    split(query.where_clause.as_ref(), &mut list);
+    for join in query.from.iter().flat_map(|entry| &entry.joins).filter(|join| join.join_type == JoinType::Inner) {
+        split(join.on.as_ref(), &mut list);
+    }
+    list
+}
+
+fn split<'e>(condition: Option<&'e Expr>, list: &mut Vec<&'e Expr>) {
+    match condition {
+        Some(Expr::BinaryOp { op: BinaryOp::And, left, right }) => {
+            split(Some(left), list);
+            split(Some(right), list);
+        }
+        Some(other) => list.push(other),
+        None => {}
+    }
+}
+
+fn finds_one_row(
+    query: &QuerySpec, tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Connection,
+) -> Result<bool, SqlError> {
+    let relations: usize = query.from.iter().map(|entry| entry.relations().len()).sum();
+    if relations != tables.len() { return Ok(false) }
+    let mut list = conditions.to_vec();
+    for join in query.from.iter().flat_map(|entry| &entry.joins).filter(|join| join.join_type == JoinType::Left) {
+        split(join.on.as_ref(), &mut list);
+    }
+    one_row_each(tables, &list, conn)
+}
+
+/// Whether the conditions fix a unique key of every table.
+fn one_row_each(tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Connection) -> Result<bool, SqlError> {
+    let column = |e: &Expr| -> Option<(usize, String)> {
+        let (qualifier, name) = match e {
+            Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+            Expr::CompoundIdent(names) if names.len() > 1 => (Some(&names[names.len() - 2]), &names[names.len() - 1]),
+            _ => return None,
+        };
+        let table = tables.iter().position(|(alias, table)| qualifier.is_none_or(|q| q.same_name(alias))
+            && table.columns.iter().any(|c| c.name.same_name(name)))?;
+        Some((table, name.name_key()))
+    };
+    let mut pairs: Vec<(&Expr, &Expr)> = conditions.iter().filter_map(|e| match e {
+        Expr::BinaryOp { op: BinaryOp::Eq, left, right } => Some((&**left, &**right)),
+        Expr::InList { expr, list, negated: false } if list.len() == 1 => Some((&**expr, &list[0])),
+        _ => None,
+    }).collect();
+    let mut fixed: Vec<(usize, String)> = Vec::new();
+    loop {
+        let before = fixed.len();
+        pairs.retain(|(left, right)| {
+            for (side, other) in [(left, right), (right, left)] {
+                if let Some(found) = column(side)
+                    && (column(other).is_some_and(|c| fixed.contains(&c)) || reads_nothing(&mut (*other).clone()))
+                {
+                    fixed.push(found);
+                    return false;
+                }
+            }
+            true
+        });
+        if fixed.len() == before { break }
+    }
+    if fixed.is_empty() { return Ok(false) }
+    for (at, (_, table)) in tables.iter().enumerate() {
+        let is_fixed = |key: &String| fixed.iter().any(|(table, name)| *table == at && key.same_name(name));
+        let indexes = pockettsql_catalog::load_table_indexes(conn, table.object_id)?;
+        let unique = indexes.iter()
+            .any(|index| (index.is_unique || index.is_primary_key) && !index.columns.is_empty() && index.columns.iter().all(is_fixed))
+            || indexes.is_empty() && temporary_keys(table, conn).iter().any(|key| !key.is_empty() && key.iter().all(is_fixed));
+        if !unique { return Ok(false) }
+    }
+    Ok(true)
+}
+
+/// The unique keys of a temporary table, which the catalog does not have.
+fn temporary_keys(table: &TableMeta, conn: &Connection) -> Vec<Vec<String>> {
+    let name = table.physical_name.rsplit_once('.').map_or(table.physical_name.as_str(), |(_, name)| name);
+    let read = |sql: &str, name: &str| -> rusqlite::Result<Vec<String>> {
+        conn.prepare_cached(sql)?.query_map([name], |row| row.get(0))?.collect()
+    };
+    let mut keys: Vec<Vec<String>> = read("SELECT name FROM pragma_index_list(?1, 'temp') WHERE \"unique\" AND NOT partial", name)
+        .unwrap_or_default().iter()
+        .filter_map(|index| read("SELECT name FROM pragma_index_info(?1, 'temp') WHERE name IS NOT NULL", index).ok()).collect();
+    keys.extend(read("SELECT name FROM pragma_table_info(?1, 'temp') WHERE pk > 0", name));
+    keys
+}
+
+fn reads_nothing(e: &mut Expr) -> bool {
+    !matches!(e, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) | Expr::Subquery(_) | Expr::Exists { .. }
+        | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. })
+        && parts(e).into_iter().all(reads_nothing)
+}
+
+/// Whether a query can have constants that fail. It may say so for nothing.
+pub fn may_have_constants(select: &SelectStmt) -> bool {
+    fn computes(e: &mut Expr) -> bool {
+        match e {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. } => true,
+            Expr::BinaryOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, .. }
+            | Expr::FunctionCall { .. } | Expr::Cast { .. } | Expr::Convert { .. } if literal(e).is_none() && reads_nothing(&mut e.clone()) => true,
+            _ => parts(e).into_iter().any(computes),
+        }
+    }
+    let SetExpr::Query(query) = &select.body else { return true };
+    if !select.ctes.is_empty() || query.from.iter().flat_map(TableRef::relations).any(|r| !matches!(r, TableFactor::Table { .. })) {
+        return true;
+    }
+    let list = query.projection.iter().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let joins = query.from.iter().flat_map(|entry| &entry.joins).filter_map(|join| join.on.as_ref());
+    list.chain(joins).chain(&query.where_clause).chain(&query.group_by).chain(&query.having)
+        .chain(select.order_by.iter().map(|o| &o.expr)).any(|e| computes(&mut e.clone()))
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum Literal {
+    Null,
+    Int(i128),
+    Text(String),
+}
+
+fn literal(e: &Expr) -> Option<Literal> {
+    let int = |e: &Expr| match literal(e) {
+        Some(Literal::Int(n)) => Some(n),
+        _ => None,
+    };
+    match e {
+        Expr::Null => Some(Literal::Null),
+        Expr::Int(n) => n.parse().ok().map(Literal::Int),
+        Expr::String { value, .. } => Some(Literal::Text(value.name_key())),
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr } => int(expr).map(|n| Literal::Int(-n)),
+        Expr::BinaryOp { op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), left, right } => {
+            let (a, b) = (int(left)?, int(right)?);
+            match op {
+                BinaryOp::Add => a.checked_add(b),
+                BinaryOp::Sub => a.checked_sub(b),
+                _ => a.checked_mul(b),
+            }.map(Literal::Int)
+        }
+        Expr::FunctionCall { name, args, over: None, .. } if name.parts.len() == 1 && name.table_name().same_name("ABS") =>
+            match args.as_slice() {
+                [FunctionArg::Expr(e)] => int(e).map(|n| Literal::Int(n.abs())),
+                _ => None,
+            },
+        _ => None,
+    }
+}
+
+/// The value of a condition without columns, where false also means unknown.
+fn truth(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::BinaryOp { op: BinaryOp::And, left, right } => match (truth(left), truth(right)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (a, b) => Some(a? && b?),
+        },
+        Expr::BinaryOp { op: BinaryOp::Or, left, right } => Some(truth(left)? || truth(right)?),
+        Expr::BinaryOp { op, left, right } => {
+            let is_comparison = matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge);
+            if !is_comparison { return None }
+            // `= NULL` is never true, whatever the other side is.
+            if matches!(**left, Expr::Null) || matches!(**right, Expr::Null) { return Some(false) }
+            let (a, b) = (literal(left)?, literal(right)?);
+            let order = a.partial_cmp(&b).filter(|_| std::mem::discriminant(&a) == std::mem::discriminant(&b))?;
+            Some(match op {
+                BinaryOp::Eq => order.is_eq(),
+                BinaryOp::Neq => order.is_ne(),
+                BinaryOp::Lt => order.is_lt(),
+                BinaryOp::Le => order.is_le(),
+                BinaryOp::Gt => order.is_gt(),
+                _ => order.is_ge(),
+            })
+        }
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Not, expr } if truth(expr) == Some(true) => Some(false),
+        Expr::InList { expr, list, negated: false } => {
+            let value = literal(expr)?;
+            let mut found = false;
+            for item in list {
+                found |= literal(item)? == value;
+            }
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+fn never_true(conditions: &[&Expr], scope: &[ScopeColumn]) -> bool {
+    let column = |e: &Expr| {
+        let (qualifier, name) = match e {
+            Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+            Expr::CompoundIdent(names) if names.len() > 1 => (Some(&names[names.len() - 2]), &names[names.len() - 1]),
+            _ => return None,
+        };
+        scope.iter().position(|c| c.answers_to(name)
+            && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q))))
+    };
+    let is_null = |e: &Expr, wanted: bool| matches!(e, Expr::IsNull { expr, negated } if *negated != wanted
+        && column(expr).is_some_and(|at| !scope[at].nullable));
+    // The range that the conditions leave to a column.
+    let mut ranges: Vec<(usize, i128, i128)> = Vec::new();
+    let null: Vec<usize> = conditions.iter().filter_map(|condition| match condition {
+        Expr::IsNull { expr, negated: false } => column(expr),
+        _ => None,
+    }).collect();
+    let compares_null = |e: &Expr| column(e).is_some_and(|at| null.contains(&at));
+    for condition in conditions {
+        if truth(condition) == Some(false) || is_null(condition, true)
+            || matches!(condition, Expr::Unary { op: pockettsql_parser::UnaryOp::Not, expr } if is_null(expr, false))
+        {
+            return true;
+        }
+        let Expr::BinaryOp { op, left, right } = condition else { continue };
+        let is_comparison = matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge);
+        if is_comparison && (compares_null(left) || compares_null(right)) { return true }
+        let (at, value, op) = match (column(left), literal(right), column(right), literal(left)) {
+            (Some(at), Some(Literal::Int(n)), ..) => (at, n, *op),
+            (_, _, Some(at), Some(Literal::Int(n))) => (at, n, match op {
+                BinaryOp::Lt => BinaryOp::Gt,
+                BinaryOp::Le => BinaryOp::Ge,
+                BinaryOp::Gt => BinaryOp::Lt,
+                BinaryOp::Ge => BinaryOp::Le,
+                other => *other,
+            }),
+            _ => continue,
+        };
+        // Between two whole numbers there can be a decimal.
+        let (low, high) = match op {
+            BinaryOp::Eq => (value, value),
+            BinaryOp::Gt | BinaryOp::Ge => (value, i128::MAX),
+            BinaryOp::Lt | BinaryOp::Le => (i128::MIN, value),
+            _ => continue,
+        };
+        match ranges.iter_mut().find(|(column, ..)| *column == at) {
+            Some((_, from, to)) => (*from, *to) = ((*from).max(low), (*to).min(high)),
+            None => ranges.push((at, low, high)),
+        }
+    }
+    ranges.iter().any(|(_, low, high)| low > high)
+}
+
+/// Part of a SQL text between two parentheses.
+#[derive(Default)]
+struct Part {
+    varies: bool,
+    calls: Vec<(usize, usize)>,
+}
+
+struct Scanner<'s> {
+    sql: &'s str,
+    at: usize,
+    /// Only the conditions of joins count, and not the relations.
+    joins: bool,
+}
+
+/// These functions neither fail nor change.
+const SAFE: [&str; 24] = [
+    "coalesce", "ifnull", "nullif", "cast", "trim", "ltrim", "rtrim", "upper", "lower", "length", "tsql_upper", "tsql_lower",
+    "tsql_len", "tsql_reverse", "tsql_getdate", "tsql_getutcdate", "tsql_sysdatetime", "tsql_sysdatetimeoffset", "tsql_db_name",
+    "tsql_datalength", "tsql_charindex", "tsql_dec_cmp", "tsql_guid_key", "tsql_concat_typed",
+];
+const OTHER: [&str; 12] = ["abs", "replace", "substr", "round", "hex", "char", "unicode", "instr", "sign", "printf", "min", "max"];
+/// These change with each call, or belong to a row or to a state of the session.
+const VARIES: [&str; 26] = [
+    "newid", "next_seq", "identity", "running", "missing", "udf", "mstvf", "row_free", "object", "err_512", "tablesample", "crypt",
+    "null_seen", "cursor", "maxrec", "trigger", "eventdata", "definition", "catalog", "columns_updated", "sum_", "avg_", "agg",
+    "period_start", "percentile", "applock",
+];
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+impl Scanner<'_> {
+    fn quoted(&mut self, quote: u8) {
+        let bytes = self.sql.as_bytes();
+        self.at += 1;
+        while self.at < bytes.len() && bytes[self.at] != quote {
+            self.at += 1;
+        }
+        self.at += 1;
+    }
+
+    /// Read up to the closing parenthesis, or to the END of a CASE.
+    fn part(&mut self, in_case: bool, mut counts: bool) -> Part {
+        let bytes = self.sql.as_bytes();
+        let mut part = Part::default();
+        let mut query = false;
+        while self.at < bytes.len() {
+            match bytes[self.at] {
+                b')' => break,
+                b'\'' => self.quoted(b'\''),
+                b'"' => {
+                    self.quoted(b'"');
+                    part.varies = true;
+                }
+                b'(' => {
+                    let inner = self.group(counts);
+                    part.varies |= inner.varies;
+                    part.calls.extend(inner.calls);
+                }
+                b',' => {
+                    if self.joins { counts = false }
+                    self.at += 1;
+                }
+                byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                    let start = self.at;
+                    while self.at < bytes.len() && is_word(bytes[self.at]) {
+                        self.at += 1;
+                    }
+                    let word = self.sql[start..self.at].to_ascii_lowercase();
+                    match word.as_str() {
+                        "end" if in_case => return part,
+                        "case" => {
+                            let case = self.part(true, counts);
+                            if case.varies {
+                                part.varies = true;
+                            } else if counts && !case.calls.is_empty() {
+                                part.calls.push((start, self.at));
+                            }
+                        }
+                        "select" | "with" => query = true,
+                        "collate" => {
+                            self.at += 1;
+                            while self.at < bytes.len() && is_word(bytes[self.at]) {
+                                self.at += 1;
+                            }
+                        }
+                        "on" => counts = true,
+                        "join" => if self.joins { counts = false },
+                        "null" | "and" | "or" | "not" | "is" | "in" | "between" | "like" | "escape" | "when" | "then" | "else"
+                        | "as" | "integer" | "real" | "text" | "blob" | "numeric" | "asc" | "desc" | "nulls" | "first" | "last"
+                        | "distinct" | "group" | "order" | "by" | "having" | "where" | "end" => {}
+                        "exists" => part.varies = true,
+                        _ if self.called() => {
+                            let name = word;
+                            while bytes[self.at] != b'(' { self.at += 1 }
+                            let inner = self.group(counts);
+                            let known = name.starts_with("tsql_") || SAFE.contains(&name.as_str()) || OTHER.contains(&name.as_str());
+                            if !known || VARIES.iter().any(|v| name.contains(v)) {
+                                part.varies = true;
+                                part.calls.extend(inner.calls);
+                            } else if inner.varies {
+                                part.varies = true;
+                                // COALESCE looks at an argument only if the ones before are NULL.
+                                // The guard for NOT NULL columns is in small letters.
+                                if !["COALESCE", "NULLIF"].iter().any(|lazy| self.sql[start..].starts_with(lazy)) {
+                                    part.calls.extend(inner.calls);
+                                }
+                            } else if counts && (!SAFE.contains(&name.as_str()) || !inner.calls.is_empty()) {
+                                part.calls.push((start, self.at));
+                            }
+                        }
+                        _ => part.varies = true,
+                    }
+                }
+                _ => self.at += 1,
+            }
+        }
+        if query {
+            // The query has collected its own constants.
+            return Part { varies: true, calls: Vec::new() };
+        }
+        part
+    }
+
+    fn called(&self) -> bool {
+        self.sql[self.at..].trim_start().starts_with('(')
+    }
+
+    fn group(&mut self, counts: bool) -> Part {
+        self.at += 1;
+        let part = self.part(false, counts);
+        self.at += 1;
+        part
+    }
+}
+
+fn scan(sql: &str, joins: bool) -> Part {
+    Scanner { sql, at: 0, joins }.part(false, !joins)
+}
+
+/// The calls that read no column, each as large as possible.
+fn constants(sql: &str) -> Vec<String> {
+    if !sql.contains('(') { return Vec::new() }
+    scan(sql, false).calls.into_iter().map(|(from, to)| sql[from..to.min(sql.len())].to_owned()).collect()
+}
+
+fn join_constants(sql: &str) -> Vec<String> {
+    if !sql.contains(" ON ") { return Vec::new() }
+    scan(sql, true).calls.into_iter().map(|(from, to)| sql[from..to.min(sql.len())].to_owned()).collect()
+}
+
+fn is_constant(sql: &str) -> bool {
+    !scan(sql, false).varies
+}
+
+fn last_slot(sql: &str) -> usize {
+    sql.split('?').skip(1).map(|rest| {
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        rest[..end].parse().unwrap_or(0)
+    }).max().unwrap_or(0)
+}
+
+/// Whether a value of a later execution can change the constants.
+pub fn depends_on_variables(sql: &str, origins: &[BoundParamOrigin]) -> bool {
+    sql.split('?').skip(1).any(|rest| {
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        rest[..end].parse::<usize>().ok().and_then(|slot| origins.get(slot.checked_sub(1)?))
+            .is_some_and(|origin| matches!(origin, BoundParamOrigin::Var(_)))
+    })
+}
+
+/// A whole number that keeps its type or gets a wider one. This is by far the
+/// most common conversion.
+fn always_fits(sql: &str, params: &[SqlValue]) -> bool {
+    let Some(rest) = sql.strip_prefix("tsql_convert(") else { return false };
+    let mut args = rest.splitn(3, ", ");
+    let (Some(target), Some(value)) = (args.next(), args.next()) else { return false };
+    let slot = |arg: &str| arg.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()).and_then(|n| params.get(n.checked_sub(1)?));
+    let target = match (target.strip_prefix('\''), slot(target)) {
+        (Some(name), _) => name.trim_end_matches('\''),
+        (None, Some(SqlValue::String(name))) => name.as_str(),
+        _ => return false,
+    };
+    let rank = match slot(value) {
+        Some(SqlValue::Null) => 0,
+        Some(SqlValue::Bit(_) | SqlValue::TinyInt(_)) => 1,
+        Some(SqlValue::SmallInt(_)) => 2,
+        Some(SqlValue::Int(_)) => 3,
+        Some(SqlValue::BigInt(_)) => 4,
+        _ => return false,
+    };
+    rank <= match target {
+        "TINYINT" => 1,
+        "SMALLINT" => 2,
+        "INT" => 3,
+        "BIGINT" => 4,
+        _ => return false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_call_without_a_column_counts() {
+        for (sql, expected) in [
+            (r#"tsql_checked_int(tsql_idiv(?1, ?2, 0)) AS "k""#, vec!["tsql_checked_int(tsql_idiv(?1, ?2, 0))"]),
+            (r#"tsql_checked_int((("w"."c") + (tsql_convert(?2, ?1, 0, 0, '~VARCHAR(1)'))))"#, vec!["tsql_convert(?2, ?1, 0, 0, '~VARCHAR(1)')"]),
+            (r#"(("w"."c") = (tsql_idiv(?1, ?2, 0))) AND (("w"."d") = (?3))"#, vec!["tsql_idiv(?1, ?2, 0)"]),
+            (r#"CASE WHEN "c" THEN tsql_idiv(?1, ?2, 0) END"#, vec![]),
+            ("(CASE (?1) WHEN 1 THEN (tsql_idiv(?2, ?3, 0)) END)", vec!["CASE (?1) WHEN 1 THEN (tsql_idiv(?2, ?3, 0)) END"]),
+            (r#"COALESCE("c", tsql_idiv(?2, ?3, 0))"#, vec![]),
+            (r#"ifnull("c", tsql_idiv(?2, ?3, 0))"#, vec!["tsql_idiv(?2, ?3, 0)"]),
+            (r#""a" = coalesce(tsql_idiv(?2, ?3, 0), tsql_missing('t.a'))"#, vec!["tsql_idiv(?2, ?3, 0)"]),
+            ("(SELECT tsql_idiv(?2, ?3, 0))", vec![]),
+            ("(tsql_convert(?2, ?1, 0, 0, '~INT') COLLATE SQL_Latin1_General_CP1_CI_AS)", vec!["tsql_convert(?2, ?1, 0, 0, '~INT')"]),
+            ("SUM(tsql_idiv(?2, ?3, 0))", vec!["tsql_idiv(?2, ?3, 0)"]),
+            ("tsql_newid()", vec![]),
+            ("tsql_idiv(tsql_eval_scalar_udf(?1), ?2, 0)", vec![]),
+        ] {
+            assert_eq!(constants(sql), expected, "{sql}");
+        }
+        assert_eq!(join_constants(r#""a" JOIN json_each(tsql_x(?1)) AS "e" ON (("e"."r") = (tsql_y(?2)))"#), ["tsql_y(?2)"]);
+    }
+}

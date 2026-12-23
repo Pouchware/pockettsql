@@ -220,6 +220,8 @@ fn lower_apply_derived(
             ctx,
         ));
     }
+    let single = matches!(query.body, SetExpr::Query(_));
+    ctx.startup.unread = single;
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
     let names = relation_names(alias, columns, &sub.columns)?;
     ctx.record_projection(alias, &names, &sub.projection_semantics);
@@ -227,7 +229,11 @@ fn lower_apply_derived(
     let cols = sub.columns.iter().zip(names)
         .map(|(c, name)| (name, c.sql_type.clone(), c.nullable))
         .collect::<Vec<_>>();
-    Ok(wrap_inner_subquery_apply(&sql, &cols, alias, ctx))
+    let (sql, scope) = wrap_inner_subquery_apply(&sql, &cols, alias, ctx);
+    if single {
+        ctx.startup.name_columns(&scope);
+    }
+    Ok((sql, scope))
 }
 
 fn wrap_inner_subquery_apply(
@@ -955,10 +961,15 @@ fn lower_table_source(
             ctx.has_volatile_sysvar |= m.foreign;
             let time = system_time.clone().or_else(|| ctx.view_time.clone());
             let outer = std::mem::replace(&mut ctx.view_time, time);
+            ctx.startup.unread = matches!(cv.query.body, SetExpr::Query(_));
             let sub = lower_select_with_ctx(&cv.query, ctx);
             ctx.view_time = outer;
             let qual = alias.as_deref().unwrap_or(tbl);
-            expose_query(sub?, qual, &cv.columns, ctx)
+            let (sql, scope) = expose_query(sub?, qual, &cv.columns, ctx)?;
+            if matches!(cv.query.body, SetExpr::Query(_)) {
+                ctx.startup.name_columns(&scope);
+            }
+            Ok((sql, scope))
         }
     }
 }
@@ -1024,8 +1035,14 @@ fn lower_derived_table(
         }];
         return Ok((sql, scope));
     }
+    let single = matches!(query.body, SetExpr::Query(_));
+    ctx.startup.unread = single;
     let sub = lower_select_with_ctx(query, ctx)?;
-    expose_query(sub, alias, columns, ctx)
+    let (sql, scope) = expose_query(sub, alias, columns, ctx)?;
+    if single {
+        ctx.startup.name_columns(&scope);
+    }
+    Ok((sql, scope))
 }
 
 // SQLite addresses duplicate labels by implementation-defined suffixes.

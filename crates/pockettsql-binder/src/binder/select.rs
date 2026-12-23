@@ -55,6 +55,7 @@ pub fn bind_select_into(
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
+    bound.startup = ctx.startup.finish(&bound.params);
     if stmt.body.into_target().is_some() && bound.columns.iter().any(|column| column.name.is_empty()) {
         return Err(SqlError::new(1038, 15, 5, concat!(
             "An object or column name is missing or empty. For SELECT INTO statements, verify each column has a name. ",
@@ -329,6 +330,7 @@ pub(super) fn lower_ctes_into_prefix(
             arms.into_iter().fold(lsql, |sql, arm| format!("{sql} UNION ALL {arm}"))
         } else {
             ctx.natural_order = reader.is_some_and(|stmt| super::natural_order::passes_order(stmt, Some(&cte.name)));
+            ctx.startup.unread = matches!(cte.query.body, SetExpr::Query(_));
             let sub = lower_select_with_ctx(&cte.query, ctx)?;
             let names = relation_names(&cte.name, &cte.columns, &sub.columns)?;
             let cols: Vec<ScopeColumn> = sub
@@ -685,9 +687,11 @@ fn lower_select(
             has_volatile_sysvar: false,
             columns,
             projection_semantics,
+            startup: None,
         });
     }
 
+    ctx.startup.add_order(&order_clause);
     sql.push_str(&order_clause);
 
     if let Some(off) = &stmt.offset {
@@ -730,6 +734,7 @@ fn lower_select(
         has_volatile_sysvar: false,
         columns,
         projection_semantics,
+        startup: None,
     })
 }
 
@@ -1592,6 +1597,7 @@ fn lower_group_branch(
     expanded: bool,
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
+    let mark = ctx.startup.enter();
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
@@ -1652,6 +1658,7 @@ fn lower_group_branch(
     let restricted = ungrouped.is_some();
     ctx.ungrouped.extend(ungrouped);
     let mut proj_sqls = Vec::new();
+    let relations_end = ctx.startup.len();
     // Keep source expressions aligned with expanded wildcard columns.
     let mut rank_keys = (rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx))).then(Vec::new);
     let mut out_cols = Vec::new();
@@ -1838,6 +1845,7 @@ fn lower_group_branch(
         }
     }
 
+    let subqueries = ctx.startup.split(relations_end);
     let mut stage = None;
     if let Some(keys) = rank_keys {
         let mut rank = RankStage::new(out_cols.len());
@@ -1913,12 +1921,15 @@ fn lower_group_branch(
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
 
+    let filter = where_parts.join(" AND ");
+    let mut groups = String::new();
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
             gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.sort_key()?.sql);
         }
-        sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
+        groups = gs.join(", ");
+        sql.push_str(&format!(" GROUP BY {groups}"));
     }
 
     ctx.grouping = output_group;
@@ -1926,7 +1937,13 @@ fn lower_group_branch(
         ctx.ungrouped.extend(ungrouped.map(grouping::Ungrouped::in_having));
         let bh = lower_in(Clause::Having, h, ctx, &expr_scope)?;
         sql.push_str(&format!(" HAVING {}", bh.sql));
+        groups.push_str(" HAVING ");
+        groups.push_str(&bh.sql);
     }
+    ctx.end_level(mark, &super::startup::Level {
+        query: q, tables: &local_aliases, scope: &expr_scope, from: &from_parts, filter: &filter, projection: &proj_sqls, groups: &groups,
+        more: outer_order_by.iter().any(|o| !matches!(o.expr, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) | Expr::Int(_))),
+    }, subqueries)?;
 
     if let Some(rank) = stage {
         sql = rank.apply(sql, q.top.as_ref())?;

@@ -596,7 +596,8 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         query_hints: Default::default(),
     };
     let sel = select(vec![SelectItem::Wildcard]);
-    let bound = bind_select(&sel, sess.conn(), sess)?;
+    // The star reads columns that the statement does not use.
+    let bound = pockettsql_binder::BoundQuery { startup: None, ..bind_select(&sel, sess.conn(), sess)? };
     let mut qualifiers = Vec::with_capacity(bound.columns.len());
     for name in &names {
         let count = if names.len() == 1 { bound.columns.len() } else {

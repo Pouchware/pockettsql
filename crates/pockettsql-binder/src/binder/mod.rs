@@ -42,6 +42,8 @@ pub use row_limit::RowLimit;
 mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
+pub(crate) mod startup;
+pub use startup::{depends_on_variables, may_have_constants};
 mod temp_catalog;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
@@ -401,6 +403,7 @@ pub struct BindContext<'a> {
     pub(crate) in_projection: bool,
     /// GROUP BY ALL moved a condition with a subquery into the aggregates.
     pub(crate) aggregates_filter: bool,
+    pub(crate) startup: startup::Startup,
 }
 
 impl<'a> BindContext<'a> {
@@ -458,6 +461,7 @@ impl<'a> BindContext<'a> {
             running: None,
             clause: Clause::Select,
             in_projection: false,
+            startup: Default::default(),
             aggregates_filter: false,
         }
     }
@@ -796,6 +800,8 @@ pub struct BoundQuery {
     pub has_volatile_sysvar: bool,
     pub columns: Vec<ColumnMeta>,
     pub projection_semantics: Vec<ProjectionSemantics>,
+    /// Evaluates the constants of the statement, before it runs.
+    pub startup: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -846,6 +852,8 @@ pub struct BoundWrite {
     /// Only literal assignments proven representable without evaluating SQL.
     pub assignments_fit: bool,
     pub track_identity: bool,
+    /// See [`BoundQuery::startup`].
+    pub startup: Option<Box<str>>,
 }
 // Internal positional CTEs must not shadow a caller's CTE or outer alias.
 // Use one more underscore than any existing occurrence of this prefix.

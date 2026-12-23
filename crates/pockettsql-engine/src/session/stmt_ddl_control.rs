@@ -1258,6 +1258,28 @@ impl Session {
         self.read_bound_query_on(bound, None)
     }
 
+    /// Evaluate the constants of a statement before it reads a row. An error
+    /// in one of them ends the statement also if no row matches.
+    pub(super) fn evaluate_constants(
+        &self, startup: Option<&str>, params: &[SqlValue], conn: &Connection,
+    ) -> Result<(), SqlError> {
+        let Some(sql) = startup else { return Ok(()) };
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| self.map_sqlite_err(e))?;
+        let used = stmt.parameter_count();
+        let values = params.iter().take(used).map(sql_value_to_sqlite_param);
+        let mut rows = stmt.query(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
+        rows.next().map_err(|e| self.map_sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// Whether a plan can be kept without evaluating its constants each time.
+    pub(super) fn constants_hold(
+        &self, startup: Option<&str>, params: &[SqlValue], origins: &[pockettsql_binder::BoundParamOrigin],
+    ) -> bool {
+        startup.is_none_or(|sql| !pockettsql_binder::depends_on_variables(sql, origins)
+            && self.evaluate_constants(Some(sql), params, &self.conn).is_ok())
+    }
+
     pub(super) fn read_bound_query_on(
         &mut self,
         bound: &pockettsql_binder::BoundQuery,
@@ -1265,6 +1287,10 @@ impl Session {
     ) -> Result<(ResultSet, Option<SqlError>), SqlError> {
         if self.has_staged_ops() {
             self.materialize_tx_to_sqlite()?;
+        }
+        if let Err(error) = self.evaluate_constants(bound.startup.as_deref(), &bound.params, reader.unwrap_or(&self.conn)) {
+            // The client gets the columns before the error.
+            return Ok((ResultSet { columns: bound.columns.clone(), rows: Vec::new() }, Some(error)));
         }
         let mut stmt = reader.unwrap_or(&self.conn)
             .prepare_cached(&bound.sql)
@@ -1336,6 +1362,7 @@ impl Session {
             .map(sql_value_to_sqlite_param)
             .collect();
 
+        self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         let autocommit = self.transaction.depth() == 0;
         let touched = std::mem::take(&mut self.statement_rows);
         if self.cancel_flag.load(Ordering::Acquire) {
@@ -1619,6 +1646,10 @@ impl Session {
     ) -> Result<SqlValue, SqlError> {
         if matches!(expected, Some(SqlType::SqlVariant)) {
             pockettsql_types::variant::validate_source(&bound.columns[0].sql_type, false)?;
+        }
+        // The server stops at the first row of a condition, and finds no error there.
+        if expected.is_some_and(|ty| *ty != SqlType::Bit) {
+            self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         }
         let mut stmt = self
             .conn

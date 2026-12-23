@@ -2,6 +2,7 @@ use pockettsql_types::collation::Name;
 use super::from::select_body_has_into;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
+use super::startup::takes_no_row;
 use pockettsql_catalog::schema::HistoryWrite;
 
 /// Only these operands can be projected for diagnostics without re-running
@@ -190,7 +191,9 @@ pub fn bind_insert_with_identity(
 
     let track_identity = cols.iter().any(|c| c.is_identity);
 
+    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
     Ok(BoundWrite {
+        startup,
         single_input,
         sql,
         params: ctx.params,
@@ -420,6 +423,9 @@ fn lower_insert_source(
                 proj.push(required_value(value, src.nullable, tgt, meta, ctx));
             }
 
+            if matches!(sel.body, SetExpr::Query(_)) {
+                ctx.startup.add_converted(&aliases, &proj);
+            }
             proj.extend(omitted_defaults);
             let name = private_cte_name("__pql_insert", &sub.sql);
             let limit = insert_limit(stmt, ctx, InsertCardinality::Relation(&name))?;
@@ -470,7 +476,7 @@ pub fn bind_insert_transition(
         sql: format!("WITH {name}({}) AS ({source}) SELECT {} FROM {name}",
             names.join(", "), projection.join(", ")),
         params: ctx.params, param_origins: ctx.param_origins,
-        has_volatile_sysvar: ctx.has_volatile_sysvar, projection_semantics: vec![ProjectionSemantics::default(); columns.len()], columns,
+        has_volatile_sysvar: ctx.has_volatile_sysvar, projection_semantics: vec![ProjectionSemantics::default(); columns.len()], columns, startup: None,
     })
 }
 
@@ -651,13 +657,15 @@ impl SetList {
     }
 
     pub(super) fn plan(
-        self, rows: &UpdateRows<'_>, target_sql: String, target: TableMeta, ctx: BindContext<'_>,
+        self, rows: &UpdateRows<'_>, target_sql: String, target: TableMeta, mut ctx: BindContext<'_>,
     ) -> Result<RowPlan, SqlError> {
+        ctx.startup.add_order(&self.steps.iter().chain(&self.values).map(String::as_str).collect::<Vec<_>>().join(", "));
         let UpdateRows { prefix, key, from, filter, source } = rows;
         // SQLite evaluates result columns from left to right.
         let list = std::iter::once((*key).to_owned()).chain(self.steps.iter().cloned()).chain(self.values.iter().cloned())
             .chain(source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>().join(", ");
         Ok(RowPlan {
+            startup: ctx.startup.finish(&ctx.params),
             sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
             params: ctx.params,
             key: target.storage_rowid()?,
@@ -731,6 +739,9 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         encrypted: enc_cols.keys().cloned().collect(),
     };
     let sets = SetList::bind(stmt, false, &set_target, &scope, &mut ctx, find)?;
+    let set_subqueries = ctx.startup.split(0);
+    let set_values = sets.values.join(", ");
+    let mut filter = String::new();
 
     let target_oid = target_meta.object_id;
     let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta.clone())], &scope, &mut ctx)?;
@@ -743,6 +754,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         let mut sub_where = Vec::new();
         if let Some(w) = &stmt.where_clause {
             let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
+            filter.clone_from(&bw.sql);
             sub_where.push(bw.sql);
         }
         sub_where.extend(rls_conds);
@@ -755,6 +767,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         let mut w_parts = Vec::new();
         if let Some(w) = &stmt.where_clause {
             let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
+            filter.clone_from(&bw.sql);
             w_parts.push(bw.sql);
         }
         w_parts.extend(rls_conds);
@@ -763,9 +776,11 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         }
     }
 
+    let mut returned = String::new();
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
         let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
+        returned.clone_from(&ret_sql);
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
@@ -774,8 +789,11 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     } else {
         Vec::new()
     };
+    ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &set_values, &returned], set_subqueries)?;
+    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
 
     Ok(BoundWrite {
+        startup,
         single_input: None,
         sql,
         params: ctx.params,
@@ -835,8 +853,9 @@ pub fn bind_delete(
         .collect();
 
     let target_oid = target_meta.object_id;
-    let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
+    let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta.clone())], &scope, &mut ctx)?;
     let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
+    let mut filter = String::new();
     let rc = ctx.vars.rowcount_limit();
     if stmt.top.is_some() || rc > 0 {
         let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
@@ -844,6 +863,7 @@ pub fn bind_delete(
         let mut sub_where = Vec::new();
         if let Some(w) = &stmt.where_clause {
             let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
+            filter.clone_from(&bw.sql);
             sub_where.push(bw.sql);
         }
         sub_where.extend(rls_conds);
@@ -856,6 +876,7 @@ pub fn bind_delete(
         let mut w_parts = Vec::new();
         if let Some(w) = &stmt.where_clause {
             let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
+            filter.clone_from(&bw.sql);
             w_parts.push(bw.sql);
         }
         w_parts.extend(rls_conds);
@@ -864,9 +885,11 @@ pub fn bind_delete(
         }
     }
 
+    let mut returned = String::new();
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
         let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
+        returned.clone_from(&ret_sql);
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
@@ -875,8 +898,11 @@ pub fn bind_delete(
     } else {
         Vec::new()
     };
+    ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &returned], Vec::new())?;
+    let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.startup.finish(&ctx.params) };
 
     Ok(BoundWrite {
+        startup,
         single_input: None,
         sql,
         params: ctx.params,

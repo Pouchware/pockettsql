@@ -47,8 +47,16 @@ pub fn try_plan_and_execute(
     };
     // The types of a computed column come from the binder. A plan that would
     // send another type leaves the statement to the regular path.
-    let bound = if computes_columns(eff) {
-        let Ok(bound) = pockettsql_binder::bind_select(eff, conn, vars) else { return Ok(None) };
+    let computes = computes_columns(eff);
+    let mut bound = None;
+    if computes || pockettsql_binder::may_have_constants(eff) {
+        let Ok(query) = pockettsql_binder::bind_select(eff, conn, vars) else { return Ok(None) };
+        // The regular path reports a constant that fails.
+        if !constants_work(&query, conn) { return Ok(None) }
+        bound = Some(query);
+    }
+    let bound = if computes {
+        let Some(bound) = bound else { return Ok(None) };
         let PhysicalPlan::Project { items, .. } = &plan else { return Ok(None) };
         if bound.columns.len() != items.len()
             || bound.columns.iter().zip(items).any(|(column, (_, planned))| column.sql_type != planned.sql_type)
@@ -64,6 +72,16 @@ pub fn try_plan_and_execute(
         column.nullable = bound.nullable;
     }
     Ok(Some(rs))
+}
+
+fn constants_work(bound: &pockettsql_binder::BoundQuery, conn: &Connection) -> bool {
+    let Some(sql) = bound.startup.as_deref() else { return true };
+    (|| {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let used = stmt.parameter_count();
+        let values = bound.params.iter().take(used).map(pockettsql_binder::sql_value_to_sqlite_param);
+        stmt.query_row(rusqlite::params_from_iter(values), |_| Ok(()))
+    })().is_ok()
 }
 
 /// Whether the select list has more than columns and stars.

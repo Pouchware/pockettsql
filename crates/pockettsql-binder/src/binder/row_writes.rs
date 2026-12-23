@@ -19,6 +19,8 @@ pub struct RowPlan {
     /// `/*order*/` marks the place of an index hint when only the target is read.
     pub sql: String,
     pub params: Vec<SqlValue>,
+    /// See [`BoundQuery::startup`].
+    pub startup: Option<Box<str>>,
     pub target: TableMeta,
     pub key: &'static str,
     pub(super) target_sql: String,
@@ -669,6 +671,7 @@ impl Statement<'_> {
         };
         let (prefix, _) = lower_ctes_into_prefix(&ctes, None, ctx)?;
         let first = ctx.table_aliases.len();
+        let mark = ctx.startup.enter();
         let (mut parts, mut scope) = (Vec::new(), Vec::new());
         for entry in &from {
             let (sql, columns) = lower_table_ref(entry, ctx, &[])?;
@@ -694,6 +697,11 @@ impl Statement<'_> {
             sql.push_str(" /*order*/");
         }
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let tables = ctx.table_aliases[first..].to_vec();
+        let query = QuerySpec { from, where_clause: self.filter.cloned(), top: self.top.cloned(), ..Default::default() };
+        ctx.end_level(mark, &super::startup::Level {
+            query: &query, tables: &tables, scope: &scope, from: &parts, filter: &filter, projection: &[], groups: "", more: true,
+        }, Vec::new())?;
         let source = self.output.map(|out| source_columns(out, &qualifier, &access, &scope)).unwrap_or_default();
         Ok(Rows { access, prefix, from: sql, key, filter, scope, source })
     }
@@ -805,6 +813,7 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
     Ok(RowPlan {
         sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        startup: ctx.startup.finish(&ctx.params),
         params: ctx.params,
         key: rows.access.base.table.storage_rowid()?,
         visible: visible(&rows.access),

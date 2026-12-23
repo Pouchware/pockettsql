@@ -847,6 +847,8 @@ fn lower_value(
                 (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
                     && l.sql_type.is_numeric() && r.sql_type.is_numeric());
 
+            let given = [&l, &r].map(|side| (side.sql_type.clone(), side.nullable));
+
             // Normalize string literal compared against UniqueIdentifier
             if matches!(l.sql_type, SqlType::UniqueIdentifier) && r.sql_type.is_string() {
                 if let Expr::String { value, .. } = right.as_ref()
@@ -898,10 +900,13 @@ fn lower_value(
                             _ => return Err(SqlError::internal("Invalid approximate operation")),
                         };
                         let single = u8::from(ty == SqlType::Real);
+                        // An operand that the result type holds exactly cannot give NULL.
+                        let exact = |from: &SqlType| *from == ty || matches!(from, SqlType::Real | SqlType::TinyInt | SqlType::SmallInt)
+                            || *from == SqlType::Int && ty == SqlType::Float;
                         return Ok(BoundExpr {
                             sql: format!("tsql_approx({}, {}, '{symbol}', {single})", l.sql, r.sql),
+                            nullable: given.iter().any(|(from, nullable)| *nullable || !exact(from)),
                             sql_type: ty,
-                            nullable: true,
                         });
                     }
                 }

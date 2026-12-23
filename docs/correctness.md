@@ -5364,3 +5364,21 @@ it. Measured with SQL Server 2022 on small tables, and applied to queries withou
 Known differences: joins, `UNION`, `CUBE` and `GROUPING SETS`; tables of some thousand rows, where the
 server uses hashing; an index hint; a table whose clustered index was dropped. `TOP` with a condition on
 an index can be slower than before, because the rows are sorted first.
+
+## Random queries compared with the server
+
+8,000 random queries (joins, `APPLY`, subqueries, grouping sets, windows and set operators, all with
+`ORDER BY`) were run on SQL Server 2022 and on this engine. They showed these faults, all corrected:
+
+- `GROUP BY ()`, `ROLLUP`, `CUBE` and `GROUPING SETS` over no rows returned a total. The server returns no
+  row; only an aggregate without `GROUP BY` returns one.
+- `NOT BETWEEN` in a joined query dropped the row when one bound is NULL and the other bound already
+  shows that the value lies outside.
+- `COALESCE` is nullable if any argument is, except after a leading constant that needs no conversion.
+- Arithmetic of `float` and `real`, `ROUND`, `FLOOR`, `CEILING` and `SIGN` are not nullable when their operands
+  are not, unless an operand needs a conversion that can fail.
+- An integer constant in a set operation with a decimal is as wide as its digits.
+
+Known differences: which of two equal texts stands for its group (173 queries); the presence of message
+8153, which depends on the plan of the server (about 130); the last digit of an `AVG` of `float`, which
+depends on the order of the additions (1); an error that the server reports twice (1).

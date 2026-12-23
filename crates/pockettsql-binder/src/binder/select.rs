@@ -814,6 +814,18 @@ fn normalize_set_operand(
         projection.join(", "), aliases.join(", "))
 }
 
+/// The expression that an operand of UNION, INTERSECT or EXCEPT returns.
+fn set_item(operand: &SetExpr, at: usize) -> Option<&Expr> {
+    let SetExpr::Query(q) = operand else { return None };
+    if q.projection.iter().any(|item| !matches!(item, SelectItem::Expr { .. })) {
+        return None;
+    }
+    match q.projection.get(at)? {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
 fn lower_set_expr(
     set_expr: &SetExpr,
     ctx: &mut BindContext<'_>,
@@ -876,9 +888,22 @@ fn lower_set_expr(
                     ty.sql_server_name())));
             }
             let mut lcols = left_cols.clone();
-            for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
+            let mut rcols = rcols;
+            for (at, (lc, rc)) in lcols.iter_mut().zip(rcols.iter_mut()).enumerate() {
                 type_pair::check(type_pair::Operation::Branch, &lc.sql_type, &rc.sql_type)?;
-                let ty = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
+                let mut types = [lc.sql_type.clone(), rc.sql_type.clone()];
+                if let (Some(l), Some(r)) = (set_item(left, at), set_item(right, at)) {
+                    crate::expr::fit_integer_literals([l, r], &mut types);
+                }
+                if *op != SetOp::Union {
+                    // The conversion of a constant, or of a decimal to float, can give NULL.
+                    let approximate = |ty: &SqlType| matches!(ty, SqlType::Float | SqlType::Real);
+                    let decimal = |ty: &SqlType| matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. });
+                    lc.nullable |= decimal(&types[0]) && approximate(&types[1]) || *op == SetOp::Except && types[0] != lc.sql_type;
+                    rc.nullable |= decimal(&types[1]) && approximate(&types[0]) || types[1] != rc.sql_type;
+                }
+                let [ty, other] = types;
+                let ty = crate::expr::widen_set_type(ty, &other);
                 if *op == SetOp::Intersect {
                     lc.nullable &= rc.nullable;
                 }
@@ -1031,6 +1056,23 @@ fn copied_identity(q: &QuerySpec, aliases: &[(String, TableMeta)], projection: &
     Some(CopiedIdentity { ordinal, seed: id.identity_seed, increment: id.identity_increment })
 }
 
+/// The condition of HAVING for a group that has at least one row.
+fn with_rows(having: Option<&Expr>) -> Expr {
+    let count = Expr::FunctionCall {
+        name: ObjectName { parts: vec!["COUNT_BIG".into()] },
+        distinct: false,
+        args: vec![FunctionArg::Star],
+        within_group: None,
+        over: None,
+        ignore_nulls: false,
+    };
+    let filled = Expr::BinaryOp { op: BinaryOp::Gt, left: Box::new(count), right: Box::new(Expr::Int("0".into())) };
+    match having {
+        Some(condition) => Expr::BinaryOp { op: BinaryOp::And, left: Box::new(filled), right: Box::new(condition.clone()) },
+        None => filled,
+    }
+}
+
 fn lower_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
@@ -1091,6 +1133,8 @@ fn lower_query_spec(
         let mut first_end = first_param;
         for (idx, active_set) in sets.iter().enumerate() {
             sub_q.group_by.clone_from(active_set);
+            // The total of no rows is no row, unlike without GROUP BY.
+            sub_q.having = if active_set.is_empty() { Some(with_rows(q.having.as_ref())) } else { q.having.clone() };
             let outer_params = ctx.repeated_params.replace(first_param..first_end);
             let branch = lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true, false);
             ctx.repeated_params = outer_params;

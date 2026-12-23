@@ -482,7 +482,9 @@ fn lower_call_body(
     let mut nullable_argument = false;
     let mut nullable_iif_branch = false;
     let mut first_nullable = true;
-    let mut coalesce_nullable = None;
+    // Whether one of the values can be NULL, and the type of a leading constant.
+    let mut coalesce_nullable = false;
+    let mut coalesce_constant = None;
     for (position, a) in args.iter().enumerate() {
         match a {
             FunctionArg::Star => {
@@ -511,7 +513,13 @@ fn lower_call_body(
                         input = expr;
                     }
                     if !matches!(input, Expr::Null) {
-                        coalesce_nullable.get_or_insert(be.nullable);
+                        coalesce_nullable |= be.nullable;
+                        let constant = match e {
+                            Expr::Unary { op: UnaryOp::Minus | UnaryOp::Plus, expr } => expr,
+                            other => other,
+                        };
+                        let constant = matches!(constant, Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Money(_) | Expr::Binary(_));
+                        coalesce_constant.get_or_insert(constant.then(|| be.sql_type.clone()));
                     }
                 }
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
@@ -1087,9 +1095,16 @@ fn lower_call_body(
             let packed = arg_types.contains(&SqlType::SqlVariant) && arg_types.iter().any(|ty| *ty != SqlType::SqlVariant);
             super::convert_branches(&mut arg_sqls, &mut arg_types)?;
             let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
-            let result = conditional_result(
-                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, packed || fitted || coalesce_nullable.unwrap_or(true),
+            let mut result = conditional_result(
+                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, packed || fitted || coalesce_nullable,
             );
+            // The server sees that a constant ends the search, unless it converts the constant.
+            if !packed && let Some(Some(ty)) = &coalesce_constant
+                && (*ty == result.sql_type || ty.is_string() && result.sql_type.is_string()
+                    || ty.is_decimal() && arg_types.iter().all(SqlType::is_decimal))
+            {
+                result.nullable = false;
+            }
             let values = args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None,
             });
@@ -1770,6 +1785,8 @@ fn lower_call_body(
         },
         "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" | "SIGN" => {
             let mut input = arg_types.first().cloned().unwrap_or(SqlType::Float);
+            // Only these can overflow or fail to convert.
+            let nullable = nullable_argument || matches!(fn_upper.as_str(), "ABS" | "POWER") || !input.is_numeric();
             if input.is_string() || input == SqlType::Null {
                 arg_sqls[0] = super::branch_sql(std::mem::take(&mut arg_sqls[0]), &input, &SqlType::Float);
                 input = SqlType::Float;
@@ -1823,7 +1840,7 @@ fn lower_call_body(
             } else {
                 checked_integer(sql, &ty)
             };
-            BoundExpr { sql, sql_type: ty, nullable: true }
+            BoundExpr { sql, sql_type: ty, nullable }
         }
         "XACT_STATE" => {
             let idx = ctx.bind_xact_state()?;

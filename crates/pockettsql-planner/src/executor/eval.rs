@@ -269,13 +269,17 @@ pub fn eval_expr(
             let v = eval_expr(expr, row, schema, vars)?;
             let l = eval_expr(low, row, schema, vars)?;
             let h = eval_expr(high, row, schema, vars)?;
-            if v.is_null() || l.is_null() || h.is_null() {
+            if v.is_null() {
                 return Ok(SqlValue::Null);
             }
             let collation = schema.col_collation(expr);
-            let inside = compare_sql_values(&v, &l, collation)? != Ordering::Less
-                && compare_sql_values(&v, &h, collation)? != Ordering::Greater;
-            Ok(SqlValue::Bit(if *negated { !inside } else { inside }))
+            // One bound is enough to know that the value lies outside.
+            let outside = !l.is_null() && compare_sql_values(&v, &l, collation)? == Ordering::Less
+                || !h.is_null() && compare_sql_values(&v, &h, collation)? == Ordering::Greater;
+            if !outside && (l.is_null() || h.is_null()) {
+                return Ok(SqlValue::Null);
+            }
+            Ok(SqlValue::Bit(outside == *negated))
         }
         Expr::InList {
             expr,

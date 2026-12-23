@@ -46,11 +46,13 @@ fn cube_preserves_input_rows_distinguishes_real_nulls_and_orders_bits() {
 }
 #[test]
 fn grand_total_is_a_single_group_even_without_visible_aggregates() {
-    for filter in ["", "WHERE qty < 0"] {
+    // SQL Server 2022 returns no total for grouping sets over no rows.
+    let total = vec![SqlValue::Null, SqlValue::Int(1)];
+    for (filter, expected) in [("", vec![total]), ("WHERE qty < 0", vec![])] {
         let rs = query(&format!(
             "SELECT plant, GROUPING_ID(plant) AS flag FROM production {filter} GROUP BY ROLLUP(plant) HAVING GROUPING(plant)=1"
         ));
-        assert_eq!(rs.rows, vec![vec![SqlValue::Null, SqlValue::Int(1)]]);
+        assert_eq!(rs.rows, expected, "{filter}");
     }
 }
 #[test]
@@ -119,7 +121,7 @@ fn grouping_products_keep_composite_keys_and_duplicate_groups() {
         vec![vec![I(1), I(1), I(2)], vec![I(2), I(1), I(1)]]
     );
     let rs = query("SELECT COUNT(*) AS n FROM production WHERE qty=0 GROUP BY ()");
-    assert_eq!(rs.rows, vec![vec![I(0)]]);
+    assert!(rs.rows.is_empty());
 }
 
 #[test]

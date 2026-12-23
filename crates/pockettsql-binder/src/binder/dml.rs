@@ -116,6 +116,7 @@ pub fn bind_insert_with_identity(
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id)?;
 
     ctx.store_rows();
+    ctx.startup.returns = stmt.output.is_some();
     let (source, target_cols) = lower_insert_source(stmt, &cols, meta, &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
     // Only primitive operands are safe to project again on a failed write.
@@ -143,6 +144,7 @@ pub fn bind_insert_with_identity(
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
+        if matches!(stmt.source, InsertSource::Select(_)) { ctx.startup.add_returned(&ret_sql) }
         returning = format!(" RETURNING {ret_sql}");
         ret_cols
     } else {
@@ -666,6 +668,7 @@ impl SetList {
         let list = std::iter::once((*key).to_owned()).chain(self.steps.iter().cloned()).chain(self.values.iter().cloned())
             .chain(source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>().join(", ");
         Ok(RowPlan {
+            evaluates_output: false,
             startup: ctx.finish_write(&target, Some(stmt))?,
             sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
             params: ctx.params,
@@ -794,6 +797,8 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     } else {
         Vec::new()
     };
+    // The server computes the list of TOP (1) when it has the row.
+    if takes_one_row(stmt.top.as_ref()) { returned.clear() }
     ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &set_values, &returned], set_subqueries)?;
     let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.finish_write(&target_meta, Some(stmt))? };
 
@@ -903,6 +908,8 @@ pub fn bind_delete(
     } else {
         Vec::new()
     };
+    // The server computes the list of TOP (1) when it has the row.
+    if takes_one_row(stmt.top.as_ref()) { returned.clear() }
     ctx.end_write(&target_meta, &target_qual, &scope, stmt.where_clause.as_ref(), &[&filter, &returned], Vec::new())?;
     let startup = if takes_no_row(stmt.top.as_ref()) { None } else { ctx.finish_write(&target_meta, None)? };
 

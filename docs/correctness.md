@@ -5426,8 +5426,10 @@ The server does not evaluate the constants
   that it refers to, and in a DELETE from the table that it refers to. The same holds for an UPDATE of one table that
   gives a column of a unique index a value computed from a column, or a column of the clustered key a number.
 
-Known differences: a `MERGE` with one action, the `OUTPUT` list of a write, `APPLY (VALUES …)` and a conversion that `UNION`
-adds do not evaluate their constants first. The server gives 8152 for some
+The constants of an `OUTPUT` list follow the same rules, and also come first in `INSERT … SELECT`. A `MERGE` evaluates those of ON
+and OUTPUT, and those of SET or VALUES if it has one WHEN clause. It never evaluates the constants of a condition after WHEN.
+
+Known differences: `APPLY (VALUES …)`, a conversion that `UNION` adds, and `INSERT … SELECT … OUTPUT` into a table with a trigger do not evaluate their constants first. The server gives 8152 for some
 constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A condition
 on the rows of `VALUES` can still fail for a constant next to it, and never fails before the first row. A cursor
 fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true.

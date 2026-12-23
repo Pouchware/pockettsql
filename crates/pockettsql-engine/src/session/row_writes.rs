@@ -84,6 +84,11 @@ fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
     name.parts.len() == 1 && ctes.iter().any(|c| c.name.same_name(name.table_name()))
 }
 
+/// The same list, for the client.
+fn listed(output: &Option<pockettsql_parser::OutputClause>) -> Option<pockettsql_parser::OutputClause> {
+    output.as_ref().map(|out| pockettsql_parser::OutputClause { into_table: None, client: Vec::new(), ..out.clone() })
+}
+
 impl Session {
     pub(super) fn update_target(&self, upd: &UpdateStmt) -> Result<WriteTarget, SqlError> {
         let columns = updated_columns(upd);
@@ -390,6 +395,7 @@ impl Session {
         };
         self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
+        self.output_constants(output.as_ref(), rows, || bind_update(&UpdateStmt { output: listed(&upd.output), ..upd.clone() }, &self.conn, self))?;
         let images = match self.update_images(table, &bound) {
             Err(error) => self.update_again(upd, rows, &bound, error, cascades.is_empty())?,
             images => images?,
@@ -442,6 +448,21 @@ impl Session {
         }
     }
 
+    /// The binder decides whether a write of one table evaluates the constants
+    /// of OUTPUT first, and the plan decides it for a join.
+    fn output_constants(
+        &self, output: Option<&TransitionOutput>, rows: Option<&Evaluated<'_>>,
+        bind: impl FnOnce() -> Result<pockettsql_binder::BoundWrite, SqlError>,
+    ) -> Result<(), SqlError> {
+        let Some(output) = output else { return Ok(()) };
+        match rows {
+            Some(rows) if rows.plan.evaluates_output => output.evaluate_constants(self),
+            Some(_) => Ok(()),
+            // A view has its own errors.
+            None => bind().map_or(Ok(()), |bound| self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)),
+        }
+    }
+
     fn write_output(
         &self, output: Option<&pockettsql_parser::OutputClause>, table: &TableMeta, event: TriggerEvent, has_triggers: bool,
         shown: &str, rows: Option<&Evaluated<'_>>,
@@ -463,6 +484,7 @@ impl Session {
                 .ok_or_else(|| SqlError::invalid_column(name))?.validate_update(|| view.full_name(&self.current_db()))?;
         }
         let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), view, TriggerEvent::Update, shown, None)?;
+        self.output_constants(projection.as_ref(), None, || bind_update(&UpdateStmt { output: listed(&upd.output), ..upd.clone() }, &self.conn, self))?;
         let select = |assignments: Option<&[(String, Expr)]>| build_target_select(
             &upd.target, upd.alias.as_deref(), &upd.from, &upd.ctes, &upd.where_clause, upd.top.as_ref(), &view.columns, assignments);
         let mut images = select(None)?;
@@ -625,6 +647,7 @@ impl Session {
         if let Some((view, triggers)) = &target.instead_of {
             let projection = TransitionOutput::for_trigger(
                 self, del.output.as_ref(), view, TriggerEvent::Delete, &target.shown, None)?;
+            self.output_constants(projection.as_ref(), None, || bind_delete(&DeleteStmt { output: listed(&del.output), ..del.clone() }, &self.conn, self))?;
             let select = build_target_select(
                 &del.target, del.alias.as_deref(), &del.from, &del.ctes, &del.where_clause, del.top.as_ref(), &view.columns, None)?;
             let deleted = self.run_bound_query(&bind_select(&select, &self.conn, self)?)?.rows;
@@ -671,6 +694,8 @@ impl Session {
         };
         let output = self.write_output(del.output.as_ref(), table, TriggerEvent::Delete, has_triggers, &target.shown, rows)?;
         let bound = bind(self, None)?;
+        self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
+        self.output_constants(output.as_ref(), rows, || bind(self, listed(&del.output)))?;
         let (keys, deleted) = self.deleted_images(table, &bound)?;
         let cascaded = self.cascaded_rows(cascades)?;
         self.rowcount = deleted.len() as i32;

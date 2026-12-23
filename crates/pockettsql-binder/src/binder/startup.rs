@@ -20,6 +20,8 @@ pub(crate) struct Startup {
     pub(crate) lazy: u32,
     /// Another query decides whether it reads the next select list.
     pub(crate) unread: bool,
+    /// OUTPUT can add constants to those of the source.
+    pub(super) returns: bool,
     found: Vec<String>,
     /// Constants of a derived table: how a query reads the column, and the SQL.
     columns: Vec<(String, String)>,
@@ -63,6 +65,11 @@ pub(crate) fn is_lazy(expr: &Expr) -> bool {
 }
 
 impl Startup {
+    /// Whether the last query evaluates its constants first.
+    pub(super) fn counts(&self) -> bool {
+        self.last.is_some()
+    }
+
     pub(super) fn enter(&mut self) -> Mark {
         Mark { unread: std::mem::take(&mut self.unread), found: self.found.len(), columns: self.columns.len() }
     }
@@ -101,6 +108,11 @@ impl Startup {
             // An operator binds less than the call around it.
             self.found.extend(constants(&value.replace(alias, &format!("({source})"))));
         }
+    }
+
+    /// Add the OUTPUT list of an INSERT that reads a query.
+    pub(super) fn add_returned(&mut self, list: &str) {
+        if self.counts() { self.found.extend(constants(list)) }
     }
 
     /// One query that evaluates everything in order.
@@ -157,7 +169,7 @@ impl BindContext<'_> {
         let reads = !level.query.from.is_empty();
         let mut counts = reads;
         let converted = self.startup.projected.iter().any(Option::is_some);
-        if reads && (!before.is_empty() || !after.is_empty() || level.more || converted || !columns.is_empty()) {
+        if reads && (!before.is_empty() || !after.is_empty() || level.more || self.startup.returns || converted || !columns.is_empty()) {
             counts = !finds_one_row(level.query, level.tables, &conditions, self.conn)?;
         }
         if counts {
@@ -764,6 +776,24 @@ fn join_constants(sql: &str) -> Vec<String> {
 
 fn is_constant(sql: &str) -> bool {
     !scan(sql, false).varies
+}
+
+/// The constants of an OUTPUT list that reads the row from the first slots.
+pub fn output_constants(list: &[String], row_slots: usize, params: &[SqlValue]) -> Option<Box<str>> {
+    let mut startup = Startup::default();
+    for sql in list {
+        let mut text = String::with_capacity(sql.len());
+        for (at, part) in sql.split('?').enumerate() {
+            let end = part.bytes().take_while(u8::is_ascii_digit).count();
+            match part[..end].parse::<usize>() {
+                // A column, and not the value of a constant.
+                Ok(slot) if at > 0 && slot <= row_slots => { text.push_str("\"c\""); text.push_str(&part[end..]) }
+                _ => { if at > 0 { text.push('?') } text.push_str(part) }
+            }
+        }
+        startup.found.extend(constants(&text));
+    }
+    startup.finish(params)
 }
 
 fn last_slot(sql: &str) -> usize {

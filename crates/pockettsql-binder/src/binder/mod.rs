@@ -43,7 +43,7 @@ mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
 pub(crate) mod startup;
-pub use startup::{depends_on_variables, may_have_constants};
+pub use startup::{depends_on_variables, may_have_constants, output_constants};
 mod temp_catalog;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};

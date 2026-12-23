@@ -18,6 +18,8 @@ pub(crate) struct TransitionOutput {
     columns: Vec<ColumnMeta>,
     into: Option<BoundOutputInto>,
     rows: Vec<Vec<SqlValue>>,
+    startup: Option<Box<str>>,
+    params: Vec<SqlValue>,
 }
 
 pub(crate) fn output_without_into(target: &str) -> SqlError {
@@ -158,7 +160,10 @@ impl TransitionOutput {
             .conn()
             .prepare_cached(&sql)
             .map_err(|e| session.map_err(e))?;
+        let startup = pockettsql_binder::binder::output_constants(&projections, fixed, &ctx.params);
         Ok(Self {
+            params: if startup.is_some() { ctx.params.clone() } else { Vec::new() },
+            startup,
             sql,
             columns,
             into,
@@ -166,6 +171,11 @@ impl TransitionOutput {
             width: target.len(),
             rows: Vec::new(),
         })
+    }
+
+    /// Fail on a constant of the list before the first row.
+    pub(crate) fn evaluate_constants(&self, session: &Session) -> Result<(), SqlError> {
+        session.evaluate_constants(self.startup.as_deref(), &self.params, session.conn())
     }
 
     pub(crate) fn for_trigger(

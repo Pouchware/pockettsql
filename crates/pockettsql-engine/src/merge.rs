@@ -374,6 +374,9 @@ fn execute_merge_inner(
     let mut output = m.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
         sess, out, tgt_meta, Some((&source.columns, m)), None, None, visible.as_deref(),
     )).transpose()?;
+    if evaluate_constants(sess, m, target)? && let Some(output) = &output {
+        output.evaluate_constants(sess)?;
+    }
 
     let target_scope = target.scope(false);
     // Use the same target policy for the match and anti-join. Filtering
@@ -557,6 +560,77 @@ fn execute_merge_inner(
     Ok(())
 }
 
+/// The server evaluates the constants of ON first, and those of SET or VALUES
+/// if there is one action. The query with the same join knows the exceptions.
+/// Returns whether this holds for the constants of OUTPUT too.
+fn evaluate_constants(sess: &Session, m: &MergeStmt, target: &Target<'_>) -> Result<bool, SqlError> {
+    let item = |expr: Expr| SelectItem::Expr { expr, alias: None };
+    let converted = |name: &String, expr: &Expr| {
+        let column = target.table.columns.iter().find(|c| c.name.same_name(name))?;
+        (!matches!(expr, Expr::Default)).then(|| item(Expr::Cast {
+            expr: Box::new(expr.clone()), sql_type: column.sql_type.clone(), is_try: false,
+        }))
+    };
+    // The first item tells whether the constants count.
+    let marker = Expr::Cast { expr: Box::new(Expr::String { value: "1".into(), is_unicode: false }), sql_type: SqlType::Int, is_try: false };
+    let mut projection = vec![item(marker)];
+    match m.when_clauses.as_slice() {
+        [MergeWhen::Matched { action: MergeMatchedAction::Update(sets), .. }
+        | MergeWhen::NotMatchedBySource { action: MergeMatchedAction::Update(sets), .. }] =>
+            projection.extend(sets.iter().filter_map(|(name, expr)| converted(name, expr))),
+        [MergeWhen::NotMatchedByTarget { columns, values, .. }] => {
+            let names: Vec<String> = if columns.is_empty() {
+                target.table.columns.iter().filter(|c| !c.is_identity && !c.is_computed && !c.hidden).map(|c| c.name.clone()).collect()
+            } else {
+                columns.clone()
+            };
+            projection.extend(names.iter().zip(values).filter_map(|(name, expr)| converted(name, expr)));
+        }
+        _ => {}
+    }
+    let source = match &m.source {
+        TableFactor::Nested(inner) => (**inner).clone(),
+        factor => TableRef { factor: factor.clone(), joins: Vec::new() },
+    };
+    let written = TableRef {
+        factor: TableFactor::Table { name: m.target.clone(), alias: Some(target.alias.to_owned()), hints: Vec::new(), system_time: None, tablesample: None }, joins: Vec::new(),
+    };
+    let one = m.top.as_ref().is_some_and(|top| !top.percent && matches!(&*top.expr, Expr::Int(n) if n == "0" || n == "1"));
+    if one { return Ok(false) }
+    let select = merge_select(m, projection, vec![written, source], Some(m.on.clone()));
+    // MERGE has its own errors for names.
+    let Ok(bound) = bind_select(&select, sess.conn(), sess) else { return Ok(false) };
+    sess.evaluate_constants(bound.startup.as_deref(), &bound.params, sess.conn())?;
+    Ok(bound.startup.is_some())
+}
+
+fn merge_select(m: &MergeStmt, projection: Vec<SelectItem>, from: Vec<TableRef>, where_clause: Option<Expr>) -> SelectStmt {
+    SelectStmt {
+        ctes: m.ctes.clone(),
+        xml_namespaces: Vec::new(),
+        body: SetExpr::Query(QuerySpec {
+            distinct: false,
+            top: None,
+            projection,
+            into: None,
+            from,
+            where_clause,
+            group_by: Vec::new(),
+            group_by_sets: None,
+            group_all: false,
+            having: None,
+            window_defs: Vec::new(),
+        }),
+        order_by: Vec::new(),
+        offset: None,
+        fetch: None,
+        for_json: None,
+        for_xml: None,
+        max_recursion: m.max_recursion,
+        query_hints: Default::default(),
+    }
+}
+
 fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
     let table = match &m.source {
         TableFactor::Nested(inner) => (**inner).clone(),
@@ -571,30 +645,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
         TableFactor::Nested(_) => String::new(),
     };
     let names: Vec<String> = table.relations().into_iter().map(name).collect();
-    let select = |projection: Vec<SelectItem>| SelectStmt {
-        ctes: m.ctes.clone(),
-        xml_namespaces: Vec::new(),
-        body: SetExpr::Query(QuerySpec {
-            distinct: false,
-            top: None,
-            projection,
-            into: None,
-            from: vec![table.clone()],
-            where_clause: None,
-            group_by: Vec::new(),
-            group_by_sets: None,
-            group_all: false,
-            having: None,
-            window_defs: Vec::new(),
-        }),
-        order_by: Vec::new(),
-        offset: None,
-        fetch: None,
-        for_json: None,
-        for_xml: None,
-        max_recursion: m.max_recursion,
-        query_hints: Default::default(),
-    };
+    let select = |projection: Vec<SelectItem>| merge_select(m, projection, vec![table.clone()], None);
     let sel = select(vec![SelectItem::Wildcard]);
     // The star reads columns that the statement does not use.
     let bound = pockettsql_binder::BoundQuery { startup: None, ..bind_select(&sel, sess.conn(), sess)? };

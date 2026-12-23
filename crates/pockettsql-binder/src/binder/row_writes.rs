@@ -9,6 +9,7 @@ use super::from::lower_table_ref;
 use super::group_windows::children;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
+use super::startup::takes_one_row;
 use pockettsql_catalog::schema::HistoryWrite;
 
 /// The rows of an UPDATE or DELETE. SQL Server evaluates each row in turn:
@@ -21,6 +22,8 @@ pub struct RowPlan {
     pub params: Vec<SqlValue>,
     /// See [`BoundQuery::startup`].
     pub startup: Option<Box<str>>,
+    /// Whether the constants of OUTPUT are evaluated first too.
+    pub evaluates_output: bool,
     pub target: TableMeta,
     pub key: &'static str,
     pub(super) target_sql: String,
@@ -772,6 +775,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         hints: &stmt.hints,
     };
     let rows = read.read(Some(&updated_columns(stmt)), &mut ctx)?;
+    let evaluates_output = ctx.startup.counts() && !takes_one_row(stmt.top.as_ref());
     if let Some(out) = &stmt.output {
         check_new_columns(out, &rows.access)?;
     }
@@ -788,6 +792,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         prefix: &rows.prefix, key: &rows.key, from: &rows.from, filter: &rows.filter, source: &rows.source,
     }, rows.access.sql.clone(), table.clone(), ctx, stmt)?;
     plan.visible = visible(&rows.access);
+    plan.evaluates_output = evaluates_output;
     Ok(plan)
 }
 
@@ -809,10 +814,12 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
         hints: &stmt.hints,
     };
     let rows = read.read(None, &mut ctx)?;
+    let evaluates_output = ctx.startup.counts() && !takes_one_row(stmt.top.as_ref());
     rows.access.base.table.accepts(HistoryWrite::Delete, || vars.current_database())?;
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
     Ok(RowPlan {
         sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        evaluates_output,
         startup: ctx.finish_write(&rows.access.base.table, None)?,
         params: ctx.params,
         key: rows.access.base.table.storage_rowid()?,

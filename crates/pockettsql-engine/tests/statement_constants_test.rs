@@ -166,3 +166,44 @@ fn count_of_a_constant_counts_the_rows() {
     }
     assert_eq!(value("SELECT COUNT(1/0) FROM dbo.cc GROUP BY c"), Err(8134));
 }
+
+#[test]
+fn an_output_list_evaluates_its_constants_first() {
+    let into = "DECLARE @t table(a int); ";
+    check(&[
+        ("DELETE dbo.w OUTPUT 1/0 WHERE id > 7", 8134),
+        ("DECLARE @z int = 0; UPDATE dbo.w SET c = 1 OUTPUT 1/@z WHERE id > 7", 8134),
+        (&format!("{into}UPDATE dbo.w SET c = 1 OUTPUT 1/0 INTO @t WHERE id > 7"), 8134),
+        (&format!("{into}UPDATE dbo.w SET c = 1 OUTPUT inserted.id INTO @t OUTPUT 1/0 WHERE id > 7"), 8134),
+        ("DELETE w OUTPUT deleted.id + 1/0 FROM dbo.w w JOIN dbo.e e ON e.q = w.id AND w.id > 7", 8134),
+        ("INSERT dbo.e(q) OUTPUT 1/0 SELECT id FROM dbo.w WHERE id > 7", 8134),
+        ("INSERT dbo.e(q) OUTPUT 1/0 SELECT id FROM dbo.w WHERE id = 7", 0),
+        ("DELETE dbo.w OUTPUT 1/0 WHERE id = 7", 0),
+        ("DELETE dbo.w OUTPUT 1/0 WHERE 1 = 0", 0),
+        ("DELETE TOP (1) dbo.w OUTPUT 1/0 WHERE id > 7", 0),
+        ("DELETE dbo.w OUTPUT CASE WHEN deleted.id > 9 THEN 1/0 END WHERE id > 7", 0),
+    ]);
+}
+
+#[test]
+fn a_merge_with_one_action_evaluates_its_constants_first() {
+    const NONE: &str = "MERGE dbo.e t USING (SELECT * FROM dbo.w WHERE id > 7) s ON t.q = s.id";
+    let merge = |rest: &str| format!("{NONE} {rest};");
+    for (rest, number) in [
+        ("WHEN MATCHED THEN UPDATE SET q = 1/0", 8134),
+        ("WHEN MATCHED THEN UPDATE SET q = 'x'", 245),
+        ("WHEN NOT MATCHED THEN INSERT(q) VALUES (1/0)", 8134),
+        ("WHEN MATCHED THEN DELETE OUTPUT 1/0", 8134),
+        ("AND t.q = 1/0 WHEN MATCHED THEN DELETE", 8134),
+        ("AND t.q = 1/0 WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT(q) VALUES (s.id)", 8134),
+        ("WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT(q) VALUES (s.id) OUTPUT 1/0", 8134),
+        ("WHEN MATCHED THEN UPDATE SET q = 1/0 WHEN NOT MATCHED THEN INSERT(q) VALUES (s.id)", 0),
+        ("WHEN MATCHED AND s.id = 1/0 THEN DELETE", 0),
+        ("AND 1 = 0 WHEN MATCHED THEN DELETE OUTPUT 1/0", 0),
+        ("WHEN MATCHED THEN UPDATE SET q = CASE WHEN s.id > 9 THEN 1/0 END", 0),
+    ] {
+        check(&[(&merge(rest), number)]);
+    }
+    check(&[("MERGE dbo.w t USING (VALUES (7)) s(q) ON t.id = s.q WHEN MATCHED THEN UPDATE SET c = 1/0;", 0),
+        ("MERGE TOP (1) dbo.e t USING dbo.w s ON t.q = s.id + 90 WHEN MATCHED THEN DELETE OUTPUT 1/0;", 0)]);
+}

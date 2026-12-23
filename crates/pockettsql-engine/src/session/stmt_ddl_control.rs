@@ -1260,7 +1260,7 @@ impl Session {
 
     /// Evaluate the constants of a statement before it reads a row. An error
     /// in one of them ends the statement also if no row matches.
-    pub(super) fn evaluate_constants(
+    pub(crate) fn evaluate_constants(
         &self, startup: Option<&str>, params: &[SqlValue], conn: &Connection,
     ) -> Result<(), SqlError> {
         let Some(sql) = startup else { return Ok(()) };

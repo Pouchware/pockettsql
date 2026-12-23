@@ -5400,7 +5400,7 @@ synonyms and sequences in queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE`. It 
 - A `MERGE` without its semicolon fails with 10713. This engine accepted it.
 
 Known differences: `IDENT_SEED` and similar functions of a view give the values of its table on the server;
-`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there, and 0 for a system object or a column that
+`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there, and 0 for a column that
 does not exist (1 here); `sys.all_columns` has no columns of system views here.
 
 ## Options of functions, CREATE SCHEMA, DROP TYPE and sequences
@@ -5416,6 +5416,27 @@ Measured with SQL Server 2022:
 
 Known differences: a column of a table does not keep its type from `DROP TYPE`; message 11729 about the size of the
 cache of a sequence is missing.
+
+## System objects in the catalog
+
+The names, ids and columns of the 2518 system objects of SQL Server 2022, of the 110 system objects in an empty
+database, and the rows of `master.dbo.spt_values` are part of the engine. `sys.objects`, `sys.columns`, `sys.all_*`,
+`sys.system_*`, `sysobjects`, `syscolumns`, `OBJECT_ID`, `OBJECT_NAME`, `COL_NAME` and `OBJECTPROPERTY` use them, so
+queries that take many rows from these views to make numbers give the same count as the server. An object in these lists
+can still be one that the engine does not have.
+
+A window with `ORDER BY (SELECT NULL)`, a variable or the like reads the rows in the order of the index that the server
+scans.
+
+Known differences:
+
+- The system tables in `sys.objects` have negative ids here (3 to 98 on the server), and every version shows the list of
+  2022. Their indexes are missing in `sys.indexes`, and `spt_values` in `sys.tables` of `master`.
+- `sys.all_columns` has 2286 rows on the server whose object no view shows. They are missing here.
+- `create_date` of system objects is a constant.
+- An UPDATE through a derived table with such a window numbers the rows in the order of the clustered index.
+- With an ORDER BY of the query itself the server can choose another index for such a window.
+- `WHERE n <= 10` on the numbers of billions of rows reads all of them. `TOP (10)` does not.
 
 ## Random queries compared with the server
 

@@ -1,0 +1,292 @@
+//! The objects that SQL Server itself has in every database, and the rows of
+//! `master.dbo.spt_values`, as read-only virtual tables. The lists were read
+//! from SQL Server 2022.
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::{CStr, c_int};
+use std::sync::LazyLock;
+
+use rusqlite::types::{Null, ValueRef};
+use rusqlite::vtab::{
+    Context, Filters, IndexConstraintOp, IndexInfo, Module, VTab, VTabConfig, VTabConnection, VTabCursor,
+};
+use rusqlite::{Connection, Error, Result, ffi};
+
+use super::{reg_det, value_ref_to_string};
+
+struct SystemObject {
+    id: i64,
+    schema_id: i64,
+    kind: &'static str,
+    parent: i64,
+    /// `sys.objects` shows it, and not `sys.system_objects`.
+    in_database: bool,
+    name: &'static str,
+    /// The type and the name.
+    columns: Vec<(usize, &'static str)>,
+}
+
+struct SystemObjects {
+    /// system_type_id, user_type_id, max_length, precision, scale, collation,
+    /// nullable, ANSI padded, identity, computed.
+    types: Vec<Vec<&'static str>>,
+    /// In the order of the ids.
+    objects: Vec<SystemObject>,
+    /// The schema and the name in lower case.
+    names: HashMap<(i64, String), usize>,
+}
+
+fn number(text: &str) -> i64 {
+    text.parse().unwrap_or_default()
+}
+
+static SYSTEM: LazyLock<SystemObjects> = LazyLock::new(|| {
+    let mut lines = include_str!("../schema/system_objects.txt").lines();
+    let count = lines.next().map_or(0, number);
+    let types = lines.by_ref().take(count as usize).map(|line| line.split('|').collect()).collect();
+    let mut objects = Vec::new();
+    for line in lines {
+        let mut fields = line.split('\t');
+        let head: Vec<&str> = fields.next().unwrap_or_default().splitn(6, '|').collect();
+        let [id, schema, kind, parent, place, name] = head[..] else { continue };
+        let columns = fields.filter_map(|field| {
+            let (ty, name) = field.split_once(':')?;
+            Some((number(ty) as usize, name))
+        }).collect();
+        objects.push(SystemObject {
+            id: number(id), schema_id: number(schema), kind, parent: number(parent), in_database: place == "d", name, columns,
+        });
+    }
+    let names = objects.iter().enumerate().map(|(i, o)| ((o.schema_id, o.name.to_ascii_lowercase()), i)).collect();
+    SystemObjects { types, objects, names }
+});
+
+/// type, number, low, high, status and name.
+type SptValue = (&'static str, i64, Option<i64>, Option<i64>, Option<i64>, Option<&'static str>);
+
+static SPT_VALUES: LazyLock<Vec<SptValue>> = LazyLock::new(|| {
+    let optional = |text: &str| (text != "?").then(|| number(text));
+    let listed = include_str!("../schema/spt_values.txt").lines().filter_map(|line| {
+        let mut fields = line.rsplitn(6, '|');
+        let (status, high, low) = (fields.next()?, fields.next()?, fields.next()?);
+        let (kind, value, name) = (fields.next()?, fields.next()?, fields.next()?);
+        Some((kind, number(value), optional(low), optional(high), optional(status), (name != "?NULL").then_some(name)))
+    });
+    listed.chain((0..2048).map(|n| ("P", n, Some(n / 8 + 1), Some(1 << (n % 8)), Some(0), None))).collect()
+});
+
+const DBO: i64 = 1;
+const INFORMATION_SCHEMA: i64 = 3;
+const SYS: i64 = 4;
+
+/// The object with this name. Without a schema and in `dbo`, only some system
+/// objects are found.
+fn find(schema: Option<&str>, name: &str) -> Option<&'static SystemObject> {
+    let name = name.to_ascii_lowercase();
+    let schema_id = match schema.map(str::to_ascii_lowercase).as_deref() {
+        Some("sys") => SYS,
+        Some("information_schema") => INFORMATION_SCHEMA,
+        Some("dbo") if name.starts_with("sp_") || name.starts_with("sys") => DBO,
+        None if ["sp_", "sys", "xp_", "fn_"].iter().any(|start| name.starts_with(start)) => DBO,
+        _ => return None,
+    };
+    let in_dbo = schema_id == DBO;
+    let object = &SYSTEM.objects[*SYSTEM.names.get(&(if in_dbo { SYS } else { schema_id }, name))?];
+    // Only the views of old versions, not `sys.system_objects`.
+    let hidden = object.in_database || object.name.starts_with("system_") || object.name == "syscscontainers";
+    (!in_dbo || !hidden).then_some(object)
+}
+
+fn by_id(id: i64) -> Option<&'static SystemObject> {
+    SYSTEM.objects.binary_search_by_key(&id, |object| object.id).ok().map(|at| &SYSTEM.objects[at])
+}
+
+pub(super) fn register(conn: &Connection) -> Result<()> {
+    const MODULE: Module<Listing> = Module::eponymous_only_module();
+    conn.create_module(c"tsql_system_objects", &MODULE, Some(Kind::Objects))?;
+    conn.create_module(c"tsql_system_columns", &MODULE, Some(Kind::Columns))?;
+    conn.create_module(c"tsql_spt_values", &MODULE, Some(Kind::SptValues))?;
+    // (schema, name, type or NULL)
+    reg_det(conn, "tsql_system_object_id", 3, |ctx| {
+        let text = |i| match ctx.get_raw(i) {
+            ValueRef::Null => None,
+            value => Some(value_ref_to_string(value)),
+        };
+        let Some(name) = text(1) else { return Ok(None) };
+        Ok(find(text(0).as_deref(), &name)
+            .filter(|object| text(2).is_none_or(|kind| object.kind.eq_ignore_ascii_case(kind.trim_end())))
+            .map(|object| object.id))
+    })?;
+    reg_det(conn, "tsql_system_object_name", 1, |ctx| {
+        let ValueRef::Integer(id) = ctx.get_raw(0) else { return Ok(None) };
+        Ok(by_id(id).map(|object| object.name))
+    })?;
+    reg_det(conn, "tsql_system_object_schema", 1, |ctx| {
+        let ValueRef::Integer(id) = ctx.get_raw(0) else { return Ok(None) };
+        Ok(by_id(id).map(|object| match object.schema_id {
+            DBO => "dbo",
+            INFORMATION_SCHEMA => "INFORMATION_SCHEMA",
+            _ => "sys",
+        }))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Objects,
+    Columns,
+    SptValues,
+}
+
+#[repr(C)]
+struct Listing {
+    /// SQLite requires it to be first.
+    base: ffi::sqlite3_vtab,
+    kind: Kind,
+}
+// SAFETY: the base holds no state of its own, and SQLite serialises its use.
+unsafe impl Send for Listing {}
+
+// SAFETY: `base` is the first field of a `repr(C)` struct.
+unsafe impl VTab for Listing {
+    type Aux = Kind;
+    type Cursor<'a> = ListingCursor;
+
+    fn connect(
+        db: &mut VTabConnection, aux: Option<&Kind>, module: &str, _database: &str, _table: &str, _args: &[&str],
+    ) -> Result<(Cow<'static, CStr>, Self)> {
+        db.config(VTabConfig::Innocuous)?;
+        let kind = *aux.ok_or_else(|| Error::ModuleError(format!("{module} has no kind")))?;
+        let shape = match kind {
+            Kind::Objects => c"CREATE TABLE x(object_id INTEGER, schema_id INTEGER, type TEXT, name TEXT, parent_object_id INTEGER,
+                in_database INTEGER)",
+            Kind::Columns => c"CREATE TABLE x(object_id INTEGER, column_id INTEGER, name TEXT, in_database INTEGER,
+                system_type_id INTEGER, user_type_id INTEGER, max_length INTEGER, precision INTEGER, scale INTEGER,
+                collation_name TEXT, is_nullable INTEGER, is_ansi_padded INTEGER, is_identity INTEGER, is_computed INTEGER)",
+            Kind::SptValues => c"CREATE TABLE x(type TEXT, number INTEGER, low INTEGER, high INTEGER, status INTEGER, name TEXT)",
+        };
+        Ok((Cow::Borrowed(shape), Self { base: ffi::sqlite3_vtab::default(), kind }))
+    }
+
+    /// Only the lookup of one object by its id is faster than a scan.
+    fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
+        let by_id = self.kind != Kind::SptValues;
+        let found = info.constraints().position(|constraint| by_id && constraint.is_usable() && constraint.column() == 0
+            && constraint.operator() == IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ);
+        if let Some(at) = found {
+            info.constraint_usage(at).set_argv_index(1);
+            info.set_idx_num(1);
+        }
+        let rows = match (found, self.kind) {
+            (Some(_), Kind::Columns) => 8,
+            (Some(_), _) => 1,
+            (None, Kind::Columns) => 12_000,
+            (None, _) => 2_600,
+        };
+        info.set_estimated_cost(rows as f64);
+        info.set_estimated_rows(rows);
+        Ok(true)
+    }
+
+    fn open(&self) -> Result<ListingCursor> {
+        Ok(ListingCursor { base: ffi::sqlite3_vtab_cursor::default(), kind: self.kind, at: 0, end: 0, column: 0, row: 0 })
+    }
+}
+
+#[repr(C)]
+struct ListingCursor {
+    /// SQLite requires it to be first.
+    base: ffi::sqlite3_vtab_cursor,
+    kind: Kind,
+    at: usize,
+    end: usize,
+    /// The place in the columns of the object.
+    column: usize,
+    row: i64,
+}
+
+impl ListingCursor {
+    fn skip_objects_without_columns(&mut self) {
+        while self.kind == Kind::Columns && self.at < self.end && self.column >= SYSTEM.objects[self.at].columns.len() {
+            self.at += 1;
+            self.column = 0;
+        }
+    }
+}
+
+// SAFETY: `base` is the first field of a `repr(C)` struct.
+unsafe impl VTabCursor for ListingCursor {
+    fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
+        (self.at, self.column, self.row) = (0, 0, 1);
+        self.end = if self.kind == Kind::SptValues { SPT_VALUES.len() } else { SYSTEM.objects.len() };
+        if idx_num == 1 {
+            // SQLite checks the condition again, so any other type can scan.
+            match args.iter().next() {
+                Some(ValueRef::Integer(id)) => match SYSTEM.objects.binary_search_by_key(&id, |object| object.id) {
+                    Ok(at) => (self.at, self.end) = (at, at + 1),
+                    Err(_) => self.end = 0,
+                },
+                Some(ValueRef::Null) => self.end = 0,
+                _ => {}
+            }
+        }
+        self.skip_objects_without_columns();
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        self.row += 1;
+        if self.kind == Kind::Columns {
+            self.column += 1;
+            self.skip_objects_without_columns();
+        } else {
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    fn eof(&self) -> bool {
+        self.at >= self.end
+    }
+
+    fn column(&self, ctx: &mut Context, column: c_int) -> Result<()> {
+        if self.kind == Kind::SptValues {
+            let (kind, number, low, high, status, name) = &SPT_VALUES[self.at];
+            return match column {
+                0 => ctx.set_result(kind),
+                1 => ctx.set_result(number),
+                2 => ctx.set_result(low),
+                3 => ctx.set_result(high),
+                4 => ctx.set_result(status),
+                _ => ctx.set_result(name),
+            };
+        }
+        let object = &SYSTEM.objects[self.at];
+        if self.kind == Kind::Objects {
+            return match column {
+                0 => ctx.set_result(&object.id),
+                1 => ctx.set_result(&object.schema_id),
+                2 => ctx.set_result(&object.kind),
+                3 => ctx.set_result(&object.name),
+                4 => ctx.set_result(&object.parent),
+                _ => ctx.set_result(&object.in_database),
+            };
+        }
+        let (ty, name) = object.columns[self.column];
+        match column {
+            0 => ctx.set_result(&object.id),
+            1 => ctx.set_result(self.column as i64 + 1),
+            2 => ctx.set_result(name),
+            3 => ctx.set_result(&object.in_database),
+            9 => match SYSTEM.types[ty][5] {
+                "-" => ctx.set_result(&Null),
+                collation => ctx.set_result(&collation),
+            },
+            _ => ctx.set_result(&number(SYSTEM.types[ty][column as usize - 4])),
+        }
+    }
+
+    fn rowid(&self) -> Result<i64> {
+        Ok(self.row)
+    }
+}

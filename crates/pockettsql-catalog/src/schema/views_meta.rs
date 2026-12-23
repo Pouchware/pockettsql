@@ -49,6 +49,29 @@ fn view(
     (physical, metas)
 }
 
+/// The views of all objects can have no value where the others have one.
+fn all_of((physical, mut columns): (&'static str, Vec<ColumnCatalogMeta>)) -> (&'static str, Vec<ColumnCatalogMeta>) {
+    let system = matches!(physical, "__view_sys_system_objects" | "__view_sys_system_views");
+    if system || matches!(physical, "__view_sys_all_objects" | "__view_sys_all_views") {
+        for column in &mut columns {
+            match column.name.as_str() {
+                "type" if system => column.nullable = false,
+                "is_ms_shipped" | "is_published" | "is_schema_published" if !system => column.nullable = true,
+                _ => {}
+            }
+        }
+    }
+    (physical, columns)
+}
+
+/// `master.dbo.spt_values`.
+pub fn spt_values() -> (&'static str, Vec<ColumnCatalogMeta>) {
+    view("__view_sys_spt_values", &[
+        ("name", SqlType::NVarChar(Some(35)), true), ("number", INT, false), ("type", SqlType::NChar(3), false),
+        ("low", INT, true), ("high", INT, true), ("status", INT, true),
+    ])
+}
+
 pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Vec<ColumnCatalogMeta>)> {
     let s_upper = schema.to_ascii_uppercase();
     let n_upper = name.to_ascii_uppercase();
@@ -71,16 +94,24 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("temporal_type_desc", NV60, true), ("history_table_id", INT, true),
             ("is_remote_data_archive_enabled", BIT, true), ("is_external", BIT, true),
         ])),
-        ("SYS", "OBJECTS") | ("SYS", "ALL_OBJECTS") | ("SYS", "SYSTEM_OBJECTS") => Some(view("__view_sys_objects", &[
+        ("SYS", "OBJECTS" | "ALL_OBJECTS" | "SYSTEM_OBJECTS") => Some(all_of(view(match n_upper.as_str() {
+            "OBJECTS" => "__view_sys_shown_objects",
+            "ALL_OBJECTS" => "__view_sys_all_objects",
+            _ => "__view_sys_system_objects",
+        }, &[
             ("name", NV128, false), ("object_id", INT, false), ("principal_id", INT, true),
             ("schema_id", INT, false), ("parent_object_id", INT, false), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
             ("is_ms_shipped", BIT, false), ("is_published", BIT, false), ("is_schema_published", BIT, false),
-        ])),
+        ]))),
         ("SYS", "SCHEMAS") => Some(view("__view_sys_schemas", &[
             ("name", NV128, false), ("schema_id", INT, false), ("principal_id", INT, false),
         ])),
-        ("SYS", "COLUMNS") | ("SYS", "ALL_COLUMNS") | ("SYS", "SYSTEM_COLUMNS") => Some(view("__view_sys_columns", &[
+        ("SYS", "COLUMNS" | "ALL_COLUMNS" | "SYSTEM_COLUMNS") => Some(view(match n_upper.as_str() {
+            "COLUMNS" => "__view_sys_shown_columns",
+            "ALL_COLUMNS" => "__view_sys_all_columns",
+            _ => "__view_sys_system_columns",
+        }, &[
             ("object_id", INT, false), ("name", NV128, true), ("column_id", INT, false),
             ("system_type_id", TINYINT, false), ("user_type_id", INT, false),
             ("max_length", SMALLINT, false), ("precision", TINYINT, false), ("scale", TINYINT, false),
@@ -210,7 +241,11 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_auto_executed", BIT, false), ("is_execution_replicated", BIT, true),
             ("is_repl_serializable_only", BIT, true), ("skips_repl_constraints", BIT, true),
         ])),
-        ("SYS", "VIEWS") | ("SYS", "ALL_VIEWS") => Some(view("__view_sys_views", &[
+        ("SYS", "VIEWS" | "ALL_VIEWS" | "SYSTEM_VIEWS") => Some(all_of(view(match n_upper.as_str() {
+            "VIEWS" => "__view_sys_views",
+            "ALL_VIEWS" => "__view_sys_all_views",
+            _ => "__view_sys_system_views",
+        }, &[
             ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),
             ("parent_object_id", INT, false), ("principal_id", INT, true), ("type", CH2, true),
             ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
@@ -221,7 +256,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_tracked_by_cdc", BIT, true), ("has_snapshot", BIT, true),
             ("ledger_view_type", TINYINT, true), ("ledger_view_type_desc", NV60, true),
             ("is_dropped_ledger_view", BIT, true),
-        ])),
+        ]))),
         ("SYS", "SQL_MODULES") | ("SYS", "ALL_SQL_MODULES") => Some(view("__view_sys_sql_modules", &[
             ("object_id", INT, false), ("definition", NVMAX, true), ("uses_ansi_nulls", BIT, true),
             ("uses_quoted_identifier", BIT, true), ("is_schema_bound", BIT, true),
@@ -892,10 +927,6 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("encryption_type", INT, true), ("encryption_type_desc", NV64, true),
             ("encryption_algorithm_name", NV128, true), ("column_encryption_key_id", INT, true),
             ("column_encryption_key_database_name", NV128, true),
-        ])),
-        ("SYS", "SYSTEM_VIEWS") => Some(view("__view_sys_system_views", &[
-            ("name", NV128, false), ("object_id", INT, false), ("schema_id", INT, false),
-            ("parent_object_id", INT, false), ("type", CH2, true), ("type_desc", NV60, true),
         ])),
         ("SYS", "SYSTEM_SQL_MODULES") => Some(view("__view_sys_system_sql_modules", &[
             ("object_id", INT, false), ("definition", NVMAX, true), ("uses_ansi_nulls", BIT, true),

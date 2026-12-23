@@ -18,7 +18,7 @@ mod views_sql;
 
 pub use crud::*;
 pub use tables_ddl::{bind_foreign_key_index, initialize_msdb_agent_tables};
-pub use views_meta::resolve_system_view;
+pub use views_meta::{resolve_system_view, spt_values};
 
 #[derive(Debug, Clone)]
 pub struct ModuleMeta {

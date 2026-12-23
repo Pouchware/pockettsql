@@ -428,8 +428,12 @@ fn lower_select(
     } else {
         stmt
     };
+    let unnumbered = super::natural_order::without_number_order(stmt);
+    let stmt = unnumbered.as_ref().unwrap_or(stmt);
     let matters = std::mem::replace(&mut ctx.natural_order, false);
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, matters.then_some(stmt), ctx)?;
+    let numbered = super::natural_order::with_window_order(stmt, ctx)?;
+    let stmt = numbered.as_ref().unwrap_or(stmt);
     let scanned = super::natural_order::with_scan_order(stmt, matters, ctx)?;
     let stmt = scanned.as_ref().unwrap_or(stmt);
     ctx.natural_order = matters && super::natural_order::passes_order(stmt, None);

@@ -926,7 +926,10 @@ fn lower_table_source(
             let tbl = view_obj.table_name();
             let mod_opt = ctx.load_module(&view_obj, "V")?;
             let Some(m) = mod_opt else {
-                if view_obj.schema_name().is_none()
+                // Only the views of old versions have no need for their schema.
+                let old = tbl.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("sys"))
+                    && !tbl.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("system_"));
+                if old && view_obj.schema_name().is_none()
                     && let Some((view_name, cols)) = resolve_system_view("sys", tbl)
                 {
                     let qual = alias

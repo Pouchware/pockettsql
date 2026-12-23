@@ -1024,7 +1024,7 @@ fn lower_call_body(
         }
         "COL_NAME" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!(
-                "(SELECT name FROM __sys_columns WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
+                "(SELECT name FROM __view_sys_all_columns WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
                 arg_sqls[0], arg_sqls[1]
             ),
             sql_type: SqlType::NVarChar(Some(128)),
@@ -1806,7 +1806,7 @@ fn lower_call_body(
         },
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
-                "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __sys_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __view_sys_all_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0], arg_sqls[1], arg_sqls[2]
             ),
             sql_type: SqlType::Int,
@@ -2127,7 +2127,6 @@ fn lower_call_body(
                     .map(|(i, sql)| format!("({sql}) AS a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                // The catalog has no ids for most system objects, so they count as present.
                 let found = match args.first() {
                     Some(FunctionArg::Expr(name)) => super::object_names::object_id(name, None, ctx, scope)?.sql,
                     _ => "NULL".into(),
@@ -2137,8 +2136,6 @@ fn lower_call_body(
                         SELECT CASE WHEN a2 IS NULL OR (a1 IS NULL) <> (a0 IS NULL)
                         THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
                         WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
-                        WHEN UPPER(COALESCE(tsql_parsename(a0, 2), '')) IN ('SYS', 'INFORMATION_SCHEMA')
-                          OR substr(LOWER(tsql_parsename(a0, 1)), 1, 3) IN ('sp_', 'xp_') THEN 1
                         WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
                         WHEN {found} IS NULL THEN 0 ELSE 1 END FROM __perms)"),
                     sql_type: SqlType::Int,
@@ -2416,10 +2413,16 @@ fn lower_call_body(
             for o in &resolved_w.order_by {
                 let bo = lower_expr(&o.expr, ctx, scope)?;
                 super::check_sortable(&bo.sql_type)?;
+                // Without this key SQLite does not have to read all rows before the first result.
+                if crate::binder::grouping::gives_no_order(&o.expr) {
+                    continue;
+                }
                 let dir = if o.asc { "ASC" } else { "DESC" };
                 o_sqls.push(format!("{} {dir}", bo.ordered(projected_collation(&o.expr, ctx))));
             }
-            over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
+            if !o_sqls.is_empty() {
+                over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
+            }
         }
         if let Some(frame) = &resolved_w.frame {
             over_parts.push(frame.clone());

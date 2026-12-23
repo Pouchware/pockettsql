@@ -59,6 +59,19 @@ pub(crate) fn is_constant(e: &Expr) -> bool {
     }
 }
 
+/// `(SELECT NULL)` and the like, which give every row the same place.
+pub(crate) fn gives_no_order(e: &Expr) -> bool {
+    match e {
+        Expr::Var(_) | Expr::SysVar(_) => true,
+        Expr::Subquery(query) if query.ctes.is_empty() && query.for_json.is_none() && query.for_xml.is_none() => match &query.body {
+            SetExpr::Query(q) => q.from.is_empty() && q.where_clause.is_none() && q.top.is_none()
+                && matches!(q.projection.as_slice(), [SelectItem::Expr { expr, .. }] if is_constant(expr)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// `-1` is not one: SQL Server reports it as another constant.
 pub(crate) fn is_integer_constant(e: &Expr) -> bool {
     match e {

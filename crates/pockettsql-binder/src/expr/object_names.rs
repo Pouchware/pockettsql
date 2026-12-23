@@ -125,7 +125,8 @@ fn find_object(
             CASE WHEN COALESCE(db, tsql_db_name()) = 'tempdb' COLLATE NOCASE
                    AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)
                  THEN tsql_temp_object_id(obj) END
-          WHEN {in_database} THEN COALESCE({}, {}, {})
+          WHEN {in_database} THEN COALESCE({}, {}, {}, tsql_system_object_id(
+                CASE WHEN sch = 'dbo' COLLATE NOCASE AND COALESCE(db, tsql_db_name()) = 'master' COLLATE NOCASE THEN NULL ELSE sch END, obj, kind))
         END FROM __pql_oid_parts)",
         find("object_id", "__sys_tables", "t", "'U'"),
         find("object_id", "__sys_modules", "m", "m.object_type"),
@@ -181,7 +182,7 @@ pub(super) fn table_property(
             }
             return Ok(bound(format!("(CASE ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS{lengths} END)")));
         }
-        return Ok(bound(format!("(SELECT c.max_length FROM {at}__sys_columns c WHERE c.object_id = {}
+        return Ok(bound(format!("(SELECT c.max_length FROM {at}__view_sys_all_columns c WHERE c.object_id = {}
             AND c.name = ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)", id.sql)));
     }
     if let Some(name) = temporary {
@@ -219,8 +220,9 @@ pub(super) fn object_name(schema: bool, args: &[FunctionArg], arg_sqls: &[String
     } else {
         format!("(SELECT __pql_o.name FROM {at}{source} __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1)")
     };
-    let name = |at: &str| format!("COALESCE({}, {}, {})",
-        find(at, "__sys_tables"), find(at, "__sys_modules"), find(at, "__view_sys_objects"));
+    let name = |at: &str| format!("COALESCE({}, {}, {}, {}({id}))",
+        find(at, "__sys_tables"), find(at, "__sys_modules"), find(at, "__view_sys_objects"),
+        if schema { "tsql_system_object_schema" } else { "tsql_system_object_name" });
     let other = match args.get(1) {
         Some(FunctionArg::Expr(Expr::FunctionCall { name, args, .. })) if name.table_name().eq_ignore_ascii_case("DB_ID") =>
             match args.as_slice() {
@@ -266,10 +268,13 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     ] {
         add(name, is(kinds));
     }
-    for name in ["ISSYSTEMTABLE", "ISDEFAULT", "ISRULE", "ISMSSHIPPED"] {
+    add("ISMSSHIPPED", "id < 0".into());
+    for name in ["ISSYSTEMTABLE", "ISDEFAULT", "ISRULE"] {
         add(name, "0".into());
     }
-    add("OWNERID", "1".into());
+    add("OWNERID", "CASE WHEN schema_id IN (3, 4) THEN schema_id ELSE 1 END".into());
+    add("SCHEMAID", "schema_id".into());
+    add("ISEXTENDEDPROC", is("'X'"));
     for (name, source, test) in [
         ("TABLEHASPRIMARYKEY", "__sys_indexes", "x.object_id = id AND x.is_primary_key = 1"),
         ("TABLEHASUNIQUECNST", "__sys_indexes", "x.object_id = id AND x.is_unique_constraint = 1"),
@@ -318,8 +323,8 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     add("CNSTISCLUSTKEY", of_key(1));
     add("CNSTISNONCLUSTKEY", of_key(0));
     if extended {
-        add("BASETYPE", "NULLIF(kind, 'SN')".into());
+        add("BASETYPE", "substr(NULLIF(kind, 'SN') || ' ', 1, 2)".into());
     }
     format!("(SELECT CASE UPPER(TRIM(({property}))){branches} END
-        FROM (SELECT __pql_o.object_id AS id, RTRIM(__pql_o.type) AS kind FROM __view_sys_objects __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1))")
+        FROM (SELECT __pql_o.object_id AS id, RTRIM(__pql_o.type) AS kind, __pql_o.schema_id FROM __view_sys_all_objects __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1))")
 }

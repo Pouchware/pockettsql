@@ -1,0 +1,526 @@
+rpc|1|A|?|?|0
+pub|2|A|?|?|0
+sub|4|A|?|?|0
+dist|8|A|?|?|0
+dpub|16|A|?|?|0
+rpc out|64|A|?|?|0
+data access|128|A|?|?|0
+collation compatible|256|A|?|?|0
+system|512|A|?|?|0
+use remote collation|1024|A|?|?|0
+lazy schema validation|2048|A|?|?|0
+remote proc transaction promotion|4096|A|?|?|0
+YES OR NO|-1|B|?|?|0
+no|0|B|?|?|0
+yes|1|B|?|?|0
+none|2|B|?|?|0
+DATABASE STATUS|0|D|?|?|0
+autoclose|1|D|?|?|0
+select into/bulkcopy|4|D|?|?|0
+trunc. log on chkpt.|8|D|?|?|0
+torn page detection|16|D|?|?|0
+loading|32|D|?|?|0
+pre recovery|64|D|?|?|0
+recovering|128|D|?|?|0
+not recovered|256|D|?|?|0
+offline|512|D|0|1|0
+read only|1024|D|?|?|0
+dbo use only|2048|D|?|?|0
+single user|4096|D|?|?|0
+emergency mode|32768|D|?|?|0
+missing files|262144|D|?|?|0
+autoshrink|4194304|D|?|?|0
+ALL SETTABLE OPTIONS|4202013|D|?|?|0
+cleanly shutdown|1073741824|D|?|?|0
+DATABASE OPTIONS|0|D2|?|?|0
+db chaining|1024|D2|?|?|0
+numeric roundabort|2048|D2|?|?|0
+arithabort|4096|D2|?|?|0
+ANSI padding|8192|D2|?|?|0
+ANSI null default|16384|D2|?|?|0
+concat null yields null|65536|D2|?|?|0
+recursive triggers|131072|D2|?|?|0
+default to local cursor|1048576|D2|?|?|0
+quoted identifier|8388608|D2|?|?|0
+auto create statistics|16777216|D2|?|?|0
+cursor close on commit|33554432|D2|?|?|0
+ANSI nulls|67108864|D2|?|?|0
+ANSI warnings|268435456|D2|?|?|0
+full text enabled|536870912|D2|?|?|0
+auto update statistics|1073741824|D2|?|?|0
+ALL SETTABLE OPTIONS|1469283328|D2|?|?|0
+DB Owners|16384|DBR|-1|?|0
+DB Access Administrators|16385|DBR|-1|?|0
+DB Security Administrators|16386|DBR|-1|?|0
+DB DDL Administrators|16387|DBR|-1|?|0
+DB Backup Operator|16389|DBR|-1|?|0
+DB Data Reader|16390|DBR|-1|?|0
+DB Data Writer|16391|DBR|-1|?|0
+DB Deny Data Reader|16392|DBR|-1|?|0
+DB Deny Data Writer|16393|DBR|-1|?|0
+DATABASE CATEGORY|0|DC|?|?|0
+published|1|DC|?|?|0
+subscribed|2|DC|?|?|0
+merge publish|4|DC|?|?|0
+ALL SETTABLE OPTIONS|7|DC|?|?|0
+Distributed|16|DC|?|?|0
+SQLSERVER HOST TYPE|0|E|0|?|0
+WINDOWS/NT|1|E|8192|?|0
+int high bit|2|E|-2147483648|?|0
+int4 high byte|3|E|1|?|0
+SERVER AUDIT|8257|EOB|?|?|0
+CHECK CONSTRAINT|8259|EOB|?|?|0
+DEFAULT|8260|EOB|?|?|0
+FOREIGN KEY CONSTRAINT|8262|EOB|?|?|0
+STORED PROCEDURE|8272|EOB|?|?|0
+RULE|8274|EOB|?|?|0
+TABLE|8275|EOB|?|?|0
+TRIGGER|8276|EOB|?|?|0
+TABLE|8277|EOB|?|?|0
+VIEW|8278|EOB|?|?|0
+STORED PROCEDURE|8280|EOB|?|?|0
+DATABASE AUDIT SPECIFICATION|16708|EOB|?|?|0
+SERVER AUDIT SPECIFICATION|16723|EOB|?|?|0
+TRIGGER|16724|EOB|?|?|0
+DATABASE|16964|EOB|?|?|0
+OBJECT|16975|EOB|?|?|0
+DATABASE SCOPED CREDENTIAL|17220|EOB|?|?|0
+EDGE CONSTRAINT|17221|EOB|?|?|0
+FULLTEXT CATALOG|17222|EOB|?|?|0
+STORED PROCEDURE|17232|EOB|?|?|0
+SCHEMA|17235|EOB|?|?|0
+CREDENTIAL|17475|EOB|?|?|0
+EXTERNAL DATA SOURCE|17477|EOB|?|?|0
+EVENT NOTIFICATION|17491|EOB|?|?|0
+DATABASE EVENT SESSION|17732|EOB|?|?|0
+EVENT SESSION|17747|EOB|?|?|0
+AGGREGATE|17985|EOB|?|?|0
+EXTERNAL FILE FORMAT|17989|EOB|?|?|0
+FUNCTION|17993|EOB|?|?|0
+PARTITION FUNCTION|18000|EOB|?|?|0
+STORED PROCEDURE|18002|EOB|?|?|0
+FUNCTION|18004|EOB|?|?|0
+AVAILABILITY GROUP|18241|EOB|?|?|0
+RESOURCE GOVERNOR|18258|EOB|?|?|0
+SERVER ROLE|18259|EOB|?|?|0
+WINDOWS GROUP|18263|EOB|?|?|0
+ASYMMETRIC KEY|19265|EOB|?|?|0
+COLUMN ENCRYPTION KEY|19267|EOB|?|?|0
+DATABASE ENCRYPTION KEY|19268|EOB|?|?|0
+MASTER KEY|19277|EOB|?|?|0
+PRIMARY KEY|19280|EOB|?|?|0
+SYMMETRIC KEY|19283|EOB|?|?|0
+ASYMMETRIC KEY LOGIN|19521|EOB|?|?|0
+CERTIFICATE LOGIN|19523|EOB|?|?|0
+FULLTEXT STOPLIST|19526|EOB|?|?|0
+EXTERNAL GROUP LOGIN|19536|EOB|?|?|0
+ROLE|19538|EOB|?|?|0
+SQL LOGIN|19539|EOB|?|?|0
+WINDOWS LOGIN|19543|EOB|?|?|0
+EXTERNAL LOGIN|19544|EOB|?|?|0
+COLUMN MASTER KEY|19779|EOB|?|?|0
+REMOTE SERVICE BINDING|20034|EOB|?|?|0
+EVENT NOTIFICATION|20036|EOB|?|?|0
+EVENT NOTIFICATION|20037|EOB|?|?|0
+FUNCTION|20038|EOB|?|?|0
+EVENT NOTIFICATION|20047|EOB|?|?|0
+SYNONYM|20051|EOB|?|?|0
+SERVER CONFIG|20291|EOB|?|?|0
+SEQUENCE OBJECT|20307|EOB|?|?|0
+CRYPTOGRAPHIC PROVIDER|20547|EOB|?|?|0
+ENDPOINT|20549|EOB|?|?|0
+SEARCH PROPERTY LIST|20550|EOB|?|?|0
+SECURITY POLICY|20563|EOB|?|?|0
+QUEUE|20819|EOB|?|?|0
+UNIQUE CONSTRAINT|20821|EOB|?|?|0
+APPLICATION ROLE|21057|EOB|?|?|0
+CERTIFICATE|21059|EOB|?|?|0
+DATABASE SCOPED RESOURCE GOVERNOR|21060|EOB|?|?|0
+EXTERNAL RESOURCE POOL|21061|EOB|?|?|0
+BROKER PRIORITY|21072|EOB|?|?|0
+SERVER|21075|EOB|?|?|0
+TRIGGER|21076|EOB|?|?|0
+ASSEMBLY|21313|EOB|?|?|0
+DATABASE SCOPED CONFIGURATION|21316|EOB|?|?|0
+FUNCTION|21318|EOB|?|?|0
+FUNCTION|21321|EOB|?|?|0
+PARTITION SCHEME|21328|EOB|?|?|0
+SQL USER|21333|EOB|?|?|0
+CONTRACT|21571|EOB|?|?|0
+TRIGGER|21572|EOB|?|?|0
+FUNCTION|21574|EOB|?|?|0
+MESSAGE TYPE|21581|EOB|?|?|0
+ROUTE|21586|EOB|?|?|0
+STATISTICS|21587|EOB|?|?|0
+ASYMMETRIC KEY USER|21825|EOB|?|?|0
+CERTIFICATE USER|21827|EOB|?|?|0
+AUDIT|21828|EOB|?|?|0
+GROUP USER|21831|EOB|?|?|0
+EXTERNAL GROUP USER|21840|EOB|?|?|0
+SQL USER|21843|EOB|?|?|0
+WINDOWS USER|21847|EOB|?|?|0
+EXTERNAL USER|21848|EOB|?|?|0
+SERVICE|22099|EOB|?|?|0
+INDEX|22601|EOB|?|?|0
+LOGIN|22604|EOB|?|?|0
+XML SCHEMA COLLECTION|22611|EOB|?|?|0
+TYPE|22868|EOB|?|?|0
+SERVER AUDIT|8257|EOD|?|?|0
+CHECK CONSTRAINT|8259|EOD|?|?|0
+DEFAULT|8260|EOD|?|?|0
+FOREIGN KEY CONSTRAINT|8262|EOD|?|?|0
+STORED PROCEDURE|8272|EOD|?|?|0
+RULE|8274|EOD|?|?|0
+TABLE SYSTEM|8275|EOD|?|?|0
+TRIGGER SERVER|8276|EOD|?|?|0
+TABLE|8277|EOD|?|?|0
+VIEW|8278|EOD|?|?|0
+STORED PROCEDURE EXTENDED|8280|EOD|?|?|0
+DATABASE AUDIT SPECIFICATION|16708|EOD|?|?|0
+EXTERNAL LANGUAGE|16716|EOD|?|?|0
+SERVER AUDIT SPECIFICATION|16723|EOD|?|?|0
+TRIGGER ASSEMBLY|16724|EOD|?|?|0
+DATABASE|16964|EOD|?|?|0
+OBJECT|16975|EOD|?|?|0
+DATABASE SCOPED CREDENTIAL|17220|EOD|?|?|0
+EDGE CONSTRAINT|17221|EOD|?|?|0
+FULLTEXT CATALOG|17222|EOD|?|?|0
+STORED PROCEDURE ASSEMBLY|17232|EOD|?|?|0
+SCHEMA|17235|EOD|?|?|0
+CREDENTIAL|17475|EOD|?|?|0
+EXTERNAL DATA SOURCE|17477|EOD|?|?|0
+EVENT NOTIFICATION SERVER|17491|EOD|?|?|0
+DATABASE EVENT SESSION|17732|EOD|?|?|0
+EVENT SESSION|17747|EOD|?|?|0
+AGGREGATE|17985|EOD|?|?|0
+EXTERNAL FILE FORMAT|17989|EOD|?|?|0
+FUNCTION TABLE-VALUED INLINE SQL|17993|EOD|?|?|0
+PARTITION FUNCTION|18000|EOD|?|?|0
+STORED PROCEDURE REPLICATION FILTER|18002|EOD|?|?|0
+FUNCTION TABLE-VALUED SQL|18004|EOD|?|?|0
+AVAILABILITY GROUP|18241|EOD|?|?|0
+RESOURCE GOVERNOR|18258|EOD|?|?|0
+SERVER ROLE|18259|EOD|?|?|0
+WINDOWS GROUP|18263|EOD|?|?|0
+EXTERNAL STREAMING JOB|19013|EOD|?|?|0
+ASYMMETRIC KEY|19265|EOD|?|?|0
+COLUMN ENCRYPTION KEY|19267|EOD|?|?|0
+DATABASE ENCRYPTION KEY|19268|EOD|?|?|0
+MASTER KEY|19277|EOD|?|?|0
+PRIMARY KEY|19280|EOD|?|?|0
+SYMMETRIC KEY|19283|EOD|?|?|0
+ASYMMETRIC KEY LOGIN|19521|EOD|?|?|0
+CERTIFICATE LOGIN|19523|EOD|?|?|0
+EXTERNAL LIBRARY|19525|EOD|?|?|0
+FULLTEXT STOPLIST|19526|EOD|?|?|0
+EXTERNAL GROUP LOGIN|19536|EOD|?|?|0
+ROLE|19538|EOD|?|?|0
+SQL LOGIN|19539|EOD|?|?|0
+WINDOWS LOGIN|19543|EOD|?|?|0
+EXTERNAL LOGIN|19544|EOD|?|?|0
+COLUMN MASTER KEY|19779|EOD|?|?|0
+REMOTE SERVICE BINDING|20034|EOD|?|?|0
+EVENT NOTIFICATION DATABASE|20036|EOD|?|?|0
+EVENT NOTIFICATION|20037|EOD|?|?|0
+FUNCTION SCALAR SQL|20038|EOD|?|?|0
+EVENT NOTIFICATION OBJECT|20047|EOD|?|?|0
+SYNONYM|20051|EOD|?|?|0
+SERVER CONFIG|20291|EOD|?|?|0
+SEQUENCE OBJECT|20307|EOD|?|?|0
+Undocumented|20545|EOD|?|?|0
+CRYPTOGRAPHIC PROVIDER|20547|EOD|?|?|0
+ENDPOINT|20549|EOD|?|?|0
+SEARCH PROPERTY LIST|20550|EOD|?|?|0
+SECURITY POLICY|20563|EOD|?|?|0
+ADHOC QUERY|20801|EOD|?|?|0
+PREPARED ADHOC QUERY|20816|EOD|?|?|0
+QUEUE|20819|EOD|?|?|0
+UNIQUE CONSTRAINT|20821|EOD|?|?|0
+APPLICATION ROLE|21057|EOD|?|?|0
+CERTIFICATE|21059|EOD|?|?|0
+DATABASE SCOPED RESOURCE GOVERNOR|21060|EOD|?|?|0
+EXTERNAL RESOURCE POOL|21061|EOD|?|?|0
+BROKER PRIORITY|21072|EOD|?|?|0
+SERVER|21075|EOD|?|?|0
+TRIGGER|21076|EOD|?|?|0
+XREL TREE|21080|EOD|?|?|0
+ASSEMBLY|21313|EOD|?|?|0
+DATABASE SCOPED CONFIGURATION|21316|EOD|?|?|0
+EXTERNAL STREAM|21317|EOD|?|?|0
+FUNCTION SCALAR ASSEMBLY |21318|EOD|?|?|0
+FUNCTION SCALAR INLINE SQL |21321|EOD|?|?|0
+PARTITION SCHEME|21328|EOD|?|?|0
+USER|21333|EOD|?|?|0
+CONTRACT|21571|EOD|?|?|0
+TRIGGER DATABASE|21572|EOD|?|?|0
+EXTERNAL TABLE|21573|EOD|?|?|0
+FUNCTION TABLE-VALUED ASSEMBLY |21574|EOD|?|?|0
+INTERNAL TABLE|21577|EOD|?|?|0
+MESSAGE TYPE|21581|EOD|?|?|0
+ROUTE|21586|EOD|?|?|0
+STATISTICS|21587|EOD|?|?|0
+ASYMMETRIC KEY USER|21825|EOD|?|?|0
+CERTIFICATE USER|21827|EOD|?|?|0
+AUDIT|21828|EOD|?|?|0
+GROUP USER|21831|EOD|?|?|0
+EXTERNAL GROUP USER|21840|EOD|?|?|0
+SQL USER|21843|EOD|?|?|0
+WINDOWS USER|21847|EOD|?|?|0
+EXTERNAL USER|21848|EOD|?|?|0
+SERVICE|22099|EOD|?|?|0
+EXTERNAL SCRIPT QUERY|22597|EOD|?|?|0
+INDEX|22601|EOD|?|?|0
+LOGIN|22604|EOD|?|?|0
+XML SCHEMA COLLECTION|22611|EOD|?|?|0
+TYPE|22868|EOD|?|?|0
+SYSREMOTELOGINS TYPES|-1|F|?|?|0
+|0|F|?|?|0
+trusted|1|F|?|?|0
+SYSREMOTELOGINS TYPES (UPDATE)|-1|F_U|?|?|0
+|0|F_U|?|?|0
+trusted|16|F_U|?|?|0
+GENERAL MISC. STRINGS|0|G|?|?|0
+SQL Server Internal Table|0|G|?|?|0
+INDEX TYPES|0|I|?|?|0
+nonclustered|0|I|?|?|0
+ignore duplicate keys|1|I|?|?|0
+unique|2|I|?|?|0
+ignore duplicate rows|4|I|?|?|0
+clustered|16|I|?|?|0
+hypothetical|32|I|?|?|0
+statistics|64|I|?|?|0
+primary key|2048|I|0|1|0
+unique key|4096|I|0|1|0
+auto create|8388608|I|?|?|0
+stats no recompute|16777216|I|?|?|0
+COMPATIBLE TYPES|0|J|?|?|0
+binary|1|J|45|?|0
+varbinary|1|J|37|?|0
+bit|2|J|50|?|0
+char|3|J|47|?|0
+varchar|3|J|39|?|0
+datetime|4|J|61|?|0
+datetimn|4|J|111|?|0
+smalldatetime|4|J|58|?|0
+float|5|J|62|?|0
+floatn|5|J|109|?|0
+real|5|J|59|?|0
+int|6|J|56|?|0
+intn|6|J|38|?|0
+smallint|6|J|52|?|0
+tinyint|6|J|48|?|0
+money|7|J|60|?|0
+moneyn|7|J|110|?|0
+smallmoney|7|J|122|?|0
+SYSKEYS TYPES|0|K|?|?|0
+primary|1|K|?|?|0
+foreign|2|K|?|?|0
+common|3|K|?|?|0
+LOCK TYPES|0|L|?|?|0
+NULL|1|L|?|?|0
+Sch-S|2|L|?|?|0
+Sch-M|3|L|?|?|0
+S|4|L|?|?|0
+U|5|L|?|?|0
+X|6|L|?|?|0
+IS|7|L|?|?|0
+IU|8|L|?|?|0
+IX|9|L|?|?|0
+SIU|10|L|?|?|0
+SIX|11|L|?|?|0
+UIX|12|L|?|?|0
+BU|13|L|?|?|0
+RangeS-S|14|L|?|?|0
+RangeS-U|15|L|?|?|0
+RangeIn-Null|16|L|?|?|0
+RangeIn-S|17|L|?|?|0
+RangeIn-U|18|L|?|?|0
+RangeIn-X|19|L|?|?|0
+RangeX-S|20|L|?|?|0
+RangeX-U|21|L|?|?|0
+RangeX-X|22|L|?|?|0
+Arabic|1025|LNG|?|?|0
+Bulgarian|1026|LNG|?|?|0
+Traditional Chinese|1028|LNG|?|?|0
+Czech|1029|LNG|?|?|0
+Danish|1030|LNG|?|?|0
+German|1031|LNG|?|?|0
+Greek|1032|LNG|?|?|0
+English|1033|LNG|?|?|0
+Finnish|1035|LNG|?|?|0
+French|1036|LNG|?|?|0
+Hungarian|1038|LNG|?|?|0
+Italian|1040|LNG|?|?|0
+japanese|1041|LNG|?|?|0
+Korean|1042|LNG|?|?|0
+Dutch|1043|LNG|?|?|0
+Polish|1045|LNG|?|?|0
+Brazilian|1046|LNG|?|?|0
+Romanian|1048|LNG|?|?|0
+Russian|1049|LNG|?|?|0
+Croatian|1050|LNG|?|?|0
+Slovak|1051|LNG|?|?|0
+Swedish|1053|LNG|?|?|0
+Thai|1054|LNG|?|?|0
+Turkish|1055|LNG|?|?|0
+Slovenian|1060|LNG|?|?|0
+Estonian|1061|LNG|?|?|0
+Latvian|1062|LNG|?|?|0
+Lithuanian|1063|LNG|?|?|0
+Simplified Chinese|2052|LNG|?|?|0
+Norwegian|2068|LNG|?|?|0
+Portuguese|2070|LNG|?|?|0
+Spanish|3082|LNG|?|?|0
+LOCK OWNER|0|LO|?|?|0
+Xact|1|LO|?|?|0
+Crsr|2|LO|?|?|0
+Sess|3|LO|?|?|0
+STWS|4|LO|?|?|0
+XTWS|5|LO|?|?|0
+WFR|6|LO|?|?|0
+LOCK RESOURCES|0|LR|?|?|0
+NUL|1|LR|?|?|0
+DB|2|LR|?|?|0
+FIL|3|LR|?|?|0
+TAB|5|LR|?|?|0
+PAG|6|LR|?|?|0
+KEY|7|LR|?|?|0
+EXT|8|LR|?|?|0
+RID|9|LR|?|?|0
+APP|10|LR|?|?|0
+MD|11|LR|?|?|0
+HBT|12|LR|?|?|0
+AU|13|LR|?|?|0
+LOCK REQ STATUS|0|LS|?|?|0
+GRANT|1|LS|?|?|0
+CNVT|2|LS|?|?|0
+WAIT|3|LS|?|?|0
+RELN|4|LS|?|?|0
+BLCKN|5|LS|?|?|0
+OBJECT TYPES|0|O|?|?|0
+system table|1|O|?|?|0
+view|2|O|?|?|0
+user table|3|O|?|?|0
+stored procedure|4|O|?|?|0
+default|6|O|?|?|0
+rule|7|O|?|?|0
+trigger|8|O|?|?|0
+replication filter stored procedure|12|O|?|?|0
+AF: aggregate function|-1|O9T|0|0|0
+AP: application|-1|O9T|0|0|0
+C : check cns|-1|O9T|0|0|0
+D : default (maybe cns)|-1|O9T|0|0|0
+EC: edge cns|-1|O9T|0|0|0
+EN: event notification|-1|O9T|0|0|0
+F : foreign key cns|-1|O9T|0|0|0
+FN: scalar function|-1|O9T|0|0|0
+FS: assembly scalar function|-1|O9T|0|0|0
+FT: assembly table function|-1|O9T|0|0|0
+IF: inline function|-1|O9T|0|0|0
+IS: inline scalar function|-1|O9T|0|0|0
+IT: internal table|-1|O9T|0|0|0
+L : log|-1|O9T|0|0|0
+P : stored procedure|-1|O9T|0|0|0
+PC : assembly stored procedure|-1|O9T|0|0|0
+PK: primary key cns|-1|O9T|0|0|0
+R : rule|-1|O9T|0|0|0
+RF: replication filter proc|-1|O9T|0|0|0
+S : system table|-1|O9T|0|0|0
+SN: synonym|-1|O9T|0|0|0
+SO: sequence object|-1|O9T|0|0|0
+SQ: queue|-1|O9T|0|0|0
+TA: assembly trigger|-1|O9T|0|0|0
+TF: table function|-1|O9T|0|0|0
+TR: trigger|-1|O9T|0|0|0
+U : user table|-1|O9T|0|0|0
+UQ: unique key cns|-1|O9T|0|0|0
+V : view|-1|O9T|0|0|0
+X : extended stored proc|-1|O9T|0|0|0
+sysobjects.type, reports|0|O9T|0|0|0
+ (rpt)|-32768|R|?|?|0
+|0|R|?|?|0
+REPORT TYPES|0|R|?|?|0
+SF LOCK TYPES|0|SFL|?|?|0
+Extent Lock - Exclusive|8|SFL|?|?|0
+Extent Lock - Update|9|SFL|?|?|0
+Extent Lock - Next|11|SFL|?|?|0
+Extent Lock - Previous|12|SFL|?|?|0
+@@OPTIONS|0|SOP|?|?|0
+disable_def_cnst_check|1|SOP|?|?|1
+implicit_transactions|2|SOP|?|?|1
+cursor_close_on_commit|4|SOP|?|?|1
+ansi_warnings|8|SOP|?|?|1
+ansi_padding|16|SOP|?|?|1
+ansi_nulls|32|SOP|?|?|1
+arithabort|64|SOP|?|?|1
+arithignore|128|SOP|?|?|1
+quoted_identifier|256|SOP|?|?|1
+nocount|512|SOP|?|?|1
+ansi_null_dflt_on|1024|SOP|?|?|1
+ansi_null_dflt_off|2048|SOP|?|?|1
+concat_null_yields_null|4096|SOP|?|?|1
+numeric_roundabort|8192|SOP|?|?|1
+xact_abort|16384|SOP|?|?|1
+sysadmin|16|SRV|0|?|0
+System Administrators|16|SRV|-1|?|0
+Security Administrators|32|SRV|-1|?|0
+securityadmin|32|SRV|0|?|0
+Server Administrators|64|SRV|-1|?|0
+serveradmin|64|SRV|0|?|0
+Setup Administrators|128|SRV|-1|?|0
+setupadmin|128|SRV|0|?|0
+Process Administrators|256|SRV|-1|?|0
+processadmin|256|SRV|0|?|0
+Disk Administrators|512|SRV|-1|?|0
+diskadmin|512|SRV|0|?|0
+Database Creators|1024|SRV|-1|?|0
+dbcreator|1024|SRV|0|?|0
+Bulk Insert Administrators|4096|SRV|-1|?|0
+bulkadmin|4096|SRV|0|?|0
+##MS_ServerStateReader##|8192|SRV|0|?|0
+Server State Readers|8192|SRV|-1|?|0
+##MS_ServerStateManager##|16384|SRV|0|?|0
+Server State Managers|16384|SRV|-1|?|0
+##MS_DefinitionReader##|32768|SRV|0|?|0
+Definition Readers|32768|SRV|-1|?|0
+##MS_DatabaseConnector##|65536|SRV|0|?|0
+Database Connectors|65536|SRV|-1|?|0
+##MS_DatabaseManager##|131072|SRV|0|?|0
+Database Managers|131072|SRV|-1|?|0
+##MS_LoginManager##|262144|SRV|0|?|0
+Login Managers|262144|SRV|-1|?|0
+##MS_SecurityDefinitionReader##|524288|SRV|0|?|0
+Security Definition Readers|524288|SRV|-1|?|0
+##MS_PerformanceDefinitionReader##|1048576|SRV|0|?|0
+Performance Definition Readers|1048576|SRV|-1|?|0
+##MS_ServerSecurityStateReader##|2097152|SRV|0|?|0
+Server Security State Readers|2097152|SRV|-1|?|0
+##MS_ServerPerformanceStateReader##|4194304|SRV|0|?|0
+Server Performance State Readers|4194304|SRV|-1|?|0
+SYSPROTECTS.ACTION|0|T|?|?|0
+References|26|T|?|?|0
+Create Function|178|T|?|?|0
+Select|193|T|?|?|0
+Insert|195|T|?|?|0
+Delete|196|T|?|?|0
+Update|197|T|?|?|0
+Create Table|198|T|?|?|0
+Create Database|203|T|?|?|0
+Grant_WGO|204|T|?|?|0
+Grant|205|T|?|?|0
+Deny|206|T|?|?|0
+Create View|207|T|?|?|0
+Create Procedure|222|T|?|?|0
+Execute|224|T|?|?|0
+Backup Database|228|T|?|?|0
+Create Default|233|T|?|?|0
+Backup Transaction|235|T|?|?|0
+Create Rule|236|T|?|?|0
+SYSDEVICES STATUS|0|V|?|?|0
+default disk|1|V|?|?|0
+physical disk|2|V|?|?|0
+logical disk|4|V|?|?|0
+backup device|16|V|?|?|0
+serial writes|32|V|?|?|0
+read only|4096|V|0|1|0
+deferred|8192|V|0|1|0

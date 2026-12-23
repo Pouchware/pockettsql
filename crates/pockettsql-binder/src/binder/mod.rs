@@ -777,6 +777,13 @@ impl<'a> BindContext<'a> {
             return Ok(Relation::View(sql, cols));
         }
 
+        if table.eq_ignore_ascii_case("spt_values") && schema.eq_ignore_ascii_case("dbo")
+            && obj.db_name().map_or_else(|| self.vars.current_database().eq_ignore_ascii_case("master"), |db| db.same_name("master"))
+        {
+            let (view_name, columns) = pockettsql_catalog::schema::spt_values();
+            return Ok(Relation::View(sqlite_ident(view_name), columns));
+        }
+
         // A failed lookup in an explicit database must never redirect a
         // write to a same-named table in the current catalog.
         if obj.db_name().is_some_and(|db| !db.same_name(&self.vars.current_database()))

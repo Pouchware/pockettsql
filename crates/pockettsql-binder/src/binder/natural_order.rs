@@ -9,7 +9,7 @@ use pockettsql_types::SqlError;
 use pockettsql_types::collation::Name;
 use rusqlite::Connection;
 
-use super::grouping::{has_aggregate, has_window, parts};
+use super::grouping::{gives_no_order, has_aggregate, has_window, parts};
 use super::startup::takes_one_row;
 use super::{BindContext, Relation, ScopeColumn, SessionVarsView};
 use crate::expr::lower_expr;
@@ -89,6 +89,108 @@ pub(super) fn with_scan_order(
     let Some(mut order) = window_order(q, items, source.as_ref().map(|(_, qualifier, _)| qualifier.as_str())) else { return Ok(None) };
     order.extend(scan);
     Ok(ordered(without_repeated(order)))
+}
+
+/// A window without a real order takes the rows as the server finds them.
+pub(super) fn with_window_order(stmt: &SelectStmt, ctx: &BindContext<'_>) -> Result<Option<SelectStmt>, SqlError> {
+    let SetExpr::Query(q) = &stmt.body else { return Ok(None) };
+    // The keys without an order hide which columns the query reads.
+    let mut read = q.clone();
+    let found = !windows_of(&mut read).is_empty();
+    for item in &mut read.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            clear_empty_orders(expr);
+        }
+    }
+    if !found || !q.group_by.is_empty() || q.group_by_sets.is_some() {
+        return Ok(None);
+    }
+    let Some((table, qualifier, catalog)) = table_source(q, ctx) else { return Ok(None) };
+    let Some(scan) = scan_order(ctx, catalog.as_deref(), &table, &read)? else { return Ok(None) };
+    let mut query = q.clone();
+    for window in windows_of(&mut query) {
+        window.order_by = scan.iter().map(|(column, asc)| OrderByExpr {
+            expr: Expr::CompoundIdent(vec![qualifier.clone(), column.clone()]), asc: *asc,
+        }).collect();
+    }
+    Ok(Some(SelectStmt { body: SetExpr::Query(query), ..stmt.clone() }))
+}
+
+fn clear_empty_orders(e: &mut Expr) {
+    if let Expr::FunctionCall { over: Some(spec), .. } = e && has_no_order(spec) {
+        spec.order_by.clear();
+    }
+    parts(e).into_iter().for_each(clear_empty_orders);
+}
+
+fn windows_of(q: &mut QuerySpec) -> Vec<&mut WindowSpec> {
+    let mut windows = Vec::new();
+    for item in &mut q.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            unordered_windows(expr, &mut windows);
+        }
+    }
+    windows
+}
+
+fn has_no_order(spec: &WindowSpec) -> bool {
+    spec.window_ref.is_none() && !spec.order_by.is_empty() && spec.order_by.iter().all(|key| gives_no_order(&key.expr))
+}
+
+/// The windows whose result depends on the order of rows with equal keys.
+fn unordered_windows<'a>(e: &'a mut Expr, found: &mut Vec<&'a mut WindowSpec>) {
+    let depends = matches!(&*e, Expr::FunctionCall { name, over: Some(spec), .. } if has_no_order(spec)
+        && (spec.frame.is_some() || ["ROW_NUMBER", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE"].iter().any(|f| name.table_name().same_name(f))));
+    if !depends {
+        parts(e).into_iter().for_each(|part| unordered_windows(part, found));
+        return;
+    }
+    if let Expr::FunctionCall { name, over: Some(spec), .. } = e {
+        // All rows are equal for RANGE, which is also the default frame.
+        let range = match &spec.frame {
+            Some(frame) => frame.trim_start().get(..5).is_some_and(|start| start.eq_ignore_ascii_case("RANGE")),
+            None => name.table_name().same_name("FIRST_VALUE") || name.table_name().same_name("LAST_VALUE"),
+        };
+        if range {
+            spec.frame = Some("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into());
+        }
+        found.push(spec);
+    }
+}
+
+/// `ORDER BY n` does nothing if the only source numbers its rows as n. A
+/// source of many rows then does not have to be read to its end.
+pub(super) fn without_number_order(stmt: &SelectStmt) -> Option<SelectStmt> {
+    let key = stmt.order_by.first().filter(|key| key.asc)?;
+    let wanted = column_name(&key.expr)?;
+    let plain = SelectStmt { order_by: Vec::new(), ..stmt.clone() };
+    let (q, source) = sole_source(&plain)?;
+    let renames = q.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, alias: Some(alias) }
+        if alias.same_name(wanted) && !column_name(expr).is_some_and(|name| name.same_name(wanted))));
+    if renames || !q.group_by.is_empty() || q.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, .. }
+        if has_window(&mut expr.clone()) || has_aggregate(&mut expr.clone())))
+    {
+        return None;
+    }
+    let inner = match source {
+        TableFactor::Table { name, .. } if name.parts.len() == 1 => {
+            let cte = stmt.ctes.iter().find(|cte| cte.name.same_name(name.table_name()) && cte.columns.is_empty())?;
+            &cte.query
+        }
+        TableFactor::Derived { query, .. } => query,
+        _ => return None,
+    };
+    let SetExpr::Query(body) = &inner.body else { return None };
+    let mut windows = Vec::new();
+    let mut numbered = false;
+    for item in &body.projection {
+        let SelectItem::Expr { expr, alias } = item else { continue };
+        collect_windows(&mut expr.clone(), &mut windows);
+        numbered |= alias.as_ref().is_some_and(|alias| alias.same_name(wanted)) && matches!(expr,
+            Expr::FunctionCall { name, over: Some(spec), .. } if name.table_name().same_name("ROW_NUMBER")
+                && spec.partition_by.is_empty() && has_no_order(spec));
+    }
+    (numbered && windows.len() == 1 && inner.order_by.is_empty() && !body.distinct).then_some(plain)
 }
 
 /// The only table of a query, with its name in the query and its database.

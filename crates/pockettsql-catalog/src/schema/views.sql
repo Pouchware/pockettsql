@@ -747,7 +747,7 @@ SELECT
     0 AS seltrig,
     0 AS category,
     0 AS cache
-FROM __view_sys_objects o;
+FROM __view_sys_shown_objects o;
 
 DROP VIEW IF EXISTS __view_sys_database_principals;
 CREATE VIEW __view_sys_database_principals AS
@@ -1823,13 +1823,98 @@ SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_typ
        NULL AS column_encryption_key_database_name
 FROM __sys_parameters;
 
+-- What the user sees. The names above have only the objects of the user.
+DROP VIEW IF EXISTS __view_sys_system_objects;
+CREATE VIEW __view_sys_system_objects AS
+SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
+       o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+       CASE o.type WHEN 'V' THEN 'VIEW' WHEN 'P' THEN 'SQL_STORED_PROCEDURE' WHEN 'X' THEN 'EXTENDED_STORED_PROCEDURE'
+           WHEN 'FN' THEN 'SQL_SCALAR_FUNCTION' WHEN 'IF' THEN 'SQL_INLINE_TABLE_VALUED_FUNCTION'
+           WHEN 'TF' THEN 'SQL_TABLE_VALUED_FUNCTION' WHEN 'U' THEN 'USER_TABLE' WHEN 'S' THEN 'SYSTEM_TABLE'
+           WHEN 'IT' THEN 'INTERNAL_TABLE' WHEN 'SQ' THEN 'SERVICE_QUEUE' WHEN 'AF' THEN 'AGGREGATE_FUNCTION'
+           WHEN 'FS' THEN 'CLR_SCALAR_FUNCTION' WHEN 'PC' THEN 'CLR_STORED_PROCEDURE' END AS type_desc,
+       '2022-10-08 06:32:00.000' AS create_date, '2022-10-08 06:32:00.000' AS modify_date,
+       1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published
+FROM tsql_system_objects o WHERE o.in_database = 0;
+
+DROP VIEW IF EXISTS __view_sys_shown_objects;
+CREATE VIEW __view_sys_shown_objects AS
+SELECT * FROM __view_sys_objects
+UNION ALL
+SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
+       o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+       CASE o.type WHEN 'V' THEN 'VIEW' WHEN 'P' THEN 'SQL_STORED_PROCEDURE' WHEN 'X' THEN 'EXTENDED_STORED_PROCEDURE'
+           WHEN 'FN' THEN 'SQL_SCALAR_FUNCTION' WHEN 'IF' THEN 'SQL_INLINE_TABLE_VALUED_FUNCTION'
+           WHEN 'TF' THEN 'SQL_TABLE_VALUED_FUNCTION' WHEN 'U' THEN 'USER_TABLE' WHEN 'S' THEN 'SYSTEM_TABLE'
+           WHEN 'IT' THEN 'INTERNAL_TABLE' WHEN 'SQ' THEN 'SERVICE_QUEUE' WHEN 'AF' THEN 'AGGREGATE_FUNCTION'
+           WHEN 'FS' THEN 'CLR_SCALAR_FUNCTION' WHEN 'PC' THEN 'CLR_STORED_PROCEDURE' END AS type_desc,
+       '2022-10-08 06:32:00.000' AS create_date, '2022-10-08 06:32:00.000' AS modify_date,
+       1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published
+FROM tsql_system_objects o WHERE o.in_database = 1;
+
+DROP VIEW IF EXISTS __view_sys_all_objects;
+CREATE VIEW __view_sys_all_objects AS
+SELECT * FROM __view_sys_objects
+UNION ALL
+SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
+       o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+       CASE o.type WHEN 'V' THEN 'VIEW' WHEN 'P' THEN 'SQL_STORED_PROCEDURE' WHEN 'X' THEN 'EXTENDED_STORED_PROCEDURE'
+           WHEN 'FN' THEN 'SQL_SCALAR_FUNCTION' WHEN 'IF' THEN 'SQL_INLINE_TABLE_VALUED_FUNCTION'
+           WHEN 'TF' THEN 'SQL_TABLE_VALUED_FUNCTION' WHEN 'U' THEN 'USER_TABLE' WHEN 'S' THEN 'SYSTEM_TABLE'
+           WHEN 'IT' THEN 'INTERNAL_TABLE' WHEN 'SQ' THEN 'SERVICE_QUEUE' WHEN 'AF' THEN 'AGGREGATE_FUNCTION'
+           WHEN 'FS' THEN 'CLR_SCALAR_FUNCTION' WHEN 'PC' THEN 'CLR_STORED_PROCEDURE' END AS type_desc,
+       '2022-10-08 06:32:00.000' AS create_date, '2022-10-08 06:32:00.000' AS modify_date,
+       1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published
+FROM tsql_system_objects o;
+
+DROP VIEW IF EXISTS __view_sys_shown_columns;
+CREATE VIEW __view_sys_shown_columns AS
+SELECT * FROM __view_sys_columns
+UNION ALL
+SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
+       c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
+FROM tsql_system_columns c WHERE c.in_database = 1;
+
+DROP VIEW IF EXISTS __view_sys_all_columns;
+CREATE VIEW __view_sys_all_columns AS
+SELECT * FROM __view_sys_columns
+UNION ALL
+SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
+       c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
+FROM tsql_system_columns c;
+
+DROP VIEW IF EXISTS __view_sys_system_columns;
+CREATE VIEW __view_sys_system_columns AS
+SELECT * FROM __view_sys_columns WHERE 0
+UNION ALL
+SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
+       c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
+FROM tsql_system_columns c WHERE c.in_database = 0;
+
+DROP VIEW IF EXISTS __view_sys_spt_values;
+CREATE VIEW __view_sys_spt_values AS
+SELECT v.name COLLATE SQL_Latin1_General_CP1_CI_AS AS name, v.number AS number, substr(v.type || '  ', 1, 3) COLLATE SQL_Latin1_General_CP1_CI_AS AS type,
+       v.low AS low, v.high AS high, v.status AS status
+FROM tsql_spt_values v;
+
 DROP VIEW IF EXISTS __view_sys_system_views;
 CREATE VIEW __view_sys_system_views AS
-SELECT 'tables' AS name, -1 AS object_id, 4 AS schema_id, 0 AS parent_object_id, 'V' AS type, 'VIEW' AS type_desc
-UNION ALL SELECT 'columns', -2, 4, 0, 'V', 'VIEW'
-UNION ALL SELECT 'objects', -3, 4, 0, 'V', 'VIEW'
-UNION ALL SELECT 'views', -4, 4, 0, 'V', 'VIEW'
-UNION ALL SELECT 'procedures', -5, 4, 0, 'V', 'VIEW';
+SELECT o.name AS name, o.object_id AS object_id, o.schema_id AS schema_id, 0 AS parent_object_id, NULL AS principal_id,
+       o.type AS type, o.type_desc AS type_desc, o.create_date AS create_date, o.modify_date AS modify_date,
+       1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published, 0 AS is_replicated, 0 AS has_replication_filter,
+       0 AS has_opaque_metadata, 0 AS has_unchecked_assembly_data, 0 AS with_check_option, 0 AS is_date_correlation_view,
+       0 AS is_tracked_by_cdc, 0 AS has_snapshot, 0 AS ledger_view_type, 'NON_LEDGER_VIEW' AS ledger_view_type_desc,
+       0 AS is_dropped_ledger_view
+FROM __view_sys_system_objects o WHERE o.type = 'V ';
+
+DROP VIEW IF EXISTS __view_sys_all_views;
+CREATE VIEW __view_sys_all_views AS
+SELECT * FROM __view_sys_views
+UNION ALL
+SELECT * FROM __view_sys_system_views;
 
 DROP VIEW IF EXISTS __view_sys_system_sql_modules;
 CREATE VIEW __view_sys_system_sql_modules AS
@@ -2123,7 +2208,7 @@ SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
        c.is_computed AS iscomputed, 0 AS isoutparam,
        c.collation_name AS collation,
        CAST(NULL AS INTEGER) AS tdscollation
-FROM __sys_columns c;
+FROM __view_sys_shown_columns c;
 
 DROP VIEW IF EXISTS __view_sys_sysforeignkeys;
 CREATE VIEW __view_sys_sysforeignkeys AS

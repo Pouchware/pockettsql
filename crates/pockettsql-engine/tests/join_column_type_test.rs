@@ -87,3 +87,39 @@ fn text_takes_the_type_of_the_number_it_is_compared_with() {
         assert_eq!(error.number, number, "{condition}");
     }
 }
+
+#[test]
+fn outer_joins_apply_every_condition() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.a(id int NOT NULL PRIMARY KEY, k int NULL, n int NOT NULL);
+        INSERT dbo.a VALUES (1, 1, 2), (2, 1, 2), (3, NULL, 3)").unwrap();
+    // The two tables of the last equality are joined before z.
+    assert_eq!(ids(&mut s, "SELECT x.id, y.id, z.id FROM dbo.a x CROSS JOIN dbo.a y LEFT JOIN dbo.a z ON z.id = x.k AND y.id = x.n
+        WHERE x.id = 1 ORDER BY y.id"),
+        [[Some(1), Some(1), None], [Some(1), Some(2), Some(1)], [Some(1), Some(3), None]]);
+    assert_eq!(ids(&mut s, "SELECT x.id, y.id, z.id FROM dbo.a x FULL JOIN dbo.a y ON y.id = x.id JOIN dbo.a z ON z.id = 3 AND y.n = x.id ORDER BY x.id"),
+        [[Some(2), Some(2), Some(3)], [Some(3), Some(3), Some(3)]]);
+    // NULL NOT IN (…) is unknown, also for a NOT NULL column.
+    assert_eq!(ids(&mut s, "SELECT x.id, y.id FROM dbo.a x LEFT JOIN dbo.a y ON y.id = x.k AND x.id = 1 WHERE y.n NOT IN (SELECT id FROM dbo.a WHERE id = 1)"),
+        [[Some(1), Some(1)]]);
+    assert_eq!(ids(&mut s, "SELECT x.id, y.n FROM dbo.a x JOIN dbo.a y ON y.id = x.id AND y.k = x.k ORDER BY x.id"),
+        [[Some(1), Some(2)], [Some(2), Some(2)]]);
+    // The join adds no row, but the aggregate reads its column.
+    assert_eq!(ids(&mut s, "SELECT x.id, COUNT(y.id), SUM(y.n) FROM dbo.a x LEFT JOIN dbo.a y ON y.id = x.k GROUP BY x.id ORDER BY x.id"),
+        [[Some(1), Some(1), Some(2)], [Some(2), Some(1), Some(2)], [Some(3), Some(0), None]]);
+}
+
+#[test]
+fn two_columns_of_one_expression_can_both_sort() {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.a(id int NOT NULL, k int NULL); INSERT dbo.a VALUES (2, 2), (1, 1)").unwrap();
+    for order in ["g, h", "1, 2", "1, h"] {
+        assert_eq!(ids(&mut s, &format!("SELECT k AS g, k AS h FROM dbo.a ORDER BY {order}")), [[Some(1), Some(1)], [Some(2), Some(2)]]);
+    }
+    for order in ["g, g", "1, 1", "1, g", "g, k", "k, k"] {
+        assert_eq!(s.execute_batch(&format!("SELECT k AS g, k AS h FROM dbo.a ORDER BY {order}")).unwrap_err().number, 169, "{order}");
+    }
+    let out = s.execute_batch("SELECT k FROM dbo.a INTERSECT SELECT id FROM dbo.a").unwrap();
+    let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!() };
+    assert!(!set.columns[0].nullable);
+}

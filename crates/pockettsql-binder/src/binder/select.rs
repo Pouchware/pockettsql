@@ -872,6 +872,9 @@ fn lower_set_expr(
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 type_pair::check(type_pair::Operation::Branch, &lc.sql_type, &rc.sql_type)?;
                 let ty = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
+                if *op == SetOp::Intersect {
+                    lc.nullable &= rc.nullable;
+                }
                 lc.sql_type = ty;
                 if *op == SetOp::Union {
                     lc.is_identity = false;

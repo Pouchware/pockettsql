@@ -268,17 +268,17 @@ impl Block<'_> {
     }
 
     fn check_order(&self, order_by: &[OrderByExpr], outputs: &[(&str, Expr)], keys: Option<&Vec<Expr>>) -> Result<(), SqlError> {
-        let mut seen: Vec<Expr> = Vec::new();
+        let mut seen: Vec<(Option<usize>, Expr)> = Vec::new();
         for (at, o) in order_by.iter().enumerate() {
             let output = match &o.expr {
-                Expr::Int(n) => n.parse::<usize>().ok().and_then(|n| outputs.get(n.wrapping_sub(1))).map(|(_, expr)| expr),
+                Expr::Int(n) => n.parse::<usize>().ok().map(|n| n.wrapping_sub(1)).filter(|n| *n < outputs.len()),
                 Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => {
-                    let mut named = outputs.iter().filter(|(output, _)| output.same_name(name));
+                    let mut named = outputs.iter().enumerate().filter(|(_, (output, _))| output.same_name(name));
                     let first = named.next();
                     if named.next().is_some() {
                         return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
                     }
-                    first.map(|(_, expr)| expr)
+                    first.map(|(position, _)| position)
                 }
                 _ => None,
             };
@@ -289,11 +289,12 @@ impl Block<'_> {
                     expr => check_order_item(expr, at, outputs.len())?,
                 }
             }
-            let mut key = output.cloned().unwrap_or_else(|| self.canonical(&o.expr));
-            if seen.contains(&key) {
+            let mut key = output.map_or_else(|| self.canonical(&o.expr), |position| outputs[position].1.clone());
+            // Two columns of the select list can hold the same expression.
+            if seen.iter().any(|(position, other)| *other == key && (position.is_none() || output.is_none() || *position == output)) {
                 return Err(repeated_order_error());
             }
-            seen.push(key.clone());
+            seen.push((output, key.clone()));
             if output.is_some() || matches!(key, Expr::Var(_)) {
                 continue;
             }

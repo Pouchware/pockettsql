@@ -361,6 +361,10 @@ pub(super) fn build_plan_internal(
                 let outer_can =
                     resolve_and_canonicalize_expr(&outer_expr, &rels[..orig_rel_count], &mut tmp_ref)?;
                 collect_expr_rel_indices(&outer_can, &rels[..orig_rel_count], &mut touched_outer);
+                // An outer join can fill a NOT NULL column with NULL.
+                if negated && !compute_nullable_rels(&raw_joins, orig_rel_count).is_disjoint(&touched_outer) {
+                    return None;
+                }
                 let syn_lhs = if touched_outer.is_empty() {
                     1usize
                 } else {
@@ -741,6 +745,12 @@ pub(super) fn build_plan_internal(
                 || group_by_can.iter().any(|e| expr_touches_alias_lower(e, r_alias))
                 || having_can.as_ref().is_some_and(|e| expr_touches_alias_lower(e, r_alias))
                 || order_by_can.iter().any(|o| expr_touches_alias_lower(&o.expr, r_alias))
+                || aggs.iter().any(|a| match &a.kind {
+                    AggFuncKind::CountStar => false,
+                    AggFuncKind::CountExpr(e) | AggFuncKind::CountDistinct(e) | AggFuncKind::Sum(e)
+                    | AggFuncKind::Avg(e) | AggFuncKind::Min(e) | AggFuncKind::Max(e) => expr_touches_alias_lower(e, r_alias),
+                    AggFuncKind::CombineAvg { .. } => true,
+                })
                 || raw_join_ons.iter().enumerate().any(|(oji, conjs)| {
                     oji != ji
                         && active_edge[oji]
@@ -848,6 +858,9 @@ pub(super) fn build_plan_internal(
                     && simple_eqs_only
                     && rels[l_idx].table_meta.object_id == rels[r_idx].table_meta.object_id
                     && rels[l_idx].table_meta.schema_name == rels[r_idx].table_meta.schema_name
+                    // `a.k = b.k` also removes the rows with a NULL.
+                    && same_col_pairs.iter().all(|sc| rels[r_idx].table_meta.columns.iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(sc)).is_some_and(|c| !c.nullable || c.is_primary_key))
                     && rels[r_idx].indexes.iter().any(|ix| {
                         (ix.is_primary_key || ix.is_unique)
                             && !ix.columns.is_empty()
@@ -1106,6 +1119,8 @@ pub(super) fn build_plan_internal(
                     rels.iter().position(|r| r.alias_lower == ra.to_ascii_lowercase()),
                 )
                 && ri != rj_idx
+                // Only a pair across an outer join is a key of it.
+                && (matches!(rj.join_op, JoinOp::Inner) || ri == rj.right_rel || rj_idx == rj.right_rel)
             {
                 let pair = (ri, lc.to_ascii_lowercase(), rj_idx, rc.to_ascii_lowercase());
                 eq_keys.push(pair.clone());
@@ -1123,6 +1138,10 @@ pub(super) fn build_plan_internal(
                         },
                     );
                     all_inner_eq_pairs.push(pair);
+                    // An outer join may already have joined the two relations.
+                    if nullable_rels.contains(&ri) || nullable_rels.contains(&rj_idx) {
+                        all_inner_extra_preds.push(c);
+                    }
                 }
             } else if matches!(rj.join_op, JoinOp::Inner | JoinOp::Cross) {
                 let mut touched = HashSet::new();

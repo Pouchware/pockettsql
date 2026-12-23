@@ -5289,5 +5289,16 @@ two types, grouping and order. Three kinds of query gave wrong rows and are corr
   type of the number, so `1.24 = '1.239'` is true for a `decimal(9,2)`. Text that is no number gives
   message 8114 or 235.
 
+More than 10,000 random joins of two to four tables were compared as well, with 3,000 random queries
+that use derived tables, common table expressions, `APPLY`, windows, set operators, `ROLLUP`,
+`CUBE`, and `UPDATE` or `DELETE` with a join. They showed these faults, all corrected:
+
+- An equality in `ON` between two tables that were already joined had no effect next to an outer join,
+  as in `x CROSS JOIN y LEFT JOIN z ON z.s = x.s AND y.id = x.n`.
+- `NOT IN (SELECT …)` kept the rows for which an outer join gives NULL.
+- `COUNT(y.id)` or another aggregate over a `LEFT JOIN` on a unique key failed with message 50000.
+- A join of a table with itself on its key and on a nullable column kept the rows with NULL in that column.
+- `ORDER BY g, h` gave message 169 when both aliases name the same expression.
+
 Not the same: which one of two equal values, such as `'abc'` and `'Abc '`, stands for its group, and
 which of two conditions joined by `AND` comes first when one of them fails with an error.

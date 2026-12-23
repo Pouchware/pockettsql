@@ -26,8 +26,9 @@ fn owner_sees_who_waits_and_a_plain_login_sees_only_itself() {
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| writer.execute_batch(write).map(|_| ()));
         let start = Instant::now();
-        let mut seen = Vec::new();
-        while seen.is_empty() && start.elapsed() < Duration::from_secs(10) {
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        // The views are read one after the other. The wait can begin between them.
+        while seen.first().is_none_or(|row| row[2] != "suspended") && start.elapsed() < Duration::from_secs(10) {
             seen = rows(owner.execute_batch(WAITS).unwrap());
             std::thread::sleep(Duration::from_millis(5));
         }

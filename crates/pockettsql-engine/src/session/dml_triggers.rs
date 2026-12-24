@@ -1094,6 +1094,7 @@ impl Session {
         self.runtime.write().trigger_updated_cols.push(upd_entry);
         let res = self.transition_order(meta, inserted_rows, deleted_rows, listed).and_then(|[inserted, deleted]|
             self.run_trigger_list(meta, matching, &inserted, &deleted, false, outputs));
+        self.failed_in_trigger = res.is_err();
         self.runtime.write().trigger_updated_cols.pop();
         res
     }

@@ -140,6 +140,7 @@ impl Session {
             self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
         }
         self.open_boundaries += 1;
+        self.failed_in_trigger = false;
         let ended = self.transaction.ended_count();
         let result = execute(self);
         self.open_boundaries -= 1;
@@ -158,10 +159,16 @@ impl Session {
             self.observe_storage_error();
         }
         if result.is_err() && !self.conn.is_autocommit() {
+            // The values that the statement and its triggers took stay used. A
+            // write whose own row fails counts its values itself.
+            let counters = if outer || !self.failed_in_trigger { None } else { self.allocation_counters().ok() };
             let unwind = if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" };
             if let Err(error) = self.conn.execute_batch(unwind) {
                 self.note_failed_cleanup();
                 return Err(self.map_sqlite_err(error));
+            }
+            if let Some(counters) = counters {
+                self.retain_allocation_counters(counters, None)?;
             }
         }
         result

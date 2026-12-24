@@ -360,6 +360,8 @@ pub struct Session {
     sent_rows: Option<ResultSet>,
     /// A failed write runs again to find its first bad row.
     finds_bad_row: bool,
+    /// The error of the statement comes from one of its triggers.
+    failed_in_trigger: bool,
     /// The last write failed on a constant, before its first row.
     failed_at_start: std::cell::Cell<bool>,
     /// Savepoints of statements that have not ended.
@@ -944,6 +946,7 @@ impl Session {
             nested_write: false,
             sent_rows: None,
             finds_bad_row: false,
+            failed_in_trigger: false,
             failed_at_start: std::cell::Cell::new(false),
             open_boundaries: 0,
             variable_write: false,

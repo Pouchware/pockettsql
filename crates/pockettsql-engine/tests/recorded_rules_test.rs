@@ -1719,3 +1719,59 @@ fn an_aggregate_of_outer_columns_is_checked() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_source_can_have_the_alias_of_the_table_that_its_argument_names() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE a(id int PRIMARY KEY, x int, value varchar(20)) INSERT a VALUES(1,2,'p,q'),(2,1,'q'),(3,NULL,'r,s,t')",
+        "CREATE FUNCTION m1(@p int) RETURNS @r TABLE(id int, x int) AS BEGIN INSERT @r SELECT id, x FROM a WHERE id<=@p RETURN END",
+        "CREATE FUNCTION i1(@p int) RETURNS TABLE AS RETURN SELECT id, x FROM a WHERE id<=@p",
+    ] {
+        run(&mut s, sql);
+    }
+    for (from, expected) in [
+        ("m1(t.id) t", "1 1;2 2;3 3"),
+        ("i1(t.id) t", "1 1;2 2;3 3"),
+        ("a b CROSS APPLY (SELECT t.id v WHERE t.id>1) t", "1 0;2 3;3 3"),
+        ("a b CROSS APPLY m1(t.id+b.id-1) t", "1 6;2 8;3 9"),
+        ("a b CROSS APPLY i1(t.id) t", "1 3;2 6;3 9"),
+        ("STRING_SPLIT(t.value,',') t", "1 2;2 1;3 3"),
+    ] {
+        let sql = format!("SELECT t.id, z.n FROM a t CROSS APPLY (SELECT COUNT(*) n FROM {from}) z ORDER BY 1");
+        assert_eq!(run(&mut s, &sql), expected, "{sql}");
+    }
+    let nested = "SELECT t.id FROM a t WHERE EXISTS(SELECT 1 FROM m1(t.id) t CROSS APPLY \
+        (SELECT COUNT(*) c FROM m1(t.id) t WHERE t.id>1) q WHERE q.c>0) ORDER BY 1";
+    assert_eq!(run(&mut s, nested), "2;3");
+}
+
+#[test]
+fn a_failed_trigger_has_used_identity_values() {
+    for (sql, log, own) in [
+        ("UPDATE p SET x=9", "3", "1"),
+        ("BEGIN TRY UPDATE p SET x=9 END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK END CATCH", "3", "1"),
+        ("INSERT k(q) VALUES(9)", "2", "2"),
+        ("INSERT k(q) VALUES(1),(2),(9)", "2", "4"),
+        // The trigger inserts a row that CHECK refuses.
+        ("INSERT k(q) VALUES(8)", "2", "3"),
+        ("INSERT k(q) VALUES(1),(77)", "1", "3"),
+    ] {
+        let mut s = session();
+        for setup in [
+            "CREATE TABLE lg(n int IDENTITY PRIMARY KEY, w varchar(20))",
+            "CREATE TABLE p(id int PRIMARY KEY, x int) INSERT p VALUES(1,1),(2,2)",
+            "CREATE TABLE k(id int IDENTITY PRIMARY KEY, q int CHECK(q<50))",
+            "CREATE TRIGGER tp ON p AFTER UPDATE AS BEGIN INSERT lg(w) SELECT 't' FROM inserted; THROW 50001,'no',1 END",
+            "CREATE TRIGGER tk ON k AFTER INSERT AS BEGIN IF TRIGGER_NESTLEVEL()>1 RETURN
+                IF EXISTS(SELECT 1 FROM inserted WHERE q IN(8,9)) INSERT lg(w) VALUES('k')
+                IF EXISTS(SELECT 1 FROM inserted WHERE q=8) INSERT k(q) VALUES(99)
+                IF EXISTS(SELECT 1 FROM inserted WHERE q=9) THROW 50002,'no',1 END",
+        ] {
+            run(&mut s, setup);
+        }
+        run(&mut s, sql);
+        assert_eq!(run(&mut s, "INSERT lg(w) VALUES('end') SELECT MAX(n) FROM lg"), log, "{sql}");
+        assert_eq!(run(&mut s, "INSERT k(q) VALUES(10) SELECT MAX(id) FROM k"), own, "{sql}");
+    }
+}

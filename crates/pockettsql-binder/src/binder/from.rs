@@ -237,13 +237,25 @@ fn lower_apply_derived(
     Ok((sql, scope))
 }
 
+/// The name of a `json_each` source in SQL. That source has columns of its own,
+/// such as `id` and `value`. An argument that names a table of an outer query
+/// must not find them, so the source gets another name than that table.
+fn rowset_ident(alias: &str, ctx: &BindContext<'_>) -> String {
+    let taken = ctx.outer_scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|q| q.same_name(alias)));
+    if taken {
+        sqlite_ident(&crate::subst::renamed_at(alias, ctx.outer_widths.len()))
+    } else {
+        sqlite_ident(alias)
+    }
+}
+
 fn wrap_inner_subquery_apply(
     inner_sql: &str,
     cols: &[TvfColSpec],
     alias: &str,
     ctx: &mut BindContext<'_>,
 ) -> (String, Vec<ScopeColumn>) {
-    let q_ident = sqlite_ident(alias);
+    let q_ident = rowset_ident(alias, ctx);
     let mut pairs = Vec::with_capacity(cols.len());
     for (i, (name, _, _)) in cols.iter().enumerate() {
         pairs.push(format!("'c{i}', tsql_apply_pack(__ap_row.{})", sqlite_ident(name)));
@@ -513,7 +525,7 @@ fn sql_text(value: &str) -> String {
 
 // Only extend_join_scope may introduce NULLs for an unmatched OUTER APPLY.
 fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &BindContext<'_>) -> Vec<ScopeColumn> {
-    let q_ident = sqlite_ident(alias);
+    let q_ident = rowset_ident(alias, ctx);
     let mut scope = Vec::with_capacity(col_types.len());
     for (i, (cname, sql_type, nullable)) in col_types.iter().enumerate() {
         let spec = sql_text(&sql_type.serialize_spec());
@@ -550,7 +562,7 @@ fn lower_apply_values(
         ).collect::<Vec<_>>();
         row_objs.push(format!("json_object({})", pairs.join(", ")));
     }
-    let q_ident = sqlite_ident(alias);
+    let q_ident = rowset_ident(alias, ctx);
     let scope = apply_scope(&col_types, alias, ctx);
     let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
     Ok((sql, scope))
@@ -613,7 +625,7 @@ fn lower_mstvf_table_factor(
     for arg in function_arguments(name, &cf.params, args, 3)? {
         sql_args.push(lower_expr(&arg, ctx, arg_scope)?.sql);
     }
-    let q_ident = sqlite_ident(qual);
+    let q_ident = rowset_ident(qual, ctx);
     let sql = format!(
         "json_each(tsql_eval_mstvf_json({})) AS {q_ident}",
         sql_args.join(", ")
@@ -718,7 +730,7 @@ fn lower_relation(
         } => {
             let src_be = crate::expr::lower_method_target(source, ctx, outer_scope)?;
             let (query, values) = crate::expr::lower_xquery(source, "nodes", Some(xpath), ctx, outer_scope)?;
-            let q_ident = sqlite_ident(alias);
+            let q_ident = rowset_ident(alias, ctx);
             let sql = format!(
                 "json_each(tsql_xml_nodes_json({}, {query}{values})) AS {q_ident}", src_be.sql
             );
@@ -1137,7 +1149,7 @@ fn lower_table_function(
             ctx.record_projection(&qual, &["value".into()], &[crate::expr::text_semantics(&args[0], ctx)]);
             let (s_sql, sep_sql) = (text.sql, separator.sql);
             let call_sql = format!("tsql_split_json({s_sql}, {sep_sql})");
-            let q_ident = sqlite_ident(&qual);
+            let q_ident = rowset_ident(&qual, ctx);
             let sql = format!("json_each({call_sql}) AS {q_ident}");
             let mut scope = vec![
                 ScopeColumn {
@@ -1178,7 +1190,7 @@ fn lower_table_function(
             for a in args {
                 l_args.push(lower_expr(a, ctx, outer_scope)?.sql);
             }
-            let q_ident = sqlite_ident(&qual);
+            let q_ident = rowset_ident(&qual, ctx);
             let sql = format!(
                 "json_each(tsql_regexp_matches_json({})) AS {q_ident}",
                 l_args.join(", ")
@@ -1253,7 +1265,7 @@ fn lower_table_function(
             for a in args {
                 l_args.push(lower_expr(a, ctx, outer_scope)?.sql);
             }
-            let q_ident = sqlite_ident(&qual);
+            let q_ident = rowset_ident(&qual, ctx);
             let sql = format!(
                 "json_each(tsql_regexp_split_json({})) AS {q_ident}",
                 l_args.join(", ")
@@ -1435,7 +1447,7 @@ fn lower_table_function(
                 "1".into()
             };
             if with_schema.is_empty() {
-                let q_ident = sqlite_ident(&qual);
+                let q_ident = rowset_ident(&qual, ctx);
                 let text = SqlType::NVarChar(Some(4000));
                 let scope = [
                     ("id", SqlType::BigInt), ("parentid", SqlType::BigInt), ("nodetype", SqlType::Int), ("localname", text.clone()),
@@ -1468,7 +1480,7 @@ fn lower_table_function(
                 .collect();
             let specs_json = format!("[{}]", specs_items.join(","));
             let specs_idx = ctx.push_param(SqlValue::String(specs_json));
-            let q_ident = sqlite_ident(&qual);
+            let q_ident = rowset_ident(&qual, ctx);
             let sql = format!(
                 "json_each(tsql_openxml_json(?{xml_idx}, ?{prolog_idx}, {}, {flags_sql}, ?{specs_idx})) AS {q_ident}",
                 pat_be.sql
@@ -1888,7 +1900,7 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
     for a in args {
         lowered_args.push(lower_expr(a, ctx, outer_scope)?.sql);
     }
-    let q_ident = sqlite_ident(qual);
+    let q_ident = rowset_ident(qual, ctx);
     if with_schema.is_empty() {
         // The names of JSON properties keep their case.
         ctx.record_projection(qual, &["key".into()], &[ProjectionSemantics {

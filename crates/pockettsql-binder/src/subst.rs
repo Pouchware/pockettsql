@@ -29,6 +29,11 @@ pub fn written_name(name: &str) -> &str {
     name.split(RENAMED).next().unwrap_or(name)
 }
 
+/// A name that a rowset gets instead of its own, one for each level of queries.
+pub fn renamed_at(name: &str, level: usize) -> String {
+    format!("{name}{RENAMED}q{level}")
+}
+
 /// What stands in a function body for its parameters. An argument can name a
 /// table of the caller, and a table of the body with this name gets another one:
 /// `FROM t CROSS APPLY f(t.a)`, where `f` reads `t` as well.

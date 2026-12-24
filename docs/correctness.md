@@ -6035,3 +6035,16 @@ Known differences:
 - A failed `INSERT ... SELECT` can use more identity values on the server, when
   its plan stores or sorts the source rows before it numbers them. This happens
   with functions that read the written table. Later identity values then differ.
+
+## Aliases of sources, and identity values of failed triggers
+
+Measured on SQL Server 2022 (set q125).
+
+- `FROM t CROSS APPLY (SELECT ... FROM f(t.id) t) z`: the argument names the
+  outer `t`. A multi-statement function, and any source on the right side of
+  APPLY, is a `json_each` in SQLite, and that one has columns such as `id`,
+  `value`, `key`, `type` and `path` itself. So the argument read the source
+  and not the outer table, and the source was empty without an error. A source
+  with the alias of an outer table now has another name in SQL.
+- The identity values that a trigger used stay used when a later statement of
+  the trigger fails, and also those of the statement that fired it.

@@ -228,9 +228,11 @@ pub(super) fn lower_function_call(
     } else if row_aggregate {
         ctx.clause = Clause::Aggregate;
     }
-    // The server does not compute a constant that it only has to count.
+    // The server does not compute a constant that it only has to count. The
+    // result of a conversion can be NULL, so it makes that one for a row.
     let counts_rows = ctx.one_total && over.is_none() && !distinct && matches!(fn_upper.as_str(), "COUNT" | "COUNT_BIG")
-        && matches!(args, [FunctionArg::Expr(e)] if crate::binder::startup::never_null(e));
+        && matches!(args, [FunctionArg::Expr(e)] if crate::binder::startup::never_null(e, scope.is_empty()))
+        && !pockettsql_types::arithmetic_returns_null(ctx.vars.ansi_warnings(), ctx.vars.arithabort());
     let first = ctx.params.len();
     let mut result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper, grouped);
     if counts_rows && let Ok(count) = &mut result {

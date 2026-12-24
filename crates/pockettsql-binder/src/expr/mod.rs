@@ -866,8 +866,8 @@ fn lower_value(
                             ty => ty,
                         };
                         Ok(BoundExpr {
-                            // The negative of a literal always fits.
-                            sql: if matches!(expr.as_ref(), Expr::Int(_)) { format!("(-({}))", inner.sql) } else { checked_integer(format!("(-({}))", inner.sql), &ty) },
+                            // The negative of a literal always fits. Only a product keeps the sign of a zero.
+                            sql: if matches!(ty, SqlType::Float | SqlType::Real) { format!("(({}) * -1.0)", inner.sql) } else if matches!(expr.as_ref(), Expr::Int(_)) { format!("(-({}))", inner.sql) } else { checked_integer(format!("(-({}))", inner.sql), &ty) },
                             sql_type: ty,
                             nullable,
                         })

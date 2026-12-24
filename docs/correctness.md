@@ -5609,7 +5609,8 @@ The server does not evaluate the constants
 - that a condition on the rows of `VALUES` or of a `SELECT` without FROM removes, since the server computes these rows;
 - in the select list of `EXISTS`, and in columns of a derived table, CTE or view that nothing reads;
 - in the arguments of aggregates without `GROUP BY`. `COUNT(1/0)` then gives the number of rows, because the constant
-  cannot be NULL. `COUNT(ABS(1/0))` fails;
+  cannot be NULL. `COUNT(ABS(1/0))` fails, and so does
+  `COUNT(CAST('x' AS int))` over a row, because the result of a conversion can be NULL;
 - in the conditions of `IF` and `WHILE`;
 - that an `UPDATE TOP (1)` assigns, and in an `INSERT TOP (1)`;
 - that only convert a value, such as `'x'` for an `int` column, in an UPDATE of a column of a foreign key or of the key

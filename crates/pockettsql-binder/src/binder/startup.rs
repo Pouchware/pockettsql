@@ -521,26 +521,26 @@ fn reads_nothing(e: &mut Expr) -> bool {
 }
 
 /// Whether the server knows, without computing it, that a constant is not NULL.
-pub(crate) fn never_null(e: &Expr) -> bool {
+pub(crate) fn never_null(e: &Expr, casts: bool) -> bool {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } => true,
-        Expr::Unary { op, expr } => !matches!(op, pockettsql_parser::UnaryOp::Not) && never_null(expr),
+        Expr::Unary { op, expr } => !matches!(op, pockettsql_parser::UnaryOp::Not) && never_null(expr, casts),
         Expr::BinaryOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, left, right } =>
-            never_null(left) && never_null(right),
-        Expr::Cast { expr, is_try: false, .. } | Expr::Convert { expr, is_try: false, style: None, .. } => never_null(expr),
+            never_null(left, casts) && never_null(right, casts),
+        Expr::Cast { expr, is_try: false, .. } | Expr::Convert { expr, is_try: false, style: None, .. } => casts && never_null(expr, casts),
         Expr::Case { operand: None, when_clauses, else_clause } => {
             for (condition, value) in when_clauses {
                 match truth(condition) {
-                    Some(true) => return never_null(value),
+                    Some(true) => return never_null(value, casts),
                     Some(false) => {}
                     None => return false,
                 }
             }
-            else_clause.as_deref().is_some_and(never_null)
+            else_clause.as_deref().is_some_and(|e| never_null(e, casts))
         }
         Expr::FunctionCall { name, args, over: None, .. } if name.parts.len() == 1 => {
             let is = |names: &[&str]| names.iter().any(|f| name.table_name().same_name(f));
-            let mut values = args.iter().map(|arg| matches!(arg, FunctionArg::Expr(e) if never_null(e)));
+            let mut values = args.iter().map(|arg| matches!(arg, FunctionArg::Expr(e) if never_null(e, casts)));
             is(&["LEN", "CHARINDEX"]) && values.all(|known| known) || is(&["ISNULL", "COALESCE"]) && values.any(|known| known)
         }
         _ => false,

@@ -2270,8 +2270,10 @@ pub(super) fn round_f64(f: f64, digits: i32, trunc: bool) -> f64 {
     let size = shifted.abs();
     let down = above && if trunc { size.fract() == 0.0 } else { size.fract() == 0.5 };
     let rounded = if trunc { size.trunc() - f64::from(down) } else if down { size.trunc() } else { size.round() };
-    // Only a rounding, and no cut, to tens or more keeps the sign of a zero.
-    if rounded == 0.0 && (trunc || digits >= 0) { 0.0 } else { (rounded / scale).copysign(f) }
+    // Half of the power of two below the place decides whether a zero has the sign.
+    let unit = 10_f64.powi(-digits);
+    let signed = digits != 0 && f.abs() > f64::from_bits(unit.to_bits() >> 52 << 52) / 2.0;
+    if rounded == 0.0 && !signed { 0.0 } else { (rounded / scale).copysign(f) }
 }
 
 /// The binder supplies the comparison domain. Never infer numeric

@@ -116,7 +116,7 @@ fn float_text(f: f64, single: bool, style: i64) -> String {
         return c_exponent(&rounded(f, digits));
     }
     if f == 0.0 {
-        return "0".into();
+        return if f.is_sign_negative() { "-0" } else { "0" }.into();
     }
     let scientific = rounded(f, 6);
     let exponent: i32 = scientific.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
@@ -144,7 +144,7 @@ fn rounded(f: f64, digits: usize) -> String {
     if rest.starts_with(['5', '6', '7', '8', '9']) {
         value += 1;
     }
-    let mut text = value.to_string();
+    let mut text = format!("{value:0digits$}");
     if text.len() > digits {
         text.pop();
         exponent += 1;

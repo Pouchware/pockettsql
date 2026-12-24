@@ -175,7 +175,7 @@ fn count_of_a_constant_counts_the_rows() {
         pockettsql_types::ExecOutput::ResultSet(set) => set.rows.first().map(|row| row[0].to_display_string()),
         _ => None,
     }).unwrap()).map_err(|e| e.number);
-    for sql in ["COUNT(1/0)", "COUNT_BIG(1.0/0)", "COUNT(CAST('x' AS int))", "COUNT(ALL 1/0)", "COUNT(ISNULL(NULL, 1/0))",
+    for sql in ["COUNT(1/0)", "COUNT_BIG(1.0/0)", "COUNT(ISNULL(CAST('x' AS int), 1))", "COUNT(ALL 1/0)", "COUNT(ISNULL(NULL, 1/0))",
         "COUNT(LEN('a')/0)", "COUNT(ALL id)"]
     {
         assert_eq!(value(&format!("SELECT {sql} FROM dbo.cc")).as_deref(), Ok("2"), "{sql}");
@@ -186,6 +186,9 @@ fn count_of_a_constant_counts_the_rows() {
         assert_eq!(value(&format!("SELECT {sql} FROM dbo.cc")), Err(8134), "{sql}");
     }
     assert_eq!(value("SELECT COUNT(1/0) FROM dbo.cc GROUP BY c"), Err(8134));
+    assert_eq!(value("SELECT COUNT(CAST('x' AS int)) FROM dbo.cc"), Err(245));
+    assert_eq!(value("SELECT COUNT(1/CAST(0 AS int)) FROM dbo.cc"), Err(8134));
+    assert_eq!(value("SELECT COUNT(CAST('x' AS int))").as_deref(), Ok("1"));
 }
 
 #[test]

@@ -1192,6 +1192,20 @@ fn dates_meet_text_and_mixed_lists_by_pairs() {
     }
 }
 
+/// The sign of a zero depends on how near the number is to the place of the rounding.
+#[test]
+fn a_float_zero_keeps_its_sign() {
+    compare(&[
+        ("DECLARE @a float = -3; SELECT ROUND(@a, -1), ROUND(@a, -1, 1), ROUND(@a, -2)", "0 0 0"),
+        ("DECLARE @a float = -5; SELECT ROUND(@a, -1, 1), ROUND(@a, -2)", "-0 0"),
+        ("DECLARE @a float = -49; SELECT ROUND(@a, -2), ROUND(@a, -2, 1), ROUND(@a, -3)", "-0 -0 0"),
+        ("DECLARE @a float = -0.05; SELECT ROUND(@a, 1, 1), ROUND(@a, 0), ROUND(@a, 0, 1)", "-0 0 0"),
+        ("DECLARE @a float = 0; SELECT -@a, -(-@a), 0 - @a, ABS(-@a), IIF(-@a = @a, 1, 0)", "-0 0 0 0 1"),
+        ("DECLARE @a float = 0; SELECT CAST(-@a AS varchar(9)), CONVERT(varchar(30), @a, 1), CONVERT(varchar(30), -@a, 2)", "-0 0.0000000e+000 -0.000000000000000e+000"),
+        ("SET ANSI_WARNINGS OFF; SET ARITHABORT OFF; SELECT COUNT(1/0) FROM sys.schemas WHERE schema_id = 1", "0"),
+    ]);
+}
+
 /// A join has its own evaluator, and computed text has no collation of a column there.
 #[test]
 fn computed_text_of_a_join_has_the_order_of_its_inputs() {

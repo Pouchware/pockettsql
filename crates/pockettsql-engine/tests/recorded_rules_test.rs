@@ -1124,8 +1124,21 @@ fn numbers_and_bytes_convert_to_text_as_on_the_server() {
         ("CAST(100.0025e0 AS varchar(30))", "100.003"), ("CAST(0.1234565e0 AS varchar(30))", "0.123457"), ("CAST(1234565e0 / 10 AS varchar(30))", "123457"),
         ("CAST(CAST(100000.5e0 AS real) AS varchar(30))", "100001"), ("CONVERT(varchar(40), 64.20005e0, 2)", "6.420005000000001e+001"),
         ("CONVERT(varchar(20), CONVERT(binary(3), '  ', 2), 1)", "0x000000"), ("CONVERT(varchar(20), CONVERT(binary(3), '', 2), 1)", "0x"),
+        ("CAST(CAST(-0.0049 AS money) AS varchar(20))", "-0.00"), ("CONVERT(varchar(20), CAST(-0.0049 AS money), 2)", "-0.0049"),
+        ("CAST(CAST(0 AS money) * -1 AS varchar(20))", "0.00"),
         ("CAST(1e0 / 3 AS varchar(30))", "0.333333"), ("CAST(999999.5e0 AS varchar(30))", "1e+006"),
     ] {
         assert_eq!(run(&mut s, &format!("SELECT {value}")), expected, "{value}");
+    }
+}
+
+#[test]
+fn a_caught_constraint_error_reports_no_rows() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int CHECK (a < 5))");
+    for option in ["OFF", "ON"] {
+        let sql = format!("SET XACT_ABORT {option}; BEGIN TRY INSERT t VALUES (9) END TRY BEGIN CATCH END CATCH");
+        let counts = s.execute_batch_stream(&sql).into_iter().filter(|o| matches!(o, ExecOutput::RowCount { count: 0, .. })).count();
+        assert_eq!(counts, 1, "{sql}");
     }
 }

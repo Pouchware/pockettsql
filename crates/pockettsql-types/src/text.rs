@@ -164,7 +164,11 @@ fn money_text(value: SqlDecimal, style: i64) -> Result<String, SqlError> {
     if matches!(style, 2 | 126) {
         return Ok(value.rescale(4)?.to_string());
     }
-    let text = value.rescale(2)?.to_string();
+    let mut text = value.rescale(2)?.to_string();
+    // An amount that rounds to zero keeps its sign.
+    if text == "0.00" && value.to_string().starts_with('-') {
+        text.insert(0, '-');
+    }
     if matches!(style, 0 | NO_STYLE) {
         return Ok(text);
     }

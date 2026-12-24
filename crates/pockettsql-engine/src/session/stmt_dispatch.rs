@@ -270,7 +270,7 @@ impl Session {
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
                     // TRY hides the error, but not the end of the statement.
-                    if is_dml && self.try_depth > 0 && !self.nocount && failed_at_run_time(&e)
+                    if is_dml && self.try_depth > 0 && !self.nocount && (e.number == 547 || failed_at_run_time(&e))
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                     } else if self.try_depth > 0 && matches!(outputs.last(), Some(ExecOutput::Unfinished(_))) {

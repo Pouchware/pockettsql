@@ -5695,11 +5695,21 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
 - `CREATE DATABASE`, `ALTER DATABASE`, `BACKUP` and `KILL` fail inside a
   transaction with 226, 3021 and 6115.
 
+- An OUTPUT value that does not convert to the variable of the caller gives 8114,
+  ends the batch and rolls the transaction back.
+- `IS_MEMBER` is NULL for a role that does not exist, and 1 for the own name.
+- `CONVERT(binary(n), '', 2)` is empty and has no zeros behind it.
+- `FORMAT` of a datetime has three digits of a second, as in `.997`.
+- In `LIKE` and `PATINDEX` a range written backwards, as in `[c-a]`, matches
+  nothing. A range follows the order of the collation, and nvarchar text with a
+  `SQL_` collation has the Windows order.
+
 Known differences: a missing column in a CHECK constraint is caught as 207, not
 1750; two `PRIMARY KEY` clauses on one column are accepted; a column name in a
 default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
 102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
-instead of 4913; message 2724 with severity 0 is not sent; 3621 does not follow
+instead of 4913; message 2724 with severity 0 is not sent; a range also matches
+letters outside ASCII in varchar text with a UTF-8 collation; 3621 does not follow
 2812 in a trigger; `sp_unbindrule` is missing.
 
 ## System procedures, application locks and the session context

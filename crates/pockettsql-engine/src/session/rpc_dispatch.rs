@@ -1428,7 +1428,9 @@ impl Session {
             if let Some((_, source, value)) = slot
                 && let Some((target, current)) = self.vars.get_mut(&caller.name_key())
             {
-                *current = super::rpc_arguments::convert_parameter(value.clone(), source, target, 2)?;
+                *current = super::rpc_arguments::convert_parameter(value.clone(), source, target, 2)
+                    // The procedure has run, so the error ends the batch and its transaction.
+                    .map_err(|error| SqlError { aborts_batch: true, ..error })?;
             }
         }
         // A failed status/functional return conversion leaves the caller's

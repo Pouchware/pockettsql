@@ -2100,14 +2100,16 @@ fn lower_call_body(
             let cur_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
             BoundExpr {
                 sql: format!(
-                    "(CASE WHEN (({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'public') \
+                    "(CASE WHEN (({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS IN ('public', ?{cur_idx})) \
                      OR (lower(?{cur_idx}) IN ('dbo', 'sa') AND ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'db_owner') \
                      OR EXISTS(SELECT 1 FROM __sys_role_members rm \
                        JOIN __sys_principals r ON r.principal_id = rm.role_principal_id \
                        JOIN __sys_principals u ON u.principal_id = rm.member_principal_id \
                        WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
                          AND r.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                     THEN 1 ELSE 0 END)"
+                     THEN 1 \
+                     WHEN EXISTS(SELECT 1 FROM __sys_principals rp WHERE rp.type = 'R' \
+                       AND rp.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 0 END)"
                 ),
                 sql_type: SqlType::Int,
                 nullable: true,
@@ -2127,7 +2129,8 @@ fn lower_call_body(
                 sql: format!(
                     "(CASE \
                      WHEN ({role_expr}) IS NULL OR {principal_expr} IS NULL THEN NULL \
-                     WHEN NOT EXISTS(SELECT 1 FROM __sys_principals rp WHERE rp.type = 'R' AND rp.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN NULL \
+                     WHEN NOT EXISTS(SELECT 1 FROM __sys_principals rp WHERE rp.type = 'R' AND rp.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                       OR NOT EXISTS(SELECT 1 FROM __sys_principals up WHERE up.name = {principal_expr} COLLATE SQL_Latin1_General_CP1_CI_AS) THEN NULL \
                      WHEN (({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'public') \
                        OR (lower({principal_expr}) IN ('dbo', 'sa') AND ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'db_owner') \
                        OR EXISTS(SELECT 1 FROM __sys_role_members rm \

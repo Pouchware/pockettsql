@@ -1338,8 +1338,6 @@ fn format_value(val: ValueRef<'_>, spec: &str, format: &str, culture: &Culture) 
     let ty = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
     Ok(match typed_value(val, &ty, spec)? {
         SqlValue::DateTime2(dt) if matches!(ty, SqlType::Time(_)) => net_format::time(dt.time(), format, culture),
-        SqlValue::DateTime2(dt) if ty == SqlType::DateTime =>
-            net_format::date(pockettsql_types::convert::datetime_instant(dt), None, format, culture),
         SqlValue::DateTime2(dt) => net_format::date(dt, None, format, culture),
         SqlValue::DateTimeOffset { dt, offset_minutes } => net_format::date(dt, Some(offset_minutes.into()), format, culture),
         SqlValue::Decimal(value) => {
@@ -2164,6 +2162,10 @@ pub(super) fn convert_value_with_style_fmt(
                     };
                     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(invalid());
+                    }
+                    // The server does not pad an empty text of this style.
+                    if style == 2 && hex.is_empty() {
+                        return Ok(Value::Blob(Vec::new()));
                     }
                     decode_hex_bytes(hex).ok_or_else(invalid)?
                 }

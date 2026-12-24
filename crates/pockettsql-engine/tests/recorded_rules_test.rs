@@ -849,3 +849,48 @@ fn some_statements_cannot_run_in_a_transaction() {
         assert_eq!(got, expected, "{sql}");
     }
 }
+
+#[test]
+fn an_output_value_that_does_not_convert_ends_the_batch_and_its_transaction() {
+    let mut s = session();
+    run(&mut s, "CREATE PROC po @o int OUT AS SET @o = 8388600");
+    let call = "DECLARE @r smallint = 5; EXEC po @r OUT; SELECT @r";
+    assert_eq!(trace(&mut s, call), "E8114");
+    assert_eq!(trace(&mut s, &format!("BEGIN TRAN; {call}")), "E8114");
+    assert_eq!(trace(&mut s, "SELECT @@TRANCOUNT"), "0");
+    let caught = format!("BEGIN TRAN; BEGIN TRY {call} END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH; ROLLBACK");
+    assert_eq!(trace(&mut s, &caught), "8114 -1");
+}
+
+#[test]
+fn small_functions_answer_like_the_server() {
+    let mut s = session();
+    run(&mut s, "CREATE ROLE rr");
+    for (sql, expected) in [
+        // A datetime has three digits here, and a datetime2 made from it seven.
+        ("DECLARE @d datetime = '2023-06-16 14:30:20.997'; SELECT FORMAT(@d, 'fff'), FORMAT(@d, 'fffffff'), FORMAT(CAST(@d AS datetime2), 'fffffff')",
+            "997 9970000 9966667"),
+        ("SELECT DATALENGTH(CONVERT(binary(5), '', 2)), DATALENGTH(CONVERT(binary(5), '41', 2)), DATALENGTH(CAST('' AS binary(5)))", "0 5 5"),
+        ("SELECT IS_MEMBER('rr'), IS_MEMBER('db_owner'), IS_MEMBER('public'), IS_MEMBER('dbo')", "0 1 1 1"),
+        ("SELECT ISNULL(IS_MEMBER('fake'), -1), ISNULL(IS_MEMBER(NULL), -1), ISNULL(IS_ROLEMEMBER('rr', 'nope'), -1)", "-1 -1 -1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_range_of_a_pattern_follows_the_order_of_the_collation() {
+    let mut s = session();
+    for (value, pattern, collation, expected) in [
+        // A range written backwards matches nothing.
+        ("'cbc'", "'[c-a]bc'", "Latin1_General_CI_AS", "0 0"), ("'abc'", "'[c-ax]bc'", "Latin1_General_BIN", "0 0"),
+        ("'cbc'", "'[^c-a]bc'", "Latin1_General_CI_AS", "1 1"),
+        // varchar has a before A in Windows collations, and A before a in SQL collations. nvarchar has one order.
+        ("'A'", "'[a-z]'", "SQL_Latin1_General_CP1_CS_AS", "0 0"), ("N'A'", "N'[a-z]'", "SQL_Latin1_General_CP1_CS_AS", "1 1"),
+        ("'Z'", "'[a-z]'", "SQL_Latin1_General_CP1_CS_AS", "1 1"), ("N'Z'", "N'[a-z]'", "SQL_Latin1_General_CP1_CS_AS", "0 0"),
+        ("'A'", "'[a-z]'", "Latin1_General_CS_AS", "1 1"), ("'a'", "'[A-Z]'", "Latin1_General_CS_AS", "0 0"),
+    ] {
+        let sql = format!("SELECT CASE WHEN {value} COLLATE {collation} LIKE {pattern} THEN 1 ELSE 0 END, PATINDEX({pattern}, {value} COLLATE {collation})");
+        assert_eq!(run(&mut s, &sql), expected, "{sql}");
+    }
+}

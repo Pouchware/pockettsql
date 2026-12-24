@@ -150,7 +150,8 @@ fn compile_tsql_pattern(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
                         if k + 2 < inner.len() && inner[k + 1] == '-' {
                             let a = inner[k];
                             let b = inner[k + 2];
-                            ranges.push((a.min(b), a.max(b)));
+                            // A range written backwards matches nothing.
+                            ranges.push((a, b));
                             k += 3;
                         } else {
                             let a = inner[k];
@@ -240,9 +241,15 @@ pub fn tsql_like_matches(text: &str, pat: &str, escape: Option<char>, cs: bool) 
     like_collated(text, pat, escape, collation, false)
 }
 
+/// Unicode operands keep their blanks, and have the order of nvarchar text.
+fn pattern_rules(collation: crate::Collation, ignore_blanks: bool) -> crate::Collation {
+    if ignore_blanks { collation } else { collation.for_type(&crate::SqlType::NVarChar(None)) }
+}
+
 pub fn like_collated(
     text: &str, pat: &str, escape: Option<char>, collation: crate::Collation, ignore_blanks: bool,
 ) -> bool {
+    let collation = pattern_rules(collation, ignore_blanks);
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, escape);
     first_match(&t, &tokens, collation, ignore_blanks, false).is_some()
@@ -250,6 +257,7 @@ pub fn like_collated(
 
 /// Full T-SQL `PATINDEX(pattern, text)` returning 1-based start position or 0 if not found.
 pub fn tsql_patindex_pos(pat: &str, text: &str, collation: crate::Collation, ignore_blanks: bool) -> i64 {
+    let collation = pattern_rules(collation, ignore_blanks);
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, None);
     let has_lead_pct = matches!(tokens.first(), Some(LikeToken::Percent));

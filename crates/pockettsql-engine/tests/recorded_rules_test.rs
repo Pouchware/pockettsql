@@ -136,6 +136,67 @@ fn the_date_order_of_the_session_can_have_the_year_inside() {
     assert_eq!(run(&mut s, "SET DATEFORMAT mdy; SELECT CAST('06-2025-03' AS date)"), "E241.1");
 }
 
+#[test]
+fn a_type_with_a_wrong_size_has_the_error_of_its_place() {
+    let mut s = session();
+    for (sql, error) in [
+        ("CREATE TABLE sz (a VARCHAR(8001))", "E131.2"),
+        ("CREATE TABLE sz (a NCHAR(4001))", "E2717.2"),
+        ("CREATE TABLE sz (a DECIMAL(39, 37))", "E2750.1"),
+        ("CREATE TABLE sz (a INT, varchar(5))", "E173.13"),
+        ("CREATE TABLE sz ()", "E102.1"),
+        ("CREATE TABLE sz (a INT, REFERENCES t(a))", "E142.2"),
+        ("DECLARE @a NVARCHAR(4001)", "E2717.2"),
+        ("DECLARE @a CHAR(8001)", "E131.3"),
+        ("DECLARE @a SMALLDATETIME(2)", "E2716.1"),
+        ("SELECT CAST(1 AS NVARCHAR(4001))", "E131.1"),
+        ("SELECT CAST(1 AS NUMERIC(39, 38))", "E2717.1"),
+        ("SELECT CAST(1 AS NUMERIC(38, 39))", "E192.1"),
+        ("SELECT CAST(1 AS NUMERIC(0, 1))", "E1001.1"),
+        ("SELECT CAST('10:00' AS TIME(10))", "E1002.1"),
+        ("SELECT CONVERT(SMALLDATETIME(1), '01/01/98')", "E291.1"),
+        ("CREATE TYPE ty FROM VARCHAR", "E2724.1"),
+        ("SELECT 99999999999999999999999999999999999999.99", "E1007.1"),
+        ("SELECT 1.79E+309", "E168.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+    assert_eq!(run(&mut s, "DECLARE @a VARBINARY = 0x1234; SELECT DATALENGTH(@a)"), "1");
+}
+
+#[test]
+fn a_module_is_refused_when_it_is_created() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE md (a INT)");
+    run(&mut s, "CREATE TRIGGER md_1 ON md INSTEAD OF INSERT AS SELECT 1");
+    for (sql, error) in [
+        ("CREATE PROCEDURE p @a no_such_type AS SELECT 1", "E2715.3"),
+        ("CREATE PROCEDURE p AS DECLARE @a no_such_type", "E2715.3"),
+        ("CREATE PROCEDURE p AS SELECT CAST(1 AS fixeddecimal)", "E243.1"),
+        ("CREATE PROCEDURE p AS SELECT geometry::Nothing()", "E6506.10"),
+        ("CREATE PROCEDURE p @a CURSOR OUTPUT VARYING AS SELECT 1", "E1051.2"),
+        ("CREATE FUNCTION f() RETURNS TEXT AS BEGIN RETURN 'a' END", "E2733.1"),
+        ("CREATE FUNCTION f(@a INT) RETURNS INT AS BEGIN IF @a = 1 RETURN 1 ELSE RETURN 2 END", "E455.2"),
+        ("CREATE FUNCTION f() RETURNS INT AS BEGIN DROP TABLE md RETURN 1 END", "E443.14"),
+        ("CREATE FUNCTION f() RETURNS INT AS BEGIN DECLARE @t TABLE (a INT) INSERT @t OUTPUT inserted.a VALUES (1) RETURN 1 END", "E443.15"),
+        ("CREATE TRIGGER md_2 ON md INSTEAD OF INSERT AS SELECT 1", "E2111.1"),
+        ("DECLARE c SCROLL CURSOR FAST_FORWARD FOR SELECT a FROM md", "E1049.1"),
+        ("DECLARE @a INT; SELECT @a = a, a FROM md", "E141.1"),
+        ("SELECT (geometry)::STGeomFromText('POINT (1 2)', 0)", "E102.1"),
+        ("SELECT xml::Nothing()", "E258.1"),
+        ("SELECT geometry::Nothing", "E6592.3"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+}
+
+#[test]
+fn a_comparison_can_have_a_blank_inside() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SELECT CASE WHEN 0! =1 AND 1< >2 AND 2> =2 AND 1<  =1 AND 1! >1 AND 1! <1 THEN 'yes' ELSE 'no' END"), "yes");
+    assert_eq!(run(&mut s, "SELECT [sys].[geometry]::STGeomFromText('POINT (1 2)', 0).STAsText()"), "POINT (1 2)");
+}
+
 /// Type, style, text and result of conversions that ran on SQL Server 2022.
 #[test]
 fn text_converts_to_dates_as_recorded() {

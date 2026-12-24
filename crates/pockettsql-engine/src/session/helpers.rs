@@ -1,3 +1,4 @@
+use pockettsql_parser::{CreateFunctionStmt, OutputClause, StmtList};
 use pockettsql_types::collation::Name;
 use super::*;
 
@@ -23,30 +24,29 @@ pub(super) fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef])
 }
 
 pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
-    let err_443 = |op: &str| {
-        SqlError::new(
-            443,
-            16,
-            15,
-            format!("Invalid use of a side-effecting operator '{op}' within a function."),
-        )
+    let refused = |op: &str, state: u8| {
+        SqlError::new(443, 16, state, format!("Invalid use of a side-effecting operator '{op}' within a function."))
     };
+    let err_443 = |op: &str| refused(op, 15);
+    // Rows for the client or for another table leave the function as well.
+    let leaves = |output: &Option<OutputClause>| output.as_ref().is_some_and(|output| !output.client.is_empty()
+        || output.into_table.as_ref().is_none_or(|(table, _)| !table.table_name().starts_with('@')));
     match stmt {
         Stmt::Insert(ins) => {
             if matches!(ins.source, pockettsql_parser::InsertSource::Exec(_)) {
-                return Err(err_443("INSERT EXEC"));
+                return Err(refused("INSERT EXEC", 14));
             }
-            if !(ins.table.parts.len() == 1 && ins.table.table_name().starts_with('@')) {
+            if !(ins.table.parts.len() == 1 && ins.table.table_name().starts_with('@')) || leaves(&ins.output) {
                 return Err(err_443("INSERT"));
             }
         }
         Stmt::Update(upd) => {
-            if !fn_dml_target_is_table_var(&upd.target, &upd.from) {
+            if !fn_dml_target_is_table_var(&upd.target, &upd.from) || leaves(&upd.output) {
                 return Err(err_443("UPDATE"));
             }
         }
         Stmt::Delete(del) => {
-            if !fn_dml_target_is_table_var(&del.target, &del.from) {
+            if !fn_dml_target_is_table_var(&del.target, &del.from) || leaves(&del.output) {
                 return Err(err_443("DELETE"));
             }
         }
@@ -55,6 +55,8 @@ pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
         Stmt::CommitTran { .. } => return Err(err_443("COMMIT TRANSACTION")),
         Stmt::RollbackTran { .. } => return Err(err_443("ROLLBACK TRANSACTION")),
         Stmt::TruncateTable { .. } => return Err(err_443("TRUNCATE TABLE")),
+        Stmt::CreateIndex(_) => return Err(refused("CREATE INDEX", 14)),
+        Stmt::DropTable { .. } | Stmt::DropView { .. } => return Err(refused("DROP OBJECT", 14)),
         Stmt::If {
             then_branch,
             else_branch,
@@ -77,6 +79,29 @@ pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
         _ => {}
     }
     Ok(())
+}
+
+/// The rules for the end and the result of a function.
+pub(super) fn validate_function_result(function: &CreateFunctionStmt) -> Result<(), SqlError> {
+    fn returns(body: &StmtList) -> bool {
+        match body.last() {
+            Some(Stmt::Return(_)) => true,
+            Some(Stmt::BeginEnd(body)) => returns(body),
+            _ => false,
+        }
+    }
+    let body = match &function.kind {
+        FunctionKind::Scalar { return_type, .. } if matches!(return_type, SqlType::Text | SqlType::NText | SqlType::Image) => {
+            return Err(SqlError::new(2733, 16, 1, format!(
+                "The {} data type is invalid for return values.", return_type.to_string().to_lowercase())));
+        }
+        FunctionKind::Scalar { body, .. } | FunctionKind::MultiStatementTable { body, .. } => body,
+        FunctionKind::InlineTable { .. } => return Ok(()),
+    };
+    if returns(body) {
+        return Ok(());
+    }
+    Err(SqlError::new(455, 16, 2, "The last statement included within a function must be a return statement."))
 }
 
 pub(super) fn validate_function_body(stmts: &[Stmt]) -> Result<(), SqlError> {

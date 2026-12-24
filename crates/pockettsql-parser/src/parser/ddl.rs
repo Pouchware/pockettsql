@@ -430,6 +430,13 @@ impl<'a> Parser<'a> {
             let name = self.parse_object_name()?;
             if self.eat_kw("FROM") {
                 let base_type = self.parse_sql_type_or_alias()?;
+                let written = self.tokens[self.pos - 1].lexeme.trim_matches(['[', ']', '"']).to_ascii_lowercase();
+                if matches!(written.as_str(), "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary") {
+                    let line = self.current_line();
+                    return Err(SqlError::new(2724, 16, 1, format!("Parameter or variable '{written}' has an invalid data type.")).with_line(line)
+                        .followed_by(SqlError::new(225, 16, 1, format!(
+                            "The parameters supplied for the UDT \"{}\" are not valid.", name.table_name())).with_line(line)));
+                }
                 let nullable = if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
                     false
@@ -959,6 +966,9 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<(Vec<ColumnDef>, Vec<TableConstraint>, Option<(String, String)>), SqlError> {
         self.expect_tok(&TokenKind::LParen)?;
+        if self.check_tok(&TokenKind::RParen) {
+            return Err(self.unexpected());
+        }
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
         let mut period_system_time = None;
@@ -977,8 +987,11 @@ impl<'a> Parser<'a> {
                 || self.check_kw("INDEX")
             {
                 constraints.push(self.parse_table_constraint()?);
+            } else if self.check_kw("REFERENCES") {
+                return Err(SqlError::new(142, 15, 2, "Incorrect syntax for definition of the 'TABLE' constraint.")
+                    .with_line(self.current_line()));
             } else {
-                columns.push(self.parse_column_def()?);
+                columns.push(self.parse_column_def(columns.len() + 1)?);
                 constraints.append(&mut self.column_indexes);
             }
             // A constraint of the table can follow a column without a comma.
@@ -1036,8 +1049,13 @@ impl<'a> Parser<'a> {
                 } else {
                     filegroup = Some(space.name);
                 }
-            } else if self.eat_kw("TEXTIMAGE_ON") || self.eat_kw("FILESTREAM_ON") {
+            } else if self.check_kw("TEXTIMAGE_ON") || self.check_kw("FILESTREAM_ON") {
+                let ends = self.eat_kw("TEXTIMAGE_ON");
+                self.pos += usize::from(!ends);
                 let _ = self.parse_ident_or_string()?;
+                if ends && self.check_kw("ON") {
+                    return Err(self.unexpected());
+                }
             } else {
                 break;
             }
@@ -1055,7 +1073,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(super) fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
+    pub(super) fn parse_column_def(&mut self, position: usize) -> Result<ColumnDef, SqlError> {
         let name = self.parse_new_name()?;
         if self.eat_kw("AS") {
             let start = self.pos;
@@ -1076,8 +1094,11 @@ impl<'a> Parser<'a> {
                 || self.check_kw("NOT"))
         {
             SqlType::RowVersion
+        } else if matches!(self.peek(), Some(Token { kind: TokenKind::Comma | TokenKind::RParen | TokenKind::LParen, .. })) {
+            return Err(SqlError::new(173, 15, 13, format!("The definition for column '{name}' must include a data type."))
+                .with_line(self.current_line()));
         } else {
-            self.parse_sql_type_or_alias()?
+            self.type_in(TypePlace::Column(name.clone(), position), Self::parse_sql_type_or_alias)?
         };
         let sysname = self.wrote_sysname(start);
         let mut col = self.parse_column_options(Self::empty_column(name, sql_type))?;
@@ -1132,7 +1153,7 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
                 col.encrypted_with = Some((cek, etype, alg));
             } else if self.eat_kw("COLLATE") {
-                col.collation = Some(self.parse_identifier()?);
+                col.collation = Some(self.parse_collation()?);
             } else if self.eat_kw("NOT") {
                 self.expect_kw("NULL")?;
                 col.nullable = Some(false);
@@ -1882,12 +1903,22 @@ impl<'a> Parser<'a> {
             let mut is_cursor = false;
             let (sql_type, table_type) = if self.eat_kw("CURSOR") {
                 is_cursor = true;
+                self.body.variables += 1;
+                if !(self.check_kw("VARYING") && (self.check_kw_at(1, "OUTPUT") || self.check_kw_at(1, "OUT"))) {
+                    self.note(self.pos, SqlError::new(1051, 15, 2,
+                        "Cursor parameters in a stored procedure must be declared with OUTPUT and VARYING options, and they must be specified in the order CURSOR VARYING OUTPUT."));
+                    if self.check_kw_at(1, "VARYING") {
+                        self.advance();
+                    }
+                }
                 let _ = self.eat_kw("VARYING");
                 (SqlType::NVarChar(None), None)
             } else {
                 let saved = self.pos;
-                match self.parse_sql_type() {
+                let place = self.variable_place(&pname);
+                match self.type_in(place, Self::parse_sql_type) {
                     Ok(ty) => (ty, None),
+                    Err(error) if is_type_size_error(&error) => return Err(error),
                     Err(_) => {
                         self.pos = saved;
                         (SqlType::NVarChar(None), Some(self.parse_object_name()?))
@@ -1978,7 +2009,13 @@ impl<'a> Parser<'a> {
                 };
                 self.mark_variable(Role::Parameter);
                 let _ = self.eat_kw("AS");
-                let sql_type = self.parse_sql_type_or_alias()?;
+                if self.check_kw("CURSOR") {
+                    return Err(SqlError::new(10725, 15, 1,
+                        "Cannot use the VARYING option in a DECLARE, CREATE AGGREGATE or CREATE FUNCTION statement.")
+                        .with_line(self.current_line()));
+                }
+                let place = self.variable_place(&pname);
+                let sql_type = self.type_in(place, Self::parse_sql_type_or_alias)?;
                 let _ = self.eat_kw("VARYING");
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;

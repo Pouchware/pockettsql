@@ -8,6 +8,7 @@ use crate::variables::{Marks, Role, Variables};
 
 
 mod body_rules;
+use body_rules::{TypePlace, is_type_size_error};
 mod nested_write;
 mod odbc;
 mod alter_tsql;
@@ -944,6 +945,10 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr()?);
             }
             self.expect_tok(&TokenKind::RParen)?;
+            if args.len() > 20 {
+                self.note(self.pos - 1, SqlError::new(2747, 16, 1,
+                    "Too many substitution parameters for RAISERROR. Cannot exceed 20 substitution parameters."));
+            }
             let mut set_error = false;
             if self.eat_kw("WITH") {
                 loop {
@@ -1398,6 +1403,7 @@ impl<'a> Parser<'a> {
         let saved = self.pos;
         match self.parse_sql_type_with_default_len(default_len) {
             Ok(ty) => Ok(ty),
+            Err(error) if is_type_size_error(&error) => Err(error),
             Err(orig_err) => {
                 self.pos = saved;
                 if let Ok(obj) = self.parse_object_name()
@@ -1446,13 +1452,10 @@ impl<'a> Parser<'a> {
         if self.eat_tok(&TokenKind::LParen) {
             let ty = match upper.as_str() {
                 "DECIMAL" | "NUMERIC" => {
-                    let p = self.parse_u8()?;
-                    let s = if self.eat_tok(&TokenKind::Comma) {
-                        self.parse_u8()?
-                    } else {
-                        0
-                    };
-                    SqlType::fixed_decimal(p, s, upper == "NUMERIC")
+                    let p = self.parse_type_size()?;
+                    let s = if self.eat_tok(&TokenKind::Comma) { self.parse_type_scale()? } else { 0 };
+                    self.check_precision(&upper, p, s)?;
+                    SqlType::fixed_decimal(p as u8, s as u8, upper == "NUMERIC")
                 }
                 "CHAR" => SqlType::Char(self.parse_bounded_len("char", 8000)?),
                 "VARCHAR" => {
@@ -1478,9 +1481,9 @@ impl<'a> Parser<'a> {
                         SqlType::VarBinary(Some(self.parse_bounded_len("varbinary", 8000)?))
                     }
                 }
-                "TIME" => SqlType::Time(self.parse_u8()?),
-                "DATETIME2" => SqlType::DateTime2(self.parse_u8()?),
-                "DATETIMEOFFSET" => SqlType::DateTimeOffset(self.parse_u8()?),
+                "TIME" => SqlType::Time(self.parse_time_scale()?),
+                "DATETIME2" => SqlType::DateTime2(self.parse_time_scale()?),
+                "DATETIMEOFFSET" => SqlType::DateTimeOffset(self.parse_time_scale()?),
                 "FLOAT" => {
                     match self.parse_u16()? {
                         0 => return Err(SqlError::new(1001, 15, 1, format!(
@@ -1501,91 +1504,19 @@ impl<'a> Parser<'a> {
                     let _schema = self.parse_object_name()?;
                     SqlType::Xml
                 }
-                _ => return Err(self.syntax_err(format!("Unsupported type '{name}'."))),
+                _ => match plain_type(&upper, default_len) {
+                    Some(ty) => {
+                        self.refuse_width(&upper)?;
+                        ty
+                    }
+                    None => return Err(self.syntax_err(format!("Unsupported type '{name}'."))),
+                },
             };
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(ty);
         }
 
-        Ok(match upper.as_str() {
-            "BIT" => SqlType::Bit,
-            "TINYINT" => SqlType::TinyInt,
-            "SMALLINT" => SqlType::SmallInt,
-            "INT" | "INTEGER" => SqlType::Int,
-            "BIGINT" => SqlType::BigInt,
-            "REAL" => SqlType::Real,
-            "FLOAT" => SqlType::Float,
-            "DECIMAL" | "NUMERIC" => SqlType::fixed_decimal(18, 0, upper == "NUMERIC"),
-            "MONEY" => SqlType::Money,
-            "SMALLMONEY" => SqlType::SmallMoney,
-            "CHAR" => SqlType::Char(default_len),
-            "VARCHAR" => SqlType::VarChar(Some(default_len)),
-            "TEXT" => SqlType::Text,
-            "NCHAR" => SqlType::NChar(default_len),
-            "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
-            "NTEXT" => SqlType::NText,
-            "XML" => SqlType::Xml,
-            "JSON" => SqlType::Json,
-            "HIERARCHYID" => SqlType::HierarchyId,
-            "SQL_VARIANT" => SqlType::SqlVariant,
-            "GEOMETRY" => SqlType::Geometry,
-            "GEOGRAPHY" => SqlType::Geography,
-            "BINARY" => SqlType::Binary(default_len),
-            "VARBINARY" => {
-                if default_len == 1 {
-                    SqlType::VarBinary(None)
-                } else {
-                    SqlType::VarBinary(Some(default_len))
-                }
-            }
-            "IMAGE" => SqlType::Image,
-            "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
-            "DATE" => SqlType::Date,
-            "TIME" => SqlType::Time(7),
-            "DATETIME" => SqlType::DateTime,
-            "SMALLDATETIME" => SqlType::SmallDateTime,
-            "DATETIME2" => SqlType::DateTime2(7),
-            "DATETIMEOFFSET" => SqlType::DateTimeOffset(7),
-            "ROWVERSION" | "TIMESTAMP" => SqlType::RowVersion,
-            "SYSNAME" => SqlType::NVarChar(Some(128)),
-            _ => return Err(self.syntax_err(format!("Unknown data type '{name}'."))),
-        })
-    }
-
-    fn parse_u8(&mut self) -> Result<u8, SqlError> {
-        match self.advance() {
-            Some(Token {
-                kind: TokenKind::IntLit(s),
-                span,
-                ..
-            }) => s
-                .parse::<u8>()
-                .map_err(|_| SqlError::syntax("Invalid numeric length/scale.", span.line)),
-            _ => Err(self.unexpected()),
-        }
-    }
-
-    fn parse_bounded_len(&mut self, ty_name: &str, max_len: u64) -> Result<u16, SqlError> {
-        match self.advance() {
-            Some(Token {
-                kind: TokenKind::IntLit(s),
-                ..
-            }) => {
-                let n = s.parse::<u64>().unwrap_or(u64::MAX);
-                if n == 0 || n > max_len {
-                    return Err(SqlError::new(
-                        131,
-                        15,
-                        2,
-                        format!(
-                            "The size ({n}) given to the type '{ty_name}' exceeds the maximum allowed for any data type ({max_len})."
-                        ),
-                    ));
-                }
-                Ok(n as u16)
-            }
-            _ => Err(self.unexpected()),
-        }
+        plain_type(&upper, default_len).ok_or_else(|| self.syntax_err(format!("Unknown data type '{name}'.")))
     }
 
     fn parse_u16(&mut self) -> Result<u16, SqlError> {
@@ -1624,6 +1555,47 @@ impl<'a> Parser<'a> {
     // ---- Statements ----
 
 
+}
+
+/// The type with this name that has no size in parentheses.
+fn plain_type(upper: &str, default_len: u16) -> Option<SqlType> {
+    Some(match upper {
+        "BIT" => SqlType::Bit,
+        "TINYINT" => SqlType::TinyInt,
+        "SMALLINT" => SqlType::SmallInt,
+        "INT" | "INTEGER" => SqlType::Int,
+        "BIGINT" => SqlType::BigInt,
+        "REAL" => SqlType::Real,
+        "FLOAT" => SqlType::Float,
+        "DECIMAL" | "NUMERIC" => SqlType::fixed_decimal(18, 0, upper == "NUMERIC"),
+        "MONEY" => SqlType::Money,
+        "SMALLMONEY" => SqlType::SmallMoney,
+        "CHAR" => SqlType::Char(default_len),
+        "VARCHAR" => SqlType::VarChar(Some(default_len)),
+        "TEXT" => SqlType::Text,
+        "NCHAR" => SqlType::NChar(default_len),
+        "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
+        "NTEXT" => SqlType::NText,
+        "XML" => SqlType::Xml,
+        "JSON" => SqlType::Json,
+        "HIERARCHYID" => SqlType::HierarchyId,
+        "SQL_VARIANT" => SqlType::SqlVariant,
+        "GEOMETRY" => SqlType::Geometry,
+        "GEOGRAPHY" => SqlType::Geography,
+        "BINARY" => SqlType::Binary(default_len),
+        "VARBINARY" => SqlType::VarBinary(Some(default_len)),
+        "IMAGE" => SqlType::Image,
+        "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
+        "DATE" => SqlType::Date,
+        "TIME" => SqlType::Time(7),
+        "DATETIME" => SqlType::DateTime,
+        "SMALLDATETIME" => SqlType::SmallDateTime,
+        "DATETIME2" => SqlType::DateTime2(7),
+        "DATETIMEOFFSET" => SqlType::DateTimeOffset(7),
+        "ROWVERSION" | "TIMESTAMP" => SqlType::RowVersion,
+        "SYSNAME" => SqlType::NVarChar(Some(128)),
+        _ => return None,
+    })
 }
 
 fn is_stmt_start_kw(s: &str) -> bool {

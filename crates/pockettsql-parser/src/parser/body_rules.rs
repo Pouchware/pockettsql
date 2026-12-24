@@ -2,6 +2,21 @@
 //! text. An error of these does not stop the parser.
 use super::*;
 
+/// Where a type is written. The server has other texts and numbers for each.
+#[derive(Clone, Default)]
+pub(super) enum TypePlace {
+    /// CAST and everything without a name of its own.
+    #[default]
+    Conversion,
+    Column(String, usize),
+    Variable(String, usize),
+}
+
+/// The type is known, but not with this size.
+pub(super) fn is_type_size_error(error: &SqlError) -> bool {
+    matches!(error.number, 131 | 192 | 291 | 1001 | 1002 | 2716 | 2717 | 2750)
+}
+
 #[derive(Default)]
 pub(super) struct Body {
     /// Errors by the token that they belong to. A token that is read twice has
@@ -14,12 +29,167 @@ pub(super) struct Body {
     /// RETURN cannot have a value here.
     pub(super) refuses_value: bool,
     pub(super) at_start: bool,
+    pub(super) type_place: TypePlace,
+    /// Parameters and variables so far.
+    pub(super) variables: usize,
 }
 
 impl Parser<'_> {
     pub(super) fn note(&mut self, at: usize, error: SqlError) {
         let line = self.tokens.get(at).map_or_else(|| self.current_line(), |token| token.span.line);
         self.body.noted.insert(at, error.with_line(line));
+    }
+
+    /// Reads a type with the name that errors of its size have.
+    pub(super) fn type_in<T>(
+        &mut self, place: TypePlace, read: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let outer = std::mem::replace(&mut self.body.type_place, place);
+        let read = read(self);
+        self.body.type_place = outer;
+        read
+    }
+
+    pub(super) fn variable_place(&mut self, name: &str) -> TypePlace {
+        self.body.variables += 1;
+        let name = if name.starts_with('@') { name.to_owned() } else { format!("@{name}") };
+        TypePlace::Variable(name, self.body.variables)
+    }
+
+    fn type_error(&self, number: i32, class: u8, state: u8, message: String) -> SqlError {
+        SqlError::new(number, class, state, message).with_line(self.current_line())
+    }
+
+    pub(super) fn parse_type_scale(&mut self) -> Result<u64, SqlError> {
+        match self.advance() {
+            Some(Token { kind: TokenKind::IntLit(digits), .. }) => Ok(digits.parse().unwrap_or(u64::MAX)),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    pub(super) fn parse_type_size(&mut self) -> Result<u64, SqlError> {
+        match self.parse_type_scale()? {
+            0 => Err(self.type_error(1001, 15, 1, format!(
+                "Line {}: Length or precision specification 0 is invalid.", self.current_line()))),
+            size => Ok(size),
+        }
+    }
+
+    pub(super) fn parse_time_scale(&mut self) -> Result<u8, SqlError> {
+        match self.parse_type_scale()? {
+            scale @ 0..=7 => Ok(scale as u8),
+            scale => Err(self.type_error(1002, 15, 1, format!(
+                "Line {}: Specified scale {scale} is invalid.", self.current_line()))),
+        }
+    }
+
+    pub(super) fn check_precision(&self, ty: &str, precision: u64, scale: u64) -> Result<(), SqlError> {
+        if scale > precision {
+            return Err(self.type_error(192, 15, 1, "The scale must be less than or equal to the precision.".into()));
+        }
+        if precision <= 38 {
+            return Ok(());
+        }
+        Err(match &self.body.type_place {
+            TypePlace::Column(_, at) | TypePlace::Variable(_, at) => self.type_error(2750, 16, 1, format!(
+                "Column or parameter #{at}: Specified column precision {precision} is greater than the maximum precision of 38.")),
+            TypePlace::Conversion => self.type_error(2717, 16, 1, format!(
+                "The size ({precision}) given to the type '{}' exceeds the maximum allowed (38).", ty.to_lowercase())),
+        })
+    }
+
+    pub(super) fn parse_bounded_len(&mut self, ty: &str, max: u64) -> Result<u16, SqlError> {
+        let size = self.parse_type_size()?;
+        if size <= max {
+            return Ok(size as u16);
+        }
+        let allowed = format!("exceeds the maximum allowed for any data type ({max}).");
+        Err(match (&self.body.type_place, max) {
+            (TypePlace::Column(name, _) | TypePlace::Variable(name, _), 4000) => self.type_error(2717, 16, 2, format!(
+                "The size ({size}) given to the parameter '{name}' exceeds the maximum allowed (4000).")),
+            (TypePlace::Conversion, 4000) => self.type_error(131, 16, 1, format!(
+                "The size ({size}) given to the convert specification '{ty}' {allowed}")),
+            (TypePlace::Column(name, _), _) => self.type_error(131, 15, 2, format!(
+                "The size ({size}) given to the column '{name}' {allowed}")),
+            _ => self.type_error(131, 15, 3, format!("The size ({size}) given to the type '{ty}' {allowed}")),
+        })
+    }
+
+    /// The type has only one size.
+    pub(super) fn refuse_width(&mut self, ty: &str) -> Result<(), SqlError> {
+        let ty = ty.to_lowercase();
+        let (TypePlace::Column(_, at) | TypePlace::Variable(_, at)) = self.body.type_place else {
+            return Err(self.type_error(291, 16, 1, format!(
+                "CAST or CONVERT: invalid attributes specified for type '{ty}'")));
+        };
+        self.note(self.pos, SqlError::new(2716, 16, 1, format!(
+            "Column, parameter, or variable #{at}: Cannot specify a column width on data type {ty}.")));
+        self.parse_type_scale()?;
+        Ok(())
+    }
+
+    /// A number needs a type that can have it.
+    pub(super) fn check_number(&mut self, text: &str) {
+        let at = self.pos.saturating_sub(1);
+        if text.contains(['e', 'E']) {
+            if text.parse::<f64>().is_ok_and(f64::is_infinite) {
+                self.note(at, SqlError::new(168, 15, 1, format!(
+                    "The floating point value '{text}' is out of the range of computer representation (8 bytes).")));
+            }
+        } else if text.trim_start_matches('0').bytes().filter(u8::is_ascii_digit).count() > 38 {
+            self.note(at, SqlError::new(1007, 15, 1, format!(
+                "The number '{text}' is out of the range for numeric representation (maximum precision 38).")));
+        }
+    }
+
+    /// The name after COLLATE.
+    pub(super) fn parse_collation(&mut self) -> Result<String, SqlError> {
+        let line = self.current_line();
+        let name = self.parse_identifier()?;
+        if name.eq_ignore_ascii_case("default") && !self.tokens[self.pos - 1].lexeme.eq_ignore_ascii_case("default") {
+            return Err(SqlError::syntax(format!("Incorrect syntax near '{name}'."), line));
+        }
+        Ok(name)
+    }
+
+    /// `type::method(...)` and `type::property`, after the colons. The tokens
+    /// from `start` on are the type.
+    pub(super) fn parse_static_member(&mut self, start: usize) -> Result<Expr, SqlError> {
+        let colons = self.pos - 1;
+        let mut parts = Vec::new();
+        for (i, token) in self.tokens[start..colons].iter().enumerate() {
+            match &token.kind {
+                TokenKind::Ident(s) | TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s) if i % 2 == 0 => parts.push(s.clone()),
+                TokenKind::Dot if i % 2 == 1 => {}
+                _ => {
+                    self.pos = colons;
+                    return Err(self.unexpected());
+                }
+            }
+        }
+        if parts.len() == 2 && parts[0].eq_ignore_ascii_case("sys") {
+            parts.remove(0);
+        }
+        let type_name = parts.join(".");
+        let method = self.parse_identifier()?;
+        let class = match type_name.to_ascii_uppercase().as_str() {
+            "GEOMETRY" => "SqlGeometry",
+            "GEOGRAPHY" => "SqlGeography",
+            "HIERARCHYID" => "SqlHierarchyId",
+            upper if plain_type(upper, 1).is_some() => {
+                return Err(self.type_error(258, 15, 1, format!("Cannot call methods on {}.", upper.to_lowercase())));
+            }
+            _ => "",
+        };
+        let args = if class.is_empty() || self.check_tok(&TokenKind::LParen) {
+            self.parse_paren_expr_list()?
+        } else if method == "Null" {
+            Vec::new()
+        } else {
+            return Err(self.type_error(6592, 16, 3, format!(
+                "Could not find property or field '{method}' for type 'Microsoft.SqlServer.Types.{class}' in assembly 'Microsoft.SqlServer.Types'.")));
+        };
+        Ok(Expr::StaticMethodCall { type_name, method, args })
     }
 
     pub(super) fn note_loop_exit(&mut self) {

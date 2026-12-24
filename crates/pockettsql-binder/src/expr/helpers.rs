@@ -337,6 +337,13 @@ pub(super) fn lower_method_call(
     }
 }
 
+const SPATIAL_METHODS: &[&str] = &[
+    "STGeomFromText", "STPointFromText", "STLineFromText", "STPolyFromText", "STMPointFromText", "STMLineFromText",
+    "STMPolyFromText", "STGeomCollFromText", "STGeomFromWKB", "STPointFromWKB", "STLineFromWKB", "STPolyFromWKB",
+    "STMPointFromWKB", "STMLineFromWKB", "STMPolyFromWKB", "STGeomCollFromWKB", "GeomFromGml", "Parse", "Point",
+    "UnionAggregate", "EnvelopeAggregate", "CollectionAggregate", "ConvexHullAggregate",
+];
+
 pub(super) fn lower_static_method_call(
     type_name: &str,
     method: &str,
@@ -346,6 +353,23 @@ pub(super) fn lower_static_method_call(
 ) -> Result<BoundExpr, SqlError> {
     let t_up = type_name.to_ascii_uppercase();
     let m_up = method.to_ascii_uppercase();
+    let class = match t_up.as_str() {
+        "GEOMETRY" => Some(("SqlGeometry", SqlType::Geometry)),
+        "GEOGRAPHY" => Some(("SqlGeography", SqlType::Geography)),
+        "HIERARCHYID" => Some(("SqlHierarchyId", SqlType::HierarchyId)),
+        _ => None,
+    };
+    if let Some((class, ty)) = class {
+        if method == "Null" {
+            return Ok(BoundExpr { sql: "NULL".into(), sql_type: ty, nullable: true });
+        }
+        let known: &[&str] = if class == "SqlHierarchyId" { &["GetRoot", "Parse"] } else { SPATIAL_METHODS };
+        // The names of methods are case-sensitive.
+        if !known.contains(&method) {
+            return Err(SqlError::new(6506, 16, 10, format!(
+                "Could not find method '{method}' for type 'Microsoft.SqlServer.Types.{class}' in assembly 'Microsoft.SqlServer.Types'")));
+        }
+    }
     let mut arg_be = Vec::with_capacity(args.len());
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);

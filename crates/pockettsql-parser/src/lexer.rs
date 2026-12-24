@@ -70,7 +70,7 @@ pub enum TokenKind {
 }
 
 #[derive(Logos, Debug, PartialEq)]
-#[logos(skip r"[ \t\r\n\u{00A0}\u{FEFF}]+")]
+#[logos(skip r"[ \t\r\n\u{00A0}\u{200B}\u{FEFF}]+")]
 #[logos(skip(r"--[^\r\n]*", allow_greedy = true))]
 enum RawToken {
     #[regex(r"/\*", skip_block_comment)]
@@ -129,17 +129,18 @@ enum RawToken {
     ColonColon,
     #[token(":")]
     Colon,
-    #[token("<>")]
+    // The two characters of a comparison can have blanks between them.
+    #[regex(r"<[ \t\r\n]*>")]
     NeqAngle,
-    #[token("!=")]
+    #[regex(r"![ \t\r\n]*=")]
     NeqBang,
-    #[token("!<")]
+    #[regex(r"![ \t\r\n]*<")]
     BangLt,
-    #[token("!>")]
+    #[regex(r"![ \t\r\n]*>")]
     BangGt,
-    #[token("<=")]
+    #[regex(r"<[ \t\r\n]*=")]
     Le,
-    #[token(">=")]
+    #[regex(r">[ \t\r\n]*=")]
     Ge,
     #[token("+=")]
     PlusEq,

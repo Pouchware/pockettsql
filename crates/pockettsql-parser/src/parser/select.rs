@@ -12,30 +12,14 @@ impl<'a> Parser<'a> {
                 false
             };
             let top = self.parse_top_clause()?;
-            if matches!(
-                self.peek(),
-                Some(Token {
-                    kind: TokenKind::Var(_),
-                    ..
-                })
-            ) && matches!(
-                self.peek_n(1),
-                Some(Token {
-                    kind:
-                        TokenKind::Eq
-                        | TokenKind::PlusEq
-                        | TokenKind::MinusEq
-                        | TokenKind::StarEq
-                        | TokenKind::SlashEq
-                        | TokenKind::PercentEq
-                        | TokenKind::AmpEq
-                        | TokenKind::PipeEq
-                        | TokenKind::CaretEq,
-                    ..
-                })
-            ) {
+            if self.starts_assignment() {
                 let mut assignments = Vec::new();
                 loop {
+                    if !self.starts_assignment() {
+                        return Err(SqlError::new(141, 15, 1,
+                            "A SELECT statement that assigns a value to a variable must not be combined with data-retrieval operations.")
+                            .with_line(self.current_line()));
+                    }
                     let var_name = match self.advance() {
                         Some(Token {
                             kind: TokenKind::Var(v),
@@ -113,6 +97,16 @@ impl<'a> Parser<'a> {
         }
         self.pos = saved_pos;
         Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?))
+    }
+
+    /// The next tokens are a variable and an assignment operator.
+    fn starts_assignment(&self) -> bool {
+        matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))
+            && matches!(self.peek_n(1), Some(Token {
+                kind: TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq
+                    | TokenKind::PercentEq | TokenKind::AmpEq | TokenKind::PipeEq | TokenKind::CaretEq,
+                ..
+            }))
     }
 
     /// Operator of a compound assignment, or `None` for a plain `=`.

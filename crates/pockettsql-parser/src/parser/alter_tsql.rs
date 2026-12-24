@@ -583,7 +583,7 @@ impl<'a> Parser<'a> {
                         actions.push(AlterTableAction::AddConstraint(c));
                     }
                 } else {
-                    let mut column = self.parse_column_def()?;
+                    let mut column = self.parse_column_def(1)?;
                     if let Some(default) = &mut column.default_metadata
                         && self.check_kw("WITH") && self.check_kw_at(1, "VALUES")
                     {
@@ -629,7 +629,8 @@ impl<'a> Parser<'a> {
             } else {
                 // Re-parse full column def after putting back? Parse rest directly:
                 let start = self.pos;
-                let mut col = ColumnDef::new(col_name, self.parse_sql_type_or_alias()?);
+                let ty = self.type_in(TypePlace::Column(col_name.clone(), 1), Self::parse_sql_type_or_alias)?;
+                let mut col = ColumnDef::new(col_name, ty);
                 let sysname = self.wrote_sysname(start);
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);
@@ -803,6 +804,10 @@ impl<'a> Parser<'a> {
     /// The options after CURSOR, and whether the cursor is global.
     pub(super) fn parse_cursor_definition(&mut self, insensitive: bool, scroll: bool, default_global: bool) -> Result<(bool, CursorDefinition), SqlError> {
         let mut is_global = default_global;
+        if (insensitive || scroll) && !self.check_kw("FOR") {
+            self.note(self.pos, SqlError::new(1049, 15, 1,
+                "Mixing old and new syntax to specify cursor options is not allowed."));
+        }
         let mut kind = insensitive.then_some(CursorKind::Static);
         let (mut scroll, mut forward_only, mut read_only) = (scroll, false, false);
         while !self.is_eof() && !self.check_kw("FOR") {
@@ -919,8 +924,10 @@ impl<'a> Parser<'a> {
                 cursor_vars.push(name);
             } else {
                 let saved = self.pos;
-                let (sql_type, table_type) = match self.parse_sql_type() {
+                let place = self.variable_place(&name);
+                let (sql_type, table_type) = match self.type_in(place, Self::parse_sql_type) {
                     Ok(ty) => (ty, None),
+                    Err(error) if is_type_size_error(&error) => return Err(error),
                     Err(_) => {
                         self.pos = saved;
                         self.marks.roles.insert(declared, Role::Other);
@@ -1517,6 +1524,10 @@ impl<'a> Parser<'a> {
                 try_body,
                 catch_body,
             });
+        }
+        if self.check_kw("END") {
+            let end = &self.tokens[self.pos];
+            return Err(SqlError::syntax(format!("Incorrect syntax near '{}'.", end.lexeme), end.span.line));
         }
         let body = self.parse_stmt_list(true)?;
         self.expect_kw("END")?;

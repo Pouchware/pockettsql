@@ -382,6 +382,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_primary(&mut self) -> Result<Expr, SqlError> {
+        let start = self.pos;
         let mut expr = match self.case_state() {
             Some(state) => {
                 self.open_cases += 1;
@@ -397,18 +398,7 @@ impl<'a> Parser<'a> {
         };
         loop {
             if self.eat_tok(&TokenKind::ColonColon) {
-                let method = self.parse_identifier()?;
-                let args = self.parse_paren_expr_list()?;
-                let type_name = match expr {
-                    Expr::Ident(s) => s,
-                    Expr::CompoundIdent(parts) => parts.join("."),
-                    _ => return Err(self.syntax_err("Expected type name before '::'.")),
-                };
-                expr = Expr::StaticMethodCall {
-                    type_name,
-                    method,
-                    args,
-                };
+                expr = self.parse_static_member(start)?;
             } else if self.eat_tok(&TokenKind::Dot) {
                 let method = self.parse_name_part()?;
                 if self.check_tok(&TokenKind::LParen) {
@@ -433,7 +423,7 @@ impl<'a> Parser<'a> {
                     };
                 }
             } else if self.eat_kw("COLLATE") {
-                let collation = self.parse_identifier()?;
+                let collation = self.parse_collation()?;
                 expr = Expr::Collate {
                     expr: Box::new(expr),
                     collation,
@@ -578,6 +568,7 @@ impl<'a> Parser<'a> {
                 ..
             }) => {
                 self.advance();
+                self.check_number(&s);
                 Ok(Expr::Int(s))
             }
             Some(Token {
@@ -585,6 +576,7 @@ impl<'a> Parser<'a> {
                 ..
             }) => {
                 self.advance();
+                self.check_number(&s);
                 Ok(Expr::Float(s))
             }
             Some(Token {

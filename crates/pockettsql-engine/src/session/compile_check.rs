@@ -3,21 +3,23 @@
 //! branches that do not run. A statement on a missing table waits until then.
 use super::object_names::Kind;
 use super::*;
-use pockettsql_parser::{CreateProcedureStmt, InsertSource, Join, JoinType, MergeMatchedAction, MergeStmt, MergeWhen, ProcParam, SelectAssignStmt, StmtList};
+use pockettsql_parser::{CreateFunctionStmt, CreateProcedureStmt, InsertSource, Join, JoinType, MergeMatchedAction, MergeStmt, MergeWhen, ProcParam, SelectAssignStmt, StmtList};
 use pockettsql_types::collation::Name;
 
 /// The errors of a name, a type, an aggregate or a number of columns. Every
 /// other error can come from the state of the session, which the batch can
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
-    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 257,
+    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
     264, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
-    8121, 8127, 8144, 8155, 8156, 8158, 8159,
+    8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 6506, 10760,
 ];
 
 /// What the check of one batch or module knows and finds out.
 pub(super) struct Compiled {
     variables: HashMap<String, SqlType>,
+    /// Parameters and variables so far.
+    declared: usize,
     /// The schema of the module that is checked.
     schema: Option<Arc<str>>,
     /// A module that runs again can make its own temporary tables.
@@ -76,8 +78,34 @@ impl Session {
             Stmt::CreateTrigger(trigger) => trigger.name.schema_name().or(trigger.table.schema_name()),
             _ => name.schema_name(),
         };
+        let result = match stmt {
+            Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::Scalar { return_type, .. }, .. }) => Some((0, return_type, None)),
+            _ => None,
+        };
+        let types = parameters.iter().enumerate().map(|(i, p)| (i + 1, &p.sql_type, p.table_type.as_ref()));
+        let unknown = result.into_iter().chain(types).filter_map(|(at, ty, table)| self.check_type_name(at, ty, table));
+        if let Some(error) = unknown.reduce(SqlError::followed_by) {
+            return Err(error.in_module(Some(name.table_name().into())));
+        }
         self.check_compiled(body, parameter_types(parameters), true, schema).map(drop)
             .map_err(|error| error.in_module(Some(name.table_name().into())))
+    }
+
+    /// The error for a type that is not there.
+    fn check_type_name(&self, at: usize, ty: &SqlType, table: Option<&ObjectName>) -> Option<SqlError> {
+        let written = match (ty, table) {
+            (_, Some(name)) => name.display(),
+            (SqlType::UserDefined(name), None) => name.to_string(),
+            _ => return None,
+        };
+        let (schema, name) = match table {
+            Some(name) => (name.schema_name().unwrap_or("dbo"), name.table_name()),
+            None => written.split_once('.').unwrap_or(("dbo", &written)),
+        };
+        let known = !matches!(find_alias_type(&self.conn, schema, name), Ok(None))
+            || !matches!(find_table_type(&self.conn, schema, name), Ok(None));
+        (!known).then(|| SqlError::new(2715, 16, 3, format!(
+            "Column, parameter, or variable #{at}: Cannot find data type {written}.")))
     }
 
     fn check_once(
@@ -114,12 +142,14 @@ impl Session {
             return Ok(false);
         }
         let mut variables = HashMap::new();
+        let mut declared = 0;
         for (name, ty) in parameters {
+            declared += 1;
             if let Ok((ty, _)) = resolve_sql_type_alias(&self.conn, &ty) {
                 variables.insert(name.trim_start_matches('@').name_key(), ty);
             }
         }
-        let compiled = Compiled { variables, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
+        let compiled = Compiled { variables, declared, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
         let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
         let mut errors = Vec::new();
         self.check_statements(statements, &mut errors);
@@ -160,6 +190,11 @@ impl Session {
                     self.check_statements(try_body, errors) && self.check_statements(catch_body, errors),
                 Stmt::Declare(variables) => {
                     for variable in variables {
+                        let at = self.compiled.borrow_mut().as_mut().map_or(0, |compiled| {
+                            compiled.declared += 1;
+                            compiled.declared
+                        });
+                        errors.extend(self.check_type_name(at, &variable.sql_type, variable.table_type.as_ref()));
                         if let Some(value) = &variable.init {
                             self.check(stmt, || {
                                 let bound = self.bind_scalar_expression(value)?;

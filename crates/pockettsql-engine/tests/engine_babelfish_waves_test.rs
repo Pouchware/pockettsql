@@ -1504,7 +1504,7 @@ fn wave16_babelfish_tsql_compat() {
         sess.execute_batch("CREATE TABLE dbo.w16_badlen (a NVARCHAR(4996));")
             .unwrap_err()
             .number,
-        131
+        2717
     );
 
     // 5. Expanded catalog views & msdb policy views
@@ -1647,7 +1647,7 @@ fn wave18_babelfish_tsql_compat() {
 
     // 1. Identifiers with #/$ (`col#`, `#col`, `co##l`, `co_#$#$l`) & storage options order
     sess.execute_batch(
-        "CREATE TABLE dbo.w18_id (col# INT, #col INT, co##l INT, co_#$#$l INT) TEXTIMAGE_ON [PRIMARY] ON [PRIMARY];
+        "CREATE TABLE dbo.w18_id (col# INT, #col INT, co##l INT, co_#$#$l INT) ON [PRIMARY];
          INSERT INTO dbo.w18_id VALUES (1, 2, 3, 4);",
     )
     .unwrap();

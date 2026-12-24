@@ -1253,6 +1253,7 @@ impl Session {
                     FunctionKind::Scalar { body, .. }
                     | FunctionKind::MultiStatementTable { body, .. } => {
                         validate_function_body(body)?;
+                        validate_function_result(cf)?;
                     }
                     FunctionKind::InlineTable { query } => {
                         pockettsql_binder::binder::validate_inline_function(
@@ -1677,6 +1678,26 @@ impl Session {
         }
     }
 
+    /// A table has one INSTEAD OF trigger for each kind of write.
+    fn check_single_instead_of(&self, trigger: &CreateTriggerStmt, schema: &str, table: i64) -> Result<(), SqlError> {
+        let own = find_module(&self.conn, schema, trigger.name.table_name(), Some("TR"))?.map_or(0, |m| m.object_id);
+        let taken: (bool, bool, bool) = self.conn.query_row(
+            "SELECT COALESCE(MAX(on_insert), 0), COALESCE(MAX(on_update), 0), COALESCE(MAX(on_delete), 0) FROM __sys_triggers \
+             WHERE parent_object_id = ?1 AND is_instead_of = 1 AND object_id <> ?2",
+            params![table, own], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|e| SqlError::internal(e.to_string()))?;
+        for (event, name, taken) in [
+            (TriggerEvent::Insert, "INSERT", taken.0), (TriggerEvent::Update, "UPDATE", taken.1), (TriggerEvent::Delete, "DELETE", taken.2),
+        ] {
+            if taken && trigger.events.contains(&event) {
+                return Err(SqlError::new(2111, 16, 1, format!(
+                    "Cannot create trigger '{}' on table '{}' because an INSTEAD OF {name} trigger already exists on this object.",
+                    trigger.name.table_name(), trigger.table.table_name())));
+            }
+        }
+        Ok(())
+    }
+
     fn exec_create_trigger_stmt(&mut self, ct: &CreateTriggerStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         let schema = ct.name.schema_name().unwrap_or("dbo");
         match &ct.scope {
@@ -1794,6 +1815,9 @@ impl Session {
                     &ct.raw_sql,
                     outputs,
                     |s| {
+                        if ct.is_instead_of {
+                            s.check_single_instead_of(ct, schema, parent_oid)?;
+                        }
                         upsert_trigger_with_scope(
                             &s.conn,
                             schema,

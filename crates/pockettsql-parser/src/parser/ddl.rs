@@ -1195,9 +1195,10 @@ impl<'a> Parser<'a> {
         } else {
             self.type_in(TypePlace::Column(name.clone(), position), Self::parse_sql_type_or_alias)?
         };
-        let sysname = !added && self.wrote_sysname(start);
+        let sysname = self.wrote_sysname(start);
+        let sql_type = if sysname { SqlType::UserDefined(Box::new("sysname".into())) } else { sql_type };
         let mut col = self.parse_column_options(Self::empty_column(name, sql_type))?;
-        if sysname {
+        if sysname && !added {
             col.nullable = col.nullable.or(Some(false));
         }
         Ok(col)
@@ -1206,8 +1207,12 @@ impl<'a> Parser<'a> {
     /// The type from this token on is `sysname`, which takes no NULL unless
     /// the column allows it.
     pub(super) fn wrote_sysname(&self, start: usize) -> bool {
-        self.slice_raw(start, self.pos).rsplit('.').next()
-            .is_some_and(|t| t.trim().trim_matches(['[', ']', '"']).eq_ignore_ascii_case("sysname"))
+        let written = self.slice_raw(start, self.pos);
+        let is = |part: &str, name: &str| part.trim().trim_matches(['[', ']', '"']).eq_ignore_ascii_case(name);
+        match written.split_once('.') {
+            Some((schema, name)) => is(schema, "sys") && is(name, "sysname"),
+            None => is(&written, "sysname"),
+        }
     }
 
     fn empty_column(name: String, sql_type: SqlType) -> ColumnDef {

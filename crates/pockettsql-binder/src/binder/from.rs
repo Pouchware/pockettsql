@@ -345,7 +345,7 @@ fn describe_arguments(
         Some(id) if by_object => super::batch_shape::describe_module(ctx.conn, ctx.vars, id.parse().unwrap_or(0), browse),
         Some(text) => super::batch_shape::describe_batch(ctx.conn, ctx.vars, text, values[1].as_deref(), browse),
     };
-    Ok(super::batch_shape::description_json(outcome, &ctx.vars.current_database()))
+    Ok(super::batch_shape::description_json(outcome, &ctx.vars.current_database(), ctx.conn))
 }
 
 fn lower_fn_listextendedproperty_inner(

@@ -751,7 +751,7 @@ impl Session {
             Stmt::DropType { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let tname = name.table_name();
-                self.check_type_is_unused(schema, tname)?;
+                self.check_type_is_unused(name)?;
                 if !drop_alias_type(&self.conn, schema, tname)? {
                     drop_table_type(&self.conn, schema, tname, *if_exists)?;
                 }
@@ -1597,6 +1597,8 @@ impl Session {
             || !bound.output_columns.is_empty()
             || bound.sql.contains(" RETURNING ")
             || self.instance.storage_config().group_commit_window_us == 0
+            || !super::shared_writer::is_independent(&bound.sql)
+            || !self.has_writer_settings()
         {
             return None;
         }

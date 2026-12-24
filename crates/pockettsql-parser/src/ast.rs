@@ -75,6 +75,8 @@ impl<'a> IntoIterator for &'a StmtList {
 pub struct Batch {
     pub statements: StmtList,
     pub variables: crate::Variables,
+    /// The last SET PARSEONLY. It applies to the whole batch.
+    pub parse_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1422,6 +1424,8 @@ pub struct ColumnDef {
     pub is_hidden: bool,
     pub is_rowguid: bool,
     pub is_sparse: bool,
+    /// The alias type of a column that SELECT INTO copies.
+    pub user_type: Option<i32>,
     pub masking_function: Option<String>,
     pub encrypted_with: Option<(String, String, String)>,
     pub fk_constraint_name: Option<String>,
@@ -1459,6 +1463,7 @@ impl ColumnDef {
             is_hidden: false,
             is_rowguid: false,
             is_sparse: false,
+            user_type: None,
             masking_function: None,
             encrypted_with: None,
             fk_constraint_name: None,

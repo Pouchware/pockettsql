@@ -434,7 +434,7 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
             SELECT column_id, name, type_spec, is_nullable, is_identity,
                    identity_seed, identity_increment, is_primary_key,
                    is_computed, default_expr, collation_name, masking_function,
-                   generated_always_type, is_hidden, is_rowguidcol
+                   generated_always_type, is_hidden, is_rowguidcol, user_type_id
             FROM main.__sys_columns
             WHERE object_id = ?1
             ORDER BY column_id ASC
@@ -469,6 +469,7 @@ fn load_catalog_columns(conn: &Connection, alias: &str, object_id: i64) -> Resul
                 },
                 hidden: r.get(13)?,
                 rowguid: r.get(14)?,
+                user_type: r.get(15)?,
             })
         })
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -649,22 +650,22 @@ pub fn find_module_in_catalog(
     }))
 }
 
-/// Keep the columns that a view has when it is created or refreshed. A later
+/// Keep the columns that a view or a table function has when it is created or refreshed. A later
 /// change of its tables does not change them.
-pub fn save_view_columns(conn: &Connection, object_id: i64, columns: &[pockettsql_types::ColumnMeta]) -> Result<(), SqlError> {
+pub fn save_module_columns(conn: &Connection, object_id: i64, columns: &[pockettsql_types::ColumnMeta]) -> Result<(), SqlError> {
     let failed = |e: rusqlite::Error| SqlError::internal(e.to_string());
     conn.execute("DELETE FROM __sys_columns WHERE object_id = ?1", params![object_id]).map_err(failed)?;
     let mut insert = conn.prepare_cached(
         "INSERT INTO __sys_columns (object_id, column_id, name, type_spec, system_type_id, max_length, precision, scale,
-                                    is_nullable, is_identity, collation_name)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)").map_err(failed)?;
+                                    is_nullable, is_identity, collation_name, user_type_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)").map_err(failed)?;
     for (at, column) in (1i64..).zip(columns) {
         let ty = &column.sql_type;
         let (precision, scale) = ty.catalog_precision_scale();
         insert.execute(params![
             object_id, at, column.name, ty.serialize_spec(), i64::from(ty.system_type_id()), i64::from(ty.max_length_bytes()),
             precision, scale, column.nullable, column.is_identity,
-            ty.is_string().then_some("SQL_Latin1_General_CP1_CI_AS"),
+            ty.is_string().then_some("SQL_Latin1_General_CP1_CI_AS"), column.user_type.or(user_type(conn, ty)?),
         ]).map_err(failed)?;
     }
     Ok(())
@@ -951,8 +952,9 @@ pub fn upsert_module_parameters(
         conn.execute(
             r#"
             INSERT INTO __sys_parameters (
-                object_id, parameter_id, name, system_type_id, max_length, precision, scale, is_output, is_readonly, has_default_value
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                object_id, parameter_id, name, system_type_id, max_length, precision, scale, is_output, is_readonly, has_default_value,
+                user_type_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             "#,
             params![
                 object_id,
@@ -965,6 +967,7 @@ pub fn upsert_module_parameters(
                 if p.is_output { 1 } else { 0 },
                 if p.is_readonly { 1 } else { 0 },
                 if p.has_default_value { 1 } else { 0 },
+                p.user_type,
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1141,6 +1144,38 @@ pub fn drop_alias_type(
     Ok(false)
 }
 
+/// The user_type_id of a type that has another number than its system type.
+pub fn user_type(conn: &Connection, ty: &SqlType) -> Result<Option<i32>, SqlError> {
+    Ok(match ty {
+        SqlType::HierarchyId => Some(128),
+        SqlType::Geometry => Some(129),
+        SqlType::Geography => Some(130),
+        SqlType::UserDefined(name) if is_sysname(name) => Some(SYSNAME),
+        SqlType::UserDefined(name) => {
+            let (schema, name) = name.split_once('.').unwrap_or(("dbo", name));
+            find_alias_type(conn, schema.trim(), name.trim())?.map(|meta| meta.user_type_id as i32)
+        }
+        _ => None,
+    })
+}
+
+/// The schema and the name of an alias type or of `sysname`.
+pub fn user_type_name(conn: &Connection, id: i32) -> Option<(String, String)> {
+    if id == SYSNAME {
+        return Some(("sys".into(), "sysname".into()));
+    }
+    conn.query_row(
+        "SELECT s.name, t.name FROM __sys_alias_types t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.user_type_id = ?1",
+        [id], |row| Ok((row.get(0)?, row.get(1)?))).ok()
+}
+
+/// The user_type_id of `sysname`.
+const SYSNAME: i32 = 256;
+
+fn is_sysname(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("sysname")
+}
+
 pub fn resolve_sql_type_alias(
     conn: &Connection,
     ty: &SqlType,
@@ -1148,6 +1183,9 @@ pub fn resolve_sql_type_alias(
     let SqlType::UserDefined(raw_name) = ty else {
         return Ok((ty.clone(), None));
     };
+    if is_sysname(raw_name) {
+        return Ok((SqlType::NVarChar(Some(128)), None));
+    }
     let (schema, tname) = if let Some((s, t)) = raw_name.split_once('.') {
         (s.trim(), t.trim())
     } else {

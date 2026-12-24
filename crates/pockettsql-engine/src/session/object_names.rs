@@ -152,19 +152,31 @@ impl Session {
         }
     }
 
-    /// A type stays while a parameter or a result of a module has it.
-    pub(super) fn check_type_is_unused(&self, schema: &str, name: &str) -> Result<(), SqlError> {
+    /// A type stays while a column, a parameter or a result of a module has it.
+    pub(super) fn check_type_is_unused(&self, dropped: &ObjectName) -> Result<(), SqlError> {
+        let (schema, name) = (dropped.schema_name().unwrap_or("dbo"), dropped.table_name());
         let failed = |e: rusqlite::Error| self.map_sqlite_err(e);
+        let id = find_alias_type(&self.conn, schema, name)?.map(|ty| ty.user_type_id);
+        // The object with the lowest id is named.
+        let mut found: Option<(i64, String)> = self.conn.query_row(
+            "SELECT o.object_id, o.name FROM __sys_columns c
+             JOIN (SELECT object_id, name FROM __sys_tables UNION ALL
+                   SELECT object_id, name FROM __sys_modules WHERE object_type = 'TF') o ON o.object_id = c.object_id
+             WHERE c.user_type_id = ?1 ORDER BY o.object_id LIMIT 1",
+            [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(failed)?;
         let mut modules = self.conn.prepare_cached(
-            "SELECT m.name, m.definition FROM __sys_modules m
+            "SELECT m.object_id, m.name, m.definition FROM __sys_modules m
              WHERE m.object_type IN ('P', 'FN', 'IF', 'TF') AND instr(LOWER(m.definition), LOWER(?1)) > 0 ORDER BY m.object_id")
             .map_err(failed)?;
-        let modules = modules.query_map([name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        let modules = modules.query_map([name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
             .and_then(Iterator::collect::<Result<Vec<_>, _>>).map_err(failed)?;
         let is_type = |ty: &ObjectName| ty.table_name().same_name(name) && ty.schema_name().unwrap_or("dbo").same_name(schema);
         let is_alias = |ty: &SqlType| matches!(ty, SqlType::UserDefined(text)
             if pockettsql_parser::parse_object_name(text).is_ok_and(|ty| is_type(&ty)));
-        for (module, definition) in modules {
+        for (id, module, definition) in modules {
+            if found.as_ref().is_some_and(|(first, _)| *first < id) {
+                break;
+            }
             let Ok(batch) = pockettsql_parser::parse_batch(&definition) else { continue };
             let (params, result) = match batch.statements.first() {
                 Some(Stmt::CreateProcedure(p)) => (&p.params, None),
@@ -177,11 +189,13 @@ impl Session {
             if result.is_some_and(is_alias)
                 || params.iter().any(|p| p.table_type.as_ref().is_some_and(is_type) || is_alias(&p.sql_type))
             {
-                return Err(SqlError::new(3732, 16, 1, format!(
-                    "Cannot drop type '{schema}.{name}' because it is being referenced by object '{module}'. There may be other objects that reference this type.")));
+                found = Some((id, module));
+                break;
             }
         }
-        Ok(())
+        found.map_or(Ok(()), |(_, user)| Err(SqlError::new(3732, 16, 1, format!(
+            "Cannot drop type '{}' because it is being referenced by object '{user}'. There may be other objects that reference this type.",
+            dropped.display()))))
     }
 
     fn require_schema(&self, name: &ObjectName) -> Result<(), SqlError> {

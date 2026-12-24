@@ -226,6 +226,7 @@ mod tests {
                     hidden: false,
                     crypto_meta: None,
                     collation: None,
+                    user_type: None,
                 }],
                 rows: vec![vec![SqlValue::Int(1)]],
             }),

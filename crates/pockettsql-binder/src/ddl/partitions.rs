@@ -155,7 +155,7 @@ fn expression_sql(conn: &Connection, function: &Function, values: &[String]) -> 
     }
     let choice = Expr::Case { operand: None, when_clauses, else_clause: Some(Box::new(number(values.len() + 1))) };
     let column = ColumnDef::new(PARTITION_KEY.into(), function.sql_type.clone());
-    lower_ddl_expr(&choice, conn, &DdlScope::definitions(&[column]))
+    lower_ddl_expr(&choice, conn, &DdlScope::definitions(&[column], conn))
 }
 
 /// The expression of a function. Older databases do not have it yet.

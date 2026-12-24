@@ -1237,12 +1237,27 @@ pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binde
             explicit_collation: true,
             source: 0,
             raw_json: false,
+            user_type: None,
         },
         Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id),
         Expr::CompoundIdent(parts) if let Some(id) = parts.last() => ctx.column_semantics(
             parts.iter().rev().nth(1).map(String::as_str), id,
         ),
         _ => Default::default(),
+    }
+}
+
+/// The alias type of a value. A computed value has none.
+pub(crate) fn user_type(expr: &Expr, ctx: &BindContext<'_>) -> Option<i32> {
+    match expr {
+        Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => text_semantics(expr, ctx).user_type,
+        Expr::Var(name) => ctx.parameter_alias(name),
+        Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
+            && ["ISNULL", "MIN", "MAX"].iter().any(|f| name.table_name().same_name(f)) => match args.first() {
+            Some(FunctionArg::Expr(value)) => user_type(value, ctx),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

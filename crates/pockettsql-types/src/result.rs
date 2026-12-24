@@ -27,6 +27,8 @@ pub struct ColumnMeta {
     pub crypto_meta: Option<Box<ColumnCryptoMeta>>,
     /// `None` for the default collation.
     pub collation: Option<&'static crate::CollationInfo>,
+    /// The number of an alias type in sys.types.
+    pub user_type: Option<i32>,
 }
 
 impl ColumnMeta {
@@ -45,6 +47,7 @@ impl ColumnMeta {
             hidden: false,
             crypto_meta: None,
             collation,
+            user_type: None,
         }
     }
 

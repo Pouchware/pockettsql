@@ -101,6 +101,7 @@ impl Source {
             35 => large(TEXT, 1, 35),
             99 => large(NTEXT, 2, 35),
             34 => large(IMAGE, 1, 34),
+            240 if !modern => large((-4, "image", if max_length < 0 { 2_147_483_647 } else { max_length }), 1, 23),
             98 => Shape { radix: Some(10), octets: true, ..plain(-150, 0, 8000, 39) },
             _ => bytes(-9, NTEXT, 2, 39),
         }
@@ -133,15 +134,16 @@ impl Session {
 
         let failed = |e| self.map_sqlite_err(e);
         let mut stmt = self.conn.prepare(
-            "SELECT s.name, t.name, c.name, c.system_type_id, COALESCE(d.domain_name, tp.name, 'nvarchar'), c.max_length,
+            "SELECT s.name, t.name, c.name, c.system_type_id, COALESCE(d.name, tp.name, 'nvarchar'), c.max_length,
                     c.precision, c.scale, c.is_nullable, c.default_definition,
                     ROW_NUMBER() OVER (PARTITION BY c.object_id ORDER BY c.column_id), c.is_computed, c.is_identity
              FROM __sys_columns c
              JOIN (SELECT object_id, name, schema_id FROM __sys_tables WHERE is_user_table = 1
                    UNION ALL SELECT object_id, name, schema_id FROM __sys_modules WHERE object_type = 'V') t ON t.object_id = c.object_id
              JOIN __sys_schemas s ON s.schema_id = t.schema_id
-             LEFT JOIN __sys_types tp ON tp.system_type_id = c.system_type_id AND tp.user_type_id = c.system_type_id
-             LEFT JOIN __sys_column_domains d ON d.object_id = c.object_id AND d.column_id = c.column_id
+             LEFT JOIN __sys_types tp ON (tp.system_type_id = c.system_type_id OR c.system_type_id = 240)
+                  AND tp.user_type_id = CASE WHEN c.user_type_id < 257 THEN c.user_type_id ELSE c.system_type_id END
+             LEFT JOIN __sys_alias_types d ON d.user_type_id = c.user_type_id
              ORDER BY s.name, t.name, c.column_id").map_err(failed)?;
         let mut found = stmt.query([]).map_err(failed)?;
         let mut sources = Vec::new();

@@ -1669,7 +1669,10 @@ impl Session {
             for b in batches.iter() {
                 session.scope_identity = None;
                 session.hoist_declares(&b.statements);
+                let parsing = session.parseonly;
+                session.parseonly = b.parse_only.unwrap_or(parsing);
                 last_res = session.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
+                session.parseonly = parsing;
                 if last_res.is_err() {
                     break;
                 }

@@ -108,12 +108,13 @@ pub fn validate_inline_function(
     query: &SelectStmt,
     conn: &Connection,
     vars: &dyn SessionVarsView,
-) -> Result<(), SqlError> {
+) -> Result<Vec<ColumnMeta>, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     ctx.module_params = Some(&function.params);
     let source = lower_select(query, &mut ctx, 0)?;
-    let names = source.columns.into_iter().map(|c| c.name).collect::<Vec<_>>();
-    check_column_list(function.name.table_name(), &names, names.len(), RelationKind::Function)
+    let names = source.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    check_column_list(function.name.table_name(), &names, names.len(), RelationKind::Function)?;
+    Ok(source.columns)
 }
 
 enum RelationKind { Derived, View, Function }
@@ -476,6 +477,7 @@ fn lower_select(
         };
     for (column, info) in columns.iter_mut().zip(&projection_semantics) {
         *column = std::mem::replace(column, ColumnMeta::new("", SqlType::Null, true, false)).with_collation(info.collation);
+        column.user_type = info.user_type;
     }
     ctx.natural_order = false;
     let ob_consumed = ctx.order_by_consumed;
@@ -1836,6 +1838,7 @@ fn lower_group_branch(
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
                         collation: pockettsql_types::collation::other_database_collation(),
+                        user_type: None,
                     });
                 }
             }
@@ -1879,6 +1882,7 @@ fn lower_group_branch(
                         hidden: col.hidden,
                         crypto_meta: cm.map(Box::new),
                         collation: pockettsql_types::collation::other_database_collation(),
+                        user_type: None,
                     });
                 }
             }
@@ -1908,7 +1912,7 @@ fn lower_group_branch(
                     c.answers_to(name)
                         && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q)))
                 })).map_or(0, source_of);
-                projected.push(ProjectionSemantics { raw_json: is_raw, source, ..info });
+                projected.push(ProjectionSemantics { raw_json: is_raw, source, user_type: crate::expr::user_type(expr, ctx), ..info });
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
@@ -1975,6 +1979,7 @@ fn lower_group_branch(
                     hidden: named_columns(expr, &expr_scope).any(|c| c.hidden),
                     crypto_meta: cm.map(Box::new),
                     collation: pockettsql_types::collation::other_database_collation(),
+                    user_type: None,
                 });
             }
         }

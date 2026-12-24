@@ -1150,6 +1150,17 @@ impl<'a> Parser<'a> {
             _ => String::new(),
         };
 
+        if options.iter().any(|o| o.eq_ignore_ascii_case("PARSEONLY")) {
+            if self.module.is_some() {
+                return Err(SqlError::new(1059, 15, 1, "Cannot set or reset the 'parseonly' option within a procedure or function."));
+            }
+            self.parse_only = Some(value.eq_ignore_ascii_case("ON"));
+            options.retain(|o| !o.eq_ignore_ascii_case("PARSEONLY"));
+            if options.is_empty() {
+                return Ok(Stmt::NoOp);
+            }
+        }
+
         if options.len() == 1 {
             Ok(Stmt::SetOption(SetOptionStmt {
                 option: options.into_iter().next().unwrap(),

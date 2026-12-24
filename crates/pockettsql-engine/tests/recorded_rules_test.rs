@@ -1574,3 +1574,97 @@ fn blanks_of_a_name_belong_to_the_name() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_column_keeps_its_alias_type() {
+    let mut s = session();
+    for sql in [
+        "CREATE TYPE ty FROM varchar(9) NOT NULL",
+        "CREATE TABLE u (a ty, b sysname, c int, d AS c + 1, e AS a, f AS ISNULL(c, 0), g ty NULL)",
+        "CREATE VIEW v AS SELECT a, b, a + 'x' x FROM u",
+        "SELECT * INTO w FROM u",
+        "CREATE FUNCTION f(@a ty) RETURNS @t TABLE (x ty, y sysname) AS BEGIN INSERT @t VALUES (@a, 'q') RETURN END",
+    ] {
+        assert_eq!(run(&mut s, sql), "", "{sql}");
+    }
+    let types = |table: &str| format!(
+        "SELECT TYPE_NAME(user_type_id), is_nullable FROM sys.columns WHERE object_id = OBJECT_ID('{table}') ORDER BY column_id");
+    for (sql, expected) in [
+        (types("u"), "ty 0;sysname 0;int 1;int 1;ty 0;int 0;ty 1"),
+        (types("v"), "ty 0;sysname 0;varchar 0"),
+        (types("w"), "ty 0;sysname 0;int 1;int 1;ty 0;int 0;ty 1"),
+        (types("f"), "ty 0;sysname 0"),
+        ("SELECT * FROM f('z')".into(), "z q"),
+        ("SELECT usertype FROM syscolumns WHERE id = OBJECT_ID('u') AND name IN ('b', 'c') ORDER BY colid".into(), "18;7"),
+        ("SELECT user_type_name, user_type_schema FROM sys.dm_exec_describe_first_result_set('SELECT a, b, c FROM u', NULL, 0)".into(),
+            "ty dbo;sysname sys;NULL NULL"),
+        ("SELECT COLUMN_NAME, DOMAIN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'u' AND DOMAIN_NAME IS NOT NULL ORDER BY 1".into(),
+            "a ty;e ty;g ty"),
+        ("DROP TYPE ty".into(), "E3732.1"),
+        ("CREATE TABLE #t (a ty)".into(), "E2715.6"),
+        ("CREATE TABLE x (a nope.sysname)".into(), "E2715.6"),
+        ("DROP VIEW v; DROP FUNCTION f; DROP TABLE u, w; DROP TYPE ty".into(), ""),
+    ] {
+        assert_eq!(run(&mut s, &sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_parameter_of_an_alias_type_has_the_base_type_in_the_result() {
+    let mut s = session();
+    run(&mut s, "CREATE TYPE ti FROM int");
+    run(&mut s, "CREATE FUNCTION f(@a ti) RETURNS TABLE AS RETURN SELECT @a b");
+    assert_eq!(run(&mut s, "SELECT TYPE_NAME(system_type_id), max_length FROM sys.columns WHERE object_id = OBJECT_ID('f')"), "int 4");
+}
+
+#[test]
+fn a_datetimeoffset_takes_two_styles() {
+    let mut s = session();
+    let value = "CAST('2024-01-02 03:04:05 +02:00' AS datetimeoffset)";
+    for (sql, expected) in [
+        (format!("SELECT CONVERT(varchar(30), CONVERT(datetime2(0), {value}, 0), 120), CONVERT(varchar(30), CONVERT(datetime2(0), {value}, 1), 120)"),
+            "2024-01-02 03:04:05 2024-01-02 01:04:05"),
+        (format!("SELECT CONVERT(datetime, {value}, 120)"), "E9809.1"),
+        (format!("SELECT TRY_CONVERT(date, {value}, 3)"), "NULL"),
+        ("SELECT CONVERT(datetimeoffset, '2024-01-02 03:04:05.123 +02:00', 109)".into(), "E9807.0"),
+        ("SELECT CONVERT(datetimeoffset, '2024-01-02 03:04:05.123 +02:00', 101)".into(), "E241.1"),
+    ] {
+        assert_eq!(run(&mut s, &sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn the_last_parseonly_decides_for_the_batch() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("SET PARSEONLY ON SELECT 1 SET PARSEONLY OFF SELECT 2", "1;2"),
+        ("SELECT 1 IF 1 = 0 SET PARSEONLY ON SELECT 3", ""),
+        ("SELECT nope FROM nope", ""),
+        ("SET PARSEONLY OFF SELECT 8", "8"),
+        ("EXEC('SET PARSEONLY ON SELECT 1') SELECT 9", "9"),
+        ("SELECT 10", "10"),
+        ("CREATE PROC p AS SET PARSEONLY ON SELECT 1", "E1059.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_float_text_that_is_too_small_is_zero() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SELECT IIF(4.9E-324 = 0, 1, 0), IIF(CAST('1E-310' AS float) = 0, 1, 0), IIF(1E-300 / 1E10 > 0, 1, 0)"), "1 1 1");
+}
+
+#[test]
+fn hashbytes_has_md4() {
+    let mut s = session();
+    // The test values of RFC 1320.
+    for (text, digest) in [
+        ("", "31D6CFE0D16AE931B73C59D7E0C089C0"),
+        ("abc", "A448017AAF21D8525FC10AE87AA6729D"),
+        ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "E33B4DDC9C38F2199C3E7B164FCC0536"),
+    ] {
+        assert_eq!(run(&mut s, &format!("SELECT CONVERT(varchar(40), HASHBYTES('md4', '{text}'), 2)")), digest);
+    }
+    assert_eq!(run(&mut s, "SELECT HASHBYTES('md2', 'abc')"), "NULL");
+}

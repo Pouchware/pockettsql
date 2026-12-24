@@ -23,7 +23,7 @@ mod object_names;
 use functions::*;
 pub(crate) use functions::{known_int, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
-pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation, text_semantics, projected_collation};
+pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation, text_semantics, projected_collation, user_type};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };

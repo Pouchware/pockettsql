@@ -368,6 +368,8 @@ impl Session {
     pub(super) fn statement_publication(&self, parsed: &ParsedBatchEntry) -> bool {
         self.needs_replica_boundary(parsed)
             && parsed.batches.len() == 1
+            // SET PARSEONLY belongs to the whole batch.
+            && parsed.batches[0].parse_only.is_none()
             && parsed.batches[0].statements.len() > 1
             && parsed.batches[0].statements.iter().all(|stmt| matches!(stmt,
                 Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)

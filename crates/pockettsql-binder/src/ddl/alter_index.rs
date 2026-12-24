@@ -206,7 +206,7 @@ fn alter_table_inner(
                 if col.is_rowguid && meta.columns.iter().any(|c| c.rowguid) {
                     return Err(super::column_properties::repeated_rowguid(16));
                 }
-                let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
+                let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation, user_type } = build_column_sql_with_scope_named(
                     &physical,
                     col.is_primary_key && col.computed_expr.is_some(),
                     false,
@@ -273,8 +273,8 @@ fn alter_table_inner(
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
                         encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
-                        is_hidden, is_rowguidcol, is_sparse
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23, ?24, ?25, ?26)
+                        is_hidden, is_rowguidcol, is_sparse, user_type_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
                     "#,
                     params![
                         meta.object_id,
@@ -303,21 +303,10 @@ fn alter_table_inner(
                         col.is_hidden,
                         col.is_rowguid,
                         col.is_sparse,
+                        user_type,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-                if let SqlType::UserDefined(raw_name) = &col.sql_type {
-                    let (dom_schema, dom_name) = if let Some((s, n)) = raw_name.split_once('.') {
-                        (s.trim(), n.trim())
-                    } else {
-                        ("dbo", raw_name.trim())
-                    };
-                    conn.execute(
-                        "INSERT OR REPLACE INTO __sys_column_domains (object_id, column_id, domain_schema, domain_name) VALUES (?1, ?2, ?3, ?4)",
-                        params![meta.object_id, next_col_id, dom_schema, dom_name],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                }
                 if matches!(col.sql_type, SqlType::RowVersion) {
                     let key = pockettsql_catalog::schema::storage_rowid(meta.columns.iter()
                         .map(|c| c.name.as_str()).chain(std::iter::once(col.name.as_str())))?;
@@ -494,7 +483,8 @@ fn alter_table_inner(
                     r#"
                     UPDATE __sys_columns
                     SET type_spec = ?1, system_type_id = ?2, max_length = ?3,
-                        precision = ?4, scale = ?5, is_nullable = ?6, collation_name = ?9
+                        precision = ?4, scale = ?5, is_nullable = ?6, collation_name = ?9,
+                        user_type_id = ?10
                     WHERE object_id = ?7 AND column_id = ?8
                     "#,
                     params![
@@ -507,6 +497,7 @@ fn alter_table_inner(
                         meta.object_id,
                         existing.column_id,
                         target_collation,
+                        pockettsql_catalog::schema::user_type(conn, &col.sql_type)?,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;

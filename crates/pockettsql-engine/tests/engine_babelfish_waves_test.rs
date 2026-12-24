@@ -843,9 +843,9 @@ GO
         10734
     );
 
-    // 8. sys.dm_os_host_info returns 6 columns
+    // 8. sys.dm_os_host_info returns 7 columns
     let rs_host = first_rs(sess.execute_batch("SELECT * FROM sys.dm_os_host_info;").unwrap());
-    assert_eq!(rs_host.rows[0].len(), 6);
+    assert_eq!(rs_host.rows[0].len(), 7);
 }
 
 #[test]

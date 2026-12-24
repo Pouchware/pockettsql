@@ -1449,7 +1449,12 @@ impl Session {
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
+            let parsing = self.parseonly;
+            self.parseonly = batch.parse_only.unwrap_or(parsing);
             let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress, sources.as_deref());
+            if prev_in_batch {
+                self.parseonly = parsing;
+            }
             match tables {
                 Some(tables) => self.leave_table_scope(tables),
                 None => self.cleanup_table_vars(),

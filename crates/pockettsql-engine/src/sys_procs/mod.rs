@@ -540,7 +540,7 @@ impl Session {
         if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
             let columns = crate::session::view_columns(cv, bind_select(
                 &pockettsql_binder::binder::module_query(&cv.query, &cv.name, &self.conn, self), &self.conn, self)?.columns);
-            pockettsql_catalog::schema::save_view_columns(&self.conn, m.object_id, &columns)?;
+            pockettsql_catalog::schema::save_module_columns(&self.conn, m.object_id, &columns)?;
         }
         Ok(())
     }

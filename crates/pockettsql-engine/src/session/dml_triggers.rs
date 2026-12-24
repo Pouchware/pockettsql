@@ -130,6 +130,7 @@ impl Session {
                 nullable: Some(identity.is_none() && c.nullable),
                 identity,
                 collation: c.collation.map(|info| info.name.to_owned()),
+                user_type: c.user_type,
                 ..ColumnDef::new(c.name.clone(), c.sql_type.clone())
             });
         }
@@ -587,6 +588,7 @@ impl Session {
                                 period: None,
                                 hidden: false,
                                 rowguid: false,
+                                user_type: c.user_type,
                             }
                         })
                         .collect();

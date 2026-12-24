@@ -291,6 +291,8 @@ pub struct ProjectionSemantics {
     pub raw_json: bool,
     pub collation: Option<&'static str>,
     pub explicit_collation: bool,
+    /// The alias type of a column.
+    pub user_type: Option<i32>,
     /// The relation of FROM, counted from 1, that has the projected column.
     /// An expression has none.
     pub source: usize,
@@ -312,6 +314,7 @@ impl ProjectionSemantics {
             raw_json: self.raw_json && other.raw_json,
             collation,
             explicit_collation: self.explicit_collation || other.explicit_collation,
+            user_type: self.user_type.filter(|_| self.user_type == other.user_type),
             source: 0,
         })
     }
@@ -541,7 +544,7 @@ impl<'a> BindContext<'a> {
             let collation = if column.sql_type.is_string() {
                 pockettsql_types::canonical_collation_name(column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT"))
             } else { None };
-            return ProjectionSemantics { collation, ..Default::default() };
+            return ProjectionSemantics { collation, user_type: column.user_type, ..Default::default() };
         }
         self.outer_semantics.iter().rev().find_map(lookup).unwrap_or_default()
     }
@@ -631,10 +634,19 @@ impl<'a> BindContext<'a> {
     pub fn resolve_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
         match self.module_params {
             Some(params) => params.iter().find(|p| p.name.same_name(name))
-                .map(|p| (p.sql_type.clone(), SqlValue::Null)),
+                .map(|p| {
+                    let resolved = pockettsql_catalog::resolve_sql_type_alias(self.conn, &p.sql_type).ok();
+                    (resolved.map_or_else(|| p.sql_type.clone(), |(ty, _)| ty), SqlValue::Null)
+                }),
             None => self.vars.get_var(name),
         }
             .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))
+    }
+
+    /// The alias type of a parameter while a module is made.
+    pub(crate) fn parameter_alias(&self, name: &str) -> Option<i32> {
+        let param = self.module_params?.iter().find(|p| p.name.same_name(name))?;
+        pockettsql_catalog::schema::user_type(self.conn, &param.sql_type).ok().flatten()
     }
 
     pub fn resolve_sys_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {

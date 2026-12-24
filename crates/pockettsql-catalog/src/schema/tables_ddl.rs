@@ -44,6 +44,14 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_parameters ADD COLUMN is_readonly INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_columns ADD COLUMN is_rowguidcol INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_columns ADD COLUMN is_sparse INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE __sys_columns ADD COLUMN user_type_id INTEGER NULL",
+        "ALTER TABLE __sys_parameters ADD COLUMN user_type_id INTEGER NULL",
+        "UPDATE __sys_columns SET user_type_id = (SELECT d.user_type_id FROM __sys_column_domains o
+             JOIN __sys_schemas s ON s.name = o.domain_schema COLLATE SQL_Latin1_General_CP1_CI_AS
+             JOIN __sys_alias_types d ON d.schema_id = s.schema_id AND d.name = o.domain_name COLLATE SQL_Latin1_General_CP1_CI_AS
+             WHERE o.object_id = __sys_columns.object_id AND o.column_id = __sys_columns.column_id)
+         WHERE user_type_id IS NULL",
+        "DROP TABLE __sys_column_domains",
         "ALTER TABLE __sys_tables ADD COLUMN partition_scheme INTEGER NULL",
         "ALTER TABLE __sys_tables ADD COLUMN partition_column INTEGER NULL",
         "ALTER TABLE __sys_indexes ADD COLUMN partition_scheme INTEGER NULL",

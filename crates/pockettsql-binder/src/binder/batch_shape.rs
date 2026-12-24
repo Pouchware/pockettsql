@@ -565,8 +565,9 @@ impl Describer<'_> {
                 }
                 let Some(column) = table.columns.iter().find(|c| c.name == wanted) else { continue };
                 let Some((_, origin)) = self.stored(&table).into_iter().find(|(name, _)| *name == wanted) else { continue };
-                let meta = ColumnMeta::new(wanted, column.sql_type.clone(), column.nullable, column.is_identity)
+                let mut meta = ColumnMeta::new(wanted, column.sql_type.clone(), column.nullable, column.is_identity)
                     .with_collation(column.collation_name.as_deref());
+                meta.user_type = column.user_type;
                 hidden.push(DescribedColumn { hidden: true, ..described(meta, Some(origin)) });
             }
         }
@@ -592,6 +593,7 @@ fn declared_table(name: &str, columns: &[pockettsql_parser::ColumnDef]) -> Table
         period: None,
         hidden: false,
         rowguid: column.is_rowguid,
+        user_type: None,
     }).collect();
     TableMeta {
         object_id: 0,
@@ -665,7 +667,7 @@ fn text(value: impl Into<String>) -> SqlValue {
     SqlValue::String(value.into())
 }
 
-fn shared_values(column: &DescribedColumn, ordinal: usize, database: &str) -> Vec<SqlValue> {
+fn shared_values(column: &DescribedColumn, ordinal: usize, database: &str, conn: &Connection) -> Vec<SqlValue> {
     let ty = &column.meta.sql_type;
     let (precision, scale) = ty.catalog_precision_scale();
     let collation = has_collation(ty)
@@ -684,7 +686,6 @@ fn shared_values(column: &DescribedColumn, ordinal: usize, database: &str) -> Ve
         text(ty.declared_name()),
         SqlValue::SmallInt(match ty {
             SqlType::Text | SqlType::NText | SqlType::Image => -1,
-            SqlType::HierarchyId => 892,
             _ => ty.max_length_bytes(),
         }),
         SqlValue::TinyInt(precision),
@@ -696,7 +697,12 @@ fn shared_values(column: &DescribedColumn, ordinal: usize, database: &str) -> Ve
             SqlValue::Int(id), text("master"), text("sys"), text(name),
             text(format!("Microsoft.SqlServer.Types.{class}, Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91")),
         ]),
-        None => row.extend(std::iter::repeat_n(SqlValue::Null, 5)),
+        None => match column.meta.user_type.and_then(|id| Some((id, pockettsql_catalog::schema::user_type_name(conn, id)?))) {
+            Some((id, (schema, name))) => row.extend([
+                SqlValue::Int(id), if schema == "sys" { SqlValue::Null } else { text(database) }, text(schema), text(name), SqlValue::Null,
+            ]),
+            None => row.extend(std::iter::repeat_n(SqlValue::Null, 5)),
+        },
     }
     row.extend(std::iter::repeat_n(SqlValue::Null, 4));
     row.extend([SqlValue::Bit(false), SqlValue::Bit(case_sensitive), SqlValue::Bit(false), SqlValue::Null]);
@@ -753,7 +759,7 @@ pub fn wire_type(ty: &SqlType, nullable: bool) -> (i32, i32) {
 }
 
 /// The result of `sp_describe_first_result_set`.
-pub fn description_rows(columns: &[DescribedColumn], database: &str) -> (Vec<ColumnMeta>, Vec<Vec<SqlValue>>) {
+pub fn description_rows(columns: &[DescribedColumn], database: &str, conn: &Connection) -> (Vec<ColumnMeta>, Vec<Vec<SqlValue>>) {
     let mut names = SHARED.iter().map(|(name, ty, nullable)| ColumnMeta::new(*name, ty.clone(), *nullable, false)).collect::<Vec<_>>();
     names.extend([
         ColumnMeta::new("tds_type_id", SqlType::Int, false, false),
@@ -762,7 +768,7 @@ pub fn description_rows(columns: &[DescribedColumn], database: &str) -> (Vec<Col
         ColumnMeta::new("tds_collation_sort_id", SqlType::TinyInt, true, false),
     ]);
     let rows = columns.iter().enumerate().map(|(index, column)| {
-        let mut row = shared_values(column, index + 1, database);
+        let mut row = shared_values(column, index + 1, database, conn);
         let (id, length) = wire_type(&column.meta.sql_type, column.meta.nullable);
         row.extend([SqlValue::Int(id), SqlValue::Int(length)]);
         if has_collation(&column.meta.sql_type) {
@@ -795,6 +801,7 @@ pub(super) type DescriptionJson = (String, Vec<(&'static str, SqlType)>);
 pub(super) fn description_json(
     outcome: Result<Vec<DescribedColumn>, DescribeFailure>,
     database: &str,
+    conn: &Connection,
 ) -> DescriptionJson {
     let mut columns = SHARED.iter().map(|(name, ty, _)| (*name, ty.clone())).collect::<Vec<_>>();
     columns.extend([
@@ -807,7 +814,7 @@ pub(super) fn description_json(
     ]);
     let rows: Vec<Vec<SqlValue>> = match outcome {
         Ok(found) => found.iter().enumerate().map(|(index, column)| {
-            let mut row = shared_values(column, index + 1, database);
+            let mut row = shared_values(column, index + 1, database, conn);
             row.extend(std::iter::repeat_n(SqlValue::Null, 6));
             row
         }).collect(),

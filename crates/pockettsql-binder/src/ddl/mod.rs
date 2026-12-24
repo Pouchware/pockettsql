@@ -254,7 +254,7 @@ fn create_table_inner(
     }
 
     let (table_pk_cols, pk_custom_name) = primary_key(&stmt.name, &stmt.columns, &stmt.constraints)?;
-    let table_col_scope = DdlScope::definitions(&stmt.columns);
+    let table_col_scope = DdlScope::definitions(&stmt.columns, conn);
     let constraint_scope = DdlScope::complete(&stmt.columns, conn, &table_col_scope)?;
     // SQLite accepts no generated column in a PRIMARY KEY clause.
     let separate_pk = table_pk_cols.iter().any(|name| is_computed(&stmt.columns, name));
@@ -431,8 +431,8 @@ fn create_table_inner(
                 precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                 is_primary_key, is_computed, default_expr, collation_name, masking_function,
                 encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name,
-                generated_always_type, is_hidden, is_rowguidcol, is_sparse
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                generated_always_type, is_hidden, is_rowguidcol, is_sparse, user_type_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
             "#,
             params![
                 object_id,
@@ -463,21 +463,10 @@ fn create_table_inner(
                 col.is_hidden,
                 col.is_rowguid,
                 col.is_sparse,
+                col.user_type.or(resolved[idx].user_type),
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
-        if let SqlType::UserDefined(raw_name) = &col.sql_type {
-            let (dom_schema, dom_name) = if let Some((s, n)) = raw_name.split_once('.') {
-                (s.trim(), n.trim())
-            } else {
-                ("dbo", raw_name.trim())
-            };
-            conn.execute(
-                "INSERT OR REPLACE INTO __sys_column_domains (object_id, column_id, domain_schema, domain_name) VALUES (?1, ?2, ?3, ?4)",
-                params![object_id, (idx + 1) as i32, dom_schema, dom_name],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
     }
 
     let unique_meta = if stmt.columns.iter().any(|c| c.is_unique)
@@ -720,7 +709,7 @@ pub fn build_temp_table_ddl(
     let (table_pk_cols, _) = primary_key(&ObjectName::single(table), columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     check_computed(conn, table, columns, constraints)?;
-    let scope = DdlScope::definitions(columns);
+    let scope = DdlScope::definitions(columns, conn);
     let constraint_scope = DdlScope::complete(columns, conn, &scope)?;
     let mut parts = Vec::with_capacity(columns.len() + 1);
     let mut types = Vec::with_capacity(columns.len());
@@ -783,7 +772,7 @@ pub fn declared_columns(
         column.sql_type = ty;
     }
     if resolved.iter().any(|c| c.computed_expr.is_some()) {
-        let scope = DdlScope::complete(&resolved, conn, &DdlScope::definitions(&resolved))?;
+        let scope = DdlScope::complete(&resolved, conn, &DdlScope::definitions(&resolved, conn))?;
         for column in resolved.iter_mut().filter(|c| c.computed_expr.is_some()) {
             if let Some(found) = scope.columns.iter().find(|c| c.display_name.same_name(&column.name)) {
                 column.sql_type = found.sql_type.clone();
@@ -842,7 +831,7 @@ pub fn temp_copy_sql(
 /// The storage form of an expression over the columns of a temporary table.
 /// Fails when the expression names a column that is not in the list.
 pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection) -> Result<String, SqlError> {
-    lower_ddl_expr(expr, conn, &DdlScope::complete(columns, conn, &DdlScope::definitions(columns))?)
+    lower_ddl_expr(expr, conn, &DdlScope::complete(columns, conn, &DdlScope::definitions(columns, conn))?)
 }
 
 /// An alias can name a large type.
@@ -910,7 +899,7 @@ fn name_constraints<'a>(
             "Cannot use TEXTIMAGE_ON when a table has no text, ntext, image, varchar(max), nvarchar(max), non-FILESTREAM varbinary(max), xml or large CLR type columns."));
     }
     check_computed(conn, stmt.name.table_name(), &stmt.columns, &stmt.constraints)?;
-    let scope = DdlScope::complete(&stmt.columns, conn, &DdlScope::definitions(&stmt.columns))?;
+    let scope = DdlScope::complete(&stmt.columns, conn, &DdlScope::definitions(&stmt.columns, conn))?;
     for column in &stmt.columns {
         constraint_names::check_own_column(column, stmt.name.table_name(), conn, &scope,
             stmt.columns.iter().map(|c| c.name.as_str()))?;
@@ -1015,6 +1004,7 @@ struct BoundColumn {
     ty: SqlType,
     nullable: Option<bool>,
     collation: Option<&'static str>,
+    user_type: Option<i32>,
 }
 
 fn build_column_sql_with_scope_named(
@@ -1036,6 +1026,7 @@ fn build_column_sql_with_scope_named(
         let collation = be.sql_type.is_string().then(|| {
             crate::expr::projected_collation(comp_expr, &ctx).unwrap_or_else(|| database_collation().name)
         });
+        let user_type = crate::expr::user_type(comp_expr, &ctx);
         let sqlite_ty = match collation {
             Some(name) => format!("TEXT COLLATE {}", pockettsql_types::collation::comparison_name(name, &be.sql_type)),
             None => sql_type_to_sqlite_affinity(&be.sql_type).to_owned(),
@@ -1064,7 +1055,7 @@ fn build_column_sql_with_scope_named(
                 col_sql.push_str(&format!(" {name}CHECK ({check})"));
             }
         }
-        return Ok(BoundColumn { sql: col_sql, ty: be.sql_type, nullable: col.nullable, collation });
+        return Ok(BoundColumn { sql: col_sql, ty: be.sql_type, nullable: col.nullable.or(Some(be.nullable)), collation, user_type });
     }
 
     let (eff_ty, alias_nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
@@ -1085,7 +1076,7 @@ fn build_column_sql_with_scope_named(
 
     if is_int_identity_pk {
         parts.push("INTEGER PRIMARY KEY AUTOINCREMENT".into());
-        return Ok(BoundColumn { sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation: None });
+        return Ok(BoundColumn { sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation: None, user_type: pockettsql_catalog::schema::user_type(conn, &col.sql_type)? });
     }
 
     if col.encrypted_with.is_some() {
@@ -1131,7 +1122,10 @@ fn build_column_sql_with_scope_named(
     }
 
     let collation = ddl_collation(&eff_ty, col.collation.as_deref());
-    Ok(BoundColumn { sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation })
+    Ok(BoundColumn {
+        sql: parts.join(" "), ty: eff_ty, nullable: eff_nullable, collation,
+        user_type: pockettsql_catalog::schema::user_type(conn, &col.sql_type)?,
+    })
 }
 
 pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
@@ -1179,10 +1173,14 @@ struct DdlScope {
 }
 
 impl DdlScope {
-    fn definitions(columns: &[ColumnDef]) -> Self {
+    fn definitions(columns: &[ColumnDef], conn: &Connection) -> Self {
         let mut scope = Self::default();
         for c in columns.iter().filter(|c| c.computed_expr.is_none()) {
-            scope.add(&c.name, &c.sql_type, c.nullable.unwrap_or(true), c.identity.is_some(), c.collation.as_deref());
+            // An unknown type is reported where the column is made.
+            let (ty, nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &c.sql_type)
+                .unwrap_or_else(|_| (c.sql_type.clone(), None));
+            scope.add(&c.name, &ty, c.nullable.or(nullable).unwrap_or(true), c.identity.is_some(), c.collation.as_deref());
+            scope.alias(&c.name, pockettsql_catalog::schema::user_type(conn, &c.sql_type).ok().flatten());
         }
         scope
     }
@@ -1194,8 +1192,9 @@ impl DdlScope {
             let Some(expr) = &column.computed_expr else { continue };
             let mut ctx = inputs.context(conn);
             let bound = lower_expr(expr, &mut ctx, &inputs.columns)?;
-            let collation = crate::expr::projected_collation(expr, &ctx);
+            let (collation, user_type) = (crate::expr::projected_collation(expr, &ctx), crate::expr::user_type(expr, &ctx));
             scope.add(&column.name, &bound.sql_type, bound.nullable, false, collation);
+            scope.alias(&column.name, user_type);
         }
         Ok(scope)
     }
@@ -1204,8 +1203,15 @@ impl DdlScope {
         let mut scope = Self::default();
         for c in &meta.columns {
             scope.add(&c.name, &c.sql_type, c.nullable, c.is_identity, c.collation_name.as_deref());
+            scope.alias(&c.name, c.user_type);
         }
         scope
+    }
+
+    fn alias(&mut self, name: &str, user_type: Option<i32>) {
+        if user_type.is_some() {
+            self.semantics.entry(name.name_key()).or_default().user_type = user_type;
+        }
     }
 
     fn add(&mut self, name: &str, ty: &SqlType, nullable: bool, is_identity: bool, label: Option<&str>) {
@@ -1385,7 +1391,6 @@ fn drop_table_inner(
         "DELETE FROM __sys_modules WHERE object_id IN (SELECT object_id FROM __sys_triggers WHERE parent_class=1 AND parent_object_id=?1)",
         "DELETE FROM __sys_triggers WHERE parent_class=1 AND parent_object_id=?1",
         "DELETE FROM __sys_check_constraints WHERE parent_object_id=?1",
-        "DELETE FROM __sys_column_domains WHERE object_id=?1",
         "DELETE FROM __sys_generated_names WHERE parent_object_id=?1",
         "DELETE FROM __sys_table_stats WHERE object_id=?1",
         "DELETE FROM __sys_temporal_tables WHERE object_id=?1",

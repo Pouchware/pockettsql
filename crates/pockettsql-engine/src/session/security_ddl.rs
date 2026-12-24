@@ -183,6 +183,9 @@ impl Session {
         err: rusqlite::Error,
         input: Option<DiagnosticInput<'_>>,
     ) -> SqlError {
+        if self.cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return SqlError::cancelled();
+        }
         // Shared-cache SQLite can reject the write before the logical table lock.
         if super::fast_path::is_storage_lock(&err) {
             return if self.lock_timeout_ms == 0 { SqlError::lock_timeout(false) } else { SqlError::storage_lock() };
@@ -541,6 +544,15 @@ impl Session {
             let stored = columns.iter().filter(|c| c.computed_expr.is_none() && !c.is_sparse).map(|c| &c.sql_type);
             pockettsql_binder::ddl::check_row_size(name, stored)?;
             pockettsql_binder::ddl::check_own_columns(name, columns)?;
+            // The types of a database are not in tempdb.
+            if !self.current_db().same_name("tempdb")
+                && let Some(alias) = columns.iter().find_map(|c| match &c.sql_type {
+                    SqlType::UserDefined(alias) if !alias.eq_ignore_ascii_case("sysname") => Some(alias),
+                    _ => None,
+                })
+            {
+                return Err(SqlError::new(2715, 16, 6, format!("Column, parameter, or variable: Cannot find data type {alias}.")));
+            }
         }
         self.create_temp_storage(name, columns, constraints, InitialRows::Copied(&[]))
     }
@@ -634,6 +646,7 @@ impl Session {
                     },
                     hidden: col.is_hidden,
                     rowguid: col.is_rowguid,
+                    user_type: None,
                 }
             })
             .collect();

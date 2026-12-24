@@ -119,7 +119,10 @@ impl Session {
     // Nested control flow remains conservatively classified by the parser.
     pub(super) fn skips_request(&self, parsed: &ParsedBatchEntry) -> bool {
         let mut mode = self.execution_mode();
-        for stmt in parsed.batches.iter().flat_map(|b| &b.statements) {
+        for (batch, stmt) in parsed.batches.iter().flat_map(|b| b.statements.iter().map(move |stmt| (b, stmt))) {
+            if let Some(on) = batch.parse_only {
+                mode.0[0] = on;
+            }
             if mode.dispatch(stmt) != Dispatch::Execute {
                 continue;
             }

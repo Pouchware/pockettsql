@@ -221,7 +221,8 @@ impl Session {
             Some(name) => (name.schema_name().unwrap_or("dbo"), name.table_name()),
             None => written.split_once('.').unwrap_or(("dbo", &written)),
         };
-        let known = !matches!(find_alias_type(&self.conn, schema, name), Ok(None))
+        let known = table.is_none() && !matches!(pockettsql_catalog::schema::user_type(&self.conn, ty), Ok(None))
+            || !matches!(find_alias_type(&self.conn, schema, name), Ok(None))
             || !matches!(find_table_type(&self.conn, schema, name), Ok(None));
         (!known).then(|| SqlError::new(2715, 16, 3, format!(
             "Column, parameter, or variable #{at}: Cannot find data type {written}.")))

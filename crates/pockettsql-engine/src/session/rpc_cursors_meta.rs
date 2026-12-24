@@ -1232,7 +1232,7 @@ impl Session {
             .is_some_and(|p| !p.value.is_null() && p.value.to_display_string() != "0");
         let described = describe_batch(&self.conn, self, &tsql, params_decl.as_deref(), browse)
             .map_err(DescribeFailure::into_error)?;
-        let (columns, rows) = description_rows(&described, &self.current_db());
+        let (columns, rows) = description_rows(&described, &self.current_db(), &self.conn);
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
         Ok(())
     }

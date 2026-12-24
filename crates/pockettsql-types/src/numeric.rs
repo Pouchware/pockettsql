@@ -160,6 +160,12 @@ impl SqlType {
     }
 }
 
+/// A float that is read from text. The server takes a number that is too
+/// small for the usual form as zero.
+pub(crate) fn normal(f: f64) -> f64 {
+    if f.is_subnormal() { 0.0_f64.copysign(f) } else { f }
+}
+
 impl SqlValue {
     /// Resolve the SQL token before choosing a physical representation.
     /// Only scientific notation is approximate. Whole numbers outside
@@ -171,7 +177,7 @@ impl SqlValue {
         if text.contains(['e', 'E']) {
             let f = text.parse::<f64>().map_err(|_| SqlError::conversion_failed(text, "float"))?;
             if !f.is_finite() { return Err(overflow(&SqlType::Float)); }
-            return Ok((SqlType::Float, Self::Float(f)));
+            return Ok((SqlType::Float, Self::Float(normal(f))));
         }
         let d = SqlDecimal::parse(text)?;
         let digits = d.unscaled.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
@@ -227,7 +233,7 @@ impl SqlValue {
                 Self::String(s) if s.trim().is_empty() => 0.0,
                 // Words such as "nan" and "inf" are no numbers.
                 Self::String(s) => s.trim().parse().ok()
-                    .filter(|_| !s.contains(['n', 'N']))
+                    .filter(|_| !s.contains(['n', 'N'])).map(normal)
                     .ok_or_else(|| SqlError::conversion_failed(s, target.sql_server_name()))?,
                 other => other.as_i64()?.ok_or_else(|| overflow(target))? as f64,
             };

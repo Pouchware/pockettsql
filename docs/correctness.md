@@ -5943,3 +5943,65 @@ Known differences: a derived table as the target of `UPDATE` in a module, a
 
 A function that runs for a long time inside a single statement looks at the same
 limit of 50 ms as the statement, because SQLite does not count its work.
+
+## Alias types in the catalog
+
+Measured on SQL Server 2022. A column keeps the `user_type_id` of its
+alias type or of `sysname`. A plain column reference, ISNULL, MIN and MAX
+pass it on, like a parameter in an inline function, to a view, a table function, SELECT INTO, a computed column and
+the described result set. Any other expression has the base type.
+
+DROP TYPE fails with 3732 while a column, a parameter or a result has the
+type. The error names the object with the lowest id.
+A temporary table cannot have an alias type of the database (2715).
+
+A computed column takes NULL when its expression can be NULL. A sum of two
+columns can be, because it can overflow.
+
+Known differences:
+
+- The columns of a table type are not in `sys.columns`, so 3732 names
+  another object when a table type uses the alias.
+- A parameter that is declared as `sysname` is shown as `nvarchar`.
+- A cursor parameter is shown as `nvarchar(max)`, not as `int`.
+- A computed column over NEWID() does not take NULL here.
+- SELECT INTO keeps NOT NULL of a persisted computed column.
+- A type that is created in a batch can be used in the same batch.
+  The server refuses that with 2715.
+
+## Conversions of datetimeoffset, small floats and SET PARSEONLY
+
+CONVERT from datetimeoffset to another date type takes style 0, which
+gives the local time, and style 1, which gives UTC. Every other style is
+error 9809. Text with an offset is error 9807 for the styles 9, 100, 109
+and 130 and error 241 for other styles that do not fit.
+
+A float literal or a text below 2.2250738585072014E-308 is zero. A
+calculated value of that size stays. The server also sends message 337 for
+the literal, which is not sent here.
+
+SET PARSEONLY acts while the batch is parsed. The last one in the batch,
+also inside IF, decides whether the whole batch runs. Inside EXEC it lasts
+for that text only. In a procedure or a function it is error 1059. After a
+batch with a syntax error the setting of that batch is lost here.
+
+HASHBYTES still has MD4. MD2 is NULL. `@@PROCID` of an ad hoc batch is 0
+here and a changing number on the server.
+
+## Writes of a database on disk and attentions
+
+A database on disk hands autocommit writes to a shared writer while more
+than one connection is open. That thread has its own connection. It did not
+know DATEFIRST, DATEFORMAT, the language, ANSI_WARNINGS,
+NUMERIC_ROUNDABORT, CONTEXT_INFO, SESSION_CONTEXT, @@SPID, the clock of the
+statement or user functions. Such writes stored wrong values without an
+error. The writer now takes only statements whose functions are on a list
+of functions that depend on nothing but their arguments, and only with the
+default settings (`shared_writer.rs`). `disk_writes_test.rs` compares the
+rows on disk with the rows in memory.
+
+An attention stops a statement whose time is spent inside a function. The
+function reads the cancel flag of the session, because SQLite forgets an
+interrupt that comes between two statements. An error that a search of the
+catalog gives because of the attention is not sent
+(`cancel_function_test.rs`).

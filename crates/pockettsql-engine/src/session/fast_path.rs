@@ -979,7 +979,8 @@ impl Session {
                             } else {
                                 bound.sql.clone()
                             };
-                            (Arc::from(exec_sql), Some(path), allow_coordinator)
+                            let independent = super::shared_writer::is_independent(&exec_sql);
+                            (Arc::from(exec_sql), Some(path), allow_coordinator && independent)
                         } else {
                             (Arc::from(bound.sql.as_str()), None, false)
                         };
@@ -1055,7 +1056,8 @@ impl Session {
             && (self.metrics.active_connections.load(Ordering::Relaxed) > 1
                 || &*plan_ref.filegroup != "PRIMARY")
             && !(plan_ref.tds_cur_cmd != 0x00C3
-                && self.instance.snapshot_manager.has_snapshot_activity());
+                && self.instance.snapshot_manager.has_snapshot_activity())
+            && self.has_writer_settings();
 
         if use_write_coordinator {
             let plan = Arc::clone(plan_ref);

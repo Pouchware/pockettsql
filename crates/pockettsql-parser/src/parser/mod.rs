@@ -114,7 +114,7 @@ pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
         let parsed = p.parse_stmt_list(false);
         p.finish(parsed)
     }.map_err(|error| error.in_module(p.module.clone()))?;
-    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module) })
+    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module), parse_only: p.parse_only })
 }
 
 type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
@@ -147,6 +147,7 @@ struct Parser<'a> {
     called: bool,
     /// The module whose definition is being parsed.
     module: Option<Arc<str>>,
+    parse_only: Option<bool>,
     /// How many CASE expressions, and functions that stand for one, are open.
     open_cases: usize,
     /// What WITH XMLNAMESPACES declares for the statement.
@@ -175,6 +176,7 @@ impl<'a> Parser<'a> {
             found: Default::default(),
             called: false,
             module: None,
+            parse_only: None,
             open_cases: 0,
             column_indexes: Vec::new(),
             nested: Default::default(),
@@ -376,7 +378,7 @@ impl<'a> Parser<'a> {
             }
             if !stmts.is_empty() {
                 let variables = Variables::collect(&self.tokens[..self.pos], before, &self.marks, self.module.take());
-                batches.push(Batch { statements: stmts, variables });
+                batches.push(Batch { statements: stmts, variables, parse_only: self.parse_only.take() });
             }
             if self.check_kw("GO") {
                 self.advance();

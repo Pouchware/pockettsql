@@ -50,6 +50,7 @@ use crate::engine::{
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
 mod inline_budget;
+mod shared_writer;
 mod cascades;
 mod catalog_scope;
 mod dml_triggers;
@@ -1449,6 +1450,7 @@ impl Session {
     pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
         let outer = pockettsql_types::collation::DatabaseCollation::enter(self.database_collation());
         pockettsql_types::language::Language::change(&self.language);
+        inline_budget::watch(&self.cancel_flag);
         outer
     }
 

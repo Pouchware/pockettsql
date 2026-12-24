@@ -43,6 +43,7 @@ fn view(
             period: None,
             hidden: false,
             rowguid: false,
+            user_type: None,
         })
         .collect();
     (physical, metas)
@@ -975,7 +976,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ("SYS", "DM_OS_HOST_INFO") => Some(view("__view_sys_dm_os_host_info", &[
             ("host_platform", NV256, false), ("host_distribution", NV256, false),
             ("host_release", NV256, false), ("host_service_pack_level", NV256, false),
-            ("host_sku", INT, true), ("os_language_version", INT, false),
+            ("host_sku", INT, true), ("os_language_version", INT, false), ("host_architecture", NV256, false),
         ])),
         ("SYS", "DM_DB_PARTITION_STATS") => Some(view("__view_sys_dm_db_partition_stats", &[
             ("partition_id", BIGINT, true), ("object_id", INT, false), ("index_id", INT, false),
@@ -1005,7 +1006,13 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("INFORMATION_SCHEMA", "ROUTINE_COLUMNS") => Some(view("__view_info_routine_columns", &[
             ("TABLE_CATALOG", NV128, true), ("TABLE_SCHEMA", NV128, true), ("TABLE_NAME", NV128, false),
-            ("COLUMN_NAME", NV128, true), ("ORDINAL_POSITION", INT, false), ("DATA_TYPE", NV128, true),
+            ("COLUMN_NAME", NV128, true), ("ORDINAL_POSITION", INT, false), ("COLUMN_DEFAULT", NV4000, true),
+            ("IS_NULLABLE", SqlType::VarChar(Some(3)), true), ("DATA_TYPE", NV128, true), ("CHARACTER_MAXIMUM_LENGTH", INT, true),
+            ("CHARACTER_OCTET_LENGTH", INT, true), ("NUMERIC_PRECISION", TINYINT, true), ("NUMERIC_PRECISION_RADIX", SMALLINT, true),
+            ("NUMERIC_SCALE", INT, true), ("DATETIME_PRECISION", SMALLINT, true), ("CHARACTER_SET_CATALOG", NV128, true),
+            ("CHARACTER_SET_SCHEMA", NV128, true), ("CHARACTER_SET_NAME", NV128, true), ("COLLATION_CATALOG", NV128, true),
+            ("COLLATION_SCHEMA", NV128, true), ("COLLATION_NAME", NV128, true), ("DOMAIN_CATALOG", NV128, true),
+            ("DOMAIN_SCHEMA", NV128, true), ("DOMAIN_NAME", NV128, true),
         ])),
         ("INFORMATION_SCHEMA", "VIEW_TABLE_USAGE") => Some(view("__view_info_view_table_usage", &[
             ("VIEW_CATALOG", NV128, true), ("VIEW_SCHEMA", NV128, true), ("VIEW_NAME", NV128, false),

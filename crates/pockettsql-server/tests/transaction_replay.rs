@@ -430,6 +430,9 @@ fn replay_observes_execution_mode_changes_in_statement_order() {
         "SHOWPLAN_ALL",
         "SHOWPLAN_XML",
     ] {
+        // The last SET PARSEONLY holds for the whole batch.
+        let whole_batch = mode == "PARSEONLY";
+        let expected: &[i32] = if whole_batch { &[1, 2] } else { &[2] };
         for rpc in [false, true] {
             let instance = Instance::in_memory().unwrap();
             let engine = Engine::new(instance.clone());
@@ -461,19 +464,24 @@ fn replay_observes_execution_mode_changes_in_statement_order() {
             let log = votes.0.lock().unwrap();
             assert_eq!(log.len(), 1, "{mode}");
             follower.execute_batch(&log[0].0).unwrap();
+            // In the text of a call the setting ends with the text.
+            if whole_batch && rpc {
+                s.execute_batch("SET PARSEONLY OFF").unwrap();
+            }
             for session in [&mut s, &mut follower] {
                 let output = session.execute_batch("SELECT i FROM t").unwrap();
                 let ExecOutput::ResultSet(rows) = &output[0] else {
                     panic!()
                 };
-                assert_eq!(rows.rows, vec![vec![SqlValue::Int(2)]], "{mode} rpc={rpc}");
+                let found = rows.rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>();
+                assert_eq!(found, expected.iter().map(|n| SqlValue::Int(*n)).collect::<Vec<_>>(), "{mode} rpc={rpc}");
             }
             drop(log);
             s.execute_batch(&format!(
                 "SET {mode} ON; INSERT t VALUES(3); SET {mode} OFF"
             ))
             .unwrap();
-            assert_eq!(votes.0.lock().unwrap().len(), 1, "{mode}");
+            assert_eq!(votes.0.lock().unwrap().len(), if whole_batch { 2 } else { 1 }, "{mode}");
         }
     }
 }

@@ -1371,6 +1371,17 @@ pub(super) fn typed_convert(
     let invalid = || SqlError::internal(format!("Invalid {spec} storage value."));
     let to = SqlType::deserialize_spec(target).ok_or_else(invalid)?;
     let source = SqlType::deserialize_spec(spec).ok_or_else(invalid)?;
+    if style != 0 && matches!(source, SqlType::DateTimeOffset(_)) && to.is_datetime() && !matches!(to, SqlType::DateTimeOffset(_)) {
+        // Style 1 gives the time in UTC, and every other style is an error.
+        if style != 1 {
+            return Err(SqlError::new(9809, 16, 1, format!(
+                "The style {style} is not supported for conversions from datetimeoffset to {}.", to.sql_server_name())));
+        }
+        let SqlValue::DateTimeOffset { dt, offset_minutes } = typed_value(val, &source, spec)? else { return Err(invalid()) };
+        let utc = dt - chrono::Duration::minutes(offset_minutes.into());
+        let text = format!("{}.{:07}", utc.format("%Y-%m-%d %H:%M:%S"), chrono::Timelike::nanosecond(&utc) / 100);
+        return typed_convert(target, ValueRef::Text(text.as_bytes()), "DATETIME2(7)", 0, dateformat, round_abort);
+    }
     if source == SqlType::SqlVariant {
         let (base, value) = SqlValue::decode_variant_json(&value_ref_to_string(val)).ok_or_else(invalid)?;
         if matches!(value, SqlValue::Null) {
@@ -1447,15 +1458,20 @@ pub(super) fn typed_convert(
     let mut read = None;
     if source.is_string() && to.is_datetime() && matches!(val, ValueRef::Text(_)) {
         let only_time = matches!(to, SqlType::Time(_));
+        let other_style = || SqlError::new(9807, 16, 0, format!(
+            "The input character string does not follow style {style}, either change the input character string or use a different style."));
+        let has_offset = |text: &str| text.rsplit_once(['+', '-']).is_some_and(|(_, zone)| zone.contains(':'));
         let (text, parts) = date_input::canonical(&value_ref_to_string(val), legacy, only_time, style, dateformat)
             .map_err(|refused| match refused {
+                // These styles name what they expect when the text has an offset.
+                date_input::Refused::Unreadable if matches!(style, 9 | 100 | 109 | 130)
+                    && matches!(to, SqlType::DateTimeOffset(_)) && has_offset(&value_ref_to_string(val)) => other_style(),
                 date_input::Refused::Unreadable => unreadable(),
                 date_input::Refused::OutOfRange => out_of_range(),
                 date_input::Refused::UnknownStyle => SqlError::new(9809, 16, 1, format!(
                     "The style {style} is not supported for conversions from {} to {}.",
                     convert::source_name(&source), to.sql_server_name())),
-                date_input::Refused::OtherStyle => SqlError::new(9807, 16, 0, format!(
-                    "The input character string does not follow style {style}, either change the input character string or use a different style.")),
+                date_input::Refused::OtherStyle => other_style(),
             })?;
         read = Some(text);
         order = parts;

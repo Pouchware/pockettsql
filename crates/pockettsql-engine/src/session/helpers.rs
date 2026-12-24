@@ -165,6 +165,17 @@ pub(super) fn resolve_alias_obj_on_conn(
     Ok(None)
 }
 
+/// The number of an alias type or a table type of a parameter.
+fn parameter_type(conn: &Connection, name: &ObjectName) -> Option<i32> {
+    let schema = name.schema_name().unwrap_or("dbo");
+    let alias = pockettsql_catalog::schema::find_alias_type(conn, schema, name.table_name()).ok()?.map(|ty| ty.user_type_id);
+    let id = match alias {
+        Some(id) => id,
+        None => pockettsql_catalog::schema::find_table_type(conn, schema, name.table_name()).ok()??.0,
+    };
+    i32::try_from(id).ok()
+}
+
 pub(super) fn params_to_catalog_meta(
     conn: &Connection,
     params: &[ProcParam],
@@ -180,6 +191,7 @@ pub(super) fn params_to_catalog_meta(
             parameter_id: 0,
             name: String::new(),
             system_type_id: eff_ty.system_type_id() as i32,
+            user_type: pockettsql_catalog::schema::user_type(conn, ret_ty).ok().flatten(),
             max_length: eff_ty.max_length_bytes(),
             precision: prec,
             scale,
@@ -217,6 +229,10 @@ pub(super) fn params_to_catalog_meta(
             parameter_id: (idx + 1) as i32,
             name: format!("@{}", p.name.trim_start_matches('@')),
             system_type_id: sys_id,
+            user_type: match &p.table_type {
+                Some(name) => parameter_type(conn, name),
+                None => pockettsql_catalog::schema::user_type(conn, &p.sql_type).ok().flatten(),
+            },
             max_length: max_len,
             precision: prec,
             scale,

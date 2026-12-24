@@ -495,13 +495,6 @@ CREATE TABLE IF NOT EXISTS __sys_linked_logins_cache (
     PRIMARY KEY (server_id, local_principal_id)
 );
 
-CREATE TABLE IF NOT EXISTS __sys_column_domains (
-    object_id INTEGER NOT NULL,
-    column_id INTEGER NOT NULL,
-    domain_schema TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
-    domain_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
-    PRIMARY KEY (object_id, column_id)
-);
 
 CREATE TABLE IF NOT EXISTS __sys_tde_keys (
     database_id INTEGER PRIMARY KEY,

@@ -5,8 +5,10 @@
 //! here and starts again on the general path, which can be cancelled.
 
 use rusqlite::ffi;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_millis(50);
@@ -18,6 +20,15 @@ thread_local! {
     // allocate memory for a statement.
     static END: Cell<Option<Instant>> = const { Cell::new(None) };
     static SPENT: Cell<bool> = const { Cell::new(false) };
+    // SQLite forgets an interrupt that comes between two statements.
+    static CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The flag that the client sets for the session of this thread.
+pub(super) fn watch(flag: &Arc<AtomicBool>) {
+    CANCELLED.with_borrow_mut(|current| if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, flag)) {
+        *current = Some(Arc::clone(flag));
+    });
 }
 
 /// Not `Send`: the limit belongs to the thread that started it.
@@ -36,7 +47,9 @@ extern "C" fn stop(_: *mut c_void) -> c_int {
 /// Whether a function that runs in a statement has to end. SQLite does not
 /// count the work of a function, so the function looks at the clock itself.
 pub(super) fn must_stop(conn: &rusqlite::Connection) -> bool {
-    conn.is_interrupted() || stop(std::ptr::null_mut()) != 0
+    conn.is_interrupted()
+        || CANCELLED.with_borrow(|flag| flag.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)))
+        || stop(std::ptr::null_mut()) != 0
 }
 
 impl InlineBudget {

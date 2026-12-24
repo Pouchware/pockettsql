@@ -804,11 +804,21 @@ impl Session {
         Ok(())
     }
 
+    /// An attention can stop a search of the catalog, which then does not find
+    /// a name. The client gets the attention and not that error.
     pub(super) fn exec_stmt_inner(
         &mut self,
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        let result = self.exec_started_stmt(stmt, outputs);
+        match result {
+            Err(error) if !error.is_attention() && self.cancel_flag.load(Ordering::Acquire) => Err(SqlError::cancelled()),
+            result => result,
+        }
+    }
+
+    fn exec_started_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         if self.cancel_flag.load(Ordering::Relaxed) {
             return Err(SqlError::cancelled());
         }
@@ -1327,7 +1337,7 @@ impl Session {
                         let id = upsert_module(&s.conn, schema, cv.name.table_name(), "V", &cv.raw_sql, cv.write.replaces())?;
                         s.drop_view_indexes(id, None)?;
                         s.save_dependencies(id, &bound)?;
-                        pockettsql_catalog::schema::save_view_columns(&s.conn, id, &columns)
+                        pockettsql_catalog::schema::save_module_columns(&s.conn, id, &columns)
                     },
                 )?;
                 outputs.push(ExecOutput::Done);
@@ -1390,6 +1400,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateFunction(cf) => {
+                let mut returned = Vec::new();
                 match &cf.kind {
                     FunctionKind::Scalar { body, .. }
                     | FunctionKind::MultiStatementTable { body, .. } => {
@@ -1397,9 +1408,12 @@ impl Session {
                         validate_function_result(cf)?;
                     }
                     FunctionKind::InlineTable { query } => {
-                        pockettsql_binder::binder::validate_inline_function(
+                        returned = pockettsql_binder::binder::validate_inline_function(
                             cf, &module_query(query, &cf.name, &self.conn, self), &self.conn, self)?;
                     }
+                }
+                if let FunctionKind::MultiStatementTable { columns, constraints, .. } = &cf.kind {
+                    returned = self.returned_columns(columns, constraints)?;
                 }
                 let bound = self.bind_to_schema(stmt)?;
                 let schema = cf.name.schema_name().unwrap_or("dbo");
@@ -1430,6 +1444,7 @@ impl Session {
                         };
                         let pmeta = params_to_catalog_meta(&s.conn, &cf.params, ret_ty);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
+                        pockettsql_catalog::schema::save_module_columns(&s.conn, oid, &returned)?;
                         s.save_dependencies(oid, &bound)
                     },
                 )?;
@@ -2522,6 +2537,22 @@ pub(super) fn skip_foreign_keys(
 }
 
 /// The result columns of a view, with the names of its column list.
+impl Session {
+    /// The columns of the table that a function returns.
+    fn returned_columns(
+        &self, columns: &[ColumnDef], constraints: &[TableConstraint],
+    ) -> Result<Vec<pockettsql_types::ColumnMeta>, SqlError> {
+        let declared = pockettsql_binder::ddl::declared_columns(columns, constraints, &self.conn)?;
+        declared.into_iter().zip(columns).map(|(column, written)| {
+            let nullable = column.nullable.unwrap_or(true);
+            let mut meta = pockettsql_types::ColumnMeta::new(column.name, column.sql_type, nullable, column.identity.is_some())
+                .with_collation(column.collation.as_deref());
+            meta.user_type = pockettsql_catalog::schema::user_type(&self.conn, &written.sql_type)?;
+            Ok(meta)
+        }).collect()
+    }
+}
+
 pub(crate) fn view_columns(view: &pockettsql_parser::CreateViewStmt, mut columns: Vec<pockettsql_types::ColumnMeta>) -> Vec<pockettsql_types::ColumnMeta> {
     for (column, name) in columns.iter_mut().zip(&view.columns) {
         column.name.clone_from(name);

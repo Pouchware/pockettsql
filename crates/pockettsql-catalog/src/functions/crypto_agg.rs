@@ -1,6 +1,44 @@
 use super::string_convert::compute_soundex;
 use super::*;
 
+/// The digest of RFC 1320, which `HASHBYTES` still has.
+fn compute_md4(data: &[u8]) -> [u8; 16] {
+    let mut message = data.to_vec();
+    message.push(0x80);
+    message.resize((data.len() + 9).next_multiple_of(64) - 8, 0);
+    message.extend((data.len() as u64 * 8).to_le_bytes());
+    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    // The constant, the order of the words and the rotations of each round.
+    let rounds: [(u32, [usize; 16], [u32; 4]); 3] = [
+        (0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [3, 7, 11, 19]),
+        (0x5a82_7999, [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15], [3, 5, 9, 13]),
+        (0x6ed9_eba1, [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15], [3, 9, 11, 15]),
+    ];
+    for block in message.as_chunks::<64>().0 {
+        let words: Vec<u32> = block.as_chunks().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        let [mut a, mut b, mut c, mut d] = state;
+        for (round, (constant, order, turns)) in rounds.iter().enumerate() {
+            for (step, word) in order.iter().enumerate() {
+                let mixed = match round {
+                    0 => (b & c) | (!b & d),
+                    1 => (b & c) | (b & d) | (c & d),
+                    _ => b ^ c ^ d,
+                };
+                let next = a.wrapping_add(mixed).wrapping_add(words[*word]).wrapping_add(*constant).rotate_left(turns[step % 4]);
+                (a, b, c, d) = (d, next, b, c);
+            }
+        }
+        for (total, value) in state.iter_mut().zip([a, b, c, d]) {
+            *total = total.wrapping_add(value);
+        }
+    }
+    let mut digest = [0; 16];
+    for (bytes, word) in digest.as_chunks_mut().0.iter_mut().zip(state) {
+        *bytes = word.to_le_bytes();
+    }
+    digest
+}
+
 pub(super) fn compute_md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
@@ -749,6 +787,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             "SHA2_512" => Sha512::digest(&bytes).to_vec(),
             "SHA1" | "SHA" => compute_sha1(&bytes).to_vec(),
             "MD5" => compute_md5(&bytes).to_vec(),
+            "MD4" => compute_md4(&bytes).to_vec(),
             _ => return Ok(Value::Null),
         };
         Ok(Value::Blob(digest))

@@ -217,7 +217,7 @@ SELECT
     c.name AS name,
     c.column_id AS column_id,
     c.system_type_id AS system_type_id,
-    c.system_type_id AS user_type_id,
+    COALESCE(c.user_type_id, c.system_type_id) AS user_type_id,
     c.max_length AS max_length,
     c.precision AS precision,
     c.scale AS scale,
@@ -470,9 +470,10 @@ FROM __sys_modules m
 JOIN __sys_schemas s ON s.schema_id = m.schema_id
 WHERE m.object_type = 'V';
 
-DROP VIEW IF EXISTS __view_info_columns;
-CREATE VIEW __view_info_columns AS
+DROP VIEW IF EXISTS __view_column_types;
+CREATE VIEW __view_column_types AS
 SELECT
+    t.object_type AS object_type,
     tsql_db_name() AS TABLE_CATALOG,
     s.name AS TABLE_SCHEMA,
     t.name AS TABLE_NAME,
@@ -510,22 +511,24 @@ SELECT
         WHEN 34 THEN 'image'
         WHEN 189 THEN 'timestamp'
         WHEN 241 THEN 'xml'
+        WHEN 240 THEN (SELECT tp.name FROM __sys_types tp WHERE tp.user_type_id = c.user_type_id)
         ELSE 'sql_variant'
     END AS DATA_TYPE,
     CASE
         WHEN c.system_type_id IN (167, 175, 165, 173) THEN c.max_length
+        WHEN c.user_type_id = 128 THEN 892
         WHEN c.system_type_id IN (231, 239) THEN
             CASE WHEN c.max_length = -1 THEN -1 ELSE c.max_length / 2 END
         WHEN c.system_type_id IN (35, 34) THEN 2147483647
         WHEN c.system_type_id = 99 THEN 1073741823
-        WHEN c.system_type_id = 241 THEN -1
+        WHEN c.system_type_id IN (240, 241) THEN -1
         ELSE NULL
     END AS CHARACTER_MAXIMUM_LENGTH,
     CASE
         WHEN c.system_type_id IN (167, 175, 165, 173, 231, 239) THEN c.max_length
         WHEN c.system_type_id IN (35, 34) THEN 2147483647
         WHEN c.system_type_id = 99 THEN 2147483646
-        WHEN c.system_type_id = 241 THEN -1
+        WHEN c.system_type_id IN (240, 241) THEN -1
         ELSE NULL
     END AS CHARACTER_OCTET_LENGTH,
     CASE
@@ -571,13 +574,20 @@ SELECT
             THEN COALESCE(c.collation_name, 'SQL_Latin1_General_CP1_CI_AS')
         ELSE NULL
     END AS COLLATION_NAME,
-    NULL AS DOMAIN_CATALOG,
-    NULL AS DOMAIN_SCHEMA,
-    NULL AS DOMAIN_NAME
+    CASE WHEN d.name IS NOT NULL THEN tsql_db_name() END AS DOMAIN_CATALOG,
+    sd.name AS DOMAIN_SCHEMA,
+    d.name AS DOMAIN_NAME
 FROM __sys_columns c
-JOIN (SELECT object_id, name, schema_id FROM __sys_tables
-      UNION ALL SELECT object_id, name, schema_id FROM __sys_modules WHERE object_type = 'V') t ON t.object_id = c.object_id
-JOIN __sys_schemas s ON s.schema_id = t.schema_id;
+JOIN (SELECT object_id, name, schema_id, 'U' AS object_type FROM __sys_tables
+      UNION ALL SELECT object_id, name, schema_id, object_type FROM __sys_modules) t ON t.object_id = c.object_id
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+LEFT JOIN __sys_alias_types d ON d.user_type_id = c.user_type_id
+LEFT JOIN __sys_schemas sd ON sd.schema_id = d.schema_id;
+
+DROP VIEW IF EXISTS __view_info_columns;
+CREATE VIEW __view_info_columns AS
+SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_PRECISION_RADIX, NUMERIC_SCALE, DATETIME_PRECISION, CHARACTER_SET_CATALOG, CHARACTER_SET_SCHEMA, CHARACTER_SET_NAME, COLLATION_CATALOG, COLLATION_SCHEMA, COLLATION_NAME, DOMAIN_CATALOG, DOMAIN_SCHEMA, DOMAIN_NAME
+FROM __view_column_types WHERE object_type IN ('U', 'V');
 
 DROP VIEW IF EXISTS __view_sys_index_columns;
 CREATE VIEW __view_sys_index_columns AS
@@ -922,6 +932,10 @@ JOIN __sys_columns c ON c.object_id = t.object_id
 DROP VIEW IF EXISTS __view_routine_types;
 CREATE VIEW __view_routine_types AS
 SELECT p.object_id, p.parameter_id, p.name, p.is_output,
+    COALESCE((SELECT st.name FROM __sys_alias_types d JOIN __sys_schemas st ON st.schema_id = d.schema_id WHERE d.user_type_id = p.user_type_id),
+        (SELECT st.name FROM __sys_table_types d JOIN __sys_schemas st ON st.schema_id = d.schema_id WHERE d.type_table_object_id = p.user_type_id)) AS type_schema,
+    COALESCE((SELECT d.name FROM __sys_alias_types d WHERE d.user_type_id = p.user_type_id),
+        (SELECT d.name FROM __sys_table_types d WHERE d.type_table_object_id = p.user_type_id)) AS type_name,
     CASE p.system_type_id WHEN 243 THEN 'table type' ELSE COALESCE(tp.name, 'sql_variant') END AS data_type,
     CASE
         WHEN p.system_type_id IN (167, 175, 165, 173) THEN p.max_length
@@ -1080,9 +1094,9 @@ SELECT
     r.datetime_precision AS DATETIME_PRECISION,
     CAST(NULL AS TEXT) AS INTERVAL_TYPE,
     CAST(NULL AS INTEGER) AS INTERVAL_PRECISION,
-    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_CATALOG,
-    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_SCHEMA,
-    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_NAME,
+    CASE WHEN r.type_schema IS NOT NULL THEN tsql_db_name() END AS USER_DEFINED_TYPE_CATALOG,
+    r.type_schema AS USER_DEFINED_TYPE_SCHEMA,
+    r.type_name AS USER_DEFINED_TYPE_NAME,
     CAST(NULL AS TEXT) AS SCOPE_CATALOG,
     CAST(NULL AS TEXT) AS SCOPE_SCHEMA,
     CAST(NULL AS TEXT) AS SCOPE_NAME
@@ -1260,7 +1274,7 @@ FROM __sys_triggers tr WHERE tr.on_delete = 1;
 
 DROP VIEW IF EXISTS __view_sys_parameters;
 CREATE VIEW __view_sys_parameters AS
-SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
+SELECT object_id, name, parameter_id, system_type_id, COALESCE(user_type_id, system_type_id) AS user_type_id,
        max_length, precision, scale, is_output, 0 AS is_cursor_ref,
        0 AS has_default_value, 0 AS is_xml_document, NULL AS default_value,
        0 AS xml_collection_id, is_readonly, 1 AS is_nullable,
@@ -1272,7 +1286,7 @@ FROM __sys_parameters;
 DROP VIEW IF EXISTS __view_sys_identity_columns;
 CREATE VIEW __view_sys_identity_columns AS
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
-       c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
+       c.system_type_id AS system_type_id, COALESCE(c.user_type_id, c.system_type_id) AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
        c.collation_name AS collation_name, c.is_nullable AS is_nullable,
        c.system_type_id IN (98, 165, 167, 173, 175, 231, 239) AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
@@ -1297,7 +1311,7 @@ WHERE c.is_identity = 1;
 DROP VIEW IF EXISTS __view_sys_computed_columns;
 CREATE VIEW __view_sys_computed_columns AS
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
-       c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
+       c.system_type_id AS system_type_id, COALESCE(c.user_type_id, c.system_type_id) AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
        c.collation_name AS collation_name, c.is_nullable AS is_nullable,
        c.system_type_id IN (98, 165, 167, 173, 175, 231, 239) AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
@@ -1870,7 +1884,7 @@ WHERE ic.is_included_column = 0;
 
 DROP VIEW IF EXISTS __view_sys_all_parameters;
 CREATE VIEW __view_sys_all_parameters AS
-SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
+SELECT object_id, name, parameter_id, system_type_id, COALESCE(user_type_id, system_type_id) AS user_type_id,
        max_length, precision, scale, is_output, 0 AS is_cursor_ref,
        has_default_value, 0 AS is_xml_document, NULL AS default_value,
        0 AS xml_collection_id, is_readonly, 1 AS is_nullable,
@@ -2026,7 +2040,8 @@ SELECT 'Linux' AS host_platform,
        '' AS host_release,
        '' AS host_service_pack_level,
        CAST(NULL AS INTEGER) AS host_sku,
-       1033 AS os_language_version;
+       0 AS os_language_version,
+       'X64' AS host_architecture;
 
 DROP VIEW IF EXISTS __view_sys_dm_db_partition_stats;
 CREATE VIEW __view_sys_dm_db_partition_stats AS
@@ -2071,11 +2086,8 @@ WHERE p.class_desc = 'OBJECT_OR_COLUMN' AND p.state = 'G';
 
 DROP VIEW IF EXISTS __view_info_routine_columns;
 CREATE VIEW __view_info_routine_columns AS
-SELECT tsql_db_name() AS TABLE_CATALOG, s.name AS TABLE_SCHEMA, m.name AS TABLE_NAME,
-       CAST(NULL AS TEXT) AS COLUMN_NAME, 0 AS ORDINAL_POSITION, CAST(NULL AS TEXT) AS DATA_TYPE
-FROM __sys_modules m
-JOIN __sys_schemas s ON s.schema_id = m.schema_id
-WHERE 0 = 1;
+SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_PRECISION_RADIX, NUMERIC_SCALE, DATETIME_PRECISION, CHARACTER_SET_CATALOG, CHARACTER_SET_SCHEMA, CHARACTER_SET_NAME, COLLATION_CATALOG, COLLATION_SCHEMA, COLLATION_NAME, DOMAIN_CATALOG, DOMAIN_SCHEMA, DOMAIN_NAME
+FROM __view_column_types WHERE object_type IN ('IF', 'TF');
 
 DROP VIEW IF EXISTS __view_info_view_table_usage;
 CREATE VIEW __view_info_view_table_usage AS
@@ -2137,15 +2149,17 @@ DROP VIEW IF EXISTS __view_info_column_domain_usage;
 CREATE VIEW __view_info_column_domain_usage AS
 SELECT
     tsql_db_name() AS DOMAIN_CATALOG,
-    cd.domain_schema AS DOMAIN_SCHEMA,
-    cd.domain_name AS DOMAIN_NAME,
+    sd.name AS DOMAIN_SCHEMA,
+    d.name AS DOMAIN_NAME,
     tsql_db_name() AS TABLE_CATALOG,
     st.name AS TABLE_SCHEMA,
     t.name AS TABLE_NAME,
     c.name AS COLUMN_NAME
-FROM __sys_column_domains cd
-JOIN __sys_columns c ON c.object_id = cd.object_id AND c.column_id = cd.column_id
-JOIN __sys_tables t ON t.object_id = cd.object_id
+FROM __sys_columns c
+JOIN __sys_alias_types d ON d.user_type_id = c.user_type_id
+JOIN __sys_schemas sd ON sd.schema_id = d.schema_id
+JOIN (SELECT object_id, schema_id, name FROM __sys_tables
+      UNION ALL SELECT object_id, schema_id, name FROM __sys_modules) t ON t.object_id = c.object_id
 JOIN __sys_schemas st ON st.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_asymmetric_keys;
@@ -2254,13 +2268,16 @@ FROM __sys_indexes WHERE kind = 3;
 DROP VIEW IF EXISTS __view_sys_syscolumns;
 CREATE VIEW __view_sys_syscolumns AS
 SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
-       0 AS typestat, c.system_type_id AS xusertype, c.max_length AS length,
+       0 AS typestat, c.user_type_id AS xusertype, c.max_length AS length,
        c.precision AS xprec, c.scale AS xscale, c.column_id AS colid,
        0 AS xoffset, 0 AS colstat, 0 AS cdefault, 0 AS domain,
        c.column_id AS colorder, c.is_nullable AS isnullable,
        0 AS number, CAST(NULL AS BLOB) AS autoval, 0 AS offset,
        0 AS collationid, 0 AS language, 0 AS status,
-       c.system_type_id AS type, c.system_type_id AS usertype,
+       c.system_type_id AS type, CASE WHEN c.user_type_id = 256 THEN 18 WHEN c.user_type_id > 256 THEN c.user_type_id ELSE
+            CASE c.system_type_id WHEN 34 THEN 20 WHEN 35 THEN 19 WHEN 48 THEN 5 WHEN 52 THEN 6 WHEN 56 THEN 7 WHEN 58 THEN 22 WHEN 59 THEN 23
+            WHEN 60 THEN 11 WHEN 61 THEN 12 WHEN 62 THEN 8 WHEN 104 THEN 16 WHEN 106 THEN 24 WHEN 108 THEN 10 WHEN 122 THEN 21
+            WHEN 165 THEN 4 WHEN 167 THEN 2 WHEN 173 THEN 3 WHEN 175 THEN 1 WHEN 189 THEN 80 ELSE 0 END END AS usertype,
        CAST(NULL AS TEXT) AS printfmt, c.precision AS prec, c.scale AS scale,
        c.is_computed AS iscomputed, 0 AS isoutparam,
        c.collation_name AS collation,
@@ -2306,7 +2323,10 @@ CREATE VIEW __view_sys_systypes AS
 SELECT name, system_type_id AS xtype, CASE WHEN is_nullable = 1 THEN 0 ELSE 1 END AS status,
        user_type_id AS xusertype, max_length AS length, precision AS xprec,
        scale AS xscale, 0 AS tdefault, 0 AS domain, 4 AS uid,
-       user_type_id AS usertype, is_nullable AS allownulls, system_type_id AS type,
+       CASE WHEN user_type_id = 256 THEN 18 WHEN user_type_id > 256 THEN user_type_id ELSE
+            CASE system_type_id WHEN 34 THEN 20 WHEN 35 THEN 19 WHEN 48 THEN 5 WHEN 52 THEN 6 WHEN 56 THEN 7 WHEN 58 THEN 22 WHEN 59 THEN 23
+            WHEN 60 THEN 11 WHEN 61 THEN 12 WHEN 62 THEN 8 WHEN 104 THEN 16 WHEN 106 THEN 24 WHEN 108 THEN 10 WHEN 122 THEN 21
+            WHEN 165 THEN 4 WHEN 167 THEN 2 WHEN 173 THEN 3 WHEN 175 THEN 1 WHEN 189 THEN 80 ELSE 0 END END AS usertype, is_nullable AS allownulls, system_type_id AS type,
        0 AS reserved,
        CASE WHEN system_type_id IN (167, 175, 231, 239, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation,
        0 AS variable, 0 AS prec, scale AS scale,

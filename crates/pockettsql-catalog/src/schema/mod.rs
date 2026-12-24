@@ -51,6 +51,7 @@ pub struct ParamCatalogMeta {
     pub parameter_id: i32,
     pub name: String,
     pub system_type_id: i32,
+    pub user_type: Option<i32>,
     pub max_length: i16,
     pub precision: u8,
     pub scale: u8,
@@ -155,6 +156,8 @@ pub struct ColumnCatalogMeta {
     pub period: Option<PeriodEnd>,
     pub hidden: bool,
     pub rowguid: bool,
+    /// The alias type or the CLR type in sys.types.
+    pub user_type: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

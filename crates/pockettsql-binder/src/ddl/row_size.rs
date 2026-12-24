@@ -12,7 +12,7 @@ pub fn check_row_size<'a>(table: &str, stored: impl Iterator<Item = &'a SqlType>
         match ty {
             SqlType::Bit => bits += 1,
             SqlType::VarChar(_) | SqlType::NVarChar(_) | SqlType::VarBinary(_) | SqlType::SqlVariant
-                | SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Vector(_) => {}
+                | SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Vector(_) | SqlType::HierarchyId => {}
             _ => fixed += usize::try_from(ty.max_length_bytes()).unwrap_or_default(),
         }
     }

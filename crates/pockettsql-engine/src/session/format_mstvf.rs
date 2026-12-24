@@ -457,10 +457,17 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
                 s.truncate(prefix.len());
                 return Ok(val);
             }
+            if let Some(sized) = target.sized_text(s) {
+                *s = sized;
+            }
         }
         SqlValue::Binary(b) => {
             if let Some(prefix) = target.variable_binary_prefix(b) {
                 b.truncate(prefix.len());
+                return Ok(val);
+            }
+            if let SqlType::Binary(width) = target {
+                b.resize(usize::from(*width), 0);
                 return Ok(val);
             }
         }

@@ -494,8 +494,8 @@ fn lower_call_body(
             return lower_method_call(&target_expr, target_be, name.table_name(), &arg_exprs, ctx, scope);
         }
     }
-    // Only user-defined functions have a schema, and there is none like this.
-    if name.parts.len() >= 2 && !name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys")) {
+    // Only user-defined functions and the `sys.fn_` functions have a schema.
+    if name.parts.len() >= 2 && !(name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys")) && fn_upper.starts_with("FN_")) {
         return Err(SqlError::new(4121, 16, 1, format!(
             "Cannot find either column \"{}\" or the user-defined function or aggregate \"{}\", or the name is ambiguous.",
             name.parts[0], name.display())));
@@ -586,6 +586,15 @@ fn lower_call_body(
                 } else {
                     be
                 };
+                if position == 0 && matches!(e, Expr::Null) {
+                    if fn_upper == "SUBSTRING" {
+                        return Err(super::invalid_argument(&SqlType::Null, 0, "substring"));
+                    }
+                    if matches!(fn_upper.as_str(), "COUNT" | "COUNT_BIG" | "SUM" | "AVG" | "MIN" | "MAX") {
+                        return Err(SqlError::new(8117, 16, 1, format!(
+                            "Operand data type NULL is invalid for {} operator.", fn_upper.to_ascii_lowercase())));
+                    }
+                }
                 argument_types::check(&fn_upper, position, args.len(), &be.sql_type)?;
                 let mut be = be;
                 if position == 0 && be.nullable && !ctx.quiet_nulls && notes_null(&fn_upper)

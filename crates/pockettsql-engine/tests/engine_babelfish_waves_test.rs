@@ -1734,17 +1734,16 @@ fn wave18_babelfish_tsql_compat() {
             "SELECT CAST((SELECT TOP 1 hostprocess FROM sys.sysprocesses WHERE spid = @@SPID) AS INT),
                     (SELECT TOP 1 host_process_id FROM sys.dm_exec_sessions WHERE session_id = @@SPID),
                     CAST(HOST_ID() AS INT),
-                    (SELECT COUNT(*) FROM sys.assembly_types),
-                    sys.max_connections();",
+                    (SELECT COUNT(*) FROM sys.assembly_types);",
         )
         .unwrap(),
     );
     assert_eq!(rs_hp.rows[0][0], rs_hp.rows[0][2]);
     assert_eq!(rs_hp.rows[0][1], rs_hp.rows[0][2]);
     assert_eq!(rs_hp.rows[0][3], SqlValue::Int(2));
-    assert_eq!(rs_hp.rows[0][4], SqlValue::Int(32767));
-    let rs_mc = first_rs(sess.execute_batch("SELECT * FROM sys.max_connections();").unwrap());
-    assert_eq!(rs_mc.rows[0][0], SqlValue::Int(32767));
+    // The server has no such function.
+    assert_eq!(sess.execute_batch("SELECT sys.max_connections();").unwrap_err().number, 4121);
+    assert_eq!(sess.execute_batch("SELECT * FROM sys.max_connections();").unwrap_err().number, 208);
     assert!(sess.execute_batch("SET MAX_CONNECTIONS 3;").is_err());
 }
 

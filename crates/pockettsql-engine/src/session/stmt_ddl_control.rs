@@ -1772,6 +1772,30 @@ impl Session {
 
 
 
+    /// The query of `SELECT @a = …` with each value in the type of its variable,
+    /// as SET gives it. None is a query that needs no conversion.
+    fn with_variable_types(
+        &self, assign: &SelectAssignStmt, select: &SelectStmt, columns: &[ColumnMeta],
+    ) -> Option<SelectStmt> {
+        // DISTINCT compares the values before the conversion.
+        if assign.distinct {
+            return None;
+        }
+        let mut typed = select.clone();
+        let SetExpr::Query(query) = &mut typed.body else { return None };
+        let mut changed = false;
+        for (((name, _), column), item) in assign.assignments.iter().zip(columns).zip(&mut query.projection) {
+            if let Some((ty, _)) = self.vars.get(&name.name_key())
+                && takes_type(&column.sql_type, ty)
+                && let SelectItem::Expr { expr, .. } = item
+            {
+                *expr = Expr::Cast { expr: Box::new(std::mem::replace(expr, Expr::Null)), sql_type: ty.clone(), is_try: false };
+                changed = true;
+            }
+        }
+        changed.then_some(typed)
+    }
+
     fn exec_select_assign_stmt(&mut self, sa: &SelectAssignStmt) -> Result<FlowSignal, SqlError> {
         let assigned_names: Vec<String> = sa
             .assignments
@@ -1875,7 +1899,10 @@ impl Session {
                     column.sql_type.validate_assignment_pair(ty)?;
                 }
             }
-            Ok(bound)
+            match self.with_variable_types(sa, eff_sel, &bound.columns) {
+                Some(typed) => bind_select(&typed, &self.conn, self),
+                None => Ok(bound),
+            }
         });
         let rs_res = bound.and_then(|b| self.run_bound_query(&b));
         self.drop_mstvf_temps(&mstvf_temps);
@@ -1966,18 +1993,17 @@ impl Session {
             self.rowcount_limit = n;
         } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
             let df = if let Some(expr) = &opt.value_expr {
+                let bound = self.bind_scalar_expression(expr)?;
+                if matches!(expr, Expr::Null) || !bound.columns.first().is_some_and(|column| column.sql_type.is_integer()) {
+                    return Err(SqlError::new(2743, 16, 3, "SET DATEFIRST option requires integer parameter."));
+                }
                 let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
                 sql_value_as_i64(&v).unwrap_or(0) as i32
             } else {
                 opt.value.trim().parse::<i32>().unwrap_or(0)
             };
             if !(1..=7).contains(&df) {
-                return Err(SqlError::new(
-                    1091,
-                    16,
-                    1,
-                    format!("Cannot use the DATEFIRST value {df}; must be between 1 and 7."),
-                ));
+                return Err(SqlError::new(2742, 16, 1, format!("SET DATEFIRST {df} is out of range.")));
             }
             self.datefirst = df;
         } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {

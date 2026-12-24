@@ -22,10 +22,6 @@ impl Session {
 pub(super) fn convert_parameter(value: SqlValue, source: &SqlType, target: &SqlType, state: u8) -> Result<SqlValue, SqlError> {
     source.validate_assignment_pair(target)
         .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ParameterBinding))?;
-    let mut value = value;
-    if let (SqlValue::Binary(bytes), SqlType::Binary(width)) = (&mut value, target) {
-        bytes.truncate(usize::from(*width));
-    }
     coerce_value(value, target).map_err(|err| {
         if matches!(err.number, 220 | 241 | 242 | 244 | 245 | 248 | 8114 | 8115) {
             SqlError::new(8114, 16, state, format!("Error converting data type {} to {}.",

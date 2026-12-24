@@ -1088,7 +1088,7 @@ fn expose_query(
 /// Built-in rowsets computed from values without opening a user table.
 /// The caller still has to inspect arguments for subqueries.
 pub fn is_value_rowset(name: &str) -> bool {
-    ["OPENJSON", "STRING_SPLIT", "MAX_CONNECTIONS", "REGEXP_MATCHES",
+    ["OPENJSON", "STRING_SPLIT", "REGEXP_MATCHES",
      "REGEXP_SPLIT_TO_TABLE", "GENERATE_SERIES"]
         .iter().any(|builtin| name.same_name(builtin))
 }
@@ -1165,22 +1165,6 @@ fn lower_table_function(
             ];
             // The column exists only if the third argument asks for it.
             if !with_ordinal { scope.pop(); }
-            Ok((sql, scope))
-        }
-        "MAX_CONNECTIONS" => {
-            let q_ident = sqlite_ident(&qual);
-            let sql = format!("(SELECT 32767 AS max_connections) AS {q_ident}");
-            let scope = vec![ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: "max_connections".into(),
-                physical_name: "max_connections".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-                hidden: false,
-                rowguid: false,
-                computed_sql: None,
-            }];
             Ok((sql, scope))
         }
         "REGEXP_MATCHES" => {

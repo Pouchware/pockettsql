@@ -335,6 +335,11 @@ pub fn database_accepts(stored: &str, written: &str) -> bool {
     }
 }
 
+/// The number of the code page of literals and variables.
+pub fn database_code_page() -> u16 {
+    DATABASE.get().map_or(1252, |collation| collation.code_page)
+}
+
 /// The code page of literals and variables. `None` keeps every character.
 pub fn database_page() -> Option<&'static CodePage> {
     DATABASE.get().map_or_else(|| Some(CodePage::latin1()), CollationInfo::page)

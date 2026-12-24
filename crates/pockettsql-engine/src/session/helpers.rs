@@ -702,6 +702,14 @@ pub(super) fn expr_needs_from_scope(expr: &Expr) -> bool {
     }
 }
 
+/// Whether a value needs a conversion before a variable can hold it.
+pub(super) fn takes_type(source: &SqlType, target: &SqlType) -> bool {
+    source != target
+        && !matches!(source, SqlType::Null | SqlType::SqlVariant)
+        && *target != SqlType::SqlVariant
+        && !source.widens_integer_to(target)
+}
+
 /// Bind a scalar whose value goes into a variable or a parameter. The value
 /// takes the declared type by the same rules as CAST.
 pub(super) fn bind_with_target(
@@ -712,11 +720,7 @@ pub(super) fn bind_with_target(
     let bound = bind(expr)?;
     let Some(target) = target else { return Ok(bound) };
     let source = &bound.columns[0].sql_type;
-    let unchanged = source == target
-        || matches!(source, SqlType::Null | SqlType::SqlVariant)
-        || *target == SqlType::SqlVariant
-        || source.widens_integer_to(target);
-    if unchanged {
+    if !takes_type(source, target) {
         return Ok(bound);
     }
     source.validate_assignment_pair(target)?;

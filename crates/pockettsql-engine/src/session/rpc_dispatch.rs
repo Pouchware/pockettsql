@@ -11,12 +11,12 @@ pub(super) fn reserve_handle(next: &mut i32) -> Result<i32, SqlError> {
 
 fn prepared_handle(params: &[RpcParam]) -> Result<i32, SqlError> {
     let value = params.first().ok_or_else(|| SqlError::invalid_syntax("Missing prepared handle."))?;
-    let raw = value.value.as_i64()?.ok_or_else(|| SqlError::invalid_syntax("NULL prepared handle."))?;
+    let raw = value.value.as_i64()?.unwrap_or(0);
     i32::try_from(raw).map_err(|_| SqlError::arithmetic_overflow("int"))
 }
 
-fn missing_handle(handle: i32) -> SqlError {
-    SqlError::new(8179, 16, 1, format!("Could not find prepared statement with handle {handle}."))
+fn missing_handle(handle: i32, state: u8) -> SqlError {
+    SqlError::new(8179, 16, state, format!("Could not find prepared statement with handle {handle}."))
 }
 
 pub(super) struct PreparedStatement {
@@ -41,7 +41,7 @@ impl Session {
     // Compare database identity, not its schema version. DDL invalidates
     // plans, while USE only makes a handle temporarily ineligible.
     pub(super) fn prepared_sql(&self, handle: i32) -> Result<(&str, &str), SqlError> {
-        let statement = self.prepared.get(&handle).ok_or_else(|| missing_handle(handle))?;
+        let statement = self.prepared.get(&handle).ok_or_else(|| missing_handle(handle, 4))?;
         if !Arc::ptr_eq(&statement.database, &self.db_schema_ver)
             || self.ansi_nulls != statement.ansi_nulls
             || self.quoted_identifier != statement.quoted_identifier
@@ -1695,6 +1695,11 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         // sp_prepare(@handle OUTPUT, @params, @stmt [, @options])
+        check_prepared_types(params)?;
+        // The record has 10, and drivers send 1.
+        if params.get(3).is_some_and(|options| !options.sql_type.is_integer() || !matches!(options.value.as_i64(), Ok(None | Some(0 | 1)))) {
+            return Err(SqlError::new(214, 16, 3, "Procedure expects parameter '@options' of type 'int'."));
+        }
         let pdef = params
             .get(1)
             .filter(|p| !p.value.is_null())
@@ -1754,6 +1759,7 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        check_prepared_types(params)?;
         let pdef = params
             .get(1)
             .filter(|p| !p.value.is_null())
@@ -1805,7 +1811,7 @@ impl Session {
 
     pub(super) fn run_sp_unprepare(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let handle = prepared_handle(params)?;
-        self.prepared.remove(&handle).ok_or_else(|| missing_handle(handle))?;
+        self.prepared.remove(&handle).ok_or_else(|| missing_handle(handle, 8))?;
         Ok(())
     }
 
@@ -1846,6 +1852,22 @@ impl Session {
         }
         Ok(SqlValue::String(text))
     }
+}
+
+/// The handle is an integer, and the texts of sp_prepare and sp_prepexec are Unicode.
+fn check_prepared_types(params: &[RpcParam]) -> Result<(), SqlError> {
+    let unicode = |p: &RpcParam| matches!(p.sql_type, SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::NText);
+    let expects = |state, what: &str| Err(SqlError::new(214, 16, state, format!("Procedure expects parameter {what}.")));
+    if params.first().is_some_and(|p| p.sql_type.is_string()) {
+        return expects(2, "'@handle' of type 'int'");
+    }
+    if params.get(1).is_some_and(|p| !p.value.is_null() && !unicode(p)) {
+        return expects(3, "'params' of type 'ntext/nchar/nvarchar'");
+    }
+    if params.get(2).is_some_and(|p| p.value.is_null() || !unicode(p)) {
+        return expects(2, "'@statement' of type 'ntext/nchar/nvarchar'");
+    }
+    Ok(())
 }
 
 /// `EXEC(...)` accepts any text, but sp_executesql only Unicode.

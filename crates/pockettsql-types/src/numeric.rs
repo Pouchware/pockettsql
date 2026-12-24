@@ -225,10 +225,10 @@ impl SqlValue {
                 Self::Real(f) => f64::from(*f),
                 Self::Decimal(d) => d.to_f64(),
                 Self::String(s) if s.trim().is_empty() => 0.0,
-                Self::String(s) => s
-                    .trim()
-                    .parse()
-                    .map_err(|_| SqlError::conversion_failed(s, target.sql_server_name()))?,
+                // Words such as "nan" and "inf" are no numbers.
+                Self::String(s) => s.trim().parse().ok()
+                    .filter(|_| !s.contains(['n', 'N']))
+                    .ok_or_else(|| SqlError::conversion_failed(s, target.sql_server_name()))?,
                 other => other.as_i64()?.ok_or_else(|| overflow(target))? as f64,
             };
             return match target {

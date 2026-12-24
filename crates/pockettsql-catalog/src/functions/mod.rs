@@ -436,7 +436,8 @@ pub(super) fn get_f64_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<f64>> {
         ValueRef::Real(f) => Ok(Some(f)),
         ValueRef::Text(t) => {
             let s = std::str::from_utf8(t).unwrap_or("").trim();
-            let f = s.parse::<f64>().map_err(|_| tsql_udf_err(8114, 16, 5, "Error converting data type varchar to float."))?;
+            let f = s.parse::<f64>().ok().filter(|_| !s.contains(['n', 'N']))
+                .ok_or_else(|| tsql_udf_err(8114, 16, 5, "Error converting data type varchar to float."))?;
             Ok(Some(f))
         }
         _ => Ok(None),

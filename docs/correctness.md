@@ -5453,6 +5453,11 @@ Our answers are compared with that record, not with the output of Babelfish. The
   savepoint before. What a second rollback to the only savepoint of a name does is not measured yet.
 - A trigger can roll back to a savepoint of the trigger that fired it.
 - `UNIQUE (a DESC)`, `PRIMARY KEY (a)` and `FOREIGN KEY (a)` can follow a column without a comma.
+- A variable or parameter holds the declared length on every path: `SET`, `SELECT @a = …`, arguments and `FETCH` cut the
+  value, and fill `char`, `nchar` and `binary`.
+- In `UPDATE … SET q.a`, `q` is the target as the statement names it. The alias of another name for the same table gives
+  4104. `UPDATE t … FROM x.t` finds the table of schema `x` when no other relation has that name.
+- After 214, for `sp_prepare` with a `varchar` text for example, the batch goes on.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.
 - `FOR XML AUTO` and `FOR JSON AUTO` look through a table expression that has an alias, and name the element after the
   table inside it. Without an alias the table expression gives its own name. Two readers of one table have two elements.

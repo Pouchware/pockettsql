@@ -706,6 +706,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
 
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
     let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+    super::row_writes::check_set_qualifier(stmt)?;
     target_meta.accepts(HistoryWrite::Update, || vars.current_database())?;
     let enc_cols = ctx
         .table_crypto_map_cached(0, target_meta.object_id)

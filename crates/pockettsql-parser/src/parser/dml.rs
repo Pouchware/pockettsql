@@ -180,19 +180,30 @@ impl<'a> Parser<'a> {
     }
 
     /// `UPDATE s.t SET s.t.c = 1` names the target with its schema.
-    fn skip_schema_of_target(&mut self, target: &ObjectName) {
-        let part = |at: usize| match self.peek_n(at).map(|t| &t.kind) {
-            Some(TokenKind::Ident(s) | TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s)) => Some(s.as_str()),
-            _ => None,
+    /// The parts before the column that SET assigns, as in `SET dbo.t.a = 1`.
+    /// Returns the whole name when they do not name the target.
+    fn skip_qualifier(&mut self, target: &ObjectName) -> Option<String> {
+        let mut parts = Vec::new();
+        let assigned = loop {
+            let at = parts.len() * 2;
+            match self.peek_n(at).map(|t| &t.kind) {
+                Some(TokenKind::Ident(s) | TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s)) => parts.push(s.clone()),
+                _ => break false,
+            }
+            match self.peek_n(at + 1).map(|t| &t.kind) {
+                Some(TokenKind::Dot) => {}
+                next => break !matches!(next, Some(TokenKind::LParen)),
+            }
         };
-        let dots = [1, 3].iter().all(|&at| matches!(self.peek_n(at).map(|t| &t.kind), Some(TokenKind::Dot)));
-        if dots
-            && let (Some(schema), Some(table)) = (part(0), part(2))
-            && target.schema_name().is_some_and(|own| own.same_name(schema))
-            && target.table_name().same_name(table)
-        {
-            self.pos += 2;
+        let [qualifier @ .., _] = parts.as_slice() else { return None };
+        let [schema @ .., table] = qualifier else { return None };
+        if !assigned {
+            return None;
         }
+        let names_target = table.same_name(target.table_name())
+            && schema.last().zip(target.schema_name()).is_none_or(|(schema, own)| schema.is_empty() || schema.same_name(own));
+        self.pos += qualifier.len() * 2;
+        (!names_target && !target.table_name().starts_with('@')).then(|| parts.join("."))
     }
 
     pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
@@ -209,6 +220,7 @@ impl<'a> Parser<'a> {
         let mut assignments = Vec::new();
         let mut var_assignments = Vec::new();
         let mut xml_modifies = Vec::new();
+        let mut unbound_column = None;
         loop {
             if let Some(Token {
                 kind: TokenKind::Var(v),
@@ -240,7 +252,8 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            self.skip_schema_of_target(&target);
+            let unbound = self.skip_qualifier(&target);
+            unbound_column = unbound_column.or(unbound);
             // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
             let mut col = self.parse_new_name()?;
             if self.eat_tok(&TokenKind::Dot) {
@@ -332,6 +345,7 @@ impl<'a> Parser<'a> {
             assignments,
             var_assignments,
             xml_modifies,
+            unbound_column,
             output,
             from,
             where_clause,

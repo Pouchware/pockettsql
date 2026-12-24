@@ -185,6 +185,11 @@ fn find_target(target: &ObjectName, from: &[TableRef]) -> Result<Option<Place>, 
     let plain: Vec<Place> = same.iter().copied().filter(|p| explicit_alias(relation(from, *p)).is_none()).collect();
     match (plain.as_slice(), same.as_slice()) {
         ([place], _) | ([], [place]) => Ok(Some(*place)),
+        // The name alone is enough for a table of another schema.
+        ([], []) if target.parts.len() == 1 => Ok(places(from).find(|p| {
+            let factor = relation(from, *p);
+            matches!(factor, TableFactor::Table { .. }) && explicit_alias(factor).is_none() && exposed_name(factor).same_name(target.table_name())
+        })),
         ([], []) => Ok(None),
         _ => Err(SqlError::new(8154, 16, 1, format!("The table '{}' is ambiguous.", target.display()))),
     }
@@ -195,6 +200,18 @@ fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef], hint
     let mut from = from.to_vec();
     if let Some(place) = find_target(target, &from)? {
         return Ok((from, place));
+    }
+    for other in from.iter().flat_map(TableRef::relations).filter(|_| alias.is_none()) {
+        let (shown, name) = (target.display(), target.table_name());
+        if explicit_alias(other).is_some_and(|other| other.same_name(name)) {
+            return Err(SqlError::new(1012, 16, 1, format!(
+                "The correlation name '{name}' has the same exposed name as table '{shown}'.")));
+        }
+        if let TableFactor::Table { name: other, alias: None, .. } = other && other.table_name().same_name(name) {
+            return Err(SqlError::new(1013, 16, 1, format!(
+                "The objects \"{shown}\" and \"{}\" in the FROM clause have the same exposed names. Use correlation names to distinguish them.",
+                other.display())));
+        }
     }
     from.insert(0, TableRef {
         factor: TableFactor::Table {
@@ -780,6 +797,12 @@ fn visible(access: &Access) -> Option<Vec<(String, Option<String>)>> {
     access.key.is_some().then(|| access.columns.clone())
 }
 
+/// SET can name a column with the target of the statement, and with nothing else.
+pub(super) fn check_set_qualifier(stmt: &UpdateStmt) -> Result<(), SqlError> {
+    stmt.unbound_column.as_ref().map_or(Ok(()), |name| Err(SqlError::new(4104, 16, 1, format!(
+        "The multi-part identifier \"{name}\" could not be bound."))))
+}
+
 pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsView) -> Result<RowPlan, SqlError> {
     validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
     let mut ctx = BindContext::new(conn, vars);
@@ -795,6 +818,7 @@ pub fn plan_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
     if let Some(out) = &stmt.output {
         check_new_columns(out, &rows.access)?;
     }
+    check_set_qualifier(stmt)?;
     let table = &rows.access.base.table;
     table.accepts(HistoryWrite::Update, || vars.current_database())?;
     let set_target = SetTarget {

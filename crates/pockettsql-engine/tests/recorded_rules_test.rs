@@ -358,3 +358,56 @@ fn an_unknown_column_of_a_default_ends_only_the_procedure() {
     assert!(run(&mut s, "EXEC p; SELECT 'after'").ends_with("after"));
     assert_eq!(run(&mut s, "BEGIN TRY BEGIN TRAN; EXEC p END TRY BEGIN CATCH SELECT XACT_STATE() END CATCH; ROLLBACK"), "1");
 }
+
+#[test]
+fn a_variable_holds_its_declared_length_on_every_path() {
+    let mut s = session();
+    run(&mut s, "CREATE PROC p @a nchar(5), @b nchar, @c char(5), @d char, @e binary(3) AS SELECT @a + '|', @b + '|', @c + '|', @d + '|', @e");
+    for (sql, expected) in [
+        ("DECLARE @a char(10); SELECT @a = '12345678901234567890'; SELECT LEN(@a), DATALENGTH(@a)", "10 10"),
+        ("DECLARE @a nchar(10); SELECT @a = '12345678901234567890'; SELECT LEN(@a), DATALENGTH(@a)", "10 20"),
+        ("DECLARE @a char(4); SELECT @a = 'ab'; SELECT @a + '|'", "ab  |"),
+        ("DECLARE @a varchar(3); SELECT @a = 'àáâãä'; SELECT @a", "àáâ"),
+        ("EXEC p N'ab', N'cd', 'ef', 'gh', 0x01", "ab   | c| ef   | g| 0x010000"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn set_in_an_update_names_only_the_target() {
+    let mut s = session();
+    run(&mut s, "CREATE SCHEMA x");
+    run(&mut s, "CREATE TABLE x.t (a int); CREATE TABLE u (a int); CREATE TABLE v (a int); INSERT x.t VALUES (1); INSERT u VALUES (1)");
+    for (sql, expected) in [
+        ("UPDATE k SET t.a = 2 FROM x.t AS k", "E4104.1"),
+        ("UPDATE k SET x.t.a = 2 FROM x.t AS k", "E4104.1"),
+        ("UPDATE x.t SET k.a = 2 FROM x.t AS k", "E4104.1"),
+        ("UPDATE x.t SET x.t.a = 2 FROM x.t AS k; SELECT a FROM x.t", "2"),
+        ("UPDATE t SET x.t.a = 3 FROM x.t; SELECT a FROM x.t", "3"),
+        ("UPDATE u SET dbo.u.a = 4 FROM u AS k; SELECT a FROM u", "4"),
+        ("UPDATE x.t SET a = 0 FROM v AS t", "E1012.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn values_out_of_the_accepted_types_get_the_recorded_errors() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("SET DATEFIRST 8", "E2742.1"),
+        ("SET DATEFIRST 3.5", "E2743.3"),
+        ("SET DATEFIRST NULL", "E2743.3"),
+        ("SELECT SUBSTRING(NULL, 1, 1)", "E8116.1"),
+        ("SELECT COUNT(NULL)", "E8117.1"),
+        ("SELECT CAST('nan' AS float)", "E8114.5"),
+        ("SELECT sys.getdate()", "E4121.1"),
+        ("EXEC sp_describe_undeclared_parameters 'SELECT @a'", "E214.21"),
+        ("DECLARE @h int; EXEC sp_prepare @h OUT, NULL, 'SELECT 1'; EXEC sp_execute @h; EXEC sp_unprepare @h; SELECT 1", "E214.2;E8179.4;E8179.8;1"),
+        ("DECLARE @s nvarchar(9); EXEC sp_describe_undeclared_parameters @s", "E214.21"),
+        ("SELECT CAST(1 AS money) + CAST(9223372036854775807 AS bigint)", "E8115.2"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

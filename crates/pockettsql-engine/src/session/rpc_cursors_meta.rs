@@ -810,8 +810,11 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tsql = find_param(params, "tsql", 0)
-            .ok_or_else(|| SqlError::invalid_syntax("sp_describe_undeclared_parameters requires @tsql."))?
-            .value
+            .ok_or_else(|| SqlError::invalid_syntax("sp_describe_undeclared_parameters requires @tsql."))?;
+        if tsql.value.is_null() || !matches!(tsql.sql_type, SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::NText) {
+            return Err(SqlError::new(214, 16, 21, "Procedure expects parameter '@tsql' of type 'nvarchar(max)'."));
+        }
+        let tsql = tsql.value
             .to_display_string();
         let params_decl = find_param(params, "params", 1)
             .filter(|p| !p.value.is_null())

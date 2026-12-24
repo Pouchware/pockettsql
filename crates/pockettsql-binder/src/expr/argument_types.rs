@@ -22,6 +22,7 @@ fn shown(function: &str) -> String {
 
 pub(super) fn check(function: &str, position: usize, count: usize, ty: &SqlType) -> Result<(), SqlError> {
     let text = ty.is_string();
+    let large = matches!(ty, SqlType::Text | SqlType::NText);
     let null = *ty == SqlType::Null;
     let bytes = matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::Image | SqlType::RowVersion);
     let integer = ty.is_integer() && *ty != SqlType::Bit;
@@ -29,15 +30,16 @@ pub(super) fn check(function: &str, position: usize, count: usize, ty: &SqlType)
     let taken = match (function, position) {
         ("QUOTENAME", 0) if *ty == SqlType::SqlVariant => return Err(SqlError::implicit_variant("nvarchar")),
         ("TRIM", _) => text || bytes || null,
-        ("ISNUMERIC" | "ISDATE", 0) => !later_date && !matches!(ty, SqlType::SqlVariant | SqlType::Xml),
-        ("ISJSON" | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "JSON_PATH_EXISTS", 0) => text || null || *ty == SqlType::Json,
+        ("ISNUMERIC" | "ISDATE", 0) => !later_date && !large && !matches!(ty, SqlType::SqlVariant | SqlType::Xml),
+        ("ISJSON" | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "JSON_PATH_EXISTS", 0) => text && !large || null || *ty == SqlType::Json,
         ("JSON_VALUE" | "JSON_MODIFY" | "STRING_ESCAPE", 1) | ("HASHBYTES", 0) => text,
         ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) if null => {
             let mut error = invalid_argument(ty, position, function);
             error.state = 8;
             return Err(error);
         }
-        ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) | ("STRING_ESCAPE", 0) | ("TRANSLATE", 1 | 2) => text || null,
+        ("STRING_ESCAPE", 0) => text && !large || null,
+        ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) | ("TRANSLATE", 1 | 2) => text || null,
         ("SESSION_CONTEXT", 0) => matches!(ty, SqlType::NVarChar(_) | SqlType::NChar(_)),
         ("APPLOCK_MODE" | "APPLOCK_TEST", _) => !null,
         ("COMPRESS", 0) => text || bytes || null,

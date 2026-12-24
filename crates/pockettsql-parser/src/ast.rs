@@ -1338,6 +1338,8 @@ pub struct UpdateStmt {
     pub assignments: Vec<(String, Expr)>,
     pub var_assignments: Vec<VarAssignment>,
     pub xml_modifies: Vec<(String, String)>,
+    /// The first column of SET that has the name of another table.
+    pub unbound_column: Option<String>,
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,
     pub where_clause: Option<Expr>,

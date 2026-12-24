@@ -135,6 +135,29 @@ impl SqlType {
         }
     }
 
+    /// Text in a variable of this type with a length, cut and filled with
+    /// blanks. None is a type without a length, or a value that already fits.
+    pub fn sized_text(&self, s: &str) -> Option<String> {
+        let (width, unicode, fixed) = match self {
+            Self::Char(n) => (*n, false, true),
+            Self::NChar(n) => (*n, true, true),
+            Self::VarChar(Some(n)) => (*n, false, false),
+            Self::NVarChar(Some(n)) => (*n, true, false),
+            _ => return None,
+        };
+        let limit = usize::from(width);
+        let page = crate::collation::database_page().map_or_else(crate::collation::database_code_page, |page| page.number);
+        let (prefix, used) = if unicode {
+            let prefix = Self::NVarChar(Some(width)).variable_text_prefix(s)?;
+            (prefix, prefix.encode_utf16().count())
+        } else {
+            let prefix = crate::CodePage::prefix(page, s, limit);
+            (prefix, crate::CodePage::stored_bytes(page, prefix))
+        };
+        let blanks = if fixed { limit.saturating_sub(used) } else { 0 };
+        (prefix.len() < s.len() || blanks > 0).then(|| format!("{prefix}{}", " ".repeat(blanks)))
+    }
+
     /// `char`, `varchar` and `text`.
     pub fn is_ansi(&self) -> bool {
         matches!(self, Self::Char(_) | Self::VarChar(_) | Self::Text)

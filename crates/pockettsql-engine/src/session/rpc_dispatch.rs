@@ -333,9 +333,13 @@ impl Session {
                         && !nulltype.trim().eq_ignore_ascii_case("NONULL");
                     let parsed = parse_batch(&format!("DECLARE @_x {phystype};"))?;
                     let base_ty = match parsed.statements.first() {
+                        Some(Stmt::Declare(decls)) if decls[0].table_type.is_some() => return Err(unknown_type(&phystype)),
                         Some(Stmt::Declare(decls)) => decls[0].sql_type.clone(),
                         _ => return Err(SqlError::invalid_syntax(format!("Invalid @phystype '{phystype}'."))),
                     };
+                    if let SqlType::UserDefined(name) = &base_ty {
+                        return Err(unknown_type(name));
+                    }
                     let (sc, tn) = split_two_part_name(&tname_raw);
                     create_alias_type(&self.conn, sc.unwrap_or("dbo"), tn, &base_ty, nullable)?;
                     self.invalidate_db_schema();
@@ -348,7 +352,7 @@ impl Session {
                     let (sc, tn) = split_two_part_name(&tname_raw);
                     let schema = sc.unwrap_or("dbo");
                     if !drop_alias_type(&self.conn, schema, tn)? {
-                        return Err(SqlError::invalid_object(&tname_raw));
+                        return Err(unknown_type(&tname_raw));
                     }
                     self.invalidate_db_schema();
                 }
@@ -528,7 +532,9 @@ impl Session {
                         .ok_or_else(|| SqlError::invalid_syntax("sp_dropuser requires @name_in_db."))?
                         .value
                         .to_display_string();
-                    crate::security::exec_drop_user(&self.conn, &uname, false)?;
+                    crate::security::exec_drop_user(&self.conn, &uname, false).map_err(|error| if error.number == 15151 {
+                        SqlError::new(15008, 16, 1, format!("User '{uname}' does not exist in the current database."))
+                    } else { error })?;
                 }
                 "SP_ADDROLE" | "DBO.SP_ADDROLE" | "SYS.SP_ADDROLE" => {
                     crate::security::check_security_admin(
@@ -540,7 +546,11 @@ impl Session {
                         .ok_or_else(|| SqlError::invalid_syntax("sp_addrole requires @rolename."))?
                         .value
                         .to_display_string();
-                    crate::security::exec_create_role(&self.conn, &role)?;
+                    if self.transaction.depth() > 0 {
+                        return Err(SqlError::new(15002, 16, 1, "The procedure 'sys.sp_addrole' cannot be executed within a transaction."));
+                    }
+                    crate::security::exec_create_role(&self.conn, &role)
+                        .map_err(|error| if error.number == 15023 { SqlError { state: 8, ..error } } else { error })?;
                 }
                 "SP_DROPROLE" | "DBO.SP_DROPROLE" | "SYS.SP_DROPROLE" => {
                     crate::security::check_security_admin(
@@ -1438,12 +1448,14 @@ impl Session {
         if let Err(e) = rpc_res {
             outputs.extend(rpc_outputs);
             if e.number == 266 {
-                assign_return(self, None)?;
+                assign_return(self, (levels > 0).then_some(SqlValue::Int(266)))?;
+            } else if (15000..16000).contains(&e.number) && !super::stmt_dispatch::runs_statements(exec_stmt) {
+                assign_return(self, Some(SqlValue::Int(1)))?;
             } else if self.ends_scope_only(&e) {
-                // The status of a scope that ended early is the error. A system
-                // procedure returns 1 after it raises an error of its own.
-                let status = if (15000..16000).contains(&e.number) { 1 } else { e.number };
-                assign_return(self, Some(SqlValue::Int(status)))?;
+                // A text that ended early returns the error. A procedure leaves the variable alone.
+                if levels > 0 {
+                    assign_return(self, Some(SqlValue::Int(e.number)))?;
+                }
             }
             return Err(e);
         }
@@ -1457,7 +1469,9 @@ impl Session {
         }
         outputs.extend(rpc_outputs);
 
-        assign_return(self, None)?;
+        // The status of a text is its last @@ERROR.
+        let status = (levels > 0).then_some(SqlValue::Int(self.last_error));
+        assign_return(self, status)?;
         Ok(())
     }
 
@@ -1958,4 +1972,8 @@ fn reads_database(name: &str) -> bool {
         | "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" | "sp_refreshview" | "sp_refreshsqlmodule"
         | "sp_helpuser" | "sp_helprole" | "sp_helprolemember" | "sp_addrolemember" | "sp_droprolemember" | "sp_depends")
         || crate::sys_procs::scripts::definition(&name.to_ascii_uppercase(), 1).is_some()
+}
+
+fn unknown_type(name: &str) -> SqlError {
+    SqlError::new(15036, 16, 1, format!("The data type '{name}' does not exist or you do not have permission."))
 }

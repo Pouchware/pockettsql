@@ -3,7 +3,7 @@
 //! branches that do not run. A statement on a missing table waits until then.
 use super::object_names::Kind;
 use super::*;
-use pockettsql_parser::{CreateFunctionStmt, CreateProcedureStmt, InsertSource, Join, JoinType, MergeMatchedAction, MergeStmt, MergeWhen, ProcParam, SelectAssignStmt, StmtList};
+use pockettsql_parser::{AlterTableAction, CreateFunctionStmt, CreateProcedureStmt, InsertSource, Join, JoinType, MergeMatchedAction, MergeStmt, MergeWhen, ProcParam, SelectAssignStmt, StmtList};
 use pockettsql_types::collation::Name;
 
 /// The errors of a name, a type, an aggregate or a number of columns. Every
@@ -41,6 +41,27 @@ struct Scope<'a>(&'a RefCell<Option<Compiled>>, Option<Compiled>);
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
         *self.0.borrow_mut() = self.1.take();
+    }
+}
+
+/// The procedures that EXEC names, also in branches that do not run.
+fn called_procedures<'a>(statements: &'a StmtList, calls: &mut Vec<&'a pockettsql_parser::ObjectName>) {
+    for stmt in statements.iter() {
+        match stmt {
+            Stmt::Exec(call) if !call.dynamic && call.name_variable.is_none() && call.at_server.is_none() => calls.push(&call.proc_name),
+            Stmt::If { then_branch, else_branch, .. } => {
+                called_procedures(then_branch, calls);
+                if let Some(branch) = else_branch {
+                    called_procedures(branch, calls);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::BeginEnd(body) => called_procedures(body, calls),
+            Stmt::TryCatch { try_body, catch_body } => {
+                called_procedures(try_body, calls);
+                called_procedures(catch_body, calls);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -91,6 +112,38 @@ impl Session {
             .map_err(|error| error.in_module(Some(name.table_name().into())))
     }
 
+    /// A message for each EXEC of a new module whose procedure is not there.
+    pub(super) fn missing_procedures(&self, stmt: &Stmt) -> Result<Vec<SqlError>, SqlError> {
+        let (module, body) = match stmt {
+            Stmt::CreateProcedure(procedure) => (&procedure.name, &procedure.body),
+            Stmt::CreateTrigger(trigger) => (&trigger.name, &trigger.body),
+            _ => return Ok(Vec::new()),
+        };
+        let mut calls = Vec::new();
+        called_procedures(body, &mut calls);
+        let mut messages = Vec::new();
+        for name in calls {
+            let called = name.table_name();
+            let own = called.same_name(module.table_name())
+                && name.schema_name().unwrap_or("dbo").same_name(module.schema_name().unwrap_or("dbo"));
+            // The names of the system procedures are not in the catalog.
+            let system = called.starts_with('#') || ["sp_", "xp_"].iter().any(|prefix| called.name_key().starts_with(prefix));
+            if own || system || name.parts.len() > 3 {
+                continue;
+            }
+            let there = match name.db_name().filter(|db| !db.is_empty() && !db.same_name(&self.current_db_cached)) {
+                Some(database) => self.instance.resolve_database_name(database)?.is_some(),
+                None => matches!(self.object_kind(name)?, Some(Kind::Procedure | Kind::Function | Kind::Synonym)),
+            };
+            if !there {
+                messages.push(SqlError::new(2007, 0, 1, format!(
+                    "The module '{}' depends on the missing object '{}'. The module will still be created; however, it cannot run successfully until the object exists.",
+                    module.table_name(), name.parts.join("."))));
+            }
+        }
+        Ok(messages)
+    }
+
     /// The server names each CAST to a type that is not a system type.
     pub(super) fn every_unknown_type(&self, stmt: &Stmt, error: SqlError) -> SqlError {
         let one_query = matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_));
@@ -99,6 +152,36 @@ impl Session {
         }
         stmt.reads().types.into_iter().filter_map(|ty| pockettsql_binder::unknown_cast_type(ty, &self.conn))
             .reduce(SqlError::followed_by).unwrap_or(error)
+    }
+
+    /// The server counts the columns up to the one whose type is not there.
+    pub(super) fn place_unknown_type(&self, stmt: &Stmt, mut error: SqlError) -> SqlError {
+        let Some(rest) = error.message.strip_prefix("Column, parameter, or variable: Cannot find data type ")
+            .filter(|_| error.number == 2715) else { return error };
+        let wrong = |column: &ColumnDef| matches!(&column.sql_type, SqlType::UserDefined(name) if rest.strip_suffix('.') == Some(&**name));
+        let place = match stmt {
+            Stmt::CreateTable(table) => table.columns.iter().position(wrong),
+            Stmt::CreateTypeTable { columns, .. } | Stmt::DeclareTable { columns, .. } => columns.iter().position(wrong),
+            Stmt::AlterTable(change) => {
+                let Ok(Some(table)) = pockettsql_catalog::find_table(
+                    &self.conn, change.name.schema_name().unwrap_or("dbo"), change.name.table_name()) else { return error };
+                let mut added = table.columns.len();
+                change.actions.iter().find_map(|action| match action {
+                    AlterTableAction::AddColumn(column) => {
+                        added += 1;
+                        wrong(column).then_some(added - 1)
+                    }
+                    AlterTableAction::AlterColumn(column) if wrong(column) =>
+                        table.columns.iter().position(|c| c.name.same_name(&column.name)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        if let Some(place) = place {
+            error.message = format!("Column, parameter, or variable #{}: Cannot find data type {rest}", place + 1);
+        }
+        error
     }
 
     /// The error for a type that is not there.

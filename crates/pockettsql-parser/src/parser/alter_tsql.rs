@@ -402,26 +402,18 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
             }
-            if compatibility_level.is_some()
-                || allow_snapshot_isolation.is_some()
-                || read_committed_snapshot.is_some()
-                || change_tracking.is_some()
-                || encryption.is_some()
-                || collation.is_some()
-            {
-                return Ok(Stmt::AlterDatabase {
-                    name,
-                    compatibility_level,
-                    allow_snapshot_isolation,
-                    read_committed_snapshot,
-                    change_tracking,
-                    change_tracking_retention_minutes,
-                    change_tracking_auto_cleanup,
-                    encryption,
-                    collation,
-                });
-            }
-            return Ok(Stmt::NoOp);
+            // An option without an effect here still names a database, and cannot run in a transaction.
+            return Ok(Stmt::AlterDatabase {
+                name,
+                compatibility_level,
+                allow_snapshot_isolation,
+                read_committed_snapshot,
+                change_tracking,
+                change_tracking_retention_minutes,
+                change_tracking_auto_cleanup,
+                encryption,
+                collation,
+            });
         }
         if self.eat_kw("SECURITY") {
             self.expect_kw("POLICY")?;

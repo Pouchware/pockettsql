@@ -988,7 +988,8 @@ fn validate_identity_count(table: &str, count: usize) -> Result<(), SqlError> {
 
 fn validate_identity_type(ty: &SqlType, column: &str, nullable: Option<bool>, table: &str) -> Result<(), SqlError> {
     if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. } | SqlType::Numeric { scale: 0, .. }) {
-        return Err(SqlError::new(2749, 16, 2, format!("Invalid data type for identity column '{column}'.")));
+        return Err(SqlError::new(2749, 16, 2, format!(
+            "Identity column '{column}' must be of data type int, bigint, smallint, tinyint, or decimal or numeric with a scale of 0, unencrypted, and constrained to be nonnullable.")));
     }
     if nullable == Some(true) {
         return Err(SqlError::new(8147, 16, 1, format!(

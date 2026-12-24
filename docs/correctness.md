@@ -5670,6 +5670,36 @@ never ends the process, which other sessions share.
 - The threads of the server have 64 MB of stack. An embedded session that calls
   a procedure from a thread of unknown size runs the batch on such a thread.
 
+## Errors, @@ERROR and transactions
+
+Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
+- A procedure without a RETURN value returns 10 minus the highest severity of its
+  own errors. Errors in a text that it runs or in a trigger do not count.
+- A system procedure that fails returns 1.
+- XACT_ABORT has the value of the place where the error happens.
+- `INSERT ... EXEC` that fails still sends the errors of the module.
+- A trigger can end the transaction and begin another one. 3609 comes only when
+  no transaction is left.
+- `@@ERROR` after a write is the last one of its trigger. `GOTO` and labels keep it.
+- `THROW` and `RAISERROR` use the state modulo 256.
+- A definition that does not compile (207, 1038, 1909, 1919, 2705, 2715, 2749,
+  8111, 8147, 8168) in the batch of the client rolls the transaction back, and
+  TRY in the same batch does not catch it. In the text of `EXEC` only the text
+  ends.
+- A constraint whose key is missing (1750 with state 1) rolls back. One that is
+  written wrong (1750 with state 0) ends the batch.
+- An error of severity 15 in the text of `EXEC` never ends the caller, also with
+  XACT_ABORT ON.
+- `CREATE DATABASE`, `ALTER DATABASE`, `BACKUP` and `KILL` fail inside a
+  transaction with 226, 3021 and 6115.
+
+Known differences: a missing column in a CHECK constraint is caught as 207, not
+1750; two `PRIMARY KEY` clauses on one column are accepted; a column name in a
+default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
+102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
+instead of 4913; message 2724 with severity 0 is not sent; 3621 does not follow
+2812 in a trigger; `sp_unbindrule` is missing.
+
 ## System procedures, application locks and the session context
 
 - `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_helpconstraint`, `sp_helpstats`,
@@ -5694,7 +5724,7 @@ never ends the process, which other sessions share.
 Known differences: `sp_depends` and `sys.sql_dependencies` have no rows for
 columns; `sys.dm_sql_referenced_entities`, `sp_autostats`, `sp_procoption`,
 `sp_indexoption`, `sp_helpsort`, `sp_bindefault`, `sp_changeobjectowner` and
-`sp_estimate_data_compression_savings` are missing; message 2007 is not sent;
+`sp_estimate_data_compression_savings` are missing;
 `tempdb.sys.indexes` does not list the indexes of temporary tables; `sp_help`
 shows the base type of an alias type and no columns of a table function; `NOT
 FOR REPLICATION` of a foreign key is not stored; `sp_table_privileges` lists only

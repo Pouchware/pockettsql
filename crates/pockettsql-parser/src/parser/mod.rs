@@ -539,6 +539,14 @@ impl<'a> Parser<'a> {
         stmt
     }
 
+    /// The number, message, severity or state of RAISERROR and THROW. NULL is no value there.
+    fn parse_message_argument(&mut self) -> Result<Expr, SqlError> {
+        if self.check_kw("NULL") {
+            return Err(SqlError::new(156, 15, 1, "Incorrect syntax near the keyword 'NULL'."));
+        }
+        self.parse_expr()
+    }
+
     fn parse_kind_of_stmt(&mut self) -> Result<Stmt, SqlError> {
         if self.check_kw("WITH") {
             let (xml_namespaces, ctes) = {
@@ -936,20 +944,20 @@ impl<'a> Parser<'a> {
             if self.is_stmt_end() {
                 return Ok(Stmt::Throw(None));
             }
-            let num = self.parse_expr()?;
+            let num = self.parse_message_argument()?;
             self.expect_tok(&TokenKind::Comma)?;
-            let msg = self.parse_expr()?;
+            let msg = self.parse_message_argument()?;
             self.expect_tok(&TokenKind::Comma)?;
-            let state = self.parse_expr()?;
+            let state = self.parse_message_argument()?;
             return Ok(Stmt::Throw(Some((num, msg, state))));
         }
         if self.eat_kw("RAISERROR") {
             self.expect_tok(&TokenKind::LParen)?;
-            let message = self.parse_expr()?;
+            let message = self.parse_message_argument()?;
             self.expect_tok(&TokenKind::Comma)?;
-            let severity = self.parse_expr()?;
+            let severity = self.parse_message_argument()?;
             self.expect_tok(&TokenKind::Comma)?;
-            let state = self.parse_expr()?;
+            let state = self.parse_message_argument()?;
             let mut args = Vec::new();
             while self.eat_tok(&TokenKind::Comma) {
                 args.push(self.parse_expr()?);
@@ -959,10 +967,16 @@ impl<'a> Parser<'a> {
                 self.note(self.pos - 1, SqlError::new(2747, 16, 1,
                     "Too many substitution parameters for RAISERROR. Cannot exceed 20 substitution parameters."));
             }
-            let mut set_error = false;
+            let (mut set_error, mut log) = (false, false);
             if self.eat_kw("WITH") {
                 loop {
-                    set_error |= self.parse_identifier()?.eq_ignore_ascii_case("SETERROR");
+                    let option = self.parse_identifier()?;
+                    match option.to_ascii_uppercase().as_str() {
+                        "SETERROR" => set_error = true,
+                        "LOG" => log = true,
+                        "NOWAIT" => {}
+                        _ => return Err(SqlError::new(195, 15, 4, format!("'{option}' is not a recognized option."))),
+                    }
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }
@@ -974,6 +988,7 @@ impl<'a> Parser<'a> {
                 state,
                 args,
                 set_error,
+                log,
             });
         }
         if self.eat_kw("RECONFIGURE") {

@@ -282,7 +282,9 @@ impl Session {
             self.textsize,
             self.isolation_level,
         );
+        let caller_severity = std::mem::take(&mut self.worst_severity);
         let result = execute(self);
+        self.ended_severity = std::mem::replace(&mut self.worst_severity, caller_severity);
         (
             self.nocount,
             self.xact_abort,
@@ -417,6 +419,7 @@ impl Session {
             session.check_procedure(definition, cp, called)?;
             session.exec_stmt_list(&cp.body, outputs)
         });
+        let severity = self.ended_severity;
         self.ownership_chain_schema = prev_chain;
         self.module_name = caller;
         self.module_schema = schema;
@@ -471,6 +474,7 @@ impl Session {
             FlowSignal::Return(Some(SqlValue::Int(status))) => status,
             FlowSignal::Return(Some(SqlValue::Null)) => 0,
             FlowSignal::Return(Some(_)) => return Err(SqlError::internal("Expected an INT procedure status.")),
+            _ if severity > 10 => 10 - i32::from(severity),
             _ => 0,
         };
         outputs.push(ExecOutput::ReturnValue {
@@ -1137,6 +1141,7 @@ impl Session {
         let in_transaction = self.transaction.depth() > 0;
         let was_doomed = self.transaction.doomed();
         let mut trig_res = Ok(());
+        self.last_error = 0;
         for t in matching {
             if self
                 .active_trigger_stack
@@ -1224,6 +1229,7 @@ impl Session {
             }
         }
 
+        self.trigger_error = std::mem::take(&mut self.last_error);
         self.rowcount = entry_count;
         self.trancount_shown = counted;
         self.nested_write = nested_write;

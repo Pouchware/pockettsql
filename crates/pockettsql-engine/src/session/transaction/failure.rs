@@ -19,6 +19,10 @@ pub(in crate::session) struct StatementFailure {
 }
 
 impl StatementFailure {
+    pub(in crate::session) fn with_rollback(self) -> Self {
+        Self { disposition: Disposition::Rollback, ..self }
+    }
+
     /// A trigger reports the end of each statement, not only of DML, and
     /// also when XACT_ABORT ends the batch.
     pub(in crate::session) fn in_trigger(mut self, inside: bool, error: &SqlError) -> Self {
@@ -61,20 +65,33 @@ impl Policy {
                 | ErrorOrigin::ExecutedRow);
         // THROW without arguments keeps the number, and always ends the batch.
         let thrown = error.origin == ErrorOrigin::Throw;
-        let conversion = (runtime || thrown) && matches!(error.number, 241 | 245 | 8114 | 8169);
+        let is_dml = is_dml || thrown;
+        let conversion = (runtime || thrown || error.origin == ErrorOrigin::ColumnRewrite) && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
+        // A constraint whose keys do not exist ends the transaction. One that is
+        // written wrong only ends the batch.
+        let (refused_constraint, wrong_constraint) = match error.origin {
+            ErrorOrigin::ConstraintCreation { summary_state, .. } => (summary_state == 1, summary_state == 0),
+            _ => (false, error.number == 1750 && error.state == 0),
+        };
+        let schema_exists = error.number == 2760 && error.last_number() == 2759;
+        let ends_transaction = refused_constraint
+            || (!wrong_constraint && !schema_exists && !(error.number == 2714 && error.state == 8)
+                && is_batch_txn_aborting_error(error.number, is_dml));
         let abort = error.aborts_batch || conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
             || (self.xact_abort && !ignore_xact_abort_error(error));
-        let disposition = if abort || is_batch_txn_aborting_error(error.number, is_dml) {
+        let disposition = if abort || ends_transaction {
             Disposition::Rollback
+        } else if wrong_constraint {
+            Disposition::EndBatch
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
             || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
             // Only the argument of a procedure has the wrong type; elsewhere the statement does not compile.
             || (matches!(error.origin, ErrorOrigin::ParameterBinding | ErrorOrigin::ExecutedRow) && error.number == 206)
             || (runtime && matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
-            || (!thrown && (error.number == 3930 || is_statement_terminating_error(error.number, is_dml)))
+            || (!thrown && (error.number == 3930 || (error.number == 2714 && error.state == 8) || is_statement_terminating_error(error.number, is_dml)))
         {
             Disposition::Continue
         } else {
@@ -83,9 +100,10 @@ impl Policy {
         StatementFailure {
             disposition,
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
-            doom_if_caught: abort || (error.number != 3726 && is_batch_txn_aborting_error(error.number, is_dml))
+            doom_if_caught: abort || (error.number != 3726 && ends_transaction)
+                || (self.xact_abort && error.severity == 15)
                 || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13611 | 13622))
-                || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
+                || matches!(error.number, 218 | 3727 | 9400)
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || error.number == 266
                 || (self.xact_abort && (error.number == 3701 || error.origin == ErrorOrigin::RaiseError)),
@@ -129,10 +147,16 @@ impl Session {
     /// Whether the error ends only the procedure or the dynamic batch in
     /// which it occurs, so that the caller continues.
     pub(in crate::session) fn ends_scope_only(&self, error: &SqlError) -> bool {
-        let ends_batch = matches!(error.number, 0 | 1088 | 2760 | 4701 | 50000..);
-        self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
-            && (error.number == 1752 || matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml)) && !ends_batch && !self.xact_abort
-            && ((error.number == 2714 && error.state != 6) || self.statement_failure(error, false).disposition == Disposition::EndBatch)
+        let ends_batch = matches!(error.number, 0 | 1088 | 4701 | 50000..);
+        let in_scope = matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::ConstraintCreation { .. })
+            || error.number == 1752;
+        if self.try_depth > 0 || (self.archiving_suppressed && self.replication_suppressed) || !in_scope || ends_batch {
+            return false;
+        }
+        // A text that does not compile never ends the transaction of its caller.
+        error.severity == 15
+            || (!error.xact_abort.unwrap_or(self.xact_abort)
+                && ((error.number == 2714 && error.state != 6) || self.statement_failure(error, false).disposition == Disposition::EndBatch))
     }
 
     pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
@@ -147,7 +171,7 @@ impl Session {
         Policy {
             ansi_warnings: self.ansi_warnings,
             arithabort: self.arithabort,
-            xact_abort: self.xact_abort,
+            xact_abort: error.xact_abort.unwrap_or(self.xact_abort),
         }.classify(error, is_dml)
     }
 
@@ -162,13 +186,14 @@ impl Session {
 /// Matches Babelfish `err_handler.c::is_ignorable_error` (statement-terminating errors).
 /// Note: Error 547 is statement-terminating only for DML (`INSERT`/`UPDATE`/`DELETE`);
 /// for DDL (e.g. `ALTER TABLE ADD CONSTRAINT`) it is transaction-aborting.
-fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
+pub(in crate::session) fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
     if num == 547 {
         return is_dml;
     }
     matches!(
         num,
         155 | 201 | 214 | 220 | 229 | 230 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
+            | 226 | 2501 | 3021 | 6115 | 7997 | 15023
             | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6602 | 6603 | 6607 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
             | 8146 | 8152 | 8164 | 8169 | 8179 | 9809 | 9810 | 9812 | 9818 | 9819 | 9820 | 9828 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925
@@ -186,6 +211,7 @@ fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
         num,
         217..=219 | 222 | 289 | 293 | 556 | 628 | 911 | 1088 | 1205 | 1505 | 1715 | 1750 | 1765 | 1767 | 1768 | 1778 | 1946
             | 2714 | 3609 | 3915 | 3916 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
+            | 1902 | 1911 | 1913 | 1919 | 2706 | 2727 | 2760 | 4511 | 4913 | 4916 | 4917 | 4922..=4924 | 5074 | 15217 | 15517
             | 4701 | 4901 | 4920 | 4936 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
             | 11705 | 11706 | 11708 | 15226
     )
@@ -197,7 +223,8 @@ fn ignore_xact_abort_error(err: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
     match err.origin {
         ErrorOrigin::Throw => return false,
-        ErrorOrigin::RaiseError => return true,
+        // WITH LOG is missing: the server raises this one itself.
+        ErrorOrigin::RaiseError => return err.number != 2754,
         ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::StorageLock | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow => {}
     }
     let num = err.number;

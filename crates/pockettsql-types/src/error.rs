@@ -41,6 +41,8 @@ pub struct SqlError {
     pub aborts_batch: bool,
     /// It ended a procedure, trigger or dynamic batch on its way to the caller.
     pub left_scope: bool,
+    /// XACT_ABORT where the error happened. A module can have another setting than its caller.
+    pub xact_abort: Option<bool>,
     pub trailing_info: Option<Box<SqlError>>,
 }
 
@@ -83,7 +85,8 @@ impl SqlError {
         Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
             summary_state: u8::from(matches!(number, 1505 | 1753 | 1757 | 1761 | 1762 | 1763 | 1767 | 1768 | 1770 | 1773 | 1774
                 | 1776 | 1778 | 1785 | 1902 | 1908 | 1944 | 2714 | 2729)),
-            local_binding: number != 2714,
+            local_binding: !matches!(number, 1505 | 1753 | 1757 | 1761 | 1762 | 1763 | 1767 | 1768 | 1770 | 1773 | 1774
+                | 1776 | 1778 | 1785 | 1902 | 1908 | 1944 | 2714 | 2729),
         })
     }
 
@@ -103,8 +106,8 @@ impl SqlError {
     pub fn is_local_compile_error(&self) -> bool {
         !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow)
             && matches!(self.number,
-                102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 2705 | 2715 | 2744
-                | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8155 | 8156 | 10733)
+                102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 1038 | 2705 | 2715 | 2744 | 2749
+                | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8147 | 8155 | 8156 | 8168 | 10733)
     }
 
     /// Some numbers mean two things. This is false if the compiler, or a
@@ -119,6 +122,9 @@ impl SqlError {
 
     /// The number that @@ERROR has after the error and those that follow it.
     pub fn last_number(&self) -> i32 {
+        if matches!(self.origin, ErrorOrigin::ConstraintCreation { .. }) {
+            return 1750;
+        }
         let mut last = self;
         while let Some(next) = last.trailing_info.as_deref().filter(|next| next.severity > 10) {
             last = next;
@@ -132,7 +138,7 @@ impl SqlError {
         if let Some(summary) = self.constraint_summary() {
             return summary;
         }
-        if self.severity == 15 || matches!(self.number, 207 | 209 | 4104) {
+        if self.severity == 15 || (matches!(self.number, 207 | 209 | 4104) && self.last_number() != 1750) {
             self.trailing_info = None;
             return self;
         }
@@ -203,6 +209,7 @@ impl SqlError {
             procedure: None,
             aborts_batch: false,
             left_scope: false,
+            xact_abort: None,
             trailing_info: None,
         }
     }

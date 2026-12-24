@@ -760,3 +760,79 @@ fn a_write_in_a_doomed_transaction_ends_only_the_statement() {
     }
     assert_eq!(trace(&mut s, &format!("SET XACT_ABORT ON; {doom}INSERT t VALUES (1); SELECT 'after'")), "E3930");
 }
+
+#[test]
+fn a_trigger_may_end_the_transaction_and_begin_another() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int); CREATE TABLE log (a int)");
+    for change in ["COMMIT; BEGIN TRAN", "ROLLBACK; BEGIN TRAN"] {
+        run(&mut s, &format!("CREATE OR ALTER TRIGGER w ON t AFTER INSERT AS {change}; INSERT log VALUES (1)"));
+        assert_eq!(trace(&mut s, "BEGIN TRAN; INSERT t VALUES (1); SELECT @@TRANCOUNT; COMMIT"), "1", "{change}");
+    }
+    assert_eq!(trace(&mut s, "SELECT COUNT(*) FROM t; SELECT COUNT(*) FROM log; SELECT @@TRANCOUNT"), "1;2;0");
+}
+
+#[test]
+fn an_error_of_a_definition_decides_what_happens_to_the_transaction() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int); CREATE TABLE two (a int, n int)");
+    // What the client sees, and whether the transaction is still there.
+    for (sql, expected) in [
+        ("ALTER TABLE two ADD CONSTRAINT p FOREIGN KEY (a) REFERENCES t (b)", "E1776;0"),
+        ("CREATE TABLE z (a int, PRIMARY KEY (q))", "E1911;0"),
+        ("CREATE TABLE z (a nope)", "E2715;0"),
+        ("CREATE TABLE z (a float IDENTITY)", "E2749;0"),
+        ("SELECT 1 a, 2 a INTO z", "E2705;0"),
+        ("CREATE INDEX i ON two (q)", "E1911;0"),
+        ("CREATE TYPE int FROM int", "E219;0"),
+        // The text ends, and its caller goes on.
+        ("EXEC ('CREATE TABLE z (a nope)')", "E2715;2715;1"),
+        ("EXEC ('CREATE TABLE z (a int, PRIMARY KEY (q))')", "E1911;1750;1"),
+        ("EXEC ('SELECT 1 FROM')", "E102;102;1"),
+        ("BEGIN TRY CREATE TABLE z (a nope) END TRY BEGIN CATCH SELECT 'caught' END CATCH", "E2715;0"),
+        ("BEGIN TRY EXEC ('CREATE TABLE z (a nope)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH",
+            "2715 1;0;1"),
+        ("BEGIN TRY CREATE INDEX i ON two (q) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH", "1911 -1;0;0"),
+    ] {
+        let got = trace(&mut s, &format!("BEGIN TRAN; {sql}; SELECT @@ERROR"));
+        let left = trace(&mut s, "SELECT @@TRANCOUNT; IF @@TRANCOUNT > 0 ROLLBACK");
+        let got = got.replace(";E3998", "");
+        assert_eq!(format!("{got};{left}"), expected, "{sql}");
+    }
+    // A text that does not parse never aborts its caller.
+    assert_eq!(trace(&mut s, "SET XACT_ABORT ON; BEGIN TRAN; EXEC ('SELECT 1 FROM'); SELECT @@TRANCOUNT; ROLLBACK; SET XACT_ABORT OFF"), "E102;1");
+}
+
+#[test]
+fn a_failed_insert_exec_keeps_the_errors_of_the_module() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE g (a int)");
+    run(&mut s, "CREATE PROC d AS SELECT 1/0; SELECT 1, 2, 3");
+    for sql in ["INSERT g EXEC d", "INSERT g EXEC ('EXEC d')", "INSERT g EXEC sp_executesql N'EXEC d'"] {
+        assert_eq!(trace(&mut s, sql), "E8134;E213", "{sql}");
+    }
+}
+
+#[test]
+fn a_module_without_a_return_value_reports_its_own_errors_only() {
+    let mut s = session();
+    run(&mut s, "CREATE PROC own AS SELECT 1/0");
+    run(&mut s, "CREATE PROC inner_text AS EXEC ('SELECT 1/0')");
+    assert_eq!(trace(&mut s, "DECLARE @r int; EXEC @r = own; SELECT @r"), "E8134;-6");
+    assert_eq!(trace(&mut s, "DECLARE @r int; EXEC @r = inner_text; SELECT @r"), "E8134;0");
+    assert_eq!(trace(&mut s, "DECLARE @r int = 7; EXEC @r = sp_rename 'nope', 'x'; SELECT @r"), "E15225;1");
+    assert_eq!(trace(&mut s, "THROW 51000, 'x', 300"), "E51000");
+}
+
+#[test]
+fn some_statements_cannot_run_in_a_transaction() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("CREATE DATABASE other", "E226"), ("ALTER DATABASE master SET RECOVERY SIMPLE", "E226"), ("KILL 99", "E6115"),
+        ("USE nope", "E911"),
+    ] {
+        let got = trace(&mut s, &format!("BEGIN TRAN; {sql}"));
+        run(&mut s, "IF @@TRANCOUNT > 0 ROLLBACK");
+        assert_eq!(got, expected, "{sql}");
+    }
+}

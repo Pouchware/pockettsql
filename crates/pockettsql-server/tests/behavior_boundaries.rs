@@ -446,7 +446,7 @@ fn engines_sharing_an_instance_cannot_share_lock_ownership() {
 }
 
 #[test]
-fn schema_changes_preserve_rows_keys_and_caller_transaction() {
+fn schema_changes_preserve_rows_and_keys_and_a_failed_one_rolls_back() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
     s.execute_batch("CREATE TABLE R (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT uq_r UNIQUE(a));
@@ -466,10 +466,11 @@ fn schema_changes_preserve_rows_keys_and_caller_transaction() {
     s.execute_batch("BEGIN TRAN; INSERT R VALUES(111,3,40);").unwrap();
     let blocked = s.execute_batch("ALTER TABLE R DROP COLUMN a, b").unwrap_err();
     assert_eq!((blocked.number, blocked.caught().number), (5074, 4922));
-    assert_eq!(s.trancount(), 1);
-    let out = s.execute_batch("SELECT a FROM R WHERE id = 111").unwrap();
-    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows[0][0] == SqlValue::Int(3))));
-    s.execute_batch("ROLLBACK; ALTER TABLE R DROP COLUMN IF EXISTS missing;").unwrap();
+    // Measured on SQL Server 2022: the error rolls the transaction back, and the columns stay.
+    assert_eq!(s.trancount(), 0);
+    let out = s.execute_batch("SELECT COUNT(a), COUNT(b) FROM R").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == [[SqlValue::Int(3), SqlValue::Int(3)]])));
+    s.execute_batch("ALTER TABLE R DROP COLUMN IF EXISTS missing;").unwrap();
     assert_eq!(s.execute_batch("ALTER TABLE R DROP COLUMN missing").unwrap_err().number, 4924);
     assert_eq!(s.execute_batch("INSERT R VALUES(121,4,10)").unwrap_err().number, 2601);
 }

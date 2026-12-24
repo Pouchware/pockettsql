@@ -94,6 +94,9 @@ pub(super) fn resolve(
         })?;
         let (from, to) = (format!("{table}.{}", own.name), format!("{shown}.{}", found.name));
         if !same_type(&own.sql_type, &found.sql_type) {
+            if !has_key(conn, &target, &names)? {
+                return Err(no_matching_key(key));
+            }
             return Err(failed(1778, format!(
                 "Column '{to}' is not the same data type as referencing column '{from}' in foreign key '{name}'.")));
         }
@@ -108,6 +111,18 @@ pub(super) fn resolve(
     }
     check_actions(conn, child, &target, key, &own)?;
     Ok((target, names))
+}
+
+/// Whether a unique index has exactly these columns.
+fn has_key(conn: &Connection, target: &TableMeta, names: &[String]) -> Result<bool, SqlError> {
+    let ids = names.iter().filter_map(|name| target.columns.iter().find(|c| c.name.same_name(name)))
+        .map(|c| c.column_id.to_string()).collect::<Vec<_>>().join(",");
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_indexes i WHERE i.object_id = ?1 AND i.is_unique = 1 AND i.is_disabled = 0
+            AND i.has_filter = 0 AND (SELECT group_concat(k.column_id, ',' ORDER BY k.key_ordinal) FROM __sys_index_columns k
+                WHERE k.object_id = i.object_id AND k.index_id = i.index_id AND k.is_included_column = 0) = ?2)",
+        rusqlite::params![target.object_id, ids], |row| row.get(0),
+    ).map_err(|e| SqlError::internal(e.to_string()))
 }
 
 pub(super) fn no_matching_key(key: &Declaration<'_>) -> SqlError {

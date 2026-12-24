@@ -651,6 +651,8 @@ pub enum Stmt {
         args: Vec<Expr>,
         /// WITH SETERROR: @@ERROR changes at any severity.
         set_error: bool,
+        /// WITH LOG: allows the severities above 18.
+        log: bool,
     },
     UpdateStatistics {
         target: ObjectName,

@@ -711,7 +711,13 @@ impl Session {
                 ..
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
+                let mut seen = std::collections::HashSet::new();
                 for column in columns {
+                    if !seen.insert(column.name.name_key()) {
+                        return Err(SqlError::new(2705, 16, 3, format!(
+                            "Column names in each table must be unique. Column name '{}' in table '{}' is specified more than once.",
+                            column.name, name.table_name())));
+                    }
                     resolve_sql_type_alias(&self.conn, &column.sql_type)?;
                 }
                 let json = serde_json::json!({
@@ -728,6 +734,10 @@ impl Session {
                 nullable,
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
+                if name.parts.len() == 1 && is_system_type(name.table_name()) {
+                    return Err(SqlError::new(219, 16, 1, format!(
+                        "The type '{}' already exists, or you do not have permission to create it.", name.table_name())));
+                }
                 match base_type {
                     SqlType::UserDefined(base) => return Err(SqlError::new(222, 16, 1, format!(
                         "The base type \"{base}\" is not a valid base type for the alias data type."))),
@@ -959,6 +969,7 @@ impl Session {
                     let holds = self.eval_condition(condition)?;
                     self.note_condition(outputs);
                     self.rowcount = 0;
+                    self.last_error = 0;
                     holds
                 };
                 if holds {
@@ -978,6 +989,7 @@ impl Session {
                         let holds = self.eval_condition(condition)?;
                         self.note_condition(outputs);
                         self.rowcount = 0;
+                        self.last_error = 0;
                         if !holds {
                             break;
                         }
@@ -1010,11 +1022,15 @@ impl Session {
                         Ok(sig)
                     }
                     Err(err) => {
+                        self.wrong_definition = false;
                         // CATCH observes the final diagnostic in an
                         // error chain. Uncaught failures retain the entire chain.
-                        let keeps_transaction = err.number == 1752;
+                        let keeps_transaction = err.number == 1752 && !err.xact_abort.unwrap_or(self.xact_abort);
                         let err = err.caught();
-                        self.last_error = err.number;
+                        // The inner list has set the number of a RAISERROR that failed.
+                        if !(err.origin == ErrorOrigin::RaiseError && matches!(err.number, 2786 | 2787 | 18054)) {
+                            self.last_error = err.number;
+                        }
                         if !keeps_transaction {
                             self.apply_caught_failure(&err);
                         }
@@ -1078,16 +1094,26 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
-                self.run_exec_stmt(exec_stmt, outputs).map_err(SqlError::leaves_execution_scope)?;
+                self.run_exec_stmt(exec_stmt, outputs).map_err(|error| {
+                    // System procedures report most of their errors with RAISERROR.
+                    let raised = !super::stmt_dispatch::runs_statements(exec_stmt) && (15000..16000).contains(&error.number)
+                        && !matches!(error.number, 15023 | 15135 | 15151 | 15217 | 15233);
+                    let error = error.leaves_execution_scope();
+                    if raised { error.with_origin(ErrorOrigin::RaiseError) } else { error }
+                })?;
                 Ok(FlowSignal::None)
             }
             Stmt::Return(expr) => {
                 let val = if let Some(e) = expr {
                     let value = self.eval_expr_typed(e, None)?;
+                    let status_of_null = |name: &str| SqlError::new(282, 0, 1,
+                        format!("The '{name}' procedure attempted to return a status of NULL, which is not allowed. A status of 0 will be returned instead."));
+                    if value.is_null() && let Some(name) = self.proc_stack.last() {
+                        outputs.push(ExecOutput::Message(Box::new(status_of_null(name))));
+                    }
                     Some(coerce_value(value, &SqlType::Int).map_err(|mut error| {
                         if error.number == 8115 && let Some(name) = self.proc_stack.last() {
-                            error.trailing_info = Some(Box::new(SqlError::new(282, 0, 1,
-                                format!("The '{name}' procedure attempted to return a status of NULL, which is not allowed. A status of 0 will be returned instead."))));
+                            error.trailing_info = Some(Box::new(status_of_null(name)));
                         }
                         error
                     })?)
@@ -1097,6 +1123,9 @@ impl Session {
                 Ok(FlowSignal::Return(val))
             }
             Stmt::Kill(session) => {
+                if self.transaction.depth() > 0 {
+                    return Err(SqlError::new(6115, 16, 1, "KILL command cannot be used inside user transactions."));
+                }
                 if *session <= 0 {
                     return Err(SqlError::new(6101, 16, 1, format!("Session ID {session} is not valid.")));
                 }
@@ -1120,44 +1149,35 @@ impl Session {
                     let num_i64 = self
                         .eval_expr_typed(num_e, Some(&SqlType::BigInt))?
                         .as_i64()?
-                        .unwrap_or(50000);
+                        .unwrap_or(0);
                     if !(50_000..=2_147_483_647).contains(&num_i64) {
                         return Err(SqlError::new(
                             35100,
                             16,
-                            1,
+                            10,
                             format!(
                                 "Error number {num_i64} in the THROW statement is outside the valid range. Specify an error number in the valid range of 50000 to 2147483647."
                             ),
                         ));
                     }
-                    let msg = self
-                        .eval_expr_typed(msg_e, None)?
-                        .to_display_string();
-                    let state_i64 = self
-                        .eval_expr_typed(state_e, Some(&SqlType::Int))?
-                        .as_i64()?
-                        .unwrap_or(1);
-                    if !(0..=255).contains(&state_i64) {
-                        return Err(SqlError::new(
-                            35101,
-                            16,
-                            1,
-                            format!(
-                                "Error state {state_i64} in the THROW statement is outside the valid range. Specify an error state in the valid range of 0 to 255."
-                            ),
-                        ));
+                    let msg = self.eval_expr_typed(msg_e, None)?;
+                    let msg = if msg.is_null() { String::new() } else { msg.to_display_string() };
+                    let state = self.eval_expr_typed(state_e, Some(&SqlType::Int))?.as_i64()?.unwrap_or(0);
+                    if state < 0 {
+                        return Err(SqlError::new(2756, 16, 1, format!(
+                            "Invalid value {state} for state. State value must not be less than 0."))
+                            .with_origin(ErrorOrigin::Throw));
                     }
-                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, message::throw_text(msg))
+                    Err(SqlError::user_error(num_i64 as i32, 16, (state % 256) as u8, message::throw_text(msg))
                         .with_origin(ErrorOrigin::Throw))
                 } else if let Some(err) = self.last_catch_error.clone() {
-                    Err(err.with_origin(ErrorOrigin::Throw))
+                    Err(SqlError { xact_abort: None, ..err.with_origin(ErrorOrigin::Throw) })
                 } else {
                     Err(SqlError::new(
                         10704,
                         15,
                         1,
-                        "THROW statement without arguments is only allowed inside CATCH block.",
+                        "To rethrow an error, a THROW statement must be used inside a CATCH block. Insert the THROW statement inside a CATCH block, or add error parameters to the THROW statement.",
                     ))
                 }
             }
@@ -1167,13 +1187,17 @@ impl Session {
                 state,
                 args,
                 set_error,
+                log,
             } => {
+                self.raised_number = None;
                 let raw_val = self.eval_expr_typed(message, None)?;
                 let (err_num, is_msg_id, raw_msg) = match &raw_val {
                     SqlValue::TinyInt(n) => (*n as i32, true, String::new()),
                     SqlValue::SmallInt(n) => (*n as i32, true, String::new()),
                     SqlValue::Int(n) => (*n, true, String::new()),
                     SqlValue::BigInt(n) => (*n as i32, true, String::new()),
+                    SqlValue::Null if self.is_integer_variable(message) => (0, true, String::new()),
+                    SqlValue::Null => (50000, false, String::new()),
                     _ => (50000, false, raw_val.to_display_string()),
                 };
                 let mut values = Vec::with_capacity(args.len());
@@ -1197,7 +1221,12 @@ impl Session {
                 let sev_i64 = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?
                     .as_i64()?
-                    .unwrap_or(16);
+                    .unwrap_or(0);
+                if sev_i64 > 18 && !log {
+                    return Err(SqlError::new(2754, 16, 1,
+                        "Error severity levels greater than 18 can only be specified by members of the sysadmin role, using the WITH LOG option.")
+                        .with_origin(ErrorOrigin::RaiseError));
+                }
                 let sev = if sev_i64 < 0 {
                     def_sev_opt.unwrap_or(if is_msg_id { 16 } else { 0 }).clamp(0, 25) as u8
                 } else {
@@ -1206,11 +1235,11 @@ impl Session {
                 let st_i64 = self
                     .eval_expr_typed(state, Some(&SqlType::Int))?
                     .as_i64()?
-                    .unwrap_or(1);
+                    .unwrap_or(0);
                 let st = if st_i64 < 0 {
                     1
                 } else {
-                    st_i64.clamp(0, 255) as u8
+                    (st_i64 % 256) as u8
                 };
                 let text = match &custom {
                     Some((_, template)) => message::format(template, &values),
@@ -1223,7 +1252,10 @@ impl Session {
                     Ok(text) => text,
                     // A TRY block only sees what has the severity of an error.
                     Err(_) if sev < 11 && self.try_depth > 0 => return Ok(FlowSignal::None),
-                    Err(error) => return Err(error.with_origin(ErrorOrigin::RaiseError)),
+                    Err(error) => {
+                        self.raised_number = (sev >= 11).then_some(err_num);
+                        return Err(error.with_origin(ErrorOrigin::RaiseError));
+                    }
                 };
                 if sev >= 11 {
                     Err(SqlError::user_error(err_num, sev, st, msg).with_origin(ErrorOrigin::RaiseError))
@@ -1239,6 +1271,10 @@ impl Session {
 
             _ => unreachable!("handled in exec_stmt_inner"),
         }
+    }
+
+    fn is_integer_variable(&self, value: &Expr) -> bool {
+        matches!(value, Expr::Var(name) if self.vars.get(&name.name_key()).is_some_and(|(ty, _)| ty.is_integer()))
     }
 
     fn resolve_tran_name(&self, name: &pockettsql_parser::TransactionName) -> Result<Option<String>, SqlError> {
@@ -2234,6 +2270,10 @@ impl Session {
 
     fn exec_backup_restore_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         match stmt {
+            Stmt::BackupDatabase { .. } if self.transaction.depth() > 0 => {
+                Err(SqlError::new(3021, 16, 0, "Cannot perform a backup or restore operation within a transaction.")
+                    .followed_by(SqlError::new(3013, 16, 1, "BACKUP DATABASE is terminating abnormally.")))
+            }
             Stmt::BackupDatabase { name, disk_path } => {
                 self.instance.backup_database(name, disk_path)?;
                 outputs.push(ExecOutput::message(format!(
@@ -2440,4 +2480,10 @@ impl Session {
         Ok(())
     }
 
+}
+
+/// Whether a declaration reads the name as a type of the server.
+fn is_system_type(name: &str) -> bool {
+    parse_batch(&format!("DECLARE @x {}", sqlite_ident(name))).is_ok_and(|batch|
+        matches!(batch.statements.first(), Some(Stmt::Declare(variables)) if variables[0].table_type.is_none() && !matches!(variables[0].sql_type, SqlType::UserDefined(_))))
 }

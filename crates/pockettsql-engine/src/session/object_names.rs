@@ -83,6 +83,10 @@ impl Session {
         }))
     }
 
+    pub(crate) fn object_exists(&self, name: &ObjectName) -> Result<bool, SqlError> {
+        Ok(self.object_kind(name)?.is_some())
+    }
+
     /// Why EXEC cannot run a name that is no procedure.
     pub(super) fn uncallable(&self, called: &str) -> Result<Option<SqlError>, SqlError> {
         let name = ObjectName { parts: called.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect() };
@@ -185,7 +189,8 @@ impl Session {
         let exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)",
             params![schema], |row| row.get(0)).map_err(|e| self.map_sqlite_err(e))?;
-        if exists || ["dbo", "sys", "information_schema", "guest"].iter().any(|s| s.same_name(schema)) {
+        let system = ["sys", "information_schema"].iter().any(|s| s.same_name(schema));
+        if !system && (exists || ["dbo", "guest"].iter().any(|s| s.same_name(schema))) {
             return Ok(());
         }
         Err(SqlError::new(2760, 16, 1, format!(

@@ -1077,7 +1077,8 @@ impl<'a> Parser<'a> {
             && !self.check_tok(&TokenKind::Semicolon)
             && !self.check_kw("WITH")
             && !self.check_kw("GO")
-            && !self.starts_new_stmt_keyword()
+            && !self.check_kw("END")
+                && !self.starts_new_stmt_keyword()
         {
             self.advance();
         }
@@ -1085,6 +1086,7 @@ impl<'a> Parser<'a> {
             while !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
                 && !self.check_kw("GO")
+                && !self.check_kw("END")
                 && !self.starts_new_stmt_keyword()
             {
                 self.advance();

@@ -362,6 +362,17 @@ pub struct Session {
     open_boundaries: u32,
     /// The current statement of a doomed transaction writes only to a table variable.
     variable_write: bool,
+    /// @@ERROR after a RAISERROR that fails: the number that it asked for.
+    raised_number: Option<i32>,
+    /// The batch of the client has a definition that does not compile.
+    wrong_definition: bool,
+    /// @@ERROR at the end of the last trigger.
+    trigger_error: i32,
+    /// The status of the last module without a RETURN value: its highest severity.
+    ended_severity: u8,
+    /// The highest severity of the errors of this procedure. It gives the
+    /// status of a procedure without a RETURN value.
+    worst_severity: u8,
     /// The table functions whose bodies run now.
     function_depth: u32,
     nestlevel: i32,
@@ -931,6 +942,11 @@ impl Session {
             failed_at_start: std::cell::Cell::new(false),
             open_boundaries: 0,
             variable_write: false,
+            raised_number: None,
+            wrong_definition: false,
+            trigger_error: 0,
+            ended_severity: 0,
+            worst_severity: 0,
             function_depth: 0,
             nestlevel: 0,
             trancount_shown: TranCount::Depth,

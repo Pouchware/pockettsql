@@ -555,6 +555,10 @@ impl Session {
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
+        let object = pockettsql_parser::ObjectName { parts: vec![schema.to_owned(), name.to_owned()] };
+        if !self.object_exists(&object)? {
+            return Err(self.unknown_object(&obj_raw, "sp_depends"));
+        }
         let mut rows = Vec::new();
         if let Some(tm) = find_table(&self.conn, schema, name)? {
             let mut st = self

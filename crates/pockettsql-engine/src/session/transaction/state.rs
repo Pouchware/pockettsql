@@ -20,6 +20,8 @@ pub(in crate::session) struct State {
     storage: bool,
     writes: bool,
     ddl: bool,
+    /// How many storage transactions have ended. A savepoint ends with its transaction.
+    ended: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,11 +100,16 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn ended_count(&self) -> u64 {
+        self.ended
+    }
+
     pub(super) fn storage_started(&mut self) {
         self.storage = true;
     }
     pub(super) fn storage_ended(&mut self) {
         self.storage = false;
+        self.ended += 1;
     }
 
     pub(super) fn require_committable(&self) -> Result<(), SqlError> {
@@ -165,6 +172,7 @@ impl State {
         self.phase = Phase::Idle;
         self.name = None;
         self.marks.clear();
+        self.ended += u64::from(self.storage);
         self.storage = false;
         self.writes = false;
         self.ddl = false;

@@ -206,7 +206,8 @@ pub(crate) fn exec_alter_role(
     member: &str,
 ) -> Result<(), SqlError> {
     let role_id = find_principal_id(conn, role, Some("R"))?
-        .ok_or_else(|| SqlError::invalid_object(role))?;
+        .ok_or_else(|| SqlError::new(15151, 16, 1, format!(
+            "Cannot alter the role '{role}', because it does not exist or you do not have permission.")))?;
     let member_id = find_principal_id(conn, member, None)?
         .ok_or_else(|| SqlError::invalid_object(member))?;
     if add {

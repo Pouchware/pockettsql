@@ -140,8 +140,16 @@ impl Session {
             self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
         }
         self.open_boundaries += 1;
+        let ended = self.transaction.ended_count();
         let result = execute(self);
         self.open_boundaries -= 1;
+        // A trigger can end the transaction and begin another one, which does not have the savepoint.
+        if !outer && self.transaction.ended_count() != ended && self.transaction.depth() > 0 {
+            if result.is_err() {
+                self.observe_storage_error();
+            }
+            return result;
+        }
         let result = result.and_then(|()| {
             self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" })
                 .map_err(|e| self.map_sqlite_err(e))

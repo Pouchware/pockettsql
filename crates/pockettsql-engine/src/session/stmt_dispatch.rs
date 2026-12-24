@@ -17,6 +17,25 @@ pub(super) fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
     name == "sp_executesql" || !(name.starts_with("sp_") || name.starts_with("xp_"))
 }
 
+/// Whether the definition in the statement does not compile. In the batch of
+/// the client that ends the transaction too, but not in a text or a module.
+fn defines_wrongly(stmt: &Stmt, error: &SqlError) -> bool {
+    let in_a_change = matches!(error.number, 207 | 1909 | 8111);
+    if matches!(stmt, Stmt::AlterTable { .. }) {
+        return in_a_change;
+    }
+    stmt_is_ddl_like(stmt) && (in_a_change || matches!(error.number, 1038 | 1919 | 2705 | 2715 | 2724 | 2749 | 8147 | 8148 | 8168))
+}
+
+/// Whether @@ERROR after the statement is the one of its last inner statement.
+fn runs_a_module(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Exec(call) => runs_statements(call),
+        Stmt::Insert(insert) => matches!(&insert.source, pockettsql_parser::InsertSource::Exec(call) if runs_statements(call)),
+        _ => false,
+    }
+}
+
 /// How often a statement outside of a transaction runs again after a deadlock.
 const DEADLOCKS: u64 = 100;
 
@@ -144,8 +163,13 @@ impl Session {
     // projection sent a prefix. Binding failures preserve the previous count.
     // Batch continuation is a separate decision (e.g. column count errors).
     pub(super) fn record_statement_error(&mut self, error: &SqlError) {
-        self.last_error = error.last_number();
-        if failed_at_run_time(error) {
+        self.last_error = self.raised_number.take().unwrap_or_else(|| error.last_number());
+        if !error.left_scope {
+            self.worst_severity = self.worst_severity.max(error.severity);
+        }
+        if failed_at_run_time(error)
+            || (error.number != 266 && super::transaction::failure::is_statement_terminating_error(error.number, false))
+        {
             self.rowcount = 0;
         }
     }
@@ -230,7 +254,8 @@ impl Session {
             let sig = match outcome {
                 Ok(s) => s,
                 Err(e) => {
-                    let mut e = self.every_unknown_type(cur_stmt, e);
+                    let mut e = self.place_unknown_type(cur_stmt, self.every_unknown_type(cur_stmt, e));
+                    e.xact_abort.get_or_insert(self.xact_abort);
                     self.locate_error(&mut e, cur_stmt, stmts.line(pc));
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
@@ -247,32 +272,49 @@ impl Session {
                     } else if self.try_depth > 0 && matches!(outputs.last(), Some(ExecOutput::Unfinished(_))) {
                         outputs.push(ExecOutput::Uncounted);
                     }
-                    if self.may_continue_after(failure)
-                        || (matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e))
-                    {
+                    let ends_scope = matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e);
+                    if self.may_continue_after(failure) || ends_scope {
+                        if ends_scope {
+                            self.rowcount = 0;
+                        }
+                        // A system procedure goes on after its own error, and its RETURN sets both.
+                        if matches!(cur_stmt, Stmt::Exec(call) if !runs_statements(call)) && (15000..16000).contains(&e.number) {
+                            self.last_error = 0;
+                            self.rowcount = 1;
+                        }
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
                         continue;
                     }
-                    self.apply_uncaught_failure(failure)?;
+                    self.wrong_definition |= self.nestlevel == 0 && self.trigger_depth == 0 && defines_wrongly(cur_stmt, &e);
+                    if self.try_depth == 0 && std::mem::take(&mut self.wrong_definition) {
+                        self.apply_uncaught_failure(failure.with_rollback())?;
+                    } else {
+                        self.apply_uncaught_failure(failure)?;
+                    }
                     *progress += pc;
                     return Err(e);
                 }
             };
             self.count_after_statement(cur_stmt);
+            if matches!(cur_stmt, Stmt::Declare(variables) if variables.iter().any(|v| v.init.is_some())) {
+                self.last_error = 0;
+            }
             if !matches!(
                 cur_stmt,
                 Stmt::Declare(_)
                     | Stmt::DeclareTable { .. }
                     | Stmt::NoOp
                     | Stmt::Label(_)
+                    | Stmt::Goto(_)
                     | Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::BeginEnd(_)
-                    | Stmt::Return(_)
+                    | Stmt::Return(None)
                     | Stmt::RaisError { set_error: true, .. }
-            ) && !matches!(cur_stmt, Stmt::Exec(call) if runs_statements(call)) {
-                self.last_error = 0;
+            ) && !runs_a_module(cur_stmt) {
+                // An error in a trigger that goes on is the one of the statement.
+                self.last_error = std::mem::take(&mut self.trigger_error);
             }
             match sig {
                 FlowSignal::None => {
@@ -700,6 +742,10 @@ impl Session {
         if name.same_name(&self.current_db_cached) {
             return Ok(());
         }
+        if self.instance.resolve_database_name(name)?.is_none() {
+            return Err(SqlError::new(911, 16, 1, format!(
+                "Database '{name}' does not exist. Make sure that the name is entered correctly.")));
+        }
         if self.own_execute && self.transaction.depth() == 1 && !self.transaction.storage_active() && self.conn.is_autocommit() {
             // The module has not written yet.
             self.own_execute = false;
@@ -792,6 +838,13 @@ impl Session {
     }
 
     fn exec_checked_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        let missing = self.missing_procedures(stmt)?;
+        let signal = self.exec_known_stmt(stmt, outputs)?;
+        outputs.extend(missing.into_iter().map(|message| ExecOutput::Message(Box::new(message))));
+        Ok(signal)
+    }
+
+    fn exec_known_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         if let Some(result) = self.exec_divided_write(stmt, outputs) {
             return result;
         }
@@ -924,6 +977,10 @@ impl Session {
             Stmt::Update(upd) => self.exec_update_stmt(upd, outputs),
             Stmt::Delete(del) => self.exec_delete_stmt(del, outputs),
             Stmt::CreateDatabase { name, collation } => {
+                if self.transaction.depth() > 0 {
+                    return Err(SqlError::new(226, 16, 5,
+                        "CREATE DATABASE statement not allowed within multi-statement transaction."));
+                }
                 let collation = collation.as_deref().map(known_collation).transpose()?
                     .unwrap_or_else(pockettsql_types::CollationInfo::server);
                 self.instance.create_database_with(name, collation.name)?;
@@ -940,7 +997,20 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterDatabase { .. } => self.exec_alter_database_stmt(stmt, outputs),
+            Stmt::AlterDatabase { .. } => {
+                if self.transaction.depth() > 0 {
+                    return Err(SqlError::new(226, 16, 6,
+                        "ALTER DATABASE statement not allowed within multi-statement transaction."));
+                }
+                if let Stmt::AlterDatabase { name, .. } = stmt
+                    && !name.eq_ignore_ascii_case("CURRENT") && self.instance.resolve_database_name(name)?.is_none()
+                {
+                    return Err(SqlError::new(5011, 14, 5, format!(
+                        "User does not have permission to alter database '{name}', the database does not exist, or the database is not in a state that allows access checks."))
+                        .followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed.")));
+                }
+                self.exec_alter_database_stmt(stmt, outputs)
+            }
             Stmt::CreateMasterKey { password } => {
                 pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
                 Ok(FlowSignal::None)
@@ -2058,16 +2128,8 @@ impl Session {
                                     disabled,
                                 )?;
                                 if cnt == 0 {
-                                    return Err(SqlError::new(
-                                        4920,
-                                        16,
-                                        1,
-                                        format!(
-                                            "Cannot alter trigger '{}' on table '{}' because it does not exist or you do not have permission.",
-                                            t.display(),
-                                            tbl.display()
-                                        ),
-                                    ));
+                                    return Err(SqlError::new(1088, 16, 119, format!(
+                                        "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", t.display())));
                                 }
                             }
                         } else {
@@ -2188,7 +2250,7 @@ impl Session {
         match stmt {
             Stmt::CreateSequence { name, sql_type, start_with, increment_by, min_value, max_value, cycle, cache } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                let shown = format!("{schema}.{}", name.table_name());
+                let shown = name.display();
                 let (ty, _) = match sql_type {
                     Some(ty) => pockettsql_catalog::resolve_sql_type_alias(&self.conn, ty)?,
                     None => (SqlType::BigInt, None),

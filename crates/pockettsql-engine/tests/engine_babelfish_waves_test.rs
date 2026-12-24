@@ -2178,8 +2178,8 @@ GO
         35100
     );
     assert_eq!(
-        sess.execute_batch("THROW 51000, 'bad state', 300;").unwrap_err().number,
-        35101
+        sess.execute_batch("THROW 51000, 'bad state', 300;").unwrap_err().state,
+        44
     );
     assert_eq!(
         sess.execute_batch("THROW;").unwrap_err().number,

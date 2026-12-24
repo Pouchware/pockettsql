@@ -1894,7 +1894,7 @@ impl Session {
                 .and_then(|()| execute(self, outputs))
                 .and_then(|()| {
                     self.check_attention()?;
-                    if self.transaction.depth() != 1 {
+                    if self.transaction.depth() == 0 {
                         return Err(SqlError::new(3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."));
                     }
                     self.transaction.mark_write();
@@ -1922,7 +1922,12 @@ impl Session {
             session.check_attention()
         });
         match &result {
-            Err(error) if !has_triggers || error.origin == pockettsql_types::error::ErrorOrigin::StorageLock => outputs.truncate(start),
+            Err(error) if error.origin == pockettsql_types::error::ErrorOrigin::StorageLock => outputs.truncate(start),
+            // The module of INSERT ... EXEC has reported its own errors already.
+            Err(_) if !has_triggers => {
+                let reported = outputs.split_off(start);
+                outputs.extend(reported.into_iter().filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))));
+            }
             Err(_) => {}
             Ok(()) => self.transaction.mark_write(),
         }

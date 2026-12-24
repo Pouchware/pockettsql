@@ -580,13 +580,16 @@ fn inline_arguments(
         lower_expr(arg, ctx, scope)?.sql_type.validate_assignment_pair(&param.sql_type)?;
     }
     ctx.drop_params(first);
-    Ok(params.iter().zip(args).map(|(param, arg)| {
+    params.iter().zip(args).map(|(param, arg)| {
         let value = match arg {
             Expr::Null => arg,
-            _ => Expr::Cast { expr: Box::new(arg), sql_type: param.sql_type.clone(), is_try: false },
+            _ => {
+                let (sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, &param.sql_type)?;
+                Expr::Cast { expr: Box::new(arg), sql_type, is_try: false }
+            }
         };
-        (param.name.name_key(), value)
-    }).collect())
+        Ok((param.name.name_key(), value))
+    }).collect()
 }
 
 fn lower_mstvf_table_factor(

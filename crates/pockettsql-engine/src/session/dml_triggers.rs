@@ -225,6 +225,7 @@ impl Session {
             }
         }
 
+        let (eff_ret_ty, _) = resolve_sql_type_alias(&self.conn, return_type)?;
         let prev_proc_id = {
             let mut rt = self.runtime.write();
             let prev = rt.proc_id;
@@ -237,7 +238,7 @@ impl Session {
             &self.runtime,
             &cf.params,
             &final_raw_args,
-            return_type.clone(),
+            eff_ret_ty.clone(),
             self.nestlevel + 1,
             HashMap::new(),
             body,
@@ -245,7 +246,6 @@ impl Session {
         );
         self.runtime.write().proc_id = prev_proc_id;
         let (sig, _) = run_res?;
-        let (eff_ret_ty, _) = resolve_sql_type_alias(&self.conn, return_type)?;
         let ret_val = match sig {
             FlowSignal::Return(Some(v)) => coerce_value(v, &eff_ret_ty)?,
             _ => SqlValue::Null,

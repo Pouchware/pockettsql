@@ -194,7 +194,14 @@ impl State {
     }
 
     pub(super) fn rolled_back_to(&mut self, slot: usize) {
-        self.marks.truncate(slot + 1);
+        let kept = slot + usize::from(!self.hides_same_name(slot));
+        self.marks.truncate(kept);
+    }
+
+    /// A rollback to one of several savepoints with the same name ends it, so
+    /// that the next rollback goes to the one before.
+    pub(super) fn hides_same_name(&self, slot: usize) -> bool {
+        self.marks[..slot].contains(&self.marks[slot])
     }
 }
 
@@ -283,7 +290,7 @@ mod tests {
         assert_eq!(tx.resolve("Outer").unwrap(), RollbackTarget::Mark(1));
         tx.rolled_back_to(1);
         assert_eq!(tx.resolve("later").unwrap_err().number, 6401);
-        assert_eq!(tx.resolve("Outer").unwrap(), RollbackTarget::Mark(1));
+        assert_eq!(tx.resolve("Outer").unwrap(), RollbackTarget::Mark(0));
     }
 
     #[test]

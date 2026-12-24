@@ -28,6 +28,8 @@ pub(super) struct Resources {
     bulk_untrusted: Vec<(&'static str, i64, i64)>,
     /// Sequences that DDL has changed, with their state before the change.
     altered_sequences: Vec<(String, String, String, Option<SequenceState>)>,
+    /// How many statements were open when storage got each user savepoint.
+    mark_boundaries: RefCell<HashMap<usize, u32>>,
 }
 
 // Savepoints use default case-insensitive identifier comparison. The
@@ -1143,6 +1145,15 @@ impl Session {
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
                 self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
                     .map_err(|e| self.map_sqlite_err(e))?;
+                if self.transaction.hides_same_name(slot) {
+                    self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
+                }
+                // The savepoints of the statements that began after the mark
+                // are gone, but a trigger can roll back while they still run.
+                let kept = self.tx_resources.mark_boundaries.borrow().get(&slot).copied().unwrap_or(self.open_boundaries);
+                for _ in kept..self.open_boundaries {
+                    self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
+                }
                 self.transaction.rolled_back_to(slot);
                 let restored = self.restore_table_vars(tv_snap)
                     .and_then(|()| self.purge_retired_temp_storage())
@@ -1157,7 +1168,7 @@ impl Session {
                 let index = self.tx_resources.staged_ops.iter()
                     .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
                     .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
-                self.tx_resources.staged_ops.truncate(index + 1);
+                self.tx_resources.staged_ops.truncate(index + usize::from(!self.transaction.hides_same_name(slot)));
                 self.transaction.rolled_back_to(slot);
             }
             self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
@@ -1957,7 +1968,9 @@ impl Session {
 
     fn create_storage_mark(&self, slot: usize) -> Result<(), SqlError> {
         self.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
-            .map_err(|e| self.map_sqlite_err(e))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        self.tx_resources.mark_boundaries.borrow_mut().insert(slot, self.open_boundaries);
+        Ok(())
     }
 
     fn replay_staged_ops(&self) -> Result<(), SqlError> {

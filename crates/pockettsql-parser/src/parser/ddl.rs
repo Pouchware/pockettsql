@@ -981,7 +981,10 @@ impl<'a> Parser<'a> {
                 columns.push(self.parse_column_def()?);
                 constraints.append(&mut self.column_indexes);
             }
-            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+            // A constraint of the table can follow a column without a comma.
+            if !self.eat_tok(&TokenKind::Comma)
+                && !["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN"].iter().any(|kw| self.check_kw(kw))
+            {
                 break;
             }
         }
@@ -1202,15 +1205,29 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_kw("DEFAULT") {
                 self.parse_column_default(&mut col, None)?;
-            } else if self.eat_kw("PRIMARY") {
+            } else if self.check_kw("PRIMARY") {
+                let saved = self.pos;
+                self.advance();
                 self.expect_kw("KEY")?;
-                col.pk_clustered = self.parse_clustering();
+                let clustered = self.parse_clustering();
+                if self.check_tok(&TokenKind::LParen) {
+                    self.pos = saved;
+                    break;
+                }
+                col.pk_clustered = clustered;
                 col.is_primary_key = true;
                 let (ignore, space) = self.parse_index_constraint_tail()?;
                 col.ignore_dup_key |= ignore;
                 col.pk_data_space = space;
-            } else if self.eat_kw("UNIQUE") {
-                col.uq_clustered = self.parse_clustering().unwrap_or(false);
+            } else if self.check_kw("UNIQUE") {
+                let saved = self.pos;
+                self.advance();
+                let clustered = self.parse_clustering();
+                if self.check_tok(&TokenKind::LParen) {
+                    self.pos = saved;
+                    break;
+                }
+                col.uq_clustered = clustered.unwrap_or(false);
                 col.is_unique = true;
                 let (ignore, space) = self.parse_index_constraint_tail()?;
                 col.ignore_dup_key |= ignore;
@@ -1220,8 +1237,14 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::LParen)?;
                 col.check_expr = Some(self.parse_condition()?);
                 self.expect_tok(&TokenKind::RParen)?;
-            } else if self.eat_kw("FOREIGN") {
+            } else if self.check_kw("FOREIGN") {
+                let saved = self.pos;
+                self.advance();
                 self.expect_kw("KEY")?;
+                if self.check_tok(&TokenKind::LParen) {
+                    self.pos = saved;
+                    break;
+                }
                 self.expect_kw("REFERENCES")?;
                 self.parse_column_reference(&mut col)?;
                 let _ = self.eat_not_for_replication();

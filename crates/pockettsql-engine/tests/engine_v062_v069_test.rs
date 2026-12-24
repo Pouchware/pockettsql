@@ -567,7 +567,7 @@ GO
          END;
 GO
          DECLARE @ph dbo.PhoneType = N'+905551112233';
-         INSERT INTO dbo.CustomersV067 (Phone, Bal) VALUES (dbo.fn_EchoPhone(@ph), CAST(42.5 AS dbo.MoneyAmt));",
+         INSERT INTO dbo.CustomersV067 (Phone, Bal) VALUES (dbo.fn_EchoPhone(@ph), 42.5);",
     )
     .unwrap();
 

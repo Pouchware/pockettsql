@@ -243,6 +243,7 @@ pub(super) fn eval_scalar_udf_on_conn(
         )));
     };
 
+    let (eff_ret_ty, _) = resolve_sql_type_alias(conn, return_type)?;
     let prev_proc_id = {
         let mut rt = runtime.write();
         let prev = rt.proc_id;
@@ -255,7 +256,7 @@ pub(super) fn eval_scalar_udf_on_conn(
         runtime,
         &cf.params,
         raw_args,
-        return_type.clone(),
+        eff_ret_ty.clone(),
         nestlevel,
         HashMap::new(),
         body,
@@ -263,7 +264,6 @@ pub(super) fn eval_scalar_udf_on_conn(
     );
     runtime.write().proc_id = prev_proc_id;
     let (sig, _) = run_res?;
-    let (eff_ret_ty, _) = resolve_sql_type_alias(conn, return_type)?;
     match sig {
         FlowSignal::Return(Some(v)) => {
             let coerced = coerce_value(v, &eff_ret_ty)?;

@@ -1616,8 +1616,13 @@ fn lower_value(
                 Expr::Convert { style, .. } => style.as_deref(),
                 _ => None,
             };
-            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
-            let sql_type = &eff_sql_type;
+            // A conversion takes only system types. The state tells whether the
+            // database has a type with this name.
+            if let SqlType::UserDefined(name) = sql_type {
+                let known = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type).is_ok();
+                return Err(SqlError::new(243, 16, if known { 2 } else { 1 }, format!(
+                    "Type {name} is not a defined system type.")));
+            }
             let inner = lower_expr(input, ctx, scope)?;
             inner.sql_type.validate_explicit_conversion(sql_type)?;
             if *sql_type == SqlType::SqlVariant {

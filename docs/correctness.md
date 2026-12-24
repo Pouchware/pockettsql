@@ -5442,6 +5442,19 @@ Known differences:
 - With an ORDER BY of the query itself the server can choose another index for such a window.
 - `WHERE n <= 10` on the numbers of billions of rows reads all of them. `TOP (10)` does not.
 
+## Recorded answers of the server
+
+The SQL of 798 Babelfish suites (47,108 batches) ran on SQL Server 2022, and the results, types and errors were kept.
+Our answers are compared with that record, not with the output of Babelfish. The first rules that it showed:
+
+- `CREATE VIEW v AS (SELECT 1 + 1)`, with parentheses, gives 4511 too.
+- `CAST` and `CONVERT` take only system types: 243, with state 2 for an alias type and state 1 for an unknown name.
+- With several savepoints of one name, `ROLLBACK TRANSACTION name` ends the last of them, and the next one goes to the
+  savepoint before. What a second rollback to the only savepoint of a name does is not measured yet.
+- A trigger can roll back to a savepoint of the trigger that fired it.
+- `UNIQUE (a DESC)`, `PRIMARY KEY (a)` and `FOREIGN KEY (a)` can follow a column without a comma.
+- The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.
+
 ## Random queries compared with the server
 
 8,000 random queries (joins, `APPLY`, subqueries, grouping sets, windows and set operators, all with

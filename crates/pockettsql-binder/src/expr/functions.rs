@@ -415,13 +415,18 @@ fn lower_call_body(
             Vec::new()
         };
         if skipped.is_empty() && values.iter().all(helpers::is_repeatable) {
-            let mut types: HashMap<String, SqlType> = cf.params.iter().map(|p| (p.name.name_key(), p.sql_type.clone())).collect();
-            let mut subst = cf.params.iter().zip(&values).map(|(p, value)| (p.name.name_key(), Expr::Cast {
-                expr: Box::new(value.clone()), sql_type: p.sql_type.clone(), is_try: false,
-            })).collect();
+            let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
+            let mut types = HashMap::with_capacity(cf.params.len());
+            let mut subst = HashMap::with_capacity(cf.params.len());
+            for (p, value) in cf.params.iter().zip(&values) {
+                let sql_type = system_type(&p.sql_type)?;
+                types.insert(p.name.name_key(), sql_type.clone());
+                subst.insert(p.name.name_key(), Expr::Cast { expr: Box::new(value.clone()), sql_type, is_try: false });
+            }
+            let returned = system_type(return_type)?;
             if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types) {
                 ctx.drop_params(first);
-                let result = Expr::Cast { expr: Box::new(value), sql_type: return_type.clone(), is_try: false };
+                let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
                 return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
             }
         }
@@ -632,6 +637,7 @@ fn lower_call_body(
     let positions: &[(usize, SqlType)] = match fn_upper.as_str() {
         "REPLICATE" | "LEFT" | "RIGHT" => &[(1, SqlType::Int)],
         "CHOOSE" => &[(0, SqlType::Int)],
+        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" => &[(0, SqlType::Int), (1, SqlType::Int)],
         "STR" => &[(0, SqlType::Float), (1, SqlType::Int), (2, SqlType::Int)],
         "ATN2" | "POWER" | "LOG" => &[(1, SqlType::Float)],
         name if name.ends_with("FROMPARTS") => &const { [
@@ -643,6 +649,12 @@ fn lower_call_body(
     for (at, target) in positions {
         if let Some(ty) = arg_types.get(*at) {
             ty.validate_assignment_pair(target)?;
+        }
+    }
+    if fn_upper.ends_with("FROMPARTS") || matches!(fn_upper.as_str(), "OBJECT_NAME" | "OBJECT_SCHEMA_NAME") {
+        for (sql, ty) in arg_sqls.iter_mut().zip(arg_types.iter_mut()).filter(|(_, ty)| !ty.widens_integer_to(&SqlType::Int) && **ty != SqlType::Null) {
+            *sql = super::convert_sql(std::mem::take(sql), ty, &SqlType::Int);
+            *ty = SqlType::Int;
         }
     }
     let refused = match fn_upper.as_str() {

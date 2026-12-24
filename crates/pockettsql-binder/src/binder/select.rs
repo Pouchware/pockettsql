@@ -44,11 +44,25 @@ fn last_slot(sql: &str) -> usize {
     last
 }
 
+/// `(SELECT ...)` as a whole statement is the query itself, so that its
+/// columns without a name stay without one.
+fn without_outer_parentheses(stmt: &SelectStmt) -> &SelectStmt {
+    match &stmt.body {
+        SetExpr::Parenthesized(inner)
+            if stmt.ctes.is_empty() && stmt.xml_namespaces.is_empty() && stmt.order_by.is_empty()
+                && stmt.offset.is_none() && stmt.for_json.is_none() && stmt.for_xml.is_none()
+                && stmt.max_recursion.is_none() && stmt.query_hints == Default::default() =>
+            without_outer_parentheses(inner),
+        _ => stmt,
+    }
+}
+
 pub fn bind_select_into(
     stmt: &SelectStmt,
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<(BoundQuery, Option<CopiedIdentity>), SqlError> {
+    let stmt = without_outer_parentheses(stmt);
     let mut ctx = BindContext::new(conn, vars);
     let mut bound = lower_select(stmt, &mut ctx, vars.rowcount_limit())?;
     ctx.drop_params(last_slot(&bound.sql));

@@ -6048,3 +6048,14 @@ Measured on SQL Server 2022 (set q125).
   with the alias of an outer table now has another name in SQL.
 - The identity values that a trigger used stay used when a later statement of
   the trigger fails, and also those of the statement that fired it.
+
+## `@@ERROR` and row counts after an error in TRY
+
+Measured on SQL Server 2022 (sets q126 and q127).
+
+- The number of an error that ended a trigger is in `@@ERROR` for the first
+  statement of CATCH only, as with any other error. It lasted one statement
+  more.
+- A SELECT that fails in TRY after it sent its columns reports 0 rows, also
+  when rows were sent. So does a write that fails with 3930 in TRY. With
+  NOCOUNT ON there is no count.

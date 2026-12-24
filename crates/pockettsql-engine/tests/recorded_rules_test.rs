@@ -1775,3 +1775,37 @@ fn a_failed_trigger_has_used_identity_values() {
         assert_eq!(run(&mut s, "INSERT k(q) VALUES(10) SELECT MAX(id) FROM k"), own, "{sql}");
     }
 }
+
+#[test]
+fn the_error_of_a_failed_trigger_lasts_for_one_statement() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE p(id int PRIMARY KEY, x int) INSERT p VALUES(1,1)",
+        "CREATE TRIGGER t0 ON p AFTER UPDATE AS BEGIN IF EXISTS(SELECT 1 FROM inserted WHERE x=4) THROW 50001,'t',1; \
+            IF EXISTS(SELECT 1 FROM inserted WHERE x=6) BEGIN RAISERROR('no',16,1) ROLLBACK END END",
+    ] {
+        run(&mut s, sql);
+    }
+    for (value, number) in [(4, 50001), (6, 50000)] {
+        let sql = format!("BEGIN TRY UPDATE p SET x={value} END TRY BEGIN CATCH SELECT @@ERROR SELECT @@ERROR END CATCH SELECT @@ERROR");
+        assert_eq!(run(&mut s, &sql).split([';', '|', '/', '\n']).map(str::trim).filter(|v| !v.is_empty()).collect::<Vec<_>>(),
+            [number.to_string().as_str(), "0", "0"], "{sql}");
+    }
+}
+
+#[test]
+fn a_failed_statement_in_try_reports_no_rows() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE p(id int PRIMARY KEY, s varchar(9)) INSERT p VALUES(1,'1'),(2,'x')");
+    let counts = |s: &mut Session, sql: &str| -> Vec<u64> {
+        s.execute_batch(sql).unwrap().iter().filter_map(|o| match o {
+            ExecOutput::RowCount { count, .. } => Some(*count),
+            _ => None,
+        }).collect()
+    };
+    for select in ["SELECT CAST('a' AS int)", "SELECT 1/0", "SELECT CAST(s AS int) FROM p ORDER BY id"] {
+        let sql = format!("BEGIN TRY {select} END TRY BEGIN CATCH DECLARE @i int END CATCH");
+        assert_eq!(counts(&mut s, &sql), [0], "{sql}");
+        assert_eq!(counts(&mut s, &format!("SET NOCOUNT ON {sql} SET NOCOUNT OFF")), [0u64; 0], "{sql}");
+    }
+}

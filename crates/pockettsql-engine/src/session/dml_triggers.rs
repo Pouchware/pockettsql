@@ -1260,7 +1260,9 @@ impl Session {
             }
         }
 
-        self.trigger_error = std::mem::take(&mut self.last_error);
+        // The error of a trigger that fails is the one of the statement itself.
+        let last_error = std::mem::take(&mut self.last_error);
+        self.trigger_error = if trig_res.is_ok() { last_error } else { 0 };
         self.rowcount = entry_count;
         self.trancount_shown = counted;
         self.nested_write = nested_write;

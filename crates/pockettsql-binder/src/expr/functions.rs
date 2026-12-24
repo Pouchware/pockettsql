@@ -1156,7 +1156,12 @@ fn lower_call_body(
             let fallback = if replacement != target && *replacement != SqlType::Null {
                 let idx = ctx.push_param(SqlValue::String(target.serialize_spec()));
                 let source = conversion_source(replacement, target);
-                format!("tsql_convert(?{idx}, {}, 0, 0{source})", arg_sqls[1])
+                let value = match &args[0] {
+                    FunctionArg::Expr(first) if target.is_ansi() && replacement.is_string() && !replacement.is_ansi() =>
+                        format!("tsql_fit({}, {})", arg_sqls[1], helpers::code_page(first, ctx)),
+                    _ => arg_sqls[1].clone(),
+                };
+                format!("tsql_convert(?{idx}, {value}, 0, 0{source})")
             } else {
                 arg_sqls[1].clone()
             };
@@ -1914,6 +1919,10 @@ fn lower_call_body(
                 // The result is never a negative zero.
                 "CEILING" if ty == SqlType::Float => format!("(CEIL({args}) + 0.0)"),
                 "CEILING" => format!("CEIL({args})"),
+                "ROUND" if matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. }) => {
+                    let mode = if arg_sqls.len() == 2 { ", 0" } else { "" };
+                    format!("tsql_round({args}{mode}, {})", ty.precision_and_scale().0)
+                }
                 "ROUND" => format!("tsql_round({args})"),
                 "POWER" => format!("tsql_power({args})"),
                 _ => format!("{fn_upper}({args})"),

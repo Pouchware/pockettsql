@@ -2,6 +2,7 @@
 //! SQL Server refuses such a query, so check it before it is lowered.
 use pockettsql_types::collation::Name;
 use super::group_windows::children;
+use super::select::exprs_match_group;
 use super::*;
 use pockettsql_parser::WindowSpec;
 
@@ -147,6 +148,13 @@ pub(super) fn parts(e: &mut Expr) -> Vec<&mut Expr> {
     children(e)
 }
 
+/// Whether the keys hold every column that the expression reads.
+pub(super) fn computes(keys: &[&Expr], e: &mut Expr) -> bool {
+    keys.iter().any(|key| exprs_match_group(key, e))
+        || !matches!(e, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_))
+            && parts(e).into_iter().all(|part| computes(keys, part))
+}
+
 fn takes_datepart(name: &str) -> bool {
     ["DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATENAME", "DATETRUNC", "DATE_BUCKET"]
         .iter().any(|f| name.same_name(f))
@@ -154,6 +162,52 @@ fn takes_datepart(name: &str) -> bool {
 
 pub(super) fn has_aggregate(e: &mut Expr) -> bool {
     is_aggregate(e) || parts(e).into_iter().any(has_aggregate)
+}
+
+/// STRING_AGG cannot merge the groups of ROLLUP, CUBE or GROUPING SETS. A
+/// DISTINCT aggregate makes the server compute every group from the rows. Several
+/// of them in one query need orders that one sort can meet.
+pub(super) fn check_text_aggregates(body: &SetExpr, order_by: &[OrderByExpr]) -> Result<(), SqlError> {
+    let q = match body {
+        SetExpr::Query(q) => q,
+        SetExpr::SetOp { left, right, .. } => {
+            check_text_aggregates(left, &[])?;
+            return check_text_aggregates(right, &[]);
+        }
+        _ => return Ok(()),
+    };
+    fn collect(e: &mut Expr, found: &mut Vec<Vec<OrderByExpr>>, from_rows: &mut bool) {
+        if let Expr::FunctionCall { name, distinct, over: None, within_group, .. } = e && name.parts.len() == 1 {
+            let is = |function: &str| name.table_name().same_name(function);
+            if is("STRING_AGG") {
+                found.push(within_group.clone().unwrap_or_default());
+            }
+            *from_rows |= *distinct && !is("MIN") && !is("MAX");
+        }
+        for part in parts(e) {
+            collect(part, found, from_rows);
+        }
+    }
+    let mut orders = Vec::new();
+    let mut from_rows = false;
+    let items = q.projection.iter().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    for e in items.chain(&q.having).chain(order_by.iter().map(|o| &o.expr)) {
+        collect(&mut e.clone(), &mut orders, &mut from_rows);
+    }
+    if !from_rows && !orders.is_empty() && q.group_by_sets.as_ref().is_some_and(|sets| sets.len() > 1) {
+        return Err(SqlError::new(8710, 16, 1, "Aggregate functions that are used with CUBE, ROLLUP, or GROUPING SET queries must provide for the merging of subaggregates. To fix this problem, remove the aggregate function or write the query using UNION ALL over GROUP BY clauses."));
+    }
+    let longest = orders.iter().max_by_key(|order| order.len()).cloned().unwrap_or_default();
+    let fits = |order: &Vec<OrderByExpr>| order.iter().zip(&longest)
+        .all(|(a, b)| a.asc == b.asc && exprs_match_group(&a.expr, &b.expr));
+    if orders.iter().all(fits) {
+        return Ok(());
+    }
+    Err(SqlError::new(8711, 16, 1,
+        "Multiple ordered aggregate functions in the same scope have mutually incompatible orderings."))
 }
 
 /// GROUP BY ALL makes the groups before WHERE. Only the aggregates see the

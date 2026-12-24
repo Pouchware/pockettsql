@@ -503,13 +503,17 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("").trim();
                 if let Ok(d) = SqlDecimal::parse(s) {
-                    Ok(Value::Text(round_exact(d, i64::from(digits), trunc)?.to_string()))
+                    let rounded = round_exact(d, i64::from(digits), trunc)?;
+                    if ctx.len() > 3 && rounded.unscaled.unsigned_abs() >= 10_u128.pow(ctx.get(3)?) {
+                        return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type numeric."));
+                    }
+                    Ok(Value::Text(rounded.to_string()))
                 } else {
                     let f: f64 = s.parse().map_err(|_| rusqlite::Error::UserFunctionError("Invalid number in ROUND".into()))?;
-                    Ok(Value::Real(round_f64(f, digits, trunc) + 0.0))
+                    Ok(Value::Real(round_f64(f, digits, trunc)))
                 }
             }
-            ValueRef::Real(f) => Ok(Value::Real(round_f64(f, digits, trunc) + 0.0)),
+            ValueRef::Real(f) => Ok(Value::Real(round_f64(f, digits, trunc))),
             _ => Ok(Value::Null),
         }
     })?;
@@ -2248,6 +2252,9 @@ fn round_exact(mut d: SqlDecimal, digits: i64, truncate: bool) -> rusqlite::Resu
 }
 
 pub(super) fn round_f64(f: f64, digits: i32, trunc: bool) -> f64 {
+    if f == 0.0 {
+        return f;
+    }
     let scale = 10_f64.powi(digits);
     if !scale.is_finite() || scale == 0.0 {
         return if digits < 0 { 0.0 } else { f };
@@ -2257,8 +2264,14 @@ pub(super) fn round_f64(f: f64, digits: i32, trunc: bool) -> f64 {
         // The requested quantum is already below a representable increment.
         return f;
     }
-    let rounded = if trunc { shifted.trunc() } else { shifted.round() };
-    rounded / scale
+    // 2.675 is stored as 2.67499…, and only the product is 267.5. The server
+    // rounds the stored number, so take the step back that the product made.
+    let above = digits > 0 && f.abs().mul_add(scale, -shifted.abs()) < 0.0;
+    let size = shifted.abs();
+    let down = above && if trunc { size.fract() == 0.0 } else { size.fract() == 0.5 };
+    let rounded = if trunc { size.trunc() - f64::from(down) } else if down { size.trunc() } else { size.round() };
+    // Only a rounding, and no cut, to tens or more keeps the sign of a zero.
+    if rounded == 0.0 && (trunc || digits >= 0) { 0.0 } else { (rounded / scale).copysign(f) }
 }
 
 /// The binder supplies the comparison domain. Never infer numeric

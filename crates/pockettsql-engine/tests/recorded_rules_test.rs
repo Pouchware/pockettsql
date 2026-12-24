@@ -894,3 +894,79 @@ fn a_range_of_a_pattern_follows_the_order_of_the_collation() {
         assert_eq!(run(&mut s, &sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn string_agg_needs_one_group_level_and_one_order() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE o (id int, cid int, s varchar(9)); INSERT o VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')");
+    let agg = |order: &str| format!("STRING_AGG(s, ',') WITHIN GROUP (ORDER BY {order})");
+    for (items, groups, expected) in [
+        (agg("id"), "GROUP BY ROLLUP (cid)", "E8710.1"), ("STRING_AGG(s, ',')".to_owned(), "GROUP BY ROLLUP (cid)", "E8710.1"),
+        (agg("id"), "GROUP BY GROUPING SETS ((cid), ())", "E8710.1"), (agg("id"), "GROUP BY GROUPING SETS (())", "a,b,c"),
+        (format!("{}, COUNT(DISTINCT s)", agg("id")), "GROUP BY ROLLUP (cid) ORDER BY 1", "a,b 2;a,b,c 3;c 1"),
+        (format!("{}, MAX(DISTINCT s)", agg("id")), "GROUP BY ROLLUP (cid)", "E8710.1"),
+        (format!("{}, {}", agg("id"), agg("id DESC")), "", "E8711.1"), (format!("{}, {}", agg("cid"), agg("id")), "", "E8711.1"),
+        (format!("{}, {}", agg("cid"), agg("cid, id")), "", "a,b,c a,b,c"), (format!("{}, {}", agg("id"), agg("o.id")), "", "a,b,c a,b,c"),
+        (format!("{}, (SELECT {} FROM o)", agg("id"), agg("id DESC")), "", "a,b,c c,b,a"),
+        (agg("id"), "HAVING STRING_AGG(s, ',') WITHIN GROUP (ORDER BY id DESC) <> ''", "E8711.1"),
+    ] {
+        let sql = format!("SELECT {items} FROM o {groups}");
+        assert_eq!(run(&mut s, &sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn each_bound_of_between_has_its_own_order() {
+    let mut s = session();
+    // A hyphen has almost no weight in nvarchar text.
+    for (condition, expected) in [
+        ("BETWEEN '' AND N'-3.10'", "1"), ("BETWEEN N'' AND '-3.10'", "0"), ("NOT BETWEEN '' AND N'-3.10'", "0"), ("BETWEEN '' AND '-3.10'", "0"),
+        ("BETWEEN N'-1' AND N'-3'", "1"),
+    ] {
+        assert_eq!(run(&mut s, &format!("SELECT CASE WHEN '15/06' {condition} THEN 1 ELSE 0 END")), expected, "{condition}");
+    }
+    let (date, noon) = ("CAST('2023-12-31' AS date)", "CAST('2023-12-31T12:00:00' AS datetime2)");
+    for (value, low, high, expected) in [
+        (date, "'2023-12-31T23:59:59'", noon, "1"), (date, noon, "'2023-12-31T23:59:59'", "0"),
+        ("'2023-12-31T23:59:59'", date, noon, "0"), ("CAST(1 AS bit)", "'5'", "5", "1"),
+    ] {
+        assert_eq!(run(&mut s, &format!("SELECT CASE WHEN {value} BETWEEN {low} AND {high} THEN 1 ELSE 0 END")), expected, "{value} {low} {high}");
+    }
+}
+
+#[test]
+fn a_grouping_key_that_other_keys_hold_is_computed_from_them() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE o (id int, a int, city varchar(9), n varchar(9)); INSERT o VALUES (1, 1, 'p', 'x'), (2, NULL, NULL, 'y')");
+    for (sql, expected) in [
+        ("SELECT ISNULL(a, 0) k, COUNT(*) c FROM o GROUP BY ROLLUP (a, ISNULL(a, 0)) ORDER BY 2, 1", "0 1;0 1;1 1;1 1;0 2"),
+        ("SELECT a + 1 k, GROUPING(a) g, COUNT(*) c FROM o GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2", "NULL 0 1;NULL 1 1;NULL 1 1;2 0 1"),
+        // `n` is no key, so the group holds the value of the whole expression.
+        ("SELECT city, COALESCE(city, n) k FROM o GROUP BY GROUPING SETS ((city), (COALESCE(city, n))) ORDER BY 1, 2", "NULL NULL;NULL p;NULL y;p NULL"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn round_reads_the_stored_float() {
+    let mut s = session();
+    for (value, expected) in [
+        ("ROUND(2.675e0, 2)", "2.67"), ("ROUND(0.5e0 * 99.99, 2)", "49.99"), ("ROUND(-9.5415e0, 3)", "-9.541"), ("ROUND(0.15e0, 1)", "0.1"),
+        ("ROUND(2.5e0, 0)", "3"), ("ROUND(0.125e0, 2)", "0.13"), ("ROUND(8.7e0, 1, 1)", "8.6"), ("ROUND(25e0, -1)", "30"),
+        ("ROUND(99.99, 0)", "E8115.2"), ("ROUND(99.94, 1)", "99.90"),
+    ] {
+        assert_eq!(run(&mut s, &format!("SELECT {value}")), expected, "{value}");
+    }
+}
+
+#[test]
+fn a_replacement_and_a_literal_take_their_type() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE o (v varchar(9), m decimal(10, 2)); INSERT o VALUES (NULL, 1)");
+    assert_eq!(run(&mut s, "SELECT ISNULL(v, N'\u{130}zmir') + N'!' FROM o"), "Izmir!");
+    for (divisor, expected) in [("NULLIF(-1, 0)", "14 6"), ("NULLIF(70000, 0)", "16 8"), ("COALESCE(7, 0)", "14 6"), ("ABS(7)", "21 13")] {
+        let sql = format!("SELECT SQL_VARIANT_PROPERTY(m / {divisor}, 'Precision'), SQL_VARIANT_PROPERTY(m / {divisor}, 'Scale') FROM o");
+        assert_eq!(run(&mut s, &sql), expected, "{divisor}");
+    }
+}

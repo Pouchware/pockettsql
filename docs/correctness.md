@@ -5704,11 +5704,31 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
   nothing. A range follows the order of the collation, and nvarchar text with a
   `SQL_` collation has the Windows order.
 
+- `STRING_AGG` with several grouping sets gives 8710, unless the query also has a
+  `DISTINCT` aggregate other than `MIN` and `MAX`. Two of them in one query
+  give 8711 unless the order of one starts with the order of the other.
+- `BETWEEN` compares the value with each bound on its own, with the type and the
+  order of that pair: `CAST('2023-12-31' AS date) BETWEEN '2023-12-31T23:59:59'
+  AND <datetime2>` is true, because the text becomes a date.
+- `ROUND` of a float rounds the exact stored value: 2.675 gives 2.67.
+- A grouping key that other keys hold is computed from them. With
+  `ROLLUP (a, ISNULL(a, 0))` the total shows 0 and not NULL.
+- `ISNULL` converts an nvarchar replacement to the code page of a varchar value.
+- `NULLIF` and `COALESCE` give a literal the number of its digits as precision in
+  decimal arithmetic.
+
+About 7,000 random queries over three joined tables (joins, APPLY, groups,
+windows, set operators, writes with OUTPUT) gave the same values, except which of
+several equal texts (`Open`, `open`) a group shows, the order of equal rows in
+`STRING_AGG`, and the last digit of a float.
+
 Known differences: a missing column in a CHECK constraint is caught as 207, not
 1750; two `PRIMARY KEY` clauses on one column are accepted; a column name in a
 default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
 102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
-instead of 4913; message 2724 with severity 0 is not sent; a range also matches
+instead of 4913; 8710 and 8711 also come where a WHERE clause that is never true lets
+the server drop the aggregate; `INSERT` computes a column that is not
+persisted, so its error comes earlier; message 2724 with severity 0 is not sent; a range also matches
 letters outside ASCII in varchar text with a UTF-8 collation; 3621 does not follow
 2812 in a trigger; `sp_unbindrule` is missing.
 

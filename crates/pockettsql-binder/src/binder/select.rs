@@ -417,6 +417,8 @@ fn lower_select(
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
     ctx.limit_recursion(stmt.max_recursion);
+    // Before the binder gives an order to the aggregates that have none.
+    grouping::check_text_aggregates(&stmt.body, &stmt.order_by)?;
     let grouped;
     let stmt = if let SetExpr::Query(q) = &stmt.body
         && q.group_all && let Some((query, order_by)) = grouping::with_empty_groups(q, &stmt.order_by, ctx)?
@@ -1068,8 +1070,12 @@ fn expr_has_grouping(e: &Expr) -> bool {
 
 /// A grouping branch has two domains. Row predicates and aggregate inputs
 /// see source values. Projection and HAVING see NULL for omitted keys.
+///
+/// A key that other keys compute is not read from the group: `a + 1` is NULL
+/// where `a` is left out, and has its value where only `a` is a key.
 pub(crate) struct Grouping {
     keys: Vec<(Expr, bool)>,
+    computed: Vec<bool>,
 }
 
 impl Grouping {
@@ -1079,7 +1085,19 @@ impl Grouping {
                 let omitted = !active.iter().any(|item| exprs_match_group(item, key));
                 (key.clone(), omitted)
             }).collect(),
+            computed: all.iter().enumerate().map(|(at, key)| {
+                let others: Vec<&Expr> = all.iter().enumerate()
+                    .filter(|(other, item)| *other != at && !exprs_match_group(item, key)).map(|(_, item)| item).collect();
+                grouping::computes(&others, &mut key.clone())
+            }).collect(),
         }
+    }
+
+    /// Whether the expression is a key that this branch leaves out, or a key
+    /// that it reads from the group as a whole.
+    pub(crate) fn replaced(&self, expr: &Expr) -> Option<bool> {
+        let at = self.keys.iter().position(|(key, _)| exprs_match_group(key, expr))?;
+        (!self.computed[at]).then_some(self.keys[at].1)
     }
 
     pub(crate) fn omitted(&self, expr: &Expr) -> Option<bool> {

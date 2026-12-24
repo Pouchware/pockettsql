@@ -11,12 +11,21 @@ use pockettsql_types::collation::Name;
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
     108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
-    264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
+    264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 425, 426, 529, 1013, 1015, 1033, 4104, 4108, 4109, 4187, 8101, 8102, 8116, 8117, 8120,
     8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 1060, 6506, 10743, 10760, 16948,
 ];
 
+/// Errors of the plan of a statement. The server makes no plan where a name or
+/// a type is wrong, nor for a module that it only creates.
+const PLAN_ERRORS: &[i32] = &[8710, 8711];
+
+/// Errors after which the server does not read the rest of the batch.
+const LAST_ERRORS: &[i32] = &[334, 425, 426, 4187, 8710, 8711];
+
 /// What the check of one batch or module knows and finds out.
 pub(super) struct Compiled {
+    /// The module is only created and does not run.
+    created: bool,
     variables: HashMap<String, SqlType>,
     /// Parameters and variables so far.
     declared: usize,
@@ -123,7 +132,7 @@ impl Session {
                 }
             }
         }
-        self.check_compiled(body, parameter_types(parameters), true, schema).map(drop)
+        self.check_compiled(body, parameter_types(parameters), true, schema, true).map(drop)
             .map_err(|error| error.in_module(Some(name.table_name().into())))
     }
 
@@ -233,7 +242,7 @@ impl Session {
                 return Ok(());
             }
         }
-        if !self.check_compiled(statements, parameters, temps, schema)? {
+        if !self.check_compiled(statements, parameters, temps, schema, false)? {
             self.known_texts.borrow_mut().keys.insert(key);
         }
         Ok(())
@@ -243,7 +252,7 @@ impl Session {
     /// where the result depends on temporary tables.
     fn check_compiled(
         &self, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>, temps: bool,
-        schema: Option<&str>,
+        schema: Option<&str>, created: bool,
     ) -> Result<bool, SqlError> {
         // A log only has statements that ran.
         if self.archiving_suppressed && self.replication_suppressed {
@@ -257,7 +266,7 @@ impl Session {
                 variables.insert(name.trim_start_matches('@').name_key(), ty);
             }
         }
-        let compiled = Compiled { variables, declared, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
+        let compiled = Compiled { created, variables, declared, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
         let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
         let mut errors = Vec::new();
         self.check_statements(statements, &mut errors);
@@ -348,10 +357,18 @@ impl Session {
 
     /// Bind a statement when all its tables exist.
     fn check(&self, stmt: &Stmt, bind: impl FnOnce() -> Result<(), SqlError>, errors: &mut Vec<SqlError>) {
+        if errors.iter().any(|error| LAST_ERRORS.contains(&error.number)) {
+            return;
+        }
         let reads = stmt.reads();
         if reads.scopes.iter().flat_map(|scope| &scope.tables).all(|table| self.resolves(table.name))
             && let Err(mut error) = bind()
-            && COMPILE_ERRORS.contains(&error.number)
+            && if PLAN_ERRORS.contains(&error.number) {
+                errors.is_empty() && self.compiled.borrow().as_ref().is_some_and(|compiled| !compiled.created)
+            } else {
+                // The number of values is only compared while nothing is wrong.
+                COMPILE_ERRORS.contains(&error.number) && (error.number != 213 || errors.is_empty())
+            }
         {
             self.adapt_to_version(&mut error);
             errors.push(self.every_unknown_type(stmt, error));

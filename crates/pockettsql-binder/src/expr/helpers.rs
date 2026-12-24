@@ -904,9 +904,13 @@ pub(super) fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
 /// Literal integers contribute their own precision when combined with a
 /// decimal. Explicitly typed INT expressions contribute all ten digits.
 fn decimal_operand(expr: &Expr, ty: &SqlType, parameterized: bool) -> (i32, i32) {
-    if !parameterized && *ty == SqlType::Int
-        && let Some(digits) = literal_digits(expr)
-    {
+    // NULLIF and COALESCE return the literal as it is.
+    let value = match expr {
+        Expr::FunctionCall { name, args, over: None, .. } if ["NULLIF", "COALESCE"].iter().any(|f| name.table_name().same_name(f)) =>
+            if let Some(FunctionArg::Expr(first)) = args.first() { first } else { expr },
+        _ => expr,
+    };
+    if !parameterized && ty.is_integer() && let Some(digits) = literal_digits(value) {
         return (digits, 0);
     }
     ty.precision_and_scale()

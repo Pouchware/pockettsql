@@ -659,13 +659,16 @@ fn lower_value(
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
     pockettsql_types::stack::check()?;
-    if ctx.grouping.as_ref().and_then(|group| group.omitted(expr)) == Some(true) {
+    if let Some(omitted) = ctx.grouping.as_ref().and_then(|group| group.replaced(expr)) {
         // Bind once against input scope to keep type, errors and placeholders.
         // SQLite's lazy CASE suppresses evaluation of the absent key.
         let group = ctx.grouping.take();
         let source = lower_expr(expr, ctx, scope);
         ctx.grouping = group;
         let source = source?;
+        if !omitted {
+            return Ok(source);
+        }
         return Ok(BoundExpr {
             sql: format!("CASE WHEN 0 THEN {} END", source.sql),
             sql_type: source.sql_type,
@@ -1405,11 +1408,25 @@ fn lower_value(
             high,
             negated,
         } => {
+            let first = ctx.params.len();
             let v = lower_expr(expr, ctx, scope)?;
             let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
             for (text, bound, operator) in [(low, &lo, "greater than or equal to"), (high, &hi, "less than or equal to")] {
                 check_compared((expr, &v.sql_type), (text, &bound.sql_type), operator)?;
+            }
+            // Each bound converts and orders the value by its own type.
+            let ansi = |ty: &SqlType| ty.is_string() && !is_unicode(ty);
+            let kind = |ty: &SqlType| (std::mem::discriminant(ty), ty.is_integer());
+            let differs = ![&lo, &hi].iter().any(|bound| bound.sql_type == SqlType::Null)
+                && kind(&lo.sql_type) != kind(&hi.sql_type) && !(lo.sql_type.is_integer() && hi.sql_type.is_integer())
+                && !(ansi(&lo.sql_type) && ansi(&hi.sql_type));
+            if differs || ansi(&v.sql_type) && [&lo, &hi].iter().any(|bound| is_unicode(&bound.sql_type)) {
+                ctx.drop_params(first);
+                let compare = |op, bound: &Expr| Box::new(Expr::BinaryOp { op, left: expr.clone(), right: Box::new(bound.clone()) });
+                let both = Expr::BinaryOp { op: BinaryOp::And, left: compare(BinaryOp::Ge, low), right: compare(BinaryOp::Le, high) };
+                let both = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(both) } } else { both };
+                return lower_expr(&both, ctx, scope);
             }
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];

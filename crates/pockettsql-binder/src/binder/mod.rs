@@ -29,7 +29,7 @@ mod describe;
 mod dml;
 mod from;
 pub use from::{function_arguments, is_value_rowset};
-mod group_windows;
+pub(crate) mod group_windows;
 mod indexed_views;
 mod management_functions;
 mod module_names;

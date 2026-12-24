@@ -51,6 +51,9 @@ pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
             }
         }
         Stmt::Merge(_) => return Err(err_443("MERGE")),
+        Stmt::BeginTran { .. } => return Err(err_443("BEGIN TRANSACTION")),
+        Stmt::CommitTran { .. } => return Err(err_443("COMMIT TRANSACTION")),
+        Stmt::RollbackTran { .. } => return Err(err_443("ROLLBACK TRANSACTION")),
         Stmt::TruncateTable { .. } => return Err(err_443("TRUNCATE TABLE")),
         Stmt::If {
             then_branch,
@@ -77,10 +80,11 @@ pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
 }
 
 pub(super) fn validate_function_body(stmts: &[Stmt]) -> Result<(), SqlError> {
-    for s in stmts {
-        validate_function_stmt(s)?;
+    let mut errors = stmts.iter().filter_map(|s| validate_function_stmt(s).err());
+    match errors.next() {
+        Some(first) => Err(errors.fold(first, SqlError::followed_by)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn build_columns_updated_entry(

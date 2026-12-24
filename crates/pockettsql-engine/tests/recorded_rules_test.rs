@@ -108,6 +108,26 @@ fn every_reader_of_date_text_follows_the_same_rules() {
     assert_eq!(run(&mut s, "DECLARE @d date = '12, Apr, 2024'; SELECT @d"), "E241.1");
 }
 
+#[test]
+fn a_stored_column_refuses_conversions_that_depend_on_the_session() {
+    let mut s = session();
+    for (value, stored) in [
+        ("CAST(CAST('01-01-2012' AS sql_variant) AS varchar(10))", false), ("CAST(CAST('01:01' AS datetime) AS nchar(10))", false),
+        ("CAST(CAST('01-01-2012' AS varchar(10)) AS datetime2)", false), ("CAST(CAST('01-01-2012' AS date) AS datetime)", false),
+        ("CONVERT(varchar(30), a, 101)", true), ("CONVERT(varchar(30), a, 107)", false), ("CONVERT(varchar(30), a)", false),
+    ] {
+        let found = run(&mut s, &format!("CREATE TABLE c (a DATETIME, b AS {value} PERSISTED); DROP TABLE c"));
+        assert_eq!(found.starts_with("E4936"), !stored, "{value}: {found}");
+    }
+}
+
+#[test]
+fn a_function_has_no_transaction() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "CREATE FUNCTION f() RETURNS int AS BEGIN BEGIN TRANSACTION RETURN 1 END"), "E443.15");
+    assert_eq!(run(&mut s, "CREATE VIEW v AS SELECT nothing_known(1) AS a"), "E195.10");
+}
+
 /// Type, style, text and result of conversions that ran on SQL Server 2022.
 #[test]
 fn text_converts_to_dates_as_recorded() {

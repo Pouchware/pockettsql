@@ -1515,20 +1515,6 @@ CREATE VIEW __view_sys_fulltext_catalogs AS
 SELECT fulltext_catalog_id, name, is_default FROM __sys_fulltext_catalogs;
 
 DROP VIEW IF EXISTS __view_sys_spt_tablecollations_view;
-CREATE VIEW __view_sys_spt_tablecollations_view AS
-SELECT
-    c.object_id AS object_id,
-    o.schema_id AS schema_id,
-    c.column_id AS colid,
-    c.name AS name,
-    tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_28,
-    tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_90,
-    tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_100,
-    c.collation_name AS collation_28,
-    c.collation_name AS collation_90,
-    c.collation_name AS collation_100
-FROM __sys_columns c
-INNER JOIN __sys_tables o ON o.object_id = c.object_id;
 
 DROP VIEW IF EXISTS __view_sys_fulltext_indexes;
 CREATE VIEW __view_sys_fulltext_indexes AS

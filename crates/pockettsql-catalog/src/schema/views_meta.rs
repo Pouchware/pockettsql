@@ -14,7 +14,6 @@ const NV256: SqlType = SqlType::NVarChar(Some(256));
 const NV260: SqlType = SqlType::NVarChar(Some(260));
 const NV4000: SqlType = SqlType::NVarChar(Some(4000));
 const NVMAX: SqlType = SqlType::NVarChar(None);
-const V128: SqlType = SqlType::VarChar(Some(128));
 const CH2: SqlType = SqlType::Char(2);
 const CH1: SqlType = SqlType::Char(1);
 const VB85: SqlType = SqlType::VarBinary(Some(85));
@@ -544,12 +543,6 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("context_info", SqlType::Binary(128), false), ("sql_handle", SqlType::Binary(20), false),
             ("stmt_start", INT, false), ("stmt_end", INT, false), ("request_id", INT, false),
             ("page_resource", SqlType::VarBinary(Some(8)), true),
-        ])),
-        ("SYS", "SPT_TABLECOLLATIONS_VIEW") | ("DBO", "SPT_TABLECOLLATIONS_VIEW") => Some(view("__view_sys_spt_tablecollations_view", &[
-            ("object_id", INT, false), ("schema_id", INT, false), ("colid", INT, false),
-            ("name", V128, false), ("tds_collation_28", SqlType::Binary(5), true),
-            ("tds_collation_90", SqlType::Binary(5), true), ("tds_collation_100", SqlType::Binary(5), true),
-            ("collation_28", NV128, true), ("collation_90", NV128, true), ("collation_100", NV128, true),
         ])),
         ("SYS", "DM_EXEC_SESSIONS") => Some(view("__view_sys_dm_exec_sessions", &[
             ("session_id", SMALLINT, false), ("login_time", DT, false), ("host_name", NV128, true),

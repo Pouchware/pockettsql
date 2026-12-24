@@ -7,6 +7,7 @@ use crate::lexer::{Token, TokenKind, tokenize, tokenize_with_options};
 use crate::variables::{Marks, Role, Variables};
 
 
+mod body_rules;
 mod nested_write;
 mod odbc;
 mod alter_tsql;
@@ -119,8 +120,10 @@ pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
     let tokens = tokenize(input)?;
     let mut p = Parser::new(input, tokens);
     p.batch_list = true;
-    let stmts = p.parse_stmt_list(false).and_then(|stmts| p.errors.take().map_or(Ok(stmts), Err))
-        .map_err(|error| error.in_module(p.module.clone()))?;
+    let stmts = {
+        let parsed = p.parse_stmt_list(false);
+        p.finish(parsed)
+    }.map_err(|error| error.in_module(p.module.clone()))?;
     Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module) })
 }
 
@@ -158,6 +161,7 @@ struct Parser<'a> {
     /// Indexes of the last column definition.
     column_indexes: Vec<TableConstraint>,
     nested: nested_write::Nested,
+    body: body_rules::Body,
 }
 
 impl<'a> Parser<'a> {
@@ -176,6 +180,7 @@ impl<'a> Parser<'a> {
             open_cases: 0,
             column_indexes: Vec::new(),
             nested: Default::default(),
+            body: Default::default(),
         }
     }
 
@@ -359,13 +364,8 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             self.batch_start = before;
             self.batch_list = true;
-            let stmts = self.parse_stmt_list(true).map_err(|error| match self.errors.take() {
-                Some(first) => first.followed_by(error),
-                None => error,
-            })?;
-            if let Some(error) = self.errors.take() {
-                return Err(error);
-            }
+            let parsed = self.parse_stmt_list(true);
+            let stmts = self.finish(parsed)?;
             if stmts.is_empty() && self.pos == before && !self.is_eof() && !self.check_kw("GO") {
                 return Err(self.unexpected());
             }
@@ -430,6 +430,9 @@ impl<'a> Parser<'a> {
         }
         self.marks.statements.insert(self.pos);
         let place = std::mem::take(&mut self.place);
+        // A procedure is called without EXECUTE only at the start.
+        self.body.at_start = place == Place::First
+            || self.pos.checked_sub(1).is_some_and(|before| self.tokens[before].lexeme.eq_ignore_ascii_case("AS"));
         if let Some((offset, name)) = self.module_definition() {
             return self.parse_module_definition(place, offset, name);
         }
@@ -625,6 +628,9 @@ impl<'a> Parser<'a> {
         }
         if self.check_kw("WHILE") {
             return self.parse_while();
+        }
+        if self.check_kw("BREAK") || self.check_kw("CONTINUE") {
+            self.note_loop_exit();
         }
         if self.eat_kw("BREAK") {
             return Ok(Stmt::Break);
@@ -904,6 +910,10 @@ impl<'a> Parser<'a> {
             let expr = if self.is_stmt_end() {
                 None
             } else {
+                if self.body.refuses_value {
+                    self.note(self.pos - 1, SqlError::new(178, 15, 1,
+                        "A RETURN statement with a return value cannot be used in this context."));
+                }
                 Some(self.parse_expr()?)
             };
             return Ok(Stmt::Return(expr));
@@ -1031,7 +1041,9 @@ impl<'a> Parser<'a> {
             return self.parse_dbcc();
         }
         if self.eat_kw("GOTO") {
+            let at = self.pos;
             let label = self.parse_identifier()?;
+            self.body.jumps.push((at, label.clone()));
             return Ok(Stmt::Goto(label));
         }
         if self.eat_kw("WAITFOR") {
@@ -1105,8 +1117,10 @@ impl<'a> Parser<'a> {
             })
         )
         {
+            let at = self.pos;
             let label = self.parse_identifier()?;
             self.advance(); // consume ':'
+            self.note_label(at, &label);
             return Ok(Stmt::Label(label));
         }
 
@@ -1152,7 +1166,7 @@ impl<'a> Parser<'a> {
                         | "VALUES"
                         | "OUTPUT"
                 );
-            if !is_reserved_non_proc && !self.peek().is_some_and(|t| is_reserved_word(&t.lexeme)) {
+            if self.body.at_start && !is_reserved_non_proc && !self.peek().is_some_and(|t| is_reserved_word(&t.lexeme)) {
                 let saved = self.pos;
                 if let Ok(exec_stmt) = self.parse_exec_body(true)
                     && self.is_stmt_end()

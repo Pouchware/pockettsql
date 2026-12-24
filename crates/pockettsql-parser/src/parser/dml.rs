@@ -3,6 +3,10 @@ use super::*;
 impl<'a> Parser<'a> {
     pub(super) fn parse_insert(&mut self) -> Result<InsertStmt, SqlError> {
         self.expect_kw("INSERT")?;
+        if self.check_kw("TOP") && !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            self.advance();
+            return Err(self.unexpected());
+        }
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         // A list of columns can follow the name, which is no function.
@@ -176,6 +180,10 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
         self.expect_kw("UPDATE")?;
+        if self.check_kw("TOP") && !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            self.advance();
+            return Err(self.unexpected());
+        }
         let top = self.parse_top_clause()?;
         let target = self.parse_object_name_or_var()?;
         let hints = self.parse_table_hints()?;
@@ -315,6 +323,10 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_delete(&mut self) -> Result<DeleteStmt, SqlError> {
         self.expect_kw("DELETE")?;
+        if self.check_kw("TOP") && !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            self.advance();
+            return Err(self.unexpected());
+        }
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("FROM");
         let target = self.parse_object_name_or_var()?;
@@ -352,6 +364,10 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_merge(&mut self) -> Result<MergeStmt, SqlError> {
         self.expect_kw("MERGE")?;
+        if self.check_kw("TOP") && !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            self.advance();
+            return Err(self.unexpected());
+        }
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;

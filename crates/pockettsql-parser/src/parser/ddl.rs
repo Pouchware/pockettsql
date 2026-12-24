@@ -1647,14 +1647,14 @@ impl<'a> Parser<'a> {
             let mut names = vec![{
                 let obj = self.parse_object_name()?;
                 if self.eat_tok(&TokenKind::LParen) {
-                    self.expect_tok(&TokenKind::RParen)?;
+                    return Err(self.unexpected());
                 }
                 obj
             }];
             while self.eat_tok(&TokenKind::Comma) {
                 let obj = self.parse_object_name()?;
                 if self.eat_tok(&TokenKind::LParen) {
-                    self.expect_tok(&TokenKind::RParen)?;
+                    return Err(self.unexpected());
                 }
                 names.push(obj);
             }
@@ -1941,6 +1941,7 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
             }
         }
+        self.check_parameter_count("CREATE PROCEDURE", params.len());
         self.module_options("PROCEDURE")?;
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
@@ -2005,6 +2006,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_tok(&TokenKind::RParen)?;
+        self.check_parameter_count("CREATE FUNCTION", params.len());
         self.expect_kw("RETURNS")?;
         let mut null_on_null_input = false;
         let kind = if self.eat_kw("TABLE") {
@@ -2032,6 +2034,7 @@ impl<'a> Parser<'a> {
             let (columns, constraints, _) = self.parse_table_body()?;
             self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
+            self.body.refuses_value = true;
             let body = if self.is_block_begin() {
                 {
                 let line = self.current_line();

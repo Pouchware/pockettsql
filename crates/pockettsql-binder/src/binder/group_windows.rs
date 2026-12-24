@@ -6,7 +6,7 @@ use pockettsql_parser::WindowSpec;
 
 /// Walk only expressions in this query block. A nested SELECT owns its
 /// windows and is lowered independently.
-pub(super) fn children(e: &mut Expr) -> Vec<&mut Expr> {
+pub(crate) fn children(e: &mut Expr) -> Vec<&mut Expr> {
     match e {
         Expr::Unary { expr, .. }
         | Expr::Cast { expr, .. }

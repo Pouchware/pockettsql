@@ -2,6 +2,8 @@
 
 use pockettsql_types::collation::Name;
 use super::*;
+use crate::binder::group_windows::children;
+use pockettsql_parser::Expr;
 use rusqlite::OptionalExtension;
 use pockettsql_parser::definition::{called_functions, calls_nondeterministic};
 
@@ -21,6 +23,47 @@ fn nondeterministic(conn: &Connection, definition: &str) -> Result<bool, SqlErro
     Ok(false)
 }
 
+/// The type of a value where the text of the column shows it.
+fn shown_type<'a>(value: &'a Expr, columns: &'a [ColumnDef]) -> Option<&'a SqlType> {
+    match value {
+        Expr::Cast { sql_type, .. } | Expr::Convert { sql_type, .. } => Some(sql_type),
+        Expr::String { .. } => Some(&SqlType::VarChar(None)),
+        Expr::Ident(name) | Expr::QuotedIdent(name) => columns.iter()
+            .find(|c| c.name.same_name(name) && c.computed_expr.is_none()).map(|c| &c.sql_type),
+        _ => None,
+    }
+}
+
+/// These styles give the same text in every session.
+fn is_fixed_style(style: Option<&Expr>) -> bool {
+    match style {
+        Some(Expr::Int(style)) => match style.parse() {
+            Ok(20 | 21) => true,
+            Ok(style) => style > 100 && !matches!(style, 106 | 107 | 109 | 113),
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// A conversion that depends on the language or on the type inside a variant.
+fn converts_by_session(value: &mut Expr, columns: &[ColumnDef]) -> bool {
+    let (from, to, style) = match value {
+        Expr::Cast { expr, sql_type, .. } => (shown_type(expr, columns), Some(&*sql_type), None),
+        Expr::Convert { expr, sql_type, style, .. } => (shown_type(expr, columns), Some(&*sql_type), style.as_deref()),
+        _ => (None, None, None),
+    };
+    if let (Some(from), Some(to)) = (from, to) {
+        let old = |ty: &SqlType| matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+        if *from == SqlType::SqlVariant && *to != SqlType::SqlVariant
+            || (from.is_string() && to.is_datetime() || old(from) && to.is_string()) && !is_fixed_style(style)
+        {
+            return true;
+        }
+    }
+    children(value).into_iter().any(|child| converts_by_session(child, columns))
+}
+
 fn not_indexable(table: &str, column: &str) -> SqlError {
     SqlError::new(2729, 16, 1, format!(
         "Column '{column}' in table '{table}' cannot be used in an index or statistics or as a partition key because it is non-deterministic."))
@@ -37,7 +80,10 @@ pub(super) fn check_declared(
     for column in columns {
         let Some(definition) = &column.computed_definition else { continue };
         let indexed = column.is_primary_key || column.is_unique || key(&column.name);
-        if !column.persisted && !indexed || !nondeterministic(conn, definition)? {
+        if !column.persisted && !indexed
+            || !column.computed_expr.clone().is_some_and(|mut value| converts_by_session(&mut value, columns))
+                && !nondeterministic(conn, definition)?
+        {
             continue;
         }
         if column.persisted {

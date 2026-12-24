@@ -1422,8 +1422,10 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_while(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("WHILE")?;
         let condition = self.parse_condition()?;
-        let body = self.parse_branch()?;
-        Ok(Stmt::While { condition, body })
+        self.body.loops += 1;
+        let body = self.parse_branch();
+        self.body.loops -= 1;
+        Ok(Stmt::While { condition, body: body? })
     }
 
     fn parse_transaction_name(&mut self) -> Result<TransactionName, SqlError> {

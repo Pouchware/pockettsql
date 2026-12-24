@@ -663,6 +663,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::GlobalTempTable(s),
                 ..
             }) if !is_reserved_expr_kw(&s) => {
+                let called_at = self.pos;
                 let obj = if is_value_word(&s) {
                     let first = self.parse_identifier()?;
                     self.parse_name_after(first)?
@@ -910,6 +911,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
+                    self.note_call(called_at, &obj);
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,
@@ -936,6 +938,7 @@ impl<'a> Parser<'a> {
                         ..
                     })
                 );
+                let called_at = self.pos;
                 let obj = self.parse_object_name()?;
                 if self.eat_tok(&TokenKind::LParen) {
                     let fn_up = obj.table_name().to_ascii_uppercase();
@@ -1178,6 +1181,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
+                    self.note_call(called_at, &obj);
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,

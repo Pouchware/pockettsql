@@ -174,7 +174,7 @@ pub(super) fn lower_function_call(
 
     if matches!(fn_upper.as_str(), "GROUPING" | "GROUPING_ID") {
         let single = fn_upper == "GROUPING";
-        if args.is_empty() || args.len() > 32 || (single && args.len() != 1) {
+        if args.len() > 32 || (single && args.len() != 1) {
             return Err(SqlError::new(174, 15, 1, format!("Invalid argument count for {fn_upper}.")));
         }
         let grouping = ctx.grouping.as_ref().ok_or_else(|| SqlError::new(

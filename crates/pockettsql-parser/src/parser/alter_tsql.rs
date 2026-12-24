@@ -583,7 +583,7 @@ impl<'a> Parser<'a> {
                         actions.push(AlterTableAction::AddConstraint(c));
                     }
                 } else {
-                    let mut column = self.parse_column_def(1)?;
+                    let mut column = self.parse_added_column()?;
                     if let Some(default) = &mut column.default_metadata
                         && self.check_kw("WITH") && self.check_kw_at(1, "VALUES")
                     {
@@ -634,6 +634,10 @@ impl<'a> Parser<'a> {
                 let sysname = self.wrote_sysname(start);
                 if self.eat_kw("COLLATE") {
                     col.collation = Some(self.parse_identifier()?);
+                    if !col.sql_type.is_string() && !matches!(col.sql_type, SqlType::UserDefined(_)) {
+                        return Err(SqlError::new(447, 16, 1, format!(
+                            "Expression type {} is invalid for COLLATE clause.", col.sql_type.sql_server_name())));
+                    }
                 }
                 col.is_sparse = self.eat_kw("SPARSE");
                 if self.eat_kw("NOT") {

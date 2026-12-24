@@ -199,6 +199,10 @@ fn alter_table_inner(
                     physical.nullable = Some(false);
                 }
                 super::check_column_properties(table, std::slice::from_ref(col))?;
+                if let Some(value) = &col.computed_expr {
+                    let computed: Vec<&str> = meta.columns.iter().filter(|c| c.is_computed).map(|c| c.name.as_str()).collect();
+                    super::determinism::check_nested(table, value, &computed)?;
+                }
                 if col.is_rowguid && meta.columns.iter().any(|c| c.rowguid) {
                     return Err(super::column_properties::repeated_rowguid(16));
                 }

@@ -5458,6 +5458,13 @@ Our answers are compared with that record, not with the output of Babelfish. The
 - In `UPDATE … SET q.a`, `q` is the target as the statement names it. The alias of another name for the same table gives
   4104. `UPDATE t … FROM x.t` finds the table of schema `x` when no other relation has that name.
 - After 214, for `sp_prepare` with a `varchar` text for example, the batch goes on.
+- Errors 222, 1088, 1750, 4701 and 4936 that nothing catches end the batch and roll the transaction back.
+- A computed column cannot use another computed column: 1759. `VALUES` without column names gives 8155.
+- `sysname` in `CREATE TABLE` takes no NULL by default, but `ALTER TABLE … ADD` lets it take NULL.
+- `GROUPING_ID()` without arguments is 0.
+
+Found with the same record: after `SET LANGUAGE`, a repeated `SELECT` or `INSERT` used the names of the language before.
+The compiled statements now serve only `us_english`.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.
 - `FOR XML AUTO` and `FOR JSON AUTO` look through a table expression that has an alias, and name the element after the
   table inside it. Without an alias the table expression gives its own name. Two readers of one table have two elements.

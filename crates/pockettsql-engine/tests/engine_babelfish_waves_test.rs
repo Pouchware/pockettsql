@@ -1740,7 +1740,7 @@ fn wave18_babelfish_tsql_compat() {
     );
     assert_eq!(rs_hp.rows[0][0], rs_hp.rows[0][2]);
     assert_eq!(rs_hp.rows[0][1], rs_hp.rows[0][2]);
-    assert_eq!(rs_hp.rows[0][3], SqlValue::Int(2));
+    assert_eq!(rs_hp.rows[0][3], SqlValue::Int(3));
     // The server has no such function.
     assert_eq!(sess.execute_batch("SELECT sys.max_connections();").unwrap_err().number, 4121);
     assert_eq!(sess.execute_batch("SELECT * FROM sys.max_connections();").unwrap_err().number, 208);

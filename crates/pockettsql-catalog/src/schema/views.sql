@@ -2343,18 +2343,28 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_assembly_types;
 CREATE VIEW __view_sys_assembly_types AS
+SELECT 'hierarchyid' AS name, 240 AS system_type_id, 128 AS user_type_id,
+       4 AS schema_id, CAST(NULL AS INTEGER) AS principal_id,
+       892 AS max_length, 0 AS precision, 0 AS scale,
+       CAST(NULL AS TEXT) AS collation_name,
+       1 AS is_nullable, 0 AS is_user_defined, 1 AS is_assembly_type,
+       0 AS default_object_id, 0 AS rule_object_id,
+       1 AS assembly_id, 'Microsoft.SqlServer.Types.SqlHierarchyId' AS assembly_class,
+       1 AS is_binary_ordered, 0 AS is_fixed_length,
+       CAST(NULL AS TEXT) AS prog_id,
+       'Microsoft.SqlServer.Types.SqlHierarchyId, Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91' AS assembly_qualified_name,
+       0 AS is_table_type
+UNION ALL
 SELECT 'geometry' AS name, 240 AS system_type_id, 129 AS user_type_id,
        4 AS schema_id, CAST(NULL AS INTEGER) AS principal_id,
        -1 AS max_length, 0 AS precision, 0 AS scale,
        CAST(NULL AS TEXT) AS collation_name,
        1 AS is_nullable, 0 AS is_user_defined, 1 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id,
-       CAST(NULL AS INTEGER) AS assembly_id,
-       CAST(NULL AS TEXT) AS assembly_class,
-       CAST(NULL AS INTEGER) AS is_binary_ordered,
-       CAST(NULL AS INTEGER) AS is_fixed_length,
+       1 AS assembly_id, 'Microsoft.SqlServer.Types.SqlGeometry' AS assembly_class,
+       0 AS is_binary_ordered, 0 AS is_fixed_length,
        CAST(NULL AS TEXT) AS prog_id,
-       CAST(NULL AS TEXT) AS assembly_qualified_name,
+       'Microsoft.SqlServer.Types.SqlGeometry, Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91' AS assembly_qualified_name,
        0 AS is_table_type
 UNION ALL
 SELECT 'geography' AS name, 240 AS system_type_id, 130 AS user_type_id,
@@ -2363,12 +2373,10 @@ SELECT 'geography' AS name, 240 AS system_type_id, 130 AS user_type_id,
        CAST(NULL AS TEXT) AS collation_name,
        1 AS is_nullable, 0 AS is_user_defined, 1 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id,
-       CAST(NULL AS INTEGER) AS assembly_id,
-       CAST(NULL AS TEXT) AS assembly_class,
-       CAST(NULL AS INTEGER) AS is_binary_ordered,
-       CAST(NULL AS INTEGER) AS is_fixed_length,
+       1 AS assembly_id, 'Microsoft.SqlServer.Types.SqlGeography' AS assembly_class,
+       0 AS is_binary_ordered, 0 AS is_fixed_length,
        CAST(NULL AS TEXT) AS prog_id,
-       CAST(NULL AS TEXT) AS assembly_qualified_name,
+       'Microsoft.SqlServer.Types.SqlGeography, Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91' AS assembly_qualified_name,
        0 AS is_table_type;
 
 DROP VIEW IF EXISTS __view_sys_database_filestream_options;

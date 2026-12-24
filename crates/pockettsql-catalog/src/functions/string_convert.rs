@@ -1379,7 +1379,8 @@ pub(super) fn typed_convert(
             return if typed {
                 typed_convert(target, ValueRef::from(&stored), &base.serialize_spec(), style, dateformat, round_abort)
             } else {
-                convert_value_with_style_fmt(target, ValueRef::from(&stored), style, "ymd", round_abort, "")
+                let hint = if matches!(base, SqlType::Binary(_) | SqlType::VarBinary(_)) { "binary" } else { "" };
+                convert_value_with_style_fmt(target, ValueRef::from(&stored), style, "ymd", round_abort, hint)
                     .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)))
             };
         }
@@ -1494,6 +1495,14 @@ fn typed_text(target: &str, val: ValueRef<'_>, spec: &str, style: Option<i64>) -
     if source == SqlType::SqlVariant {
         let packed = value_ref_to_string(val);
         let (base, value) = SqlValue::decode_variant_json(&packed).ok_or_else(invalid)?;
+        if let SqlValue::Binary(bytes) = &value {
+            let style = style.filter(|style| *style != pockettsql_types::text::NO_STYLE).unwrap_or(0);
+            return match convert_value_with_style_fmt(&target.serialize_spec(), ValueRef::Blob(bytes), style, "ymd", false, "binary") {
+                Ok(Value::Text(text)) => Ok(text),
+                Ok(_) => Err(SqlError::internal("Invalid conversion of a binary variant.")),
+                Err(e) => Err(SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e))),
+            };
+        }
         if base.renders_as_text() {
             return pockettsql_types::text::convert(&value, &base, style_or_none, &target);
         }
@@ -2128,7 +2137,8 @@ pub(super) fn convert_value_with_style_fmt(
                 ValueRef::Blob(b) => b.to_vec(),
                 ValueRef::Text(t) if matches!(style, 1 | 2) => {
                     let invalid = || "TSQL_ERR_8114_16_5:Error converting data type varchar to varbinary.".to_string();
-                    let text = std::str::from_utf8(t).map_err(|_| invalid())?;
+                    // A char value has blanks behind it.
+                    let text = std::str::from_utf8(t).map_err(|_| invalid())?.trim_end_matches(' ');
                     let hex = if style == 1 {
                         text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).ok_or_else(invalid)?
                     } else {

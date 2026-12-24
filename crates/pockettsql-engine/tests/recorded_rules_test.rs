@@ -411,3 +411,50 @@ fn values_out_of_the_accepted_types_get_the_recorded_errors() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn an_unknown_object_in_ddl_ends_the_transaction() {
+    let mut s = session();
+    run(&mut s, "CREATE PROC p1 AS TRUNCATE TABLE nothing");
+    run(&mut s, "CREATE PROC p2 AS CREATE UNIQUE INDEX i ON nothing (a)");
+    run(&mut s, "CREATE PROC p3 AS CREATE TABLE k (a int, FOREIGN KEY (a) REFERENCES nothing (a))");
+    for name in ["p1", "p2", "p3"] {
+        run(&mut s, "BEGIN TRAN");
+        run(&mut s, &format!("EXEC {name}"));
+        assert_eq!(run(&mut s, "SELECT @@TRANCOUNT; IF @@TRANCOUNT > 0 ROLLBACK"), "0", "{name}");
+    }
+}
+
+#[test]
+fn columns_follow_the_recorded_rules_of_their_declaration() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, b AS a + 1); CREATE TABLE u (a int)");
+    for (sql, expected) in [
+        ("CREATE TABLE v (a int, b AS a, c AS b)", "E1759.0"),
+        ("ALTER TABLE t ADD c AS b * 2", "E1759.0"),
+        ("ALTER TABLE t ALTER COLUMN a int COLLATE Latin1_General_CI_AS NOT NULL", "E447.1"),
+        ("ALTER TABLE u ADD s sysname", ""),
+        ("INSERT u VALUES (1, NULL); SELECT s FROM u", "NULL"),
+        ("SELECT * FROM (VALUES (1, 2)) AS q", "E8155.2"),
+        ("SELECT a, GROUPING_ID() FROM (VALUES (5)) AS q (a) GROUP BY ROLLUP(a)", "5 0;NULL 0"),
+        ("SELECT CAST(CAST(CAST('abc' AS varbinary(3)) AS sql_variant) AS varchar(3))", "abc"),
+        ("DECLARE @c char(10) = '1234ABCD'; SELECT CONVERT(binary(5), @c, 2)", "0x1234ABCD00"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn repeated_statements_follow_the_language_of_the_session() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE d (r nvarchar(20))");
+    let (read, write) = ("SELECT DATENAME(weekday, '2025-06-30')", "INSERT d VALUES (DATENAME(weekday, '2025-06-30'))");
+    for (language, day) in [("us_english", "Monday"), ("French", "lundi"), ("us_english", "Monday")] {
+        run(&mut s, &format!("SET LANGUAGE {language}"));
+        for _ in 0..3 {
+            assert_eq!(run(&mut s, read), day);
+            run(&mut s, write);
+        }
+        assert_eq!(run(&mut s, "SELECT DISTINCT r FROM d; DELETE d"), day);
+    }
+}

@@ -1073,7 +1073,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A column of ALTER TABLE ADD, where `sysname` takes NULL like other types.
+    pub(super) fn parse_added_column(&mut self) -> Result<ColumnDef, SqlError> {
+        self.column_from(1, true)
+    }
+
     pub(super) fn parse_column_def(&mut self, position: usize) -> Result<ColumnDef, SqlError> {
+        self.column_from(position, false)
+    }
+
+    fn column_from(&mut self, position: usize, added: bool) -> Result<ColumnDef, SqlError> {
         let name = self.parse_new_name()?;
         if self.eat_kw("AS") {
             let start = self.pos;
@@ -1100,7 +1109,7 @@ impl<'a> Parser<'a> {
         } else {
             self.type_in(TypePlace::Column(name.clone(), position), Self::parse_sql_type_or_alias)?
         };
-        let sysname = self.wrote_sysname(start);
+        let sysname = !added && self.wrote_sysname(start);
         let mut col = self.parse_column_options(Self::empty_column(name, sql_type))?;
         if sysname {
             col.nullable = col.nullable.or(Some(false));

@@ -195,11 +195,10 @@ fn find_target(target: &ObjectName, from: &[TableRef]) -> Result<Option<Place>, 
     }
 }
 
-/// The FROM clause with the target in it, and the position of the target.
-fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef], hints: &[String]) -> Result<(Vec<TableRef>, Place), SqlError> {
-    let mut from = from.to_vec();
-    if let Some(place) = find_target(target, &from)? {
-        return Ok((from, place));
+/// A target outside the FROM clause cannot share its name with a relation there.
+fn check_exposed_names(target: &ObjectName, alias: Option<&str>, from: &[TableRef]) -> Result<(), SqlError> {
+    if find_target(target, from)?.is_some() {
+        return Ok(());
     }
     for other in from.iter().flat_map(TableRef::relations).filter(|_| alias.is_none()) {
         let (shown, name) = (target.display(), target.table_name());
@@ -212,6 +211,15 @@ fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef], hint
                 "The objects \"{shown}\" and \"{}\" in the FROM clause have the same exposed names. Use correlation names to distinguish them.",
                 other.display())));
         }
+    }
+    Ok(())
+}
+
+/// The FROM clause with the target in it, and the position of the target.
+fn with_target(target: &ObjectName, alias: Option<&str>, from: &[TableRef], hints: &[String]) -> Result<(Vec<TableRef>, Place), SqlError> {
+    let mut from = from.to_vec();
+    if let Some(place) = find_target(target, &from)? {
+        return Ok((from, place));
     }
     from.insert(0, TableRef {
         factor: TableFactor::Table {
@@ -689,6 +697,7 @@ impl Statement<'_> {
         let (mut from, place) = with_target(self.target, self.alias, self.from, self.hints)?;
         let mut ctes = self.ctes.to_vec();
         let access = open(self.target, &mut from, place, &mut ctes, wanted, ctx)?;
+        check_exposed_names(self.target, self.alias, self.from)?;
         let qualifier = exposed_name(relation(&from, place)).to_owned();
         let row = sqlite_ident(&qualifier);
         let key = match &access.key {

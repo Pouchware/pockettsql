@@ -106,7 +106,7 @@ impl Session {
     ) -> Result<Option<u64>, SqlError> {
         self.transaction.require_usable()?;
         // Compiled statements assume the collation of the server.
-        if self.database_collation().name != pockettsql_types::DEFAULT_COLLATION {
+        if self.has_own_text_rules() {
             return Ok(None);
         }
         let _clock = self.hold_clock(true);
@@ -331,7 +331,11 @@ impl Session {
                             return Ok(None);
                         }
                     }
-                    let bound = bind_select(exec_sel, &self.conn, self)?;
+                    let bound = match bind_select(exec_sel, &self.conn, self) {
+                        // The ordinary path names every unknown type.
+                        Err(error) if error.number == 243 => return Ok(None),
+                        bound => bound?,
+                    };
                     if self.attachment_epoch.get() != before_bind
                         || bound.has_volatile_sysvar
                         || !self.constants_hold(bound.startup.as_deref(), &bound.params, &bound.param_origins)
@@ -617,7 +621,7 @@ impl Session {
     ) -> Result<Option<CompiledDmlOutcome>, SqlError> {
         self.transaction.require_usable()?;
         // Compiled statements assume the collation of the server.
-        if self.database_collation().name != pockettsql_types::DEFAULT_COLLATION {
+        if self.has_own_text_rules() {
             return Ok(None);
         }
         let _clock = self.hold_clock(true);

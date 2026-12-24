@@ -69,9 +69,29 @@ fn not_indexable(table: &str, column: &str) -> SqlError {
         "Column '{column}' in table '{table}' cannot be used in an index or statistics or as a partition key because it is non-deterministic."))
 }
 
+/// A computed column cannot use another one. `computed` has the names of all.
+pub(super) fn check_nested(table: &str, value: &Expr, computed: &[&str]) -> Result<(), SqlError> {
+    fn used<'a>(value: &mut Expr, computed: &[&'a str]) -> Option<&'a str> {
+        let name = match value {
+            Expr::Ident(name) | Expr::QuotedIdent(name) => computed.iter().find(|c| c.same_name(name)).copied(),
+            _ => None,
+        };
+        name.or_else(|| children(value).into_iter().find_map(|child| used(child, computed)))
+    }
+    match used(&mut value.clone(), computed) {
+        Some(name) => Err(SqlError::new(1759, 16, 0, format!(
+            "Computed column '{name}' in table '{table}' is not allowed to be used in another computed-column definition."))),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn check_declared(
     conn: &Connection, table: &str, columns: &[ColumnDef], constraints: &[TableConstraint],
 ) -> Result<(), SqlError> {
+    let computed: Vec<&str> = columns.iter().filter(|c| c.computed_expr.is_some()).map(|c| c.name.as_str()).collect();
+    for value in columns.iter().filter_map(|c| c.computed_expr.as_ref()) {
+        check_nested(table, value, &computed)?;
+    }
     let key = |name: &str| constraints.iter().any(|c| match c {
         TableConstraint::PrimaryKey { columns, .. } | TableConstraint::Unique { columns, .. } =>
             columns.iter().any(|c| c.same_name(name)),

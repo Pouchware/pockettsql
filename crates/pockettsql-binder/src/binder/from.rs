@@ -457,9 +457,12 @@ fn bind_values(
     let Some(first) = rows.first() else {
         return Err(SqlError::invalid_syntax("VALUES clause cannot be empty."));
     };
-    if !names.is_empty() {
-        validate_relation_names(alias, names, first.len())?;
+    if names.is_empty() {
+        let unnamed = (1..=first.len()).map(|i| SqlError::new(8155, 16, 2, format!(
+            "No column name was specified for column {i} of '{alias}'."))).reduce(SqlError::followed_by);
+        return unnamed.map_or_else(|| Err(SqlError::invalid_syntax("VALUES clause cannot be empty.")), Err);
     }
+    validate_relation_names(alias, names, first.len())?;
     let mut columns = (0..first.len()).map(|i| {
         let name = names.get(i).cloned().unwrap_or_else(|| format!("col_{}", i + 1));
         (name, SqlType::Null, false)

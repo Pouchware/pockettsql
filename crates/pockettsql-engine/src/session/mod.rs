@@ -1416,6 +1416,12 @@ impl Session {
         }
     }
 
+    /// The fast paths do not install the collation of the database or the
+    /// language of the session, so they serve only the defaults.
+    pub(super) fn has_own_text_rules(&self) -> bool {
+        self.database_collation().name != pockettsql_types::DEFAULT_COLLATION || self.language != "us_english"
+    }
+
     /// The default collation of literals, variables and new columns while
     /// this session runs on the current thread.
     pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {

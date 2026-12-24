@@ -84,6 +84,11 @@ fn is_cte(name: &ObjectName, ctes: &[pockettsql_parser::Cte]) -> bool {
     name.parts.len() == 1 && ctes.iter().any(|c| c.name.same_name(name.table_name()))
 }
 
+/// Whether the value for a column could not be computed or stored.
+pub(super) fn is_value_error(error: &SqlError) -> bool {
+    matches!(error.number, 220 | 232 | 241 | 242 | 244 | 245 | 248 | 515 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
+}
+
 /// The same list, for the client.
 fn listed(output: &Option<pockettsql_parser::OutputClause>) -> Option<pockettsql_parser::OutputClause> {
     output.as_ref().map(|out| pockettsql_parser::OutputClause { into_table: None, client: Vec::new(), ..out.clone() })
@@ -423,27 +428,44 @@ impl Session {
     fn update_again(
         &mut self, upd: &UpdateStmt, rows: Option<&Evaluated<'_>>, bound: &BoundWrite, error: SqlError, park: bool,
     ) -> Result<Images, SqlError> {
-        if !super::unique_order::is_repeated_key(&error) || bound.sql.contains("tsql_next_seq") {
+        if bound.sql.contains("tsql_next_seq") {
+            return Err(error);
+        }
+        if rows.is_none() && upd.assignments.len() > 1 && is_value_error(&error) {
+            // SQLite computes the values in the order of the table, and the
+            // server in the order of the SET list.
+            self.with_write_scope(true, &mut Vec::new(), |s, _| {
+                let plan = plan_update(&UpdateStmt { output: None, ..upd.clone() }, &s.conn, s)?;
+                s.evaluate_rows(&plan)?;
+                Err(error.clone())
+            })?;
+            return Err(error);
+        }
+        if !super::unique_order::is_repeated_key(&error) {
             return Err(error);
         }
         let mut images = None;
         self.with_write_scope(true, &mut Vec::new(), |s, _| {
             if let Some(rows) = rows {
-                images = s.update_rows_again(rows, park)?;
+                images = s.update_rows_again(upd, rows, park)?;
                 return Ok(());
             }
             let plan = plan_update(&UpdateStmt { output: None, ..upd.clone() }, &s.conn, s)?;
             let rows = s.evaluate_rows(&plan)?;
-            images = s.update_rows_again(&rows, park)?;
+            images = s.update_rows_again(upd, &rows, park)?;
             s.drop_rows(rows)
         })?;
         images.ok_or(error)
     }
 
-    fn update_rows_again(&self, rows: &Evaluated<'_>, park: bool) -> Result<Option<Images>, SqlError> {
+    fn update_rows_again(&self, upd: &UpdateStmt, rows: &Evaluated<'_>, park: bool) -> Result<Option<Images>, SqlError> {
         let (table, columns) = (&rows.plan.target, rows.plan.columns());
         match self.repeated_after_update(table, columns, &rows.capture) {
-            Some(error) => Err(error),
+            Some(error) => {
+                let several = rows.count > 1 || pockettsql_binder::binder::may_move_rows(&self.conn, table, upd);
+                let lost = if several { self.lost_reference(table, columns, &rows.capture) } else { None };
+                Err(lost.unwrap_or(error))
+            }
             None => self.update_in_order(table, columns, &rows.capture, park),
         }
     }
@@ -774,20 +796,59 @@ impl Session {
         Ok(plan.sql.replacen("/*order*/", &hint, 1))
     }
 
+    /// The columns of the clustered key, each with whether it descends, and
+    /// whether the key is unique. A heap has no columns.
+    fn clustered_key(&self, table: &TableMeta) -> Result<(Vec<(String, bool)>, bool), SqlError> {
+        if table.object_id < 0 {
+            return Ok((self.temp_clustered_key(table).into_iter().map(|name| (name, false)).collect(), true));
+        }
+        let rows: Vec<(String, bool, bool)> = self.conn.prepare_cached(
+            "SELECT c.name, k.is_descending_key, i.is_unique OR i.is_primary_key FROM main.__sys_indexes i
+             JOIN main.__sys_index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id AND k.key_ordinal>0
+             JOIN main.__sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+             WHERE i.object_id=?1 AND COALESCE(i.is_clustered,i.is_primary_key)=1 ORDER BY k.key_ordinal",
+        ).and_then(|mut st| st.query_map([table.object_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let unique = rows.iter().all(|row| row.2);
+        Ok((rows.into_iter().map(|(name, descends, _)| (name, descends)).collect(), unique))
+    }
+
+    /// The order in which an AFTER trigger reads its rows. The server gives the
+    /// rows of `inserted` and `deleted` last to first, as it wrote them: in the
+    /// order of the clustered key, except for an INSERT of constants (`listed`).
+    pub(super) fn transition_order(
+        &self, table: &TableMeta, inserted: &[Vec<SqlValue>], deleted: &[Vec<SqlValue>], listed: bool,
+    ) -> Result<[Vec<Vec<SqlValue>>; 2], SqlError> {
+        let count = inserted.len().max(deleted.len());
+        if count < 2 { return Ok([inserted.to_vec(), deleted.to_vec()]) }
+        let (key, unique) = if listed { Default::default() } else { self.clustered_key(table)? };
+        let places: Vec<_> = key.iter().filter_map(|(name, descends)| {
+            let at = table.columns.iter().position(|c| c.name.same_name(name))?;
+            Some((at, *descends, pockettsql_planner::stats::column_collation(&table.columns[at])))
+        }).collect();
+        let order = |rows: &[Vec<SqlValue>]| {
+            let mut list: Vec<usize> = (0..rows.len()).collect();
+            for (at, descends, collation) in places.iter().rev() {
+                let value = |i: &usize| pockettsql_planner::SqlKey::from_sql_value(&rows[*i][*at], *collation);
+                if *descends {
+                    list.sort_by_cached_key(|i| std::cmp::Reverse(value(i)));
+                } else {
+                    list.sort_by_cached_key(value);
+                }
+            }
+            list
+        };
+        let read = |rows: &[Vec<SqlValue>], order: &[usize]| order.iter().rev().filter_map(|i| rows.get(*i).cloned()).collect::<Vec<_>>();
+        let before = order(if deleted.is_empty() { inserted } else { deleted });
+        // Only a change of a unique key writes the new rows apart from the old ones.
+        let after = if unique && !deleted.is_empty() && !inserted.is_empty() { order(inserted) } else { before.clone() };
+        Ok([read(inserted, &after), read(deleted, &before)])
+    }
+
     /// The SQLite index with the columns of the clustered key. None means that
     /// the row key has the same order, or that the table is a heap.
     fn clustered_storage_index(&self, table: &TableMeta) -> Result<Option<String>, SqlError> {
-        let key = if table.object_id < 0 {
-            self.temp_clustered_key(table)
-        } else {
-            self.conn.prepare_cached(
-                "SELECT c.name FROM main.__sys_indexes i
-                 JOIN main.__sys_index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id AND k.key_ordinal>0
-                 JOIN main.__sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
-                 WHERE i.object_id=?1 AND COALESCE(i.is_clustered,i.is_primary_key)=1 ORDER BY k.key_ordinal",
-            ).and_then(|mut st| st.query_map([table.object_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
-                .map_err(|e| self.map_sqlite_err(e))?
-        };
+        let (key, _) = self.clustered_key(table)?;
         if key.is_empty() {
             return Ok(None);
         }
@@ -799,7 +860,7 @@ impl Session {
         ).and_then(|mut st| st.query_map([name, schema], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|e| self.map_sqlite_err(e))?;
-        let key = key.join("\u{1f}").to_lowercase();
+        let key = key.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join("\u{1f}").to_lowercase();
         Ok(found.into_iter().find(|(_, columns)| columns.as_ref() == Some(&key)).map(|(name, _)| name))
     }
 }

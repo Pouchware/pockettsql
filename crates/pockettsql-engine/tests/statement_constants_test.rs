@@ -106,9 +106,10 @@ fn writes_of_unique_keys_convert_later() {
     check(&[
         ("UPDATE dbo.w SET id = id + 9, c = 'x' WHERE id > 7", 0),
         ("UPDATE dbo.w SET id = 5 WHERE id > 7 AND c = 'x'", 0),
-        ("UPDATE dbo.w SET id = 'x' WHERE id > 7", 245),
+        ("UPDATE dbo.w SET id = 'x' WHERE id > 7", 0),
         ("UPDATE dbo.w SET id = id + 9, c = 1/0 WHERE id > 7", 8134),
-        ("UPDATE dbo.w SET id = id, c = 'x' WHERE id > 7", 245),
+        ("UPDATE dbo.w SET id = id, c = 'x' WHERE id > 7", 0),
+        ("UPDATE dbo.w SET c = 'x' WHERE id > 7", 245),
     ]);
 }
 

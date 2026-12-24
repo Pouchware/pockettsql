@@ -6,6 +6,8 @@ struct Reference {
     name: String,
     child: Side,
     parent: Side,
+    /// ON UPDATE has an action.
+    cascades: bool,
 }
 
 struct Side {
@@ -125,6 +127,30 @@ impl Session {
         found
     }
 
+    /// An UPDATE of several rows checks the references to its old keys before
+    /// it writes the new keys. `temp.<capture>` has the new values of `columns`.
+    pub(super) fn lost_reference(&self, table: &TableMeta, columns: &[String], capture: &str) -> Option<SqlError> {
+        let key = table.storage_rowid().ok()?;
+        let written = sqlite_table_ref(&table.physical_name);
+        self.references(Some(table.object_id)).ok()?.iter()
+            .filter(|r| r.parent.oid == table.object_id && !r.cascades)
+            .find(|r| {
+                let new = |name: &String| {
+                    let name = sqlite_ident(name);
+                    columns.iter().rposition(|c| *c == name).map_or_else(|| format!("n.{name}"), |i| format!("b.c{i}"))
+                };
+                if !r.parent.columns.iter().any(|name| columns.contains(&sqlite_ident(name))) { return false }
+                let pairs = || r.child.columns.iter().zip(&r.parent.columns);
+                let old = pairs().map(|(c, p)| format!("o.{} = c.{}", sqlite_ident(p), sqlite_ident(c))).collect::<Vec<_>>().join(" AND ");
+                let kept = pairs().map(|(c, p)| format!("{} = c.{}", new(p), sqlite_ident(c))).collect::<Vec<_>>().join(" AND ");
+                self.conn.query_row(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM temp.{capture} a JOIN {written} o ON o.{key} = a.rid JOIN {} c ON {old}
+                     WHERE NOT EXISTS(SELECT 1 FROM temp.{capture} b JOIN {written} n ON n.{key} = b.rid WHERE {kept}))",
+                    sqlite_table_ref(&r.child.storage)), [], |row| row.get(0)).unwrap_or(false)
+            })
+            .map(|r| r.error("UPDATE", &self.current_db(), Some(table.object_id), false))
+    }
+
     /// Leave the checks of a statement that writes row by row to its end.
     pub(crate) fn defer_foreign_keys(&self, defer: bool) -> Result<(), SqlError> {
         self.conn.pragma_update(None, "defer_foreign_keys", defer).map_err(|e| self.map_sqlite_err(e))
@@ -158,7 +184,7 @@ impl Session {
     fn references(&self, written: Option<i64>) -> rusqlite::Result<Vec<Reference>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT f.name, f.parent_object_id, cs.name||'.'||c.name, c.physical_name, f.parent_columns,
-                    f.referenced_object_id, ps.name||'.'||p.name, p.physical_name, f.referenced_columns
+                    f.referenced_object_id, ps.name||'.'||p.name, p.physical_name, f.referenced_columns, f.update_referential_action<>0
              FROM __sys_fks f
              JOIN __sys_tables c ON c.object_id=f.parent_object_id JOIN __sys_schemas cs ON cs.schema_id=c.schema_id
              JOIN __sys_tables p ON p.object_id=f.referenced_object_id JOIN __sys_schemas ps ON ps.schema_id=p.schema_id
@@ -168,6 +194,6 @@ impl Session {
             oid: r.get(at)?, name: r.get(at + 1)?, storage: r.get(at + 2)?,
             columns: r.get::<_, String>(at + 3)?.split(',').map(|c| c.trim().to_owned()).collect(),
         });
-        stmt.query_map([written], |r| Ok(Reference { name: r.get(0)?, child: side(r, 1)?, parent: side(r, 5)? }))?.collect()
+        stmt.query_map([written], |r| Ok(Reference { name: r.get(0)?, child: side(r, 1)?, parent: side(r, 5)?, cascades: r.get(9)? }))?.collect()
     }
 }

@@ -788,6 +788,15 @@ fn text_wide_enough(ty: &SqlType, bytes: Option<u16>) -> SqlType {
     }
 }
 
+/// The bytes that a text of fixed length holds.
+fn fixed_width(ty: &SqlType) -> Option<u16> {
+    match ty {
+        SqlType::Char(n) => Some(*n),
+        SqlType::NChar(n) => n.checked_mul(2),
+        _ => None,
+    }
+}
+
 fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlType {
     if cur == SqlType::Null {
         return next.clone();
@@ -817,6 +826,11 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
         _ => None,
     };
     match (binary(&cur), binary(next)) {
+        // Two values of fixed length give one if the binary value fits.
+        (Some(Some(width)), None) if matches!(cur, SqlType::Binary(_)) && fixed_width(next).is_some_and(|n| n >= width) => return next.clone(),
+        (None, Some(Some(width))) if matches!(next, SqlType::Binary(_)) && fixed_width(&cur).is_some_and(|n| n >= width) => return cur,
+        (Some(a), Some(b)) if matches!(cur, SqlType::VarBinary(_)) || matches!(next, SqlType::VarBinary(_)) =>
+            return SqlType::VarBinary(a.zip(b).map(|(a, b)| a.max(b))),
         (Some(width), None) => return text_wide_enough(next, width),
         (None, Some(width)) => return text_wide_enough(&cur, width),
         _ => {}

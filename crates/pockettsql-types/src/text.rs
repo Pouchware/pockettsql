@@ -113,21 +113,45 @@ fn float_text(f: f64, single: bool, style: i64) -> String {
         _ => 0,
     };
     if digits > 0 {
-        return c_exponent(&format!("{f:.*e}", digits - 1));
+        return c_exponent(&rounded(f, digits));
     }
     if f == 0.0 {
         return "0".into();
     }
-    let scientific = format!("{f:.5e}");
+    let scientific = rounded(f, 6);
     let exponent: i32 = scientific.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
     let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s.to_owned() };
     if (-4..6).contains(&exponent) {
+        // Six digits identify this number, so its text has no other rounding.
         let decimals = usize::try_from(5 - exponent).unwrap_or(0);
-        trim(&format!("{f:.decimals$}"))
+        trim(&format!("{:.decimals$}", scientific.parse::<f64>().unwrap_or(f)))
     } else {
         let (mantissa, _) = scientific.split_once('e').unwrap_or((&scientific, ""));
         c_exponent(&format!("{}e{exponent}", trim(mantissa)))
     }
+}
+
+/// Scientific notation with a number of digits. The server takes 17 digits first
+/// and then rounds half away from zero.
+fn rounded(f: f64, digits: usize) -> String {
+    let exact = format!("{f:.16e}");
+    let Some((mantissa, exponent)) = exact.split_once('e').filter(|_| digits < 17) else { return exact };
+    let (sign, mantissa) = mantissa.strip_prefix('-').map_or(("", mantissa), |m| ("-", m));
+    let all: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let (kept, rest) = all.split_at(digits);
+    let mut value: u64 = kept.parse().unwrap_or(0);
+    let mut exponent: i32 = exponent.parse().unwrap_or(0);
+    if rest.starts_with(['5', '6', '7', '8', '9']) {
+        value += 1;
+    }
+    let mut text = value.to_string();
+    if text.len() > digits {
+        text.pop();
+        exponent += 1;
+    }
+    let (first, others) = text.split_at(1);
+    let point = if others.is_empty() { "" } else { "." };
+    format!("{sign}{first}{point}{others}e{exponent}")
 }
 
 fn c_exponent(text: &str) -> String {

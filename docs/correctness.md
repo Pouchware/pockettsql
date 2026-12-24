@@ -5716,6 +5716,25 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
 - `ISNULL` converts an nvarchar replacement to the code page of a varchar value.
 - `NULLIF` and `COALESCE` give a literal the number of its digits as precision in
   decimal arithmetic.
+- The rows of `VALUES` in an `INSERT` share one type before the table converts
+  them. `(1), ('7.5')` gives 245 also for a decimal column, and `(1), ('01')` is
+  valid for a datetime column. `(1.5), (<date>)` gives 206.
+- Binary values of different lengths compare as if zeros followed the shorter one,
+  also in `IN`, `BETWEEN`, `CASE` and `NULLIF`. A tinyint or smallint that depends
+  on a column cuts the bytes to its width, and a variable does not.
+- NUL has no weight in nvarchar text, so `N'a' + NCHAR(0) = N'a'`.
+- A conditional of char(n) and binary(n) has type char, and one of char(n) and
+  varbinary(n) has type varchar.
+- An argument of `EXEC` is a constant, a variable or a name. `EXEC p 1+1` and
+  `EXEC p (1)` give 102. A `sql_variant` parameter keeps the type of the constant.
+- `DBCC CHECKIDENT (t, RESEED, n)` on a table that never had a row makes `n` the
+  first value. Later it makes `n` plus the increment the next one.
+- The first bad row decides the error of an `INSERT`, also with triggers. In one
+  row a foreign key (547) comes before a unique key (2627).
+- A float becomes text from its first 17 digits, rounded half away from zero:
+  `CAST(100.0025e0 AS varchar(30))` is `100.003`.
+- `BEGIN TRY` sets `@@ERROR` to 0. `INSERT ... EXEC` whose module fails uses no
+  identity value.
 
 About 7,000 random queries over three joined tables (joins, APPLY, groups,
 windows, set operators, writes with OUTPUT) gave the same values, except which of
@@ -5727,7 +5746,10 @@ Known differences: a missing column in a CHECK constraint is caught as 207, not
 default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
 102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
 instead of 4913; 8710 and 8711 also come where a WHERE clause that is never true lets
-the server drop the aggregate; `INSERT` computes a column that is not
+the server drop the aggregate; `DISTINCT`, `GROUP BY` and unique keys keep
+varbinary values apart that differ only in zeros at the end; a constant such as
+`CAST(7 AS tinyint)` never cuts a binary value; `<datetime> / 2` gives 257 and not
+260; a second 102 for `EXEC p @i + 1` in one batch is not sent; `INSERT` computes a column that is not
 persisted, so its error comes earlier; message 2724 with severity 0 is not sent; a range also matches
 letters outside ASCII in varchar text with a UTF-8 collation; 3621 does not follow
 2812 in a trigger; `sp_unbindrule` is missing.

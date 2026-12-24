@@ -348,6 +348,8 @@ pub struct Session {
     trigger_depth: u8,
     /// An INSERT takes the rows of the procedure that runs.
     feeds_insert: bool,
+    /// The module of INSERT … EXEC failed, before the INSERT had a row.
+    source_failed: bool,
     /// The label that GOTO looks for inside the next statement.
     entering: Option<String>,
     /// An INSERT reads the OUTPUT rows of the current write.
@@ -935,6 +937,7 @@ impl Session {
             known_texts: RefCell::default(),
             trigger_depth: 0,
             feeds_insert: false,
+            source_failed: false,
             entering: None,
             nested_write: false,
             sent_rows: None,

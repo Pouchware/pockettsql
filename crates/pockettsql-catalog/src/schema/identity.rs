@@ -129,3 +129,9 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
     }
     Ok(())
 }
+
+/// The name in `sqlite_sequence` of the counter that RESEED gave to a table
+/// before the table used a value. While both are equal, no value is used.
+pub fn identity_start(object_id: i64) -> String {
+    format!("#start{object_id}")
+}

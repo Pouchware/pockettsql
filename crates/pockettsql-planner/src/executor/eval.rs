@@ -598,15 +598,15 @@ pub(super) fn eval_scalar_function(
             _ => Ok(SqlValue::Null),
         },
         "TRIM" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim().to_string())),
+            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_matches(' ').to_string())),
             _ => Ok(SqlValue::Null),
         },
         "LTRIM" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_start().to_string())),
+            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_start_matches(' ').to_string())),
             _ => Ok(SqlValue::Null),
         },
         "RTRIM" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_end().to_string())),
+            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_end_matches(' ').to_string())),
             _ => Ok(SqlValue::Null),
         },
         "REPLACE" => {

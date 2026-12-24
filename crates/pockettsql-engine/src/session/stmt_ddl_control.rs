@@ -824,7 +824,8 @@ impl Session {
                             [tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
                     }
                     if tm.object_id >= 0 {
-                        self.conn.execute("DELETE FROM main.sqlite_sequence WHERE name = ?1", [&tm.physical_name])
+                        self.conn.execute("DELETE FROM main.sqlite_sequence WHERE name IN (?1, ?2)",
+                            [&tm.physical_name, &pockettsql_catalog::schema::identity_start(tm.object_id)])
                             .map_err(|e| self.map_sqlite_err(e))?;
                     }
                     Ok(())
@@ -1011,6 +1012,7 @@ impl Session {
             } => {
                 self.try_depth += 1;
                 self.rowcount = 0;
+                self.last_error = 0;
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
                 match try_res {
@@ -2415,6 +2417,11 @@ impl Session {
         } else {
             self.conn.query_row("SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [&tm.physical_name], |r| r.get(0))
         }.map_err(|e| self.map_sqlite_err(e))?;
+        // RESEED of a table that has used no value only changes its first value.
+        let start = pockettsql_catalog::schema::identity_start(tm.object_id);
+        let started: Option<i64> = self.conn.query_row(
+            "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [&start], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?;
+        let unused = current.is_none() || current == started;
         let falling = column.identity_increment < 0;
         // The value that is furthest along in the direction of the counter.
         let used: Option<i64> = self.conn.query_row(
@@ -2422,15 +2429,21 @@ impl Session {
                 sqlite_ident(&column.name), sqlite_ident(&tm.physical_name)),
             [], |r| r.get(0),
         ).map_err(|e| self.map_sqlite_err(e))?;
+        let current = current.filter(|_| !unused);
         let shown = |value: Option<i64>| value.map_or("NULL".to_owned(), |v| v.to_string());
         let message = if let Some(value) = reseed {
             let SqlValue::BigInt(value) = self.eval_expr_typed(value, Some(&SqlType::BigInt))? else {
                 return Err(SqlError::syntax("Incorrect syntax near 'RESEED'.", 1));
             };
             // A table that has used no value yet gives this one to its next row.
-            let last = if current.is_some() || *last_value { Some(value) } else { value.checked_sub(column.identity_increment) };
+            let last = if !unused || *last_value { Some(value) } else { value.checked_sub(column.identity_increment) };
             let last = last.ok_or_else(|| SqlError::arithmetic_overflow("bigint"))?;
             self.reset_identity_counter(&tm, last, used)?;
+            self.conn.execute("DELETE FROM main.sqlite_sequence WHERE name=?1", [&start]).map_err(|e| self.map_sqlite_err(e))?;
+            if unused && !last_value {
+                self.conn.execute("INSERT INTO main.sqlite_sequence(name,seq) VALUES(?1,?2)", params![start, last])
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            }
             ExecOutput::info(7989, 0, 3, format!("Checking identity information: current identity value '{}'.", shown(current)))
         } else {
             if let (false, Some(last), Some(used)) = (noreseed, current, used)

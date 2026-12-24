@@ -116,13 +116,21 @@ fn compare_ciphertext<'a>(
 }
 
 /// A binary operand takes the type of the other operands.
+/// Lowered SQL quotes each name of a column with double quotes.
+fn names_column(sql: &str) -> bool {
+    sql.split('\'').step_by(2).any(|code| code.contains('"') || code.contains("__item"))
+}
+
 fn convert_binary_operands(values: &mut [BoundExpr], compared: bool) -> Result<(), SqlError> {
     if !values.iter().any(|v| is_binary_value(&v.sql_type)) {
         return Ok(());
     }
     let mut ty = values.iter().map(|v| &v.sql_type).filter(|ty| !is_binary_value(ty)).fold(SqlType::Null, widen_branch_type);
-    // A comparison does not cut the bytes to the width of a small integer.
-    if compared && matches!(ty, SqlType::TinyInt | SqlType::SmallInt) {
+    // The small integer of a row cuts the bytes to its width, and the one of
+    // a variable does not.
+    if compared && matches!(ty, SqlType::TinyInt | SqlType::SmallInt)
+        && !values.iter().any(|v| !is_binary_value(&v.sql_type) && names_column(&v.sql))
+    {
         ty = SqlType::Int;
     }
     for value in values.iter_mut().filter(|v| is_binary_value(&v.sql_type)) {
@@ -226,7 +234,7 @@ fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, 
         let typed = match &ty {
             SqlType::SqlVariant => *source != SqlType::Null,
             SqlType::UniqueIdentifier | SqlType::Char(_) | SqlType::NChar(_) => source.is_string(),
-            SqlType::Money | SqlType::SmallMoney => source.is_integer(),
+            SqlType::Money | SqlType::SmallMoney => source.is_integer() || source.is_string(),
             ty if ty.is_datetime() => source.is_string() || source.is_numeric() || *source == SqlType::DateTime,
             ty => *source == SqlType::Bit && bits && exact(ty),
         };
@@ -311,6 +319,15 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
         for other in others { check_comparable(&first.sql_type, &other.sql_type, "equal to")?; }
     }
     normalize_typed_operands(ctx, values)?;
+    // Values of different lengths compare as if zeros followed the shorter one.
+    if values.iter().all(|v| is_binary_value(&v.sql_type) || v.sql_type == SqlType::Null)
+        && !values.iter().all(|v| matches!(v.sql_type, SqlType::Binary(_) | SqlType::RowVersion) && v.sql_type == values[0].sql_type)
+    {
+        for value in values {
+            value.sql = format!("tsql_bin_key({})", value.sql);
+        }
+        return Ok(());
+    }
     if let Some(first) = values.first_mut() && matches!(first.sql_type, SqlType::DateTimeOffset(_)) {
         first.sql = format!("({}) COLLATE DateTimeOffset_UTC", first.sql);
         return Ok(());

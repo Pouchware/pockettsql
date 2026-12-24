@@ -3,7 +3,8 @@
 use super::*;
 use super::write_candidate::{fails_on_a_row, stops_at_constraint};
 use pockettsql_catalog::TableMeta;
-use pockettsql_parser::{InsertSource, NestedWrite, OutputClause, SelectItem, TopClause};
+use pockettsql_parser::{InsertSource, NestedWrite, OutputClause, SelectItem, TableFactor, TableRef, TopClause};
+use super::dml_triggers::reads_table;
 
 /// The column between the lists of two OUTPUT clauses.
 const BETWEEN: &str = "__pql_client";
@@ -66,7 +67,7 @@ impl Session {
 
     /// Nothing has counted the rows of the failed write. Repeat it with TOP to
     /// find the row that fails, and its error if an earlier row breaks another
-    /// rule. A trigger or a sequence must not run again.
+    /// rule. A sequence must not run again, and no trigger runs for these rows.
     pub(super) fn rows_until_error(
         &mut self, stmt: &Stmt, target: Option<&TableMeta>, error: &SqlError,
     ) -> Result<(i64, Option<SqlError>), SqlError> {
@@ -82,7 +83,7 @@ impl Session {
             return Ok((1, None));
         }
         if let Some(table) = target
-            && (self.table_has_triggers(table, TriggerEvent::Insert)? || self.cascade_fires_triggers(table.object_id)?
+            && (self.triggers_for_table_cached(table.object_id)?.iter().any(|t| t.is_instead_of)
                 || table.columns.iter().any(|c| c.default_expr.as_ref().is_some_and(|d| d.contains("NEXT VALUE FOR"))))
         {
             return Ok((1, None));
@@ -101,10 +102,6 @@ impl Session {
         let (mut first, mut sent) = (None, None);
         let identity = (self.last_identity, self.scope_identity);
         let starts = self.failed_at_start.get();
-        // The rows of VALUES are computed together, and then converted and checked one by one.
-        let plain = |e: &Expr| matches!(e, Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_));
-        let computed = !stops_at_constraint(error) && error.number != 515
-            && matches!(stmt, Stmt::Insert(InsertStmt { source: InsertSource::Values(rows), .. }) if !rows.iter().flatten().all(plain));
         self.finds_bad_row = true;
         let mut fails = |count: i64| -> Result<bool, SqlError> {
             let mut part = stmt.clone();
@@ -114,7 +111,8 @@ impl Session {
             let mut stored = false;
             let undone = self.with_write_scope(true, &mut Vec::new(), |s, out| {
                 match &part {
-                    Stmt::Insert(ins) if target.is_some() => s.exec_insert_with_triggers(ins, out)?,
+                    Stmt::Insert(ins) if let Some(table) = target =>
+                        s.with_write_candidate(table, None, &mut 0, out, |s, out| s.exec_insert_with_triggers(ins, out))?,
                     part => drop(s.exec_stmt_inner(part, out)?),
                 }
                 stored = true;
@@ -130,7 +128,7 @@ impl Session {
         };
         let found = (|| {
             // Without a row, the write gives its columns.
-            if sends && fails(0)? || starts || computed || moves_keys && unique(error) { return Ok(0) }
+            if sends && fails(0)? || starts || moves_keys && unique(error) { return Ok(0) }
             let (mut good, mut bad) = (0, 1);
             while !fails(bad)? {
                 good = bad;
@@ -149,6 +147,33 @@ impl Session {
         self.sent_rows = sent.filter(|_| sends);
         let count = found?;
         Ok((count.max(1), first.filter(|e| count > 0 && if moves_keys { e.number == 547 } else { fails_on_a_row(e) })))
+    }
+
+    /// The rows of an INSERT that lists constants are computed together, and
+    /// then converted and checked one by one. So an error of any of them comes first.
+    pub(super) fn source_error(&mut self, ins: &InsertStmt) -> Option<SqlError> {
+        let query = match &ins.source {
+            InsertSource::Values(rows) if rows.len() > 1 => {
+                let rows = rows.iter().map(|row| row.iter()
+                    .map(|e| if matches!(e, Expr::Default) { Expr::Null } else { e.clone() }).collect()).collect::<Vec<Vec<_>>>();
+                let columns = (0..rows[0].len()).map(|i| format!("c{i}")).collect();
+                let from = vec![TableRef { factor: TableFactor::Values { rows, alias: "q".into(), columns }, joins: Vec::new() }];
+                SelectStmt {
+                    ctes: Vec::new(), xml_namespaces: Vec::new(),
+                    body: SetExpr::Query(QuerySpec { projection: vec![SelectItem::Wildcard], from, ..Default::default() }),
+                    order_by: Vec::new(), offset: None, fetch: None, for_json: None, for_xml: None, max_recursion: None,
+                    query_hints: Default::default(),
+                }
+            }
+            InsertSource::Select(query) if matches!(query.body, SetExpr::SetOp { .. }) && !reads_table(&query.body) => (**query).clone(),
+            _ => return None,
+        };
+        let shown = format!("{query:?}");
+        if shown.contains("NextValueFor") || shown.contains("Subquery") { return None }
+        let bound = bind_select(&query, &self.conn, self).ok()?;
+        let error = self.run_bound_query(&bound).err()?;
+        self.failed_at_start.set(true);
+        Some(error)
     }
 
     /// Execute a write of this kind. None is any other statement.

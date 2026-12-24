@@ -173,6 +173,7 @@ impl Order {
         for c in list(base, "ignored").flat_map(range) {
             order.units.insert(c, Unit::Ignored);
         }
+        order.units.entry('\0').or_insert(Unit::Ignored);
         for (i, (text, _)) in entries(line(base, "marks")).into_iter().enumerate() {
             order.units.entry(text[0]).or_insert(Unit::Mark(i as u16 + 0x1000));
         }

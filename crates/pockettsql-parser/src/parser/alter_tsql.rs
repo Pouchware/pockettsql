@@ -1712,72 +1712,7 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let bare_ident = match (
-                    self.peek().map(|t| &t.kind),
-                    self.peek_n(1).map(|t| &t.kind),
-                ) {
-                    (Some(TokenKind::QuotedIdent(s)), next_kind)
-                        if match next_kind {
-                            None
-                            | Some(TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen) => true,
-                            Some(TokenKind::Ident(nxt)) => {
-                                matches!(
-                                    nxt.to_ascii_uppercase().as_str(),
-                                    "GO" | "END" | "ELSE" | "CATCH" | "OUTPUT" | "OUT"
-                                ) || is_stmt_start_kw(nxt)
-                            }
-                            _ => false,
-                        } =>
-                    {
-                        Some(s.clone())
-                    }
-                    (Some(TokenKind::Ident(ident)), next_kind)
-                        if !matches!(
-                            ident.to_ascii_uppercase().as_str(),
-                            "NULL"
-                                | "TRUE"
-                                | "FALSE"
-                                | "DEFAULT"
-                                | "NOT"
-                                | "CASE"
-                                | "CAST"
-                                | "CONVERT"
-                                | "COALESCE"
-                                | "NULLIF"
-                                | "IIF"
-                                | "CURRENT_TIMESTAMP"
-                                | "CURRENT_USER"
-                                | "SESSION_USER"
-                                | "SYSTEM_USER"
-                                | "USER"
-                        ) && !is_stmt_start_kw(ident)
-                            && match next_kind {
-                                None
-                                | Some(TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen) => true,
-                                Some(TokenKind::Ident(nxt)) => {
-                                    matches!(
-                                        nxt.to_ascii_uppercase().as_str(),
-                                        "GO" | "END" | "ELSE" | "CATCH" | "OUTPUT" | "OUT"
-                                    ) || is_stmt_start_kw(nxt)
-                                }
-                                _ => false,
-                            } =>
-                    {
-                        Some(ident.clone())
-                    }
-                    _ => None,
-                };
-                let value = if let Some(ident) = bare_ident {
-                    self.advance();
-                    Expr::String {
-                        value: ident,
-                        is_unicode: false,
-                    }
-                } else if self.eat_kw("DEFAULT") {
-                    Expr::Default
-                } else {
-                    self.parse_expr()?
-                };
+                let value = self.parse_exec_value()?;
                 let is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
                 if is_output && !matches!(value, Expr::Var(_)) {
                     return Err(SqlError::new(179, 15, 1,
@@ -1792,6 +1727,7 @@ impl<'a> Parser<'a> {
                     is_output,
                 });
                 if !self.eat_tok(&TokenKind::Comma) {
+                    self.end_exec_arguments()?;
                     break;
                 }
             }
@@ -1808,6 +1744,57 @@ impl<'a> Parser<'a> {
             at_server: None,
             as_user: None,
         })
+    }
+
+    /// An argument of EXECUTE is a constant, a variable or a name. It is not an
+    /// expression, and a name without quotes is a text.
+    fn parse_exec_value(&mut self) -> Result<Expr, SqlError> {
+        let text = |value: String| Expr::String { value, is_unicode: false };
+        match self.peek().map(|t| t.kind.clone()) {
+            Some(TokenKind::Minus) => {
+                self.advance();
+                if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::MoneyLit(_))) {
+                    return Err(self.unexpected());
+                }
+                Ok(Expr::Unary { op: UnaryOp::Minus, expr: Box::new(self.parse_primary_atom()?) })
+            }
+            Some(TokenKind::LParen) => {
+                self.advance();
+                Err(self.unexpected())
+            }
+            Some(TokenKind::QuotedIdent(name) | TokenKind::BracketIdent(name)) => {
+                self.advance();
+                Ok(text(name))
+            }
+            Some(TokenKind::Ident(word)) => {
+                if self.eat_kw("DEFAULT") {
+                    return Ok(Expr::Default);
+                }
+                if self.eat_kw("NULL") {
+                    return Ok(Expr::Null);
+                }
+                if is_reserved_word(&word) {
+                    return Err(self.unexpected());
+                }
+                self.advance();
+                Ok(text(word))
+            }
+            Some(TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::MoneyLit(_) | TokenKind::HexLit(_)
+                | TokenKind::StringLit { .. } | TokenKind::Var(_) | TokenKind::SysVar(_) | TokenKind::LBrace) => self.parse_primary_atom(),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    /// What follows the last argument has to begin another statement.
+    fn end_exec_arguments(&mut self) -> Result<(), SqlError> {
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::LParen) if !self.check_kw_at(1, "SELECT") && !self.check_kw_at(1, "WITH") && !self.check_tok_at(1, &TokenKind::LParen) => {
+                self.advance();
+                Err(self.unexpected())
+            }
+            None | Some(TokenKind::Semicolon | TokenKind::LParen | TokenKind::RParen | TokenKind::RBrace | TokenKind::Ident(_)) => Ok(()),
+            _ => Err(self.unexpected()),
+        }
     }
 
     /// `WITH word` that begins no CTE is an unknown option of EXECUTE.

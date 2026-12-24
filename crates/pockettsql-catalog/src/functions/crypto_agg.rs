@@ -958,6 +958,12 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             "Subquery returned more than 1 value. This is not permitted when the subquery follows =, !=, <, <= , >, >= or when the subquery is used as an expression.",
         ))
     })?;
+    conn.create_scalar_function("tsql_bin_key", 1, det, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Value::Blob(trim_zeros(bytes).to_vec()),
+            _ => Value::Null,
+        })
+    })?;
     conn.create_scalar_function("tsql_bin_cmp", 2, det, |ctx| {
         let a = ctx.get_raw(0);
         let b = ctx.get_raw(1);
@@ -985,15 +991,12 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
     Ok(())
 }
 
+fn trim_zeros(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)]
+}
+
 pub(super) fn compare_binary(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    fn trim_zero(s: &[u8]) -> &[u8] {
-        let mut end = s.len();
-        while end > 0 && s[end - 1] == 0 {
-            end -= 1;
-        }
-        &s[..end]
-    }
-    trim_zero(a).cmp(trim_zero(b))
+    trim_zeros(a).cmp(trim_zeros(b))
 }
 
 /// The bytes that SQL Server stores for text: 1 is UTF-16, and another number

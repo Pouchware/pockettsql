@@ -1,3 +1,5 @@
+use pockettsql_types::type_pair;
+use crate::expr::conversion_source;
 use pockettsql_types::collation::Name;
 use super::from::select_body_has_into;
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
@@ -307,6 +309,13 @@ fn lower_insert_source(
                 Typed(crate::expr::BoundExpr),
             }
             let mut common = vec![SqlType::Null; explicit_col_count];
+            // The rows of a column share one type before the server converts them
+            // for the table. This matters if different kinds of values stand there.
+            let mixed: Vec<bool> = (0..explicit_col_count).map(|i| {
+                let mut kinds = rows.iter().filter_map(|row| row.get(i))
+                    .filter(|e| !matches!(e, Expr::Null | Expr::Default)).map(std::mem::discriminant);
+                kinds.next().is_some_and(|first| kinds.any(|kind| kind != first))
+            }).collect();
             // Single-row VALUES can use simple parameterization. Integer
             // operands then contribute INT precision even inside arithmetic.
             let previous = ctx.parameterized_integers;
@@ -332,9 +341,16 @@ fn lower_insert_source(
                             vals.push(Field::Ready(be.sql));
                         } else {
                             ctx.clause = Clause::Values;
-                            let be = normalize_literal_for_column(expr, &col.sql_type, ctx, &[]);
+                            let be = if mixed[i] {
+                                lower_expr(expr, ctx, &[])
+                            } else {
+                                normalize_literal_for_column(expr, &col.sql_type, ctx, &[])
+                            };
                             ctx.clause = Clause::Select;
                             let be = be?;
+                            if common[i] != be.sql_type {
+                                type_pair::check(type_pair::Operation::Branch, &common[i], &be.sql_type)?;
+                            }
                             common[i] = crate::expr::widen_branch_type(common[i].clone(), &be.sql_type);
                             vals.push(Field::Typed(be));
                         }
@@ -354,7 +370,11 @@ fn lower_insert_source(
                     match field {
                         Field::Ready(raw) => vals.push(raw),
                         Field::Typed(mut be) => {
-                            be.sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
+                            be.sql = if be.sql_type.is_string() && (ty.is_numeric() || ty.is_datetime()) {
+                                format!("tsql_convert('{}', {}, 0, 0{})", ty.serialize_spec(), be.sql, conversion_source(&be.sql_type, ty))
+                            } else {
+                                crate::expr::branch_sql(be.sql, &be.sql_type, ty)
+                            };
                             be.sql_type = ty.clone();
                             let nullable = be.nullable;
                             let value = checked_assignment(

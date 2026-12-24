@@ -78,6 +78,8 @@ impl Session {
         let result = self.observed_insert(ins, target, allocate, &mut attempts, outputs);
         let Err(mut error) = result else { return Ok(()) };
         if self.finds_bad_row { return Err(error) }
+        if matches!(ins.source, InsertSource::Exec(_)) && self.source_failed { return Err(error) }
+        if fails_on_a_row(&error) && let Some(first) = self.source_error(ins) { return Err(first) }
         let table = match target {
             Some(table) if ins.table.db_name().is_none() => Some(table.clone()),
             Some(_) => None,

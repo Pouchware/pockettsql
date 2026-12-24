@@ -201,9 +201,11 @@ pub(super) fn table_property(
         }));
     }
     Ok(bound(match function {
-        "IDENT_CURRENT" => format!("(SELECT COALESCE(CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END, c.identity_seed)
+        "IDENT_CURRENT" => format!("(SELECT COALESCE(CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END
+                + CASE WHEN st.seq = CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END THEN c.identity_increment ELSE 0 END, c.identity_seed)
             FROM {at}__sys_tables t JOIN {at}__sys_columns c ON c.object_id = t.object_id AND c.is_identity = 1
             LEFT JOIN {at}sqlite_sequence sq ON sq.name = t.physical_name
+            LEFT JOIN {at}sqlite_sequence st ON st.name = '#start' || t.object_id
             LEFT JOIN {at}__sys_identity_state i ON i.object_id = t.object_id WHERE t.object_id = {} LIMIT 1)", id.sql),
         _ => format!("(SELECT c.{} FROM {at}__sys_columns c WHERE c.object_id = {} AND c.is_identity = 1 LIMIT 1)",
             if function == "IDENT_SEED" { "identity_seed" } else { "identity_increment" }, id.sql),

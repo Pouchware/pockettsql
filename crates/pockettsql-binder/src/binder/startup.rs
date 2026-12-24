@@ -31,6 +31,18 @@ pub(crate) struct Startup {
     last: Option<Vec<(String, String)>>,
     /// The columns that are not NULL in the rows of the last query.
     known: Vec<String>,
+    /// Views and derived tables that the current query reads.
+    relations: Vec<Derived>,
+    /// The unique keys of the last query, as places in its select list.
+    keys: Vec<Vec<usize>>,
+}
+
+/// A view or a derived table. If a query fixes every column of one of the
+/// keys, it finds one row.
+struct Derived {
+    name: String,
+    columns: Vec<String>,
+    keys: Vec<Vec<String>>,
 }
 
 /// The positions of the constants when the binding of a query started.
@@ -38,6 +50,7 @@ pub(super) struct Mark {
     unread: bool,
     found: usize,
     columns: usize,
+    relations: usize,
 }
 
 pub(super) struct Level<'a> {
@@ -71,7 +84,9 @@ impl Startup {
     }
 
     pub(super) fn enter(&mut self) -> Mark {
-        Mark { unread: std::mem::take(&mut self.unread), found: self.found.len(), columns: self.columns.len() }
+        Mark {
+            unread: std::mem::take(&mut self.unread), found: self.found.len(), columns: self.columns.len(), relations: self.relations.len(),
+        }
     }
 
     /// The constants of subqueries in the select list, which follow the others.
@@ -85,6 +100,12 @@ impl Startup {
 
     /// The columns of a derived table have got their names.
     pub(super) fn name_columns(&mut self, columns: &[ScopeColumn]) {
+        if let Some(name) = columns.first().and_then(|c| c.qualifier.clone()) {
+            let names: Vec<String> = columns.iter().map(|c| c.display_name.clone()).collect();
+            let keys = std::mem::take(&mut self.keys).into_iter()
+                .filter_map(|key| key.into_iter().map(|at| names.get(at).cloned()).collect()).collect();
+            self.relations.push(Derived { name, columns: names, keys });
+        }
         let projected = std::mem::take(&mut self.projected);
         for (column, sql) in columns.iter().zip(projected) {
             if let Some(sql) = sql && sql.contains('(') {
@@ -127,7 +148,9 @@ impl BindContext<'_> {
     /// Collect the constants of a query that has been lowered.
     pub(super) fn end_level(&mut self, mark: Mark, level: &Level<'_>, projection_subqueries: Vec<String>) -> Result<(), SqlError> {
         let columns = self.startup.columns.split_off(mark.columns.min(self.startup.columns.len()));
+        let relations = self.startup.relations.split_off(mark.relations.min(self.startup.relations.len()));
         self.startup.last = None;
+        self.startup.keys.clear();
         let lists: Vec<&str> = level.projection.iter().map(|item| item.rfind(" AS ").map_or(item.as_str(), |at| &item[..at])).collect();
         self.startup.projected = lists.iter().map(|sql| is_constant(sql).then(|| (*sql).to_owned())).collect();
         if self.startup.lazy > 0 || takes_no_row(level.query.top.as_ref()) {
@@ -135,6 +158,7 @@ impl BindContext<'_> {
             return Ok(());
         }
         let conditions = conditions(level.query);
+        self.startup.keys = keys_of_rows(level, &relations, &conditions, self.conn)?;
         let computed = computed_rows(level.query, level.scope);
         self.startup.known = not_null(&conditions, level.scope);
         self.startup.known.extend_from_slice(&computed);
@@ -170,7 +194,7 @@ impl BindContext<'_> {
         let mut counts = reads;
         let converted = self.startup.projected.iter().any(Option::is_some);
         if reads && (!before.is_empty() || !after.is_empty() || level.more || self.startup.returns || converted || !columns.is_empty()) {
-            counts = !finds_one_row(level.query, level.tables, &conditions, self.conn)?;
+            counts = !finds_one_row(level.query, level.tables, &relations, &conditions, self.conn)?;
         }
         if counts {
             let end = self.startup.found.len();
@@ -209,7 +233,7 @@ impl BindContext<'_> {
             self.startup.found.clear();
             return Ok(());
         }
-        if !own.is_empty() && !one_row_each(&[(qualifier.to_owned(), table.clone())], &list, self.conn)? {
+        if !own.is_empty() && !one_row_each(&[(qualifier.to_owned(), table.clone())], &[], &list, self.conn)? {
             self.startup.found.extend(own);
         }
         self.startup.found.extend(subqueries);
@@ -231,7 +255,7 @@ fn converts_only(sql: &str) -> bool {
     let bare: String = sql.split('\'').step_by(2).collect();
     bare.split('(').rev().skip(1).all(|before| {
         let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
-        word.is_empty() || ["tsql_convert", "tsql_check_", "tsql_fit", "tsql_try"].iter().any(|name| word.starts_with(name))
+        word.is_empty() || ["tsql_convert", "tsql_check_", "tsql_checked_small", "tsql_fit", "tsql_try"].iter().any(|name| word.starts_with(name))
     })
 }
 
@@ -242,8 +266,8 @@ fn moves_unique_key(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -
     let mut fixed = Vec::new();
     for (column, value) in &update.assignments {
         match value {
-            Expr::Int(_) => fixed.push(column),
-            Expr::Ident(name) | Expr::QuotedIdent(name) if name.same_name(column) => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Unary { .. } => fixed.push(column),
+            Expr::Ident(name) | Expr::QuotedIdent(name) if name.same_name(column) => fixed.push(column),
             _ if !reads_nothing(&mut value.clone()) && !matches!(value, Expr::Subquery(_)) => computed.push(column),
             _ => {}
         }
@@ -251,9 +275,71 @@ fn moves_unique_key(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -
     if computed.is_empty() && fixed.is_empty() { return Ok(false) }
     let has = |columns: &[&String], key: &[String]| key.iter().any(|name| columns.iter().any(|c| c.same_name(name)));
     let indexes = pockettsql_catalog::load_table_indexes(conn, table.object_id)?;
+    // The rows come from an index that the write changes. If the server has to
+    // compute what it looks for, it converts the values at the same time.
+    let mut conditions = Vec::new();
+    split(update.where_clause.as_ref(), &mut conditions);
+    let read: Vec<&String> = conditions.iter().filter_map(|condition| read_column(condition)).collect();
+    let written: Vec<&String> = computed.iter().chain(&fixed).copied().collect();
+    if let Some(index) = indexes.iter().find(|index| index.index_id != 1 && has(&read, &index.columns) && has(&written, &index.columns)) {
+        let mut covered = index.columns.clone();
+        covered.extend(indexes.iter().filter(|index| index.index_id == 1).flat_map(|index| index.columns.clone()));
+        if conditions.iter().any(|condition| !is_plain(condition)) { return Ok(false) }
+        if conditions.iter().all(|condition| read_column(condition).is_some_and(|c| covered.iter().any(|k| k.same_name(c)))) {
+            return Ok(true);
+        }
+    }
     Ok(indexes.iter().any(|index| (index.is_unique || index.is_primary_key) && has(&computed, &index.columns)
             || index.is_unique && index.index_id == 1 && has(&fixed, &index.columns))
         || indexes.is_empty() && temporary_keys(table, conn).iter().any(|key| has(&computed, key)))
+}
+
+/// The column that a condition compares.
+fn read_column(condition: &Expr) -> Option<&String> {
+    let column = |e: &'_ Expr| -> bool { matches!(e, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)) };
+    let side = match condition {
+        Expr::BinaryOp { left, right, .. } => if column(left) { left } else { right },
+        Expr::IsNull { expr, .. } | Expr::Between { expr, .. } | Expr::InList { expr, .. } | Expr::Like { expr, .. } => expr,
+        _ => return None,
+    };
+    match &**side {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name),
+        Expr::CompoundIdent(names) => names.last(),
+        _ => None,
+    }
+}
+
+/// Whether a condition compares a column with one constant that the server knows when it compiles.
+fn is_plain(condition: &Expr) -> bool {
+    fn known(e: &Expr) -> bool {
+        match e {
+            Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_)
+                | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => true,
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => known(expr),
+            Expr::BinaryOp { left, right, .. } => known(left) && known(right),
+            _ => false,
+        }
+    }
+    match condition {
+        Expr::BinaryOp { op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, left, right } => known(left) && known(right),
+        Expr::IsNull { negated: false, .. } => true,
+        Expr::Between { low, high, negated: false, .. } => known(low) && known(high),
+        Expr::InList { list, negated: false, .. } => {
+            matches!(list.as_slice(), [one] if known(one)) || list.iter().all(|e| matches!(e, Expr::Null))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an UPDATE computes new values and does not find its row by a
+/// unique key. Then the server prepares for several rows.
+pub fn may_move_rows(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -> bool {
+    let mut conditions = Vec::new();
+    split(update.where_clause.as_ref(), &mut conditions);
+    update.from.is_empty() && update.top.is_none()
+        && update.assignments.iter().any(|(_, value)| !reads_nothing(&mut value.clone()))
+        && !conditions.iter().any(|e| matches!(e, Expr::Exists { .. } | Expr::InSubquery { .. }))
+        && one_row_each(&[(table.table_name.clone(), table.clone())], &[], &conditions, conn).is_ok_and(|one| !one)
 }
 
 /// Whether a table refers with one of the columns to another table, or another
@@ -300,19 +386,56 @@ fn split<'e>(condition: Option<&'e Expr>, list: &mut Vec<&'e Expr>) {
 }
 
 fn finds_one_row(
-    query: &QuerySpec, tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Connection,
+    query: &QuerySpec, tables: &[(String, TableMeta)], derived: &[Derived], conditions: &[&Expr], conn: &Connection,
 ) -> Result<bool, SqlError> {
     let relations: usize = query.from.iter().map(|entry| entry.relations().len()).sum();
-    if relations != tables.len() { return Ok(false) }
+    if relations != tables.len() + derived.len() { return Ok(false) }
     let mut list = conditions.to_vec();
     for join in query.from.iter().flat_map(|entry| &entry.joins).filter(|join| join.join_type == JoinType::Left) {
         split(join.on.as_ref(), &mut list);
     }
-    one_row_each(tables, &list, conn)
+    one_row_each(tables, derived, &list, conn)
+}
+
+/// The columns of the select list that name one row of a simple query.
+fn keys_of_rows(
+    level: &Level<'_>, derived: &[Derived], conditions: &[&Expr], conn: &Connection,
+) -> Result<Vec<Vec<usize>>, SqlError> {
+    let query = level.query;
+    if query.from.is_empty() && query.where_clause.is_none() { return Ok(vec![Vec::new()]) }
+    if query.distinct || query.top.is_some() || !query.group_by.is_empty() || query.having.is_some() { return Ok(Vec::new()) }
+    let names: Vec<Option<&str>> = match query.projection.as_slice() {
+        [SelectItem::Wildcard] => level.scope.iter().filter(|c| !c.hidden).map(|c| Some(c.display_name.as_str())).collect(),
+        items => items.iter().map(|item| match item {
+            SelectItem::Expr { expr: Expr::Ident(name) | Expr::QuotedIdent(name), .. } => Some(name.as_str()),
+            SelectItem::Expr { expr: Expr::CompoundIdent(parts), .. } => parts.last().map(String::as_str),
+            _ => None,
+        }).collect(),
+    };
+    if query.projection.len() > 1 && query.projection.iter().any(|item| !matches!(item, SelectItem::Expr { .. })) { return Ok(Vec::new()) }
+    let keys: Vec<Vec<String>> = match (level.tables, derived) {
+        _ if finds_one_row(query, level.tables, derived, conditions, conn)? => return Ok(vec![Vec::new()]),
+        ([(_, table)], []) if query.from.iter().all(|entry| entry.relations().len() == 1) => unique_keys(table, conn)?,
+        ([], [relation]) if query.from.iter().all(|entry| entry.relations().len() == 1) => relation.keys.clone(),
+        _ => return Ok(Vec::new()),
+    };
+    Ok(keys.iter().filter_map(|key| key.iter()
+        .map(|column| names.iter().position(|name| name.is_some_and(|name| name.same_name(column)))).collect()).collect())
+}
+
+fn unique_keys(table: &TableMeta, conn: &Connection) -> Result<Vec<Vec<String>>, SqlError> {
+    let indexes = pockettsql_catalog::load_table_indexes(conn, table.object_id)?;
+    if indexes.is_empty() {
+        return Ok(temporary_keys(table, conn).into_iter().filter(|key| !key.is_empty()).collect());
+    }
+    Ok(indexes.iter().filter(|index| (index.is_unique || index.is_primary_key) && !index.columns.is_empty())
+        .map(|index| index.columns.clone()).collect())
 }
 
 /// Whether the conditions fix a unique key of every table.
-fn one_row_each(tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Connection) -> Result<bool, SqlError> {
+fn one_row_each(
+    tables: &[(String, TableMeta)], derived: &[Derived], conditions: &[&Expr], conn: &Connection,
+) -> Result<bool, SqlError> {
     let column = |e: &Expr| -> Option<(usize, String)> {
         let (qualifier, name) = match e {
             Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
@@ -320,7 +443,9 @@ fn one_row_each(tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Con
             _ => return None,
         };
         let table = tables.iter().position(|(alias, table)| qualifier.is_none_or(|q| q.same_name(alias))
-            && table.columns.iter().any(|c| c.name.same_name(name)))?;
+            && table.columns.iter().any(|c| c.name.same_name(name)))
+            .or_else(|| derived.iter().position(|relation| qualifier.is_none_or(|q| q.same_name(&relation.name))
+                && relation.columns.iter().any(|c| c.same_name(name))).map(|at| tables.len() + at))?;
         Some((table, name.name_key()))
     };
     let mut pairs: Vec<(&Expr, &Expr)> = conditions.iter().filter_map(|e| match e {
@@ -347,11 +472,12 @@ fn one_row_each(tables: &[(String, TableMeta)], conditions: &[&Expr], conn: &Con
     if fixed.is_empty() { return Ok(false) }
     for (at, (_, table)) in tables.iter().enumerate() {
         let is_fixed = |key: &String| fixed.iter().any(|(table, name)| *table == at && key.same_name(name));
-        let indexes = pockettsql_catalog::load_table_indexes(conn, table.object_id)?;
-        let unique = indexes.iter()
-            .any(|index| (index.is_unique || index.is_primary_key) && !index.columns.is_empty() && index.columns.iter().all(is_fixed))
-            || indexes.is_empty() && temporary_keys(table, conn).iter().any(|key| !key.is_empty() && key.iter().all(is_fixed));
+        let unique = unique_keys(table, conn)?.iter().any(|key| key.iter().all(is_fixed));
         if !unique { return Ok(false) }
+    }
+    for (at, relation) in derived.iter().enumerate() {
+        let is_fixed = |key: &String| fixed.iter().any(|(table, name)| *table == tables.len() + at && key.same_name(name));
+        if !relation.keys.iter().any(|key| key.iter().all(is_fixed)) { return Ok(false) }
     }
     Ok(true)
 }

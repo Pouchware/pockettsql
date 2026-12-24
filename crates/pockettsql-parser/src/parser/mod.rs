@@ -284,7 +284,11 @@ impl<'a> Parser<'a> {
                     )
                     .with_line(t.span.line)
                 } else {
-                    SqlError::syntax(format!("Incorrect syntax near '{}'.", t.lexeme), t.span.line)
+                    let near = match &t.kind {
+                        TokenKind::StringLit { value, .. } => value,
+                        _ => &t.lexeme,
+                    };
+                    SqlError::syntax(format!("Incorrect syntax near '{near}'."), t.span.line)
                 }
             }
             None => {

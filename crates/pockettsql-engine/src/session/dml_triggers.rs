@@ -15,6 +15,21 @@ fn create_copy(
     pockettsql_binder::ddl::create_table_with_initial_rows(conn, &ct, rows)
 }
 
+/// Whether a query reads rows and does not only list constants.
+pub(super) fn reads_table(body: &pockettsql_parser::SetExpr) -> bool {
+    use pockettsql_parser::{SetExpr, TableFactor};
+    match body {
+        SetExpr::Query(query) => query.from.iter().flat_map(|entry| std::iter::once(&entry.factor).chain(entry.joins.iter().map(|join| &join.right)))
+            .any(|factor| match factor {
+                TableFactor::Derived { query, .. } => reads_table(&query.body),
+                TableFactor::Values { .. } => false,
+                _ => true,
+            }),
+        SetExpr::SetOp { left, right, .. } => reads_table(left) || reads_table(right),
+        SetExpr::Parenthesized(query) => reads_table(&query.body),
+    }
+}
+
 pub(super) fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
     !t.is_disabled && match event {
         TriggerEvent::Insert => t.on_insert,
@@ -503,7 +518,7 @@ impl Session {
     }
 
     pub(super) fn table_has_triggers(&self, meta: &TableMeta, ev: TriggerEvent) -> Result<bool, SqlError> {
-        if self.trigger_depth >= 32 || self.nestlevel >= 32 || meta.object_id <= 0 {
+        if self.finds_bad_row || self.trigger_depth >= 32 || self.nestlevel >= 32 || meta.object_id <= 0 {
             return Ok(false);
         }
         Ok(self.triggers_for_table_cached(meta.object_id)?.iter().any(|t| !t.is_instead_of && handles_event(t, ev)))
@@ -805,6 +820,7 @@ impl Session {
                     s.feeds_insert = true;
                     let result = s.run_exec_stmt(exec_stmt, &mut proc_outputs);
                     s.feeds_insert = false;
+                    s.source_failed = result.is_err();
                     result
                 });
             // The caller sees the messages before the row count.
@@ -899,7 +915,7 @@ impl Session {
             }
             if let Some(meta) = meta_opt {
                 let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
-                self.fire_triggers_for_event_with_cols(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, outputs)?;
+                self.fire_triggers(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, true, outputs)?;
             }
             return Ok(());
         }
@@ -986,7 +1002,9 @@ impl Session {
             self.clear_insert_identity();
         }
         if has_triggers {
-            self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
+            let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+            let listed = !matches!(&ins.source, pockettsql_parser::InsertSource::Select(query) if reads_table(&query.body));
+            self.fire_triggers(&meta, TriggerEvent::Insert, &inserted_rows, &[], &all_cols, listed, outputs)?;
         }
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
@@ -1052,6 +1070,15 @@ impl Session {
         updated_col_names: &[String],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        self.fire_triggers(meta, ev, inserted_rows, deleted_rows, updated_col_names, false, outputs)
+    }
+
+    /// `listed` is an INSERT whose source reads no table.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_triggers(
+        &mut self, meta: &TableMeta, ev: TriggerEvent, inserted_rows: &[Vec<SqlValue>], deleted_rows: &[Vec<SqlValue>],
+        updated_col_names: &[String], listed: bool, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
         let trigs = self.triggers_for_table_cached(meta.object_id)?;
         let matching: Vec<_> = trigs.into_iter()
             .filter(|t| !t.is_instead_of && handles_event(t, ev)).collect();
@@ -1063,7 +1090,8 @@ impl Session {
             upd_entry.0.clear();
         }
         self.runtime.write().trigger_updated_cols.push(upd_entry);
-        let res = self.run_trigger_list(meta, matching, inserted_rows, deleted_rows, false, outputs);
+        let res = self.transition_order(meta, inserted_rows, deleted_rows, listed).and_then(|[inserted, deleted]|
+            self.run_trigger_list(meta, matching, &inserted, &deleted, false, outputs));
         self.runtime.write().trigger_updated_cols.pop();
         res
     }

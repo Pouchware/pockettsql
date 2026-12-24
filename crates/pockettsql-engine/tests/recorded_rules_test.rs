@@ -970,3 +970,159 @@ fn a_replacement_and_a_literal_take_their_type() {
         assert_eq!(run(&mut s, &sql), expected, "{divisor}");
     }
 }
+
+/// Each batch with the rows and errors that the server returned.
+fn compare(batches: &[(&str, &str)]) {
+    let mut s = session();
+    for (sql, expected) in batches {
+        assert_eq!(run(&mut s, sql), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn conversions_in_joins_follow_the_binder() {
+    compare(&[
+        (
+            "CREATE TABLE a (id int); CREATE TABLE b (aid int, dt datetime, mo money, n nvarchar(9), vb varbinary(5)); INSERT a VALUES (1), (2); INSERT b VALUES (1, '2024-01-02T03:04:05', 3.5, N'x', 0x0102), (2, NULL, NULL, NULL, NULL)",
+            "",
+        ),
+        ("SELECT COUNT(*) FROM a JOIN b ON a.id = b.aid WHERE COALESCE(b.dt, '2024-01-01') = '20240101'", "1"),
+        ("SELECT a.id, LEN(b.mo), LEN(b.dt), REPLACE(b.mo, '5', '6') FROM a JOIN b ON a.id = b.aid ORDER BY 1", "1 4 19 3.60;2 NULL NULL NULL"),
+        ("SELECT a.id FROM a JOIN b ON a.id = b.aid WHERE b.n >= 0x01", "1"),
+        ("SELECT a.id, CHARINDEX('b', b.vb) FROM a JOIN b ON a.id = b.aid ORDER BY 1", "1 0;2 NULL"),
+    ]);
+}
+
+#[test]
+fn binary_values_take_the_type_beside_them() {
+    compare(&[
+        (
+            "CREATE TABLE b (id int, ti tinyint, si smallint, vb varbinary(5), bb binary(4)); INSERT b VALUES (1, 7, 7, 0x0107, 0x01), (2, 0, 0, 0x, 0x02)",
+            "",
+        ),
+        ("SELECT id FROM b WHERE ti = vb ORDER BY id", "1;2"),
+        ("SELECT id FROM b WHERE si = bb ORDER BY id", "2"),
+        ("SELECT id FROM b WHERE bb IN (SELECT ti FROM b) ORDER BY id", "1;2"),
+        ("DECLARE @t tinyint = 7; SELECT id FROM b WHERE @t = vb", ""),
+        ("SELECT id FROM b WHERE bb IN (0x01, 0x03)", "1"),
+        ("SELECT id FROM b WHERE bb NOT BETWEEN 0x01 AND 0x0100", "2"),
+        ("SELECT CASE bb WHEN 0x02 THEN 1 ELSE 0 END, NULLIF(vb, 0x010700) FROM b ORDER BY id", "0 NULL;1 0x"),
+        ("SELECT id FROM b WHERE bb < N'x' ORDER BY id", "1;2"),
+    ]);
+}
+
+#[test]
+fn nul_has_no_weight_in_national_text() {
+    compare(&[
+        (
+            "SELECT CASE WHEN N'x' > NCHAR(0) THEN 1 ELSE 0 END, CASE WHEN N'' = NCHAR(0) THEN 1 ELSE 0 END, CASE WHEN N'a' + NCHAR(0) = N'a' THEN 1 ELSE 0 END",
+            "1 1 1",
+        ),
+    ]);
+}
+
+#[test]
+fn the_rows_of_values_share_a_type_before_the_table_converts_them() {
+    compare(&[
+        ("CREATE TABLE t (n int IDENTITY, d decimal(9, 2), dt datetime, v varchar(20))", ""),
+        ("INSERT t (d) VALUES (1), ('7.5')", "E245.1"),
+        ("INSERT t (d) VALUES ('7.5'), (0x31)", ""),
+        ("INSERT t (dt) VALUES (1), ('01')", ""),
+        ("INSERT t (dt) VALUES (1), ('2024-01-01')", "E245.1"),
+        ("INSERT t (dt) VALUES (1.5), (CAST('2024-01-02' AS date))", "E206.2"),
+        ("INSERT t (v) VALUES (1), (1.5)", ""),
+        ("SELECT d, dt, v FROM t ORDER BY n", "7.50 NULL NULL;1.00 NULL NULL;NULL 1900-01-02 00:00:00 NULL;NULL 1900-01-02 00:00:00 NULL;NULL NULL 1.0;NULL NULL 1.5"),
+    ]);
+}
+
+#[test]
+fn arguments_of_exec_are_constants_and_names() {
+    compare(&[
+        (
+            "CREATE PROCEDURE p @a sql_variant = NULL AS SELECT @a, SQL_VARIANT_PROPERTY(@a, 'BaseType'), SQL_VARIANT_PROPERTY(@a, 'MaxLength')",
+            "",
+        ),
+        ("EXEC p 'ab'", "ab varchar 2"),
+        ("EXEC p 1.50", "1.50 numeric 5"),
+        ("EXEC p $2", "2.0000 money 8"),
+        ("EXEC p -3", "-3 int 4"),
+        ("EXEC p 1+1", "E102.1"),
+        ("EXEC p (1)", "E102.1"),
+        ("EXEC p @a = 0x01", "0x01 varbinary 1"),
+    ]);
+}
+
+#[test]
+fn reseed_of_a_table_without_rows_gives_the_value_itself() {
+    compare(&[
+        ("CREATE TABLE t (n int IDENTITY(1, 1), a int)", ""),
+        ("DBCC CHECKIDENT('t', RESEED, 5) WITH NO_INFOMSGS; INSERT t (a) VALUES (1); SELECT n FROM t", "5"),
+        (
+            "DBCC CHECKIDENT('t', RESEED, 5) WITH NO_INFOMSGS; INSERT t (a) VALUES (2); SELECT n FROM t ORDER BY a",
+            "5;6",
+        ),
+    ]);
+}
+
+#[test]
+fn the_first_bad_row_decides_the_error_of_an_insert() {
+    compare(&[
+        (
+            "CREATE TABLE f (id int PRIMARY KEY); INSERT f VALUES (1); CREATE TABLE c (id int IDENTITY PRIMARY KEY, k int UNIQUE, f int REFERENCES f, a tinyint CHECK (a < 100))",
+            "",
+        ),
+        ("INSERT c (k, f, a) VALUES (1, 1, 1), (2, 9, 1), (1, 1, 200)", "E547.0"),
+        ("INSERT c (k, f, a) VALUES (1, 1, 1), (1, 1, 1), (2, 9, 1)", "E2627.1"),
+        ("INSERT c (k, f, a) VALUES (1, 9, 1), (1, 1, 300)", "E547.0"),
+        ("SELECT COUNT(*) FROM c", "0"),
+    ]);
+}
+
+#[test]
+fn begin_try_resets_the_last_error() {
+    compare(&[
+        ("SELECT 1 / 0", "E8134.1"),
+        ("BEGIN TRY SELECT @@ERROR END TRY BEGIN CATCH END CATCH", "0"),
+        ("SELECT 1 / 0; BEGIN TRY SELECT @@ERROR END TRY BEGIN CATCH END CATCH", "E8134.1;0"),
+    ]);
+}
+
+#[test]
+fn a_failed_source_of_insert_exec_uses_no_identity() {
+    compare(&[
+        ("CREATE TABLE t (n int IDENTITY, a int)", ""),
+        ("CREATE PROCEDURE bad AS SELECT 1; SELECT 1 / 0", ""),
+        ("CREATE PROCEDURE good AS SELECT 5", ""),
+        (
+            "BEGIN TRY INSERT t EXEC bad END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; INSERT t EXEC good; SELECT n, a FROM t",
+            "8134;1 5",
+        ),
+    ]);
+}
+
+#[test]
+fn types_of_text_and_binary_branches() {
+    compare(&[
+        (
+            "CREATE TABLE b (c char(5), vb varbinary(5), bb binary(4), m money); INSERT b VALUES ('ab', 0x6162, 0x61, 1)",
+            "",
+        ),
+        (
+            "SELECT SQL_VARIANT_PROPERTY(CASE WHEN m = 2 THEN c ELSE vb END, 'BaseType'), SQL_VARIANT_PROPERTY(CASE WHEN m = 2 THEN c ELSE bb END, 'BaseType') FROM b",
+            "varchar char",
+        ),
+        ("SELECT CASE WHEN m = 1 THEN 'x' ELSE m END FROM b", "E235.0"),
+    ]);
+}
+
+#[test]
+fn text_of_a_float_rounds_its_first_17_digits() {
+    let mut s = session();
+    for (value, expected) in [
+        ("CAST(100.0025e0 AS varchar(30))", "100.003"), ("CAST(0.1234565e0 AS varchar(30))", "0.123457"), ("CAST(1234565e0 / 10 AS varchar(30))", "123457"),
+        ("CAST(CAST(100000.5e0 AS real) AS varchar(30))", "100001"), ("CONVERT(varchar(40), 64.20005e0, 2)", "6.420005000000001e+001"),
+        ("CAST(1e0 / 3 AS varchar(30))", "0.333333"), ("CAST(999999.5e0 AS varchar(30))", "1e+006"),
+    ] {
+        assert_eq!(run(&mut s, &format!("SELECT {value}")), expected, "{value}");
+    }
+}

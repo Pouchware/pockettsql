@@ -1312,8 +1312,7 @@ impl Session {
                 }
             let sql_type = match value {
                 Expr::Var(name) => self.vars.get(&name.name_key()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
-                Expr::String { is_unicode: false, .. } => SqlType::VarChar(None),
-                _ => val.default_type(),
+                _ => argument_type(value).unwrap_or_else(|| val.default_type()),
             };
             rpc_params.push(RpcParam::simple(
                 arg.name.clone().map(|n| format!("@{n}")),
@@ -1978,4 +1977,16 @@ fn reads_database(name: &str) -> bool {
 
 fn unknown_type(name: &str) -> SqlError {
     SqlError::new(15036, 16, 1, format!("The data type '{name}' does not exist or you do not have permission."))
+}
+
+/// The type of a constant in the arguments of EXEC.
+fn argument_type(value: &Expr) -> Option<SqlType> {
+    match value {
+        Expr::String { value, is_unicode: false } => Some(SqlType::VarChar(
+            u16::try_from(value.chars().count().max(1)).ok().filter(|n| *n <= 8000))),
+        Expr::Money(_) => Some(SqlType::Money),
+        Expr::Float(text) => SqlValue::numeric_literal(text).ok().map(|(ty, _)| ty),
+        Expr::Unary { expr, .. } => argument_type(expr),
+        _ => None,
+    }
 }

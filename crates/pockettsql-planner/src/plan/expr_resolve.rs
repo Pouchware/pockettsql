@@ -473,6 +473,8 @@ pub(super) fn resolve_and_canonicalize_expr(
     // conversions through the binder before forming equivalence classes,
     // including synthetic join predicates produced by IN decorrelation.
     let compatible = |a: &Expr, b: &Expr| {
+        // A binary value is padded, or read as the type of the other side.
+        if matches!(a, Expr::Binary(_)) || matches!(b, Expr::Binary(_)) { return false }
         let l = infer_expr_type(a, rels).0;
         let r = infer_expr_type(b, rels).0;
         // The rules of nvarchar apply when one side has that type. A native
@@ -512,6 +514,34 @@ pub(super) fn resolve_and_canonicalize_expr(
         {
             matches!(args.as_slice(), [FunctionArg::Expr(e)] if
                 infer_expr_type(e, rels).0.accepts_aggregate(name.table_name()))
+        }
+        // The native evaluator returns the chosen argument as it is, so all of
+        // them need one type. The binder converts everything else.
+        Expr::FunctionCall { name, args, .. }
+            if ["COALESCE", "ISNULL", "IIF", "NULLIF"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) =>
+        {
+            let skipped = usize::from(name.table_name().eq_ignore_ascii_case("IIF"));
+            let mut types = args.iter().skip(skipped).map(|arg| match arg {
+                FunctionArg::Expr(Expr::Null) | FunctionArg::Star => None,
+                FunctionArg::Expr(e) => Some(infer_expr_type(e, rels).0),
+            });
+            types.next().flatten().is_some_and(|first| types.all(|ty| ty.as_ref() == Some(&first)))
+        }
+        Expr::FunctionCall { name, args, .. }
+            if ["YEAR", "MONTH", "DAY"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) =>
+        {
+            matches!(args.as_slice(), [FunctionArg::Expr(e)] if matches!(infer_expr_type(e, rels).0, SqlType::Date | SqlType::DateTime
+                | SqlType::SmallDateTime | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)))
+        }
+        Expr::FunctionCall { name, args, .. }
+            if ["UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "LEN"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) =>
+        {
+            matches!(args.as_slice(), [FunctionArg::Expr(e)] if infer_expr_type(e, rels).0.is_string())
+        }
+        Expr::FunctionCall { name, args, .. }
+            if ["REPLACE", "CHARINDEX"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f)) =>
+        {
+            args.iter().take(2).all(|arg| matches!(arg, FunctionArg::Expr(e) if infer_expr_type(e, rels).0.is_string()))
         }
         Expr::Int(n) | Expr::Float(n) => pockettsql_types::SqlValue::numeric_literal(n).is_ok(),
         Expr::Unary { op: UnaryOp::Minus | UnaryOp::BitNot, .. } => false,

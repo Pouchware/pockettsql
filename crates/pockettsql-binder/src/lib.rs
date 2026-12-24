@@ -18,7 +18,7 @@ pub use ddl::{
     execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_schema,
     execute_drop_statistics, execute_drop_table, validate_table_constraints_in_conn,
 };
-pub use expr::lower_expr;
+pub use expr::{lower_expr, unknown_cast_type};
 pub use lower::{
     sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
 };

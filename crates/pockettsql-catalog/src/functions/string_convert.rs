@@ -1869,12 +1869,19 @@ pub(super) fn convert_value_with_style_fmt(
                 .nth(1)
                 .and_then(|rest| rest.trim_end_matches(')').trim().parse::<usize>().ok())
             {
-                let cur_len = s.chars().count();
+                // The types with N count UTF-16 units.
+                let units = |c: char| if base.starts_with('N') { c.len_utf16() } else { 1 };
+                let cur_len = s.chars().map(units).sum::<usize>();
                 if cur_len > n {
                     if source == "xml" {
                         return Err("TSQL_ERR_6354_16_10:Target string size is too small to represent the XML instance".into());
                     }
-                    s = s.chars().take(n).collect();
+                    let mut left = n;
+                    let end = s.char_indices().find(|&(_, c)| match left.checked_sub(units(c)) {
+                        Some(rest) => { left = rest; false }
+                        None => true,
+                    }).map_or(s.len(), |(at, _)| at);
+                    s.truncate(end);
                 } else if matches!(base, "CHAR" | "NCHAR") && n <= 8000 {
                     s.extend(std::iter::repeat_n(' ', n - cur_len));
                 }

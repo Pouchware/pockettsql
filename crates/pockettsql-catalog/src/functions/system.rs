@@ -605,6 +605,9 @@ pub(super) fn register_system_udfs(
                 ValueRef::Integer(i) => i.to_be_bytes().to_vec(),
                 ValueRef::Real(f) => f.to_be_bytes().to_vec(),
             };
+            if bytes.is_empty() {
+                return Ok(Value::Null);
+            }
             let mut s = String::with_capacity(2 + bytes.len() * 2);
             s.push_str("0x");
             for b in bytes {
@@ -644,6 +647,9 @@ pub(super) fn register_system_udfs(
                 let end = start_idx.saturating_add(cbytes as usize).min(bytes.len());
                 &bytes[start_idx..end]
             };
+            if slice.is_empty() {
+                return Ok(Value::Null);
+            }
             let mut s = String::with_capacity(2 + slice.len() * 2);
             if f_prefix != 0 {
                 s.push_str("0x");

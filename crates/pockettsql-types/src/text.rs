@@ -40,7 +40,7 @@ pub fn convert(value: &SqlValue, source: &SqlType, style: i64, target: &SqlType)
         }
     }
     if fixed {
-        let padding = " ".repeat(width.saturating_sub(text.chars().count()));
+        let padding = " ".repeat(width.saturating_sub(used));
         // Money stands at the right end.
         let at = if matches!(source, SqlType::Money | SqlType::SmallMoney) { 0 } else { text.len() };
         text.insert_str(at, &padding);
@@ -140,7 +140,7 @@ fn money_text(value: SqlDecimal, style: i64) -> Result<String, SqlError> {
         return Ok(value.rescale(4)?.to_string());
     }
     let text = value.rescale(2)?.to_string();
-    if style != 1 {
+    if matches!(style, 0 | NO_STYLE) {
         return Ok(text);
     }
     let (sign, digits) = text.strip_prefix('-').map_or(("", text.as_str()), |d| ("-", d));

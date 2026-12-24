@@ -1,3 +1,4 @@
+use pockettsql_types::collation::Name;
 use super::*;
 
 impl<'a> Parser<'a> {
@@ -178,6 +179,22 @@ impl<'a> Parser<'a> {
         Ok(assigns.then_some(column))
     }
 
+    /// `UPDATE s.t SET s.t.c = 1` names the target with its schema.
+    fn skip_schema_of_target(&mut self, target: &ObjectName) {
+        let part = |at: usize| match self.peek_n(at).map(|t| &t.kind) {
+            Some(TokenKind::Ident(s) | TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        let dots = [1, 3].iter().all(|&at| matches!(self.peek_n(at).map(|t| &t.kind), Some(TokenKind::Dot)));
+        if dots
+            && let (Some(schema), Some(table)) = (part(0), part(2))
+            && target.schema_name().is_some_and(|own| own.same_name(schema))
+            && target.table_name().same_name(table)
+        {
+            self.pos += 2;
+        }
+    }
+
     pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
         self.expect_kw("UPDATE")?;
         if self.check_kw("TOP") && !matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
@@ -223,6 +240,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            self.skip_schema_of_target(&target);
             // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
             let mut col = self.parse_new_name()?;
             if self.eat_tok(&TokenKind::Dot) {

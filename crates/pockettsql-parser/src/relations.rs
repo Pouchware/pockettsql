@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::ast::*;
+use pockettsql_types::SqlType;
 
 /// One query of a statement, for the locks on the rows that it reads.
 #[derive(Debug)]
@@ -43,6 +44,8 @@ pub struct Reads<'a> {
     pub calls: Vec<(&'a ObjectName, bool)>,
     /// Each `*` of a SELECT list, and whether it has a table.
     pub wildcards: Vec<bool>,
+    /// The types of the database that CAST and CONVERT name.
+    pub types: Vec<&'a SqlType>,
 }
 
 /// The tables of one query and the columns that it names. A name that none of
@@ -215,6 +218,11 @@ impl<'a> Relations<'a> {
         }
     }
 
+    fn target_type(&mut self, ty: &'a SqlType) {
+        if matches!(ty, SqlType::UserDefined(_)) {
+            self.reads.types.push(ty);
+        }
+    }
     fn column(&mut self, parts: Vec<&'a str>) {
         if let Some(scope) = self.scope() {
             scope.columns.push(parts);
@@ -486,8 +494,10 @@ impl<'a> Relations<'a> {
                     self.window(w);
                 }
             }
-            Unary { expr, .. } | IsNull { expr, .. } | Cast { expr, .. } | Collate { expr, .. } => {
-                self.expr(expr)
+            Unary { expr, .. } | IsNull { expr, .. } | Collate { expr, .. } => self.expr(expr),
+            Cast { expr, sql_type, .. } => {
+                self.target_type(sql_type);
+                self.expr(expr);
             }
             BinaryOp { left, right, .. }
             | IsDistinctFrom { left, right, .. }
@@ -564,7 +574,8 @@ impl<'a> Relations<'a> {
                     r.exprs(else_clause.as_deref());
                 });
             }
-            Convert { expr, style, .. } => {
+            Convert { expr, sql_type, style, .. } => {
+                self.target_type(sql_type);
                 self.expr(expr);
                 self.exprs(style.as_deref());
             }

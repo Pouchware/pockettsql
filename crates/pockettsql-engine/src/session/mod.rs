@@ -300,8 +300,8 @@ enum TranCount {
     /// A statement that writes a table has its own transaction, and counts it
     /// even inside the transaction of the session.
     Write,
-    /// The module of INSERT ... EXECUTE.
-    Execute(i32),
+    /// The module of INSERT ... EXECUTE, with the depth at which it started.
+    Execute { more: i32, base: i32 },
 }
 
 pub struct Session {
@@ -360,6 +360,8 @@ pub struct Session {
     function_depth: u32,
     nestlevel: i32,
     trancount_shown: TranCount,
+    /// INSERT ... EXECUTE has begun the open transaction itself.
+    own_execute: bool,
     active_instead_of: Vec<i64>,
     xml_docs: HashMap<i32, String>,
     next_xml_doc: i32,
@@ -923,6 +925,7 @@ impl Session {
             function_depth: 0,
             nestlevel: 0,
             trancount_shown: TranCount::Depth,
+            own_execute: false,
             active_instead_of: Vec::new(),
             xml_docs: HashMap::new(),
             next_xml_doc: 1,
@@ -1720,7 +1723,7 @@ impl Session {
         match self.trancount_shown {
             TranCount::Depth => depth,
             TranCount::Write => depth.max(1) + 1,
-            TranCount::Execute(more) => depth + more,
+            TranCount::Execute { more, .. } => depth + more,
         }
     }
 

@@ -750,6 +750,10 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
         return next.clone();
     }
     if cur.is_string() && next.is_string() {
+        // The large types come before all others, and NTEXT before TEXT.
+        if let Some(ty) = [SqlType::NText, SqlType::Text].into_iter().find(|ty| cur == *ty || next == ty) {
+            return ty;
+        }
         let width = |ty: &SqlType| match ty {
             SqlType::VarChar(n) | SqlType::NVarChar(n) => *n,
             SqlType::Char(n) | SqlType::NChar(n) => Some(*n),

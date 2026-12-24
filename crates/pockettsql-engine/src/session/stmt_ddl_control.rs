@@ -1027,10 +1027,18 @@ impl Session {
                 if let Some(n) = name {
                     let _ = self.resolve_tran_name(n)?;
                 }
+                if matches!(self.trancount_shown, TranCount::Execute { base, .. } if self.transaction.depth() <= base) {
+                    return Err(SqlError::new(3916, 16, 0,
+                        "Cannot use the COMMIT statement within an INSERT-EXEC statement unless BEGIN TRANSACTION is used first."));
+                }
                 self.commit_tx()?;
                 Ok(FlowSignal::None)
             }
             Stmt::RollbackTran { name } => {
+                if matches!(self.trancount_shown, TranCount::Execute { .. }) {
+                    return Err(SqlError::new(3915, 16, 0,
+                        "Cannot use the ROLLBACK statement within an INSERT-EXEC statement."));
+                }
                 let resolved = match name {
                     Some(n) => self.resolve_tran_name(n)?,
                     None => None,

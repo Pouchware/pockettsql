@@ -596,8 +596,8 @@ pub(super) fn register_datetime_udfs(
 /// The text converts to int, float, decimal or money, or is one of the parts of
 /// a number that ISNUMERIC takes, such as a lone sign or point.
 fn is_numeric(text: &str) -> bool {
-    let mut chars = text.chars();
-    if let (Some('\t'..='\r' | '\u{a0}'), None) = (chars.next(), chars.next()) {
+    // Blanks alone are no number, but control characters among them are.
+    if text.contains(|c| matches!(c, '\t'..='\r')) && text.chars().all(|c| matches!(c, ' ' | '\t'..='\r')) || text == "\u{a0}" {
         return true;
     }
     let plain: String = text.chars().map(|c| match c {

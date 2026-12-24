@@ -197,6 +197,70 @@ fn a_comparison_can_have_a_blank_inside() {
     assert_eq!(run(&mut s, "SELECT [sys].[geometry]::STGeomFromText('POINT (1 2)', 0).STAsText()"), "POINT (1 2)");
 }
 
+#[test]
+fn insert_execute_is_one_unit() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE ie1 (a INT); CREATE TABLE ie2 (a INT)");
+    let count = "SELECT (SELECT COUNT(*) FROM ie1) * 10 + (SELECT COUNT(*) FROM ie2)";
+    run(&mut s, "CREATE PROCEDURE ie_commit AS INSERT INTO ie1 VALUES (3); COMMIT; SELECT * FROM ie1");
+    run(&mut s, "CREATE PROCEDURE ie_twice AS BEGIN TRAN INSERT INTO ie1 VALUES (3); COMMIT; COMMIT; SELECT * FROM ie1");
+    run(&mut s, "CREATE PROCEDURE ie_back AS INSERT INTO ie1 VALUES (3); ROLLBACK; SELECT * FROM ie1");
+    run(&mut s, "CREATE PROCEDURE ie_good AS BEGIN TRAN INSERT INTO ie1 VALUES (3); COMMIT; SELECT * FROM ie1");
+    for (procedure, error) in [("ie_commit", "E3916.0"), ("ie_twice", "E3916.0"), ("ie_back", "E3915.0")] {
+        assert_eq!(run(&mut s, &format!("INSERT INTO ie2 EXECUTE {procedure}")), error, "{procedure}");
+        assert_eq!(run(&mut s, count), "0", "{procedure}");
+        assert_eq!(run(&mut s, "SELECT @@TRANCOUNT"), "0", "{procedure}");
+    }
+    run(&mut s, "INSERT INTO ie2 EXECUTE ie_good");
+    assert_eq!(run(&mut s, count), "11");
+    assert_eq!(run(&mut s, "SELECT @@TRANCOUNT"), "0");
+}
+
+#[test]
+fn a_table_that_exists_ends_the_batch_of_the_caller() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE ex (a INT)");
+    run(&mut s, "CREATE PROCEDURE ex_1 AS CREATE TABLE ex (a INT)");
+    assert_eq!(run(&mut s, "EXEC ex_1; INSERT INTO ex VALUES (1)"), "E2714.6");
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM ex"), "0");
+}
+
+#[test]
+fn a_cursor_on_a_table_variable_ends_with_its_batch() {
+    let mut s = session();
+    let batch = "DECLARE @t TABLE (a INT); INSERT @t VALUES (1); DECLARE @a INT; DECLARE c CURSOR FOR SELECT a FROM @t; \
+        OPEN c; FETCH NEXT FROM c INTO @a; SELECT @a";
+    assert_eq!(run(&mut s, batch), "1");
+    assert_eq!(run(&mut s, batch), "1");
+}
+
+#[test]
+fn values_have_the_recorded_text() {
+    let mut s = session();
+    run(&mut s, "CREATE SCHEMA tq");
+    run(&mut s, "CREATE TABLE tq.t (a INT); INSERT INTO tq.t VALUES (1)");
+    run(&mut s, "UPDATE tq.t SET tq.t.a = 2 FROM tq.t AS x");
+    for (sql, value) in [
+        ("SELECT a FROM tq.t", "2"),
+        ("SELECT ISNUMERIC(CHAR(9) + CHAR(10))", "1"),
+        ("SELECT ISNUMERIC(' ' + CHAR(13))", "1"),
+        ("SELECT ISNUMERIC('  ')", "0"),
+        ("SELECT CONVERT(VARCHAR, CAST(1234.1357 AS MONEY))", "1234.14"),
+        ("SELECT CONVERT(VARCHAR, CAST(1234.1357 AS MONEY), 0)", "1234.14"),
+        ("SELECT CONVERT(VARCHAR, CAST(1234.1357 AS MONEY), 2)", "1234.1357"),
+        ("SELECT CONVERT(VARCHAR, CAST(1234.1357 AS MONEY), 16)", "1,234.14"),
+        ("SELECT CONVERT(VARCHAR, CAST(1234.1357 AS MONEY), -1)", "1,234.14"),
+        ("SELECT CASE 2 WHEN 1 THEN CAST(N'\u{e7}' AS VARCHAR(100)) WHEN 2 THEN CAST(N'\u{767b}' AS NTEXT) END", "\u{767b}"),
+        ("SELECT CASE 1 WHEN 1 THEN CAST(N'\u{767b}' AS NVARCHAR(100)) WHEN 2 THEN CAST(N'x' AS TEXT) END", "?"),
+        ("SELECT DATALENGTH(CAST(N'\u{1f642}' AS NCHAR(5)))", "10"),
+        ("SELECT DATALENGTH(CAST(N'\u{1f642}\u{1f642}\u{1f642}' AS NVARCHAR(4)))", "8"),
+    ] {
+        assert_eq!(run(&mut s, sql), value, "{sql}");
+    }
+    let Err(error) = s.execute_batch("SELECT CAST(1 AS float8), CAST(2 AS float8)") else { panic!("the type is unknown") };
+    assert_eq!((error.number, error.trailing_info.map(|next| next.number)), (243, Some(243)));
+}
+
 /// Type, style, text and result of conversions that ran on SQL Server 2022.
 #[test]
 fn text_converts_to_dates_as_recorded() {

@@ -128,7 +128,7 @@ impl Session {
         let ends_batch = matches!(error.number, 0 | 1088 | 2760 | 4701 | 50000..);
         self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
             && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml) && !ends_batch && !self.xact_abort
-            && (error.number == 2714 || self.statement_failure(error, false).disposition == Disposition::EndBatch)
+            && ((error.number == 2714 && error.state != 6) || self.statement_failure(error, false).disposition == Disposition::EndBatch)
     }
 
     pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
@@ -181,7 +181,7 @@ fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
     matches!(
         num,
         217 | 219 | 289 | 293 | 556 | 628 | 911 | 1205 | 1505 | 1715 | 1765 | 1768 | 1778 | 1946
-            | 2714 | 3609 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
+            | 2714 | 3609 | 3915 | 3916 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
             | 4901 | 4920 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
             | 11705 | 11706 | 11708
     )

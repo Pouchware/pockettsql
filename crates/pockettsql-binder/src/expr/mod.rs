@@ -565,6 +565,13 @@ pub(crate) fn pack_variant(ctx: &mut BindContext<'_>, ty: &SqlType, sql: &str, e
 
 // Convert only the selected value. Wrapping the complete expression preserves
 // CASE/COALESCE short-circuiting, including conversion failures in unused arms.
+/// CAST takes only the types of the system.
+pub fn unknown_cast_type(ty: &SqlType, conn: &rusqlite::Connection) -> Option<SqlError> {
+    let SqlType::UserDefined(name) = ty else { return None };
+    let known = pockettsql_catalog::resolve_sql_type_alias(conn, ty).is_ok();
+    Some(SqlError::new(243, 16, if known { 2 } else { 1 }, format!("Type {name} is not a defined system type.")))
+}
+
 fn conditional_result(
     ctx: &mut BindContext<'_>,
     sql: String,
@@ -579,6 +586,8 @@ fn conditional_result(
     let sql = if (ty.is_datetime() || ty.is_decimal() || matches!(ty, SqlType::Real | SqlType::Float))
         && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
         format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
+    } else if ty == SqlType::Text && types.iter().any(is_unicode) {
+        format!("tsql_fit({sql}, {})", database_collation().code_page)
     } else if ty == SqlType::Xml && types.iter().any(SqlType::is_string) {
         format!("tsql_convert('XML', {sql}, 0, 0)")
     } else if converted {
@@ -1618,10 +1627,8 @@ fn lower_value(
             };
             // A conversion takes only system types. The state tells whether the
             // database has a type with this name.
-            if let SqlType::UserDefined(name) = sql_type {
-                let known = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type).is_ok();
-                return Err(SqlError::new(243, 16, if known { 2 } else { 1 }, format!(
-                    "Type {name} is not a defined system type.")));
+            if let Some(error) = unknown_cast_type(sql_type, ctx.conn) {
+                return Err(error);
             }
             let inner = lower_expr(input, ctx, scope)?;
             inner.sql_type.validate_explicit_conversion(sql_type)?;

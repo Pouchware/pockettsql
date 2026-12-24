@@ -211,7 +211,8 @@ impl Session {
             }
             let sig = match outcome {
                 Ok(s) => s,
-                Err(mut e) => {
+                Err(e) => {
+                    let mut e = self.every_unknown_type(cur_stmt, e);
                     self.locate_error(&mut e, cur_stmt, stmts.line(pc));
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
@@ -658,6 +659,11 @@ impl Session {
         if name.same_name(&self.current_db_cached) {
             return Ok(());
         }
+        if self.own_execute && self.transaction.depth() == 1 && !self.transaction.storage_active() && self.conn.is_autocommit() {
+            // The module has not written yet.
+            self.own_execute = false;
+            self.commit_tx()?;
+        }
         if self.transaction.depth() > 0 || self.transaction.storage_active() || !self.conn.is_autocommit() {
             return Err(SqlError::new(50000, 16, 1,
                 "Switching databases inside a transaction is not supported by PocketTSQL."));
@@ -717,11 +723,31 @@ impl Session {
         }
         self.prepare_statement_transaction(stmt)?;
         self.check_statement_permissions(stmt)?;
+        if self.transaction.depth() == 0
+            && matches!(stmt, Stmt::Insert(insert) if matches!(insert.source, pockettsql_parser::InsertSource::Exec(_)))
+        {
+            return self.exec_insert_from_module(stmt, outputs);
+        }
         if writes_table(stmt) {
             return self.with_trancount(TranCount::Write, |s| s.exec_checked_stmt(stmt, outputs));
         }
         self.share_trancount();
         self.exec_checked_stmt(stmt, outputs)
+    }
+
+    /// INSERT ... EXECUTE is one unit with everything that the module writes.
+    fn exec_insert_from_module(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        self.begin_tx()?;
+        self.own_execute = true;
+        let result = self.with_trancount(TranCount::Write, |s| s.exec_checked_stmt(stmt, outputs));
+        if std::mem::take(&mut self.own_execute) && self.transaction.depth() > 0 {
+            if result.is_ok() && !self.transaction.doomed() {
+                self.commit_tx()?;
+            } else {
+                self.rollback_after_error()?;
+            }
+        }
+        result
     }
 
     fn exec_checked_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {

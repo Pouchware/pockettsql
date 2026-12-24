@@ -91,6 +91,16 @@ impl Session {
             .map_err(|error| error.in_module(Some(name.table_name().into())))
     }
 
+    /// The server names each CAST to a type that is not a system type.
+    pub(super) fn every_unknown_type(&self, stmt: &Stmt, error: SqlError) -> SqlError {
+        let one_query = matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_));
+        if error.number != 243 || error.trailing_info.is_some() || !one_query {
+            return error;
+        }
+        stmt.reads().types.into_iter().filter_map(|ty| pockettsql_binder::unknown_cast_type(ty, &self.conn))
+            .reduce(SqlError::followed_by).unwrap_or(error)
+    }
+
     /// The error for a type that is not there.
     fn check_type_name(&self, at: usize, ty: &SqlType, table: Option<&ObjectName>) -> Option<SqlError> {
         let written = match (ty, table) {
@@ -246,7 +256,7 @@ impl Session {
             && COMPILE_ERRORS.contains(&error.number)
         {
             self.adapt_to_version(&mut error);
-            errors.push(error);
+            errors.push(self.every_unknown_type(stmt, error));
         }
     }
 

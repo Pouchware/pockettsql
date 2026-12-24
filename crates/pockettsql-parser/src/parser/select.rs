@@ -505,7 +505,16 @@ impl<'a> Parser<'a> {
 
     fn parse_set_factor(&mut self, nested: bool) -> Result<SetExpr, SqlError> {
         if self.eat_tok(&TokenKind::LParen) {
-            let inner = self.parse_select()?;
+            // Only a subquery has its own ORDER BY.
+            let inner = if nested {
+                self.parse_subquery()?
+            } else {
+                let body = self.parse_set_level(false, false)?;
+                SelectStmt {
+                    ctes: Vec::new(), xml_namespaces: Vec::new(), body, order_by: Vec::new(), offset: None, fetch: None,
+                    for_json: None, for_xml: None, max_recursion: None, query_hints: Default::default(),
+                }
+            };
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(SetExpr::Parenthesized(Box::new(inner)));
         }
@@ -761,6 +770,8 @@ impl<'a> Parser<'a> {
             Self::check_group_width(fixed.len())?;
             let units = std::mem::take(&mut fixed).into_iter().map(|key| vec![key]).collect();
             product = Some(Self::grouping_sets(units, cube)?);
+        } else {
+            self.open_with = Some((self.pos, statement_end::OpenWith::Grouping));
         }
         let Some(mut sets) = product else { return Ok((fixed, None)); };
         if all {
@@ -1128,7 +1139,11 @@ impl<'a> Parser<'a> {
             }
             let Some((join_type, hint)) = self.parse_join_type()? else { return Ok(tree) };
             let mut right = match join_type {
-                JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => self.parse_table_factor_inner()?,
+                JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => {
+                    let factor = self.parse_table_factor_inner()?;
+                    self.note_open_with(&factor);
+                    factor
+                }
                 _ => self.parse_table_factor()?,
             };
             let on = match join_type {
@@ -1187,6 +1202,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_table_factor(&mut self) -> Result<TableFactor, SqlError> {
         let factor = self.parse_table_factor_inner()?;
+        self.note_open_with(&factor);
         self.parse_pivots(factor)
     }
 

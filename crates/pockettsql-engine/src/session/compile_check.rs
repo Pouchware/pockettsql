@@ -11,16 +11,16 @@ use pockettsql_types::collation::Name;
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
     107, 108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
-    264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 425, 426, 529, 1013, 1015, 1033, 4104, 4108, 4109, 4187, 8101, 8102, 8116, 8117, 8120,
+    264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 425, 426, 529, 1013, 1015, 1033, 4104, 4418, 4420, 4421, 4108, 4109, 4187, 8101, 8102, 8116, 8117, 8120,
     8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 1060, 6506, 10743, 10760, 16948,
 ];
 
 /// Errors of the plan of a statement. The server makes no plan where a name or
 /// a type is wrong, nor for a module that it only creates.
-const PLAN_ERRORS: &[i32] = &[8710, 8711];
+const PLAN_ERRORS: &[i32] = &[4403, 4405, 4406, 4426, 4436, 4442, 8710, 8711];
 
 /// Errors after which the server does not read the rest of the batch.
-const LAST_ERRORS: &[i32] = &[334, 425, 426, 4187, 8710, 8711];
+const LAST_ERRORS: &[i32] = &[334, 425, 426, 4187, 4403, 4405, 4406, 4426, 4436, 4442, 8710, 8711];
 
 /// What the check of one batch or module knows and finds out.
 pub(super) struct Compiled {
@@ -365,11 +365,12 @@ impl Session {
         let reads = stmt.reads();
         if reads.scopes.iter().flat_map(|scope| &scope.tables).all(|table| self.resolves(table.name))
             && let Err(mut error) = bind()
-            && if PLAN_ERRORS.contains(&error.number) {
+            // The columns of an UPDATE or INSERT already show that a view has two tables.
+            && if PLAN_ERRORS.contains(&error.number) && (error.number != 4405 || matches!(stmt, Stmt::Delete(_))) {
                 errors.is_empty() && self.compiled.borrow().as_ref().is_some_and(|compiled| !compiled.created)
             } else {
                 // The number of values is only compared while nothing is wrong.
-                COMPILE_ERRORS.contains(&error.number) && (error.number != 213 || errors.is_empty())
+                (COMPILE_ERRORS.contains(&error.number) || error.number == 4405) && (error.number != 213 || errors.is_empty())
             }
         {
             self.adapt_to_version(&mut error);
@@ -428,6 +429,8 @@ impl Session {
                 let through = self.insert_through(insert)?;
                 bind_insert(through.as_ref().map_or(insert, |t| &t.stmt), &self.conn, self).map(drop)
             }
+            Stmt::Update(UpdateStmt { target, .. }) if self.resolve_instead_of_target(target, TriggerEvent::Update)?.is_some() => Ok(()),
+            Stmt::Delete(DeleteStmt { target, .. }) if self.resolve_instead_of_target(target, TriggerEvent::Delete)?.is_some() => Ok(()),
             Stmt::Update(update) => self.update_plan_sql(update).map(drop),
             Stmt::Delete(delete) => self.delete_plan_sql(delete).map(drop),
             Stmt::Merge(merge) => merged_rows(merge).iter()

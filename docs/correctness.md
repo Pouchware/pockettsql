@@ -5894,3 +5894,52 @@ columns; `sys.dm_sql_referenced_entities`, `sp_autostats`, `sp_procoption`,
 shows the base type of an alias type and no columns of a table function; `NOT
 FOR REPLICATION` of a foreign key is not stored; `sp_table_privileges` lists only
 explicit permissions; `sys.messages` has no texts.
+
+## WITH, parentheses and empty statements
+
+Measured on SQL Server 2022.
+
+- A `WITH` that starts a CTE needs a semicolon before it. The error is 319 after
+  a table that could take hints, 336 after a name, 155, 102 or 156 in other places.
+- `BEGIN ; END` and `IF condition ;` have no statement and give 102. A CTE whose
+  query has no clause at all, as in `WITH c AS (SELECT 1 a) SELECT 1`, gives 422.
+- A query in parentheses at the level of a statement cannot have `ORDER BY` or
+  `FOR`. `INSERT t (SELECT ...)` without a list of columns gives 156.
+
+Known differences: `EXEC @r = p WITH`, statistics, `CREATE USER` and
+`CREATE SCHEMA` before a CTE give another number of the same group.
+
+## Writes to views, before the batch runs
+
+- A write that a view, a derived table or a CTE cannot take stops the whole
+  batch: 4406, 4405, 4418, 4420, 4421, and for set operations 4403, 4406, 4426,
+  4436 and 4442. A module with such a statement can be created if the target is a
+  view, and cannot if it is a derived table or a CTE.
+- An `INSTEAD OF` trigger on the target switches the check off.
+
+Known differences: a derived table as the target of `UPDATE` in a module, a
+`MERGE` through a view, and views over `UNION ALL` that the server can update.
+
+## Names of columns and objects
+
+- Every unnamed column of a derived table or a CTE gives its own 8155, also when
+  `INSERT ... SELECT` reads it. Errors of other relations of the same query are
+  not added yet.
+- `PARSENAME`, `OBJECT_ID`, `TYPE_ID` and `COL_LENGTH` keep all blanks of a name.
+  A blank outside brackets makes the name invalid, a blank at the end does not
+  matter in a comparison.
+- `SELECT DISTINCT` over a unique key never needs another column of the index
+  that gives the order.
+
+## Values of sql_variant, text and 0.
+
+- `ISNULL` and `SELECT @v = column` pack the value with the type of the column.
+  Values that `SELECT @s = CONCAT(@s, column)` reads keep that type as well, so
+  money has two decimals.
+- `DATALENGTH` of `text` counts the bytes of its code page.
+- `0.` is `0.0` with the type `decimal(1,1)`. `1.` has no decimals.
+- `INFORMATION_SCHEMA` has the columns, types and schemas of the server.
+  `ROUTINE_COLUMNS` has no rows, and parameters show the base type of an alias type.
+
+A function that runs for a long time inside a single statement looks at the same
+limit of 50 ms as the statement, because SQLite does not count its work.

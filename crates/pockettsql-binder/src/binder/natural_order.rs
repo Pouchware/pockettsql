@@ -63,11 +63,21 @@ pub(super) fn with_scan_order(
         SelectItem::Expr { expr, .. } => Some(expr),
         _ => None,
     }).collect();
-    let ordered = |order_by: Vec<OrderByExpr>| Some(SelectStmt { order_by, ..stmt.clone() }).filter(|s| !s.order_by.is_empty());
+    let ordered = |order_by: Vec<OrderByExpr>| {
+        if order_by.is_empty() {
+            return None;
+        }
+        let mut found = SelectStmt { order_by, ..stmt.clone() };
+        // The rows differ without DISTINCT, and the order can use any column.
+        if let SetExpr::Query(q) = &mut found.body {
+            q.distinct = false;
+        }
+        Some(found)
+    };
     let aggregates = items.iter_mut().any(|e| has_aggregate(e)) || q.having.is_some();
     let windows = items.iter_mut().any(|e| has_window(e));
     if q.distinct && !reads_unique_rows(q, ctx) {
-        return Ok(distinct_order(q).and_then(ordered));
+        return Ok(distinct_order(q).map(|order_by| SelectStmt { order_by, ..stmt.clone() }));
     }
     if !q.group_by.is_empty() && !windows && let Some(order) = group_order(q, aggregates, ctx) {
         return Ok(ordered(order));
@@ -207,7 +217,7 @@ fn table_source(q: &QuerySpec, ctx: &BindContext<'_>) -> Option<(TableMeta, Stri
 
 /// DISTINCT does nothing if the query returns the primary key.
 fn reads_unique_rows(q: &QuerySpec, ctx: &BindContext<'_>) -> bool {
-    table_source(q, ctx).is_some_and(|(table, ..)| {
+    q.group_by_sets.is_none() && table_source(q, ctx).is_some_and(|(table, ..)| {
         let mut keys = table.columns.iter().filter(|c| c.is_primary_key).peekable();
         keys.peek().is_some() && keys.all(|key| q.projection.iter().any(|item| match item {
             SelectItem::Expr { expr: Expr::Ident(name) | Expr::QuotedIdent(name), .. } => name.same_name(&key.name),

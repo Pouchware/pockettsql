@@ -128,6 +128,14 @@ fn check_column_list(
             "'{relation}' has {comparison} columns than were specified in the column list."
         )));
     }
+    if !stored {
+        let unnamed = names.iter().enumerate().filter(|(_, name)| name.is_empty()).map(|(i, _)| SqlError::new(8155, 16, 2, format!(
+            "No column name was specified for column {} of '{relation}'.", i + 1)));
+        let mut seen = std::collections::HashSet::with_capacity(width);
+        let repeated = names.iter().filter(|name| !name.is_empty() && !seen.insert(name.name_key())).take(1).map(|name| SqlError::new(8156, 16, 1, format!(
+            "The column '{name}' was specified multiple times for '{relation}'.")));
+        return unnamed.chain(repeated).reduce(SqlError::followed_by).map_or(Ok(()), Err);
+    }
     let mut seen = std::collections::HashSet::with_capacity(width);
     for (i, name) in names.iter().enumerate() {
         if name.is_empty() {
@@ -136,23 +144,13 @@ fn check_column_list(
                     "CREATE FUNCTION failed because a column name is not specified for column {}.", i + 1
                 )));
             }
-            if stored {
-                return Err(SqlError::new(4511, 16, 1, format!(
-                    "Create View or Function failed because no column name was specified for column {}.", i + 1
-                )));
-            }
-            return Err(SqlError::new(8155, 16, 2, format!(
-                "No column name was specified for column {} of '{relation}'.", i + 1
+            return Err(SqlError::new(4511, 16, 1, format!(
+                "Create View or Function failed because no column name was specified for column {}.", i + 1
             )));
         }
         if !seen.insert(name.name_key()) {
-            if stored {
-                return Err(SqlError::new(4506, 16, 1, format!(
-                    "Column names in each view or function must be unique. Column name '{name}' in view or function '{relation}' is specified more than once."
-                )));
-            }
-            return Err(SqlError::new(8156, 16, 1, format!(
-                "The column '{name}' was specified multiple times for '{relation}'."
+            return Err(SqlError::new(4506, 16, 1, format!(
+                "Column names in each view or function must be unique. Column name '{name}' in view or function '{relation}' is specified more than once."
             )));
         }
     }
@@ -455,12 +453,17 @@ fn lower_select(
     let unnumbered = super::natural_order::without_number_order(stmt);
     let stmt = unnumbered.as_ref().unwrap_or(stmt);
     let matters = std::mem::replace(&mut ctx.natural_order, false);
+    let force = std::mem::take(&mut ctx.force_column_aliases);
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, matters.then_some(stmt), ctx)?;
+    ctx.force_column_aliases = force;
     let numbered = super::natural_order::with_window_order(stmt, ctx)?;
     let stmt = numbered.as_ref().unwrap_or(stmt);
     let scanned = super::natural_order::with_scan_order(stmt, matters, ctx)?;
+    let unscanned = stmt;
     let stmt = scanned.as_ref().unwrap_or(stmt);
     ctx.natural_order = matters && super::natural_order::passes_order(stmt, None);
+    let is_distinct = |stmt: &SelectStmt| matches!(&stmt.body, SetExpr::Query(q) if q.distinct);
+    ctx.unique_rows = is_distinct(unscanned) && !is_distinct(stmt);
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
@@ -1722,6 +1725,7 @@ fn lower_group_branch(
     expanded: bool,
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
+    let unique_rows = std::mem::take(&mut ctx.unique_rows);
     let mark = ctx.startup.enter();
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -1729,11 +1733,14 @@ fn lower_group_branch(
     let saved_relations = std::mem::take(&mut ctx.relation_semantics);
 
     let query_outer = ctx.outer_scope.clone();
+    // A relation of FROM still needs its own names.
+    let force = std::mem::take(&mut ctx.force_column_aliases);
     for tref in &q.from {
         let (part_sql, part_scope) = lower_table_ref(tref, ctx, &query_outer)?;
         from_parts.push(part_sql);
         scope.extend(part_scope);
     }
+    ctx.force_column_aliases = force;
     let block = grouping::Block { query: q, scope: &scope, quoted_identifier: ctx.vars.quoted_identifier() };
     let ungrouped = block.check(keys, expanded, outer_order_by, ctx.outer_widths.len())?;
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
@@ -2021,11 +2028,13 @@ fn lower_group_branch(
     let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope)?;
 
     let mut sql = String::from("SELECT ");
-    if q.distinct {
+    if q.distinct || unique_rows {
         let errors = out_cols.iter()
             .filter(|c| !c.sql_type.is_comparable() || matches!(c.sql_type, SqlType::Geometry | SqlType::Geography)).map(|c| SqlError::new(421, 16, 1, format!(
             "The {} data type cannot be selected as DISTINCT because it is not comparable.", c.sql_type.sql_server_name())));
         if let Some(error) = errors.reduce(SqlError::followed_by) { return Err(error); }
+    }
+    if q.distinct {
         sql.push_str("DISTINCT ");
     }
     sql.push_str(&proj_sqls.join(", "));

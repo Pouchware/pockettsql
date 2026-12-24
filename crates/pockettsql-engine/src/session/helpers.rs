@@ -714,6 +714,16 @@ pub(super) fn expr_needs_from_scope(expr: &Expr) -> bool {
     }
 }
 
+/// A value of a query that a variable of type `target` takes. A variant keeps
+/// the type of the column.
+pub(super) fn assigned_value(value: SqlValue, source: &SqlType, target: &SqlType) -> Result<SqlValue, SqlError> {
+    if *target == SqlType::SqlVariant && !value.is_null() && !matches!(source, SqlType::SqlVariant | SqlType::Null) {
+        pockettsql_types::variant::validate_source(source, false)?;
+        return Ok(SqlValue::Variant { base_type: Box::new(source.clone()), value: Box::new(value) });
+    }
+    coerce_value(value, target)
+}
+
 /// Whether a value needs a conversion before a variable can hold it.
 pub(super) fn takes_type(source: &SqlType, target: &SqlType) -> bool {
     source != target

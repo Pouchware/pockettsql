@@ -1482,7 +1482,10 @@ impl<'a> Parser<'a> {
                 None
             };
             if self.eat_kw("WITH") {
-                let _ = self.eat_kw("MARK");
+                if matches!(self.peek(), Some(Token { kind: TokenKind::Ident(word), .. }) if !is_reserved_word(word)) && !self.eat_kw("MARK") {
+                    self.pos += 1;
+                    return Err(self.unexpected());
+                }
                 if let Some(Token {
                     kind: TokenKind::StringLit { .. },
                     ..
@@ -1533,6 +1536,9 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("TRY") {
+            if self.check_kw("END") {
+                return Err(self.stray_word());
+            }
             let try_body = self.parse_scope()?;
             self.expect_kw("END")?;
             self.expect_kw("TRY")?;

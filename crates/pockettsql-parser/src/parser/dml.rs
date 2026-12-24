@@ -69,6 +69,10 @@ impl<'a> Parser<'a> {
             InsertSource::Exec(exec)
         } else {
             let start = self.pos;
+            if columns.is_empty() && self.eat_tok(&TokenKind::LParen) {
+                // Only names of columns can stand there.
+                return Err(self.unexpected());
+            }
             let query = self.parse_select()?;
             written = self.take_nested_write(&query, top.is_some(), output.as_ref(), start)?;
             InsertSource::Select(Box::new(query))

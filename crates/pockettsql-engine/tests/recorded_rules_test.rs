@@ -1474,3 +1474,103 @@ fn zeros_at_the_end_of_a_binary_do_not_make_a_group_and_are_not_lost() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn distinct_over_the_primary_key_needs_no_other_columns() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int PRIMARY KEY, a int, b int); CREATE INDEX ix ON t (a); INSERT t VALUES (1, 3, 1), (2, 2, 1)");
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM (SELECT DISTINCT id FROM t) q", "2"),
+        ("SELECT DISTINCT id FROM t ORDER BY id", "1;2"),
+        ("SELECT DISTINCT id FROM t ORDER BY a", "E145.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+    assert!(!run(&mut s, "SELECT DISTINCT id FROM t").contains('E'));
+}
+
+#[test]
+fn a_with_after_a_statement_needs_a_semicolon() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int, a int); INSERT t VALUES (1, 2)");
+    for (sql, expected) in [
+        ("SELECT 1; WITH c AS (SELECT 2 a) SELECT * FROM c", "1;2"),
+        ("SELECT 1 WITH c AS (SELECT 2 a) SELECT * FROM c", "E319.1"),
+        ("BEGIN ; END", "E102.1"),
+        ("IF 1 = 1 ; SELECT 1", "E102.1"),
+        ("WITH c AS (SELECT 1 a) SELECT 1", "E422.4"),
+        ("(SELECT id FROM t ORDER BY id)", "E156.1"),
+        ("INSERT t (SELECT 3, 4)", "E156.1"),
+        ("INSERT t (id, a) (SELECT 3, 4); SELECT COUNT(*) FROM t", "2"),
+    ] {
+        assert_eq!(run(&mut s, sql).split(';').next().unwrap(), expected.split(';').next().unwrap(), "{sql}");
+    }
+}
+
+#[test]
+fn a_write_that_a_view_cannot_take_stops_the_batch() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE t (id int, a int); INSERT t VALUES (1, 2)",
+        "CREATE VIEW computed AS SELECT id, a + 1 z FROM t",
+        "CREATE VIEW united AS SELECT id FROM t UNION SELECT a FROM t",
+        "CREATE VIEW everything AS SELECT id FROM t UNION ALL SELECT a FROM t",
+        "CREATE VIEW without AS SELECT id FROM t EXCEPT SELECT a FROM t",
+    ] {
+        assert_eq!(run(&mut s, sql), "", "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT 1; UPDATE computed SET z = 1", "E4406.1"),
+        ("SELECT 1; UPDATE united SET id = 1", "E4406.1"),
+        ("SELECT 1; DELETE united", "E4426.1"),
+        ("SELECT 1; UPDATE without SET id = 1", "E4403.1"),
+        ("SELECT 1; UPDATE everything SET id = 1", "E4442.7"),
+        ("CREATE PROC p AS UPDATE computed SET z = 1", ""),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn every_column_of_a_derived_table_needs_a_name() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int, a int)");
+    for (sql, expected) in [
+        ("SELECT * FROM (SELECT 1 a, 2 a) q", "E8156.1"),
+        ("INSERT t SELECT * FROM (SELECT 1, 2) q", "E8155.2"),
+        ("WITH c AS (SELECT 1, 2) INSERT t SELECT * FROM c", "E8155.2"),
+        ("INSERT t SELECT 1, 2; SELECT COUNT(*) FROM t", "1"),
+    ] {
+        assert!(run(&mut s, sql).starts_with(expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_variant_keeps_the_type_of_the_value_it_takes() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int, m money, b bit, c char(4), sv sql_variant); INSERT t VALUES (1, 1.5, 1, 'ab', NULL)");
+    run(&mut s, "CREATE FUNCTION f() RETURNS sql_variant AS BEGIN DECLARE @v sql_variant; SELECT @v = m FROM t; RETURN @v END");
+    for (sql, expected) in [
+        ("SELECT SQL_VARIANT_PROPERTY(ISNULL(sv, m), 'BaseType'), SQL_VARIANT_PROPERTY(ISNULL(sv, b), 'BaseType') FROM t", "money bit"),
+        ("DECLARE @v sql_variant; SELECT @v = m FROM t; SELECT CAST(@v AS varchar(9)), SQL_VARIANT_PROPERTY(@v, 'BaseType')", "1.50 money"),
+        ("DECLARE @v sql_variant; SELECT @v = c FROM t; SELECT SQL_VARIANT_PROPERTY(@v, 'BaseType')", "char"),
+        ("DECLARE @s varchar(50) = ''; SELECT @s = CONCAT(@s, m, '|') FROM t; SELECT @s", "1.50|"),
+        ("SELECT SQL_VARIANT_PROPERTY(dbo.f(), 'BaseType')", "money"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn blanks_of_a_name_belong_to_the_name() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int, b text); INSERT t VALUES (1, 'abc')");
+    for (sql, expected) in [
+        ("SELECT IIF(OBJECT_ID('t ') IS NULL, 0, 1), IIF(OBJECT_ID(' t') IS NULL, 0, 1), IIF(OBJECT_ID('[t] ') IS NULL, 0, 1), IIF(OBJECT_ID('dbo .t') IS NULL, 0, 1)", "1 0 0 1"),
+        ("SELECT '<' + PARSENAME('a . b', 1) + '>', PARSENAME('[a] .b', 1), PARSENAME('a.', 2), PARSENAME('[].a', 1)", "< b> NULL NULL a"),
+        ("SELECT 0., 1., 0.+1, 0. * 2", "0.0 1 1.0 0.0"),
+        ("SELECT DATALENGTH(b) FROM t", "3"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

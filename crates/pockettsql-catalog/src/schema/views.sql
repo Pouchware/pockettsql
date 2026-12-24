@@ -1,6 +1,12 @@
 DROP VIEW IF EXISTS __view_sys_schemas;
 CREATE VIEW __view_sys_schemas AS
-SELECT name, schema_id, 1 AS principal_id FROM __sys_schemas;
+SELECT name, schema_id, CASE WHEN schema_id IN (3, 4) THEN schema_id ELSE 1 END AS principal_id FROM __sys_schemas
+UNION ALL
+SELECT b.column1, b.column2, b.column2 FROM (VALUES
+    ('guest', 2), ('db_owner', 16384), ('db_accessadmin', 16385), ('db_securityadmin', 16386), ('db_ddladmin', 16387),
+    ('db_backupoperator', 16389), ('db_datareader', 16390), ('db_datawriter', 16391), ('db_denydatareader', 16392),
+    ('db_denydatawriter', 16393)) b
+WHERE NOT EXISTS (SELECT 1 FROM __sys_schemas o WHERE o.name = b.column1 COLLATE SQL_Latin1_General_CP1_CI_AS);
 
 DROP VIEW IF EXISTS __view_sys_tables;
 CREATE VIEW __view_sys_tables AS
@@ -247,7 +253,7 @@ FROM __sys_columns c;
 
 DROP VIEW IF EXISTS __view_sys_types;
 CREATE VIEW __view_sys_types AS
-SELECT name, system_type_id, user_type_id, schema_id, 1 AS principal_id,
+SELECT name, system_type_id, user_type_id, schema_id, CAST(NULL AS INTEGER) AS principal_id,
        max_length, precision, scale,
        CASE WHEN system_type_id IN (175, 167, 239, 231, 35, 99) THEN (SELECT collation_name FROM __sys_databases_cache WHERE name = tsql_db_name()) ELSE NULL END AS collation_name,
        is_nullable, 0 AS is_user_defined, 0 AS is_assembly_type,
@@ -260,7 +266,7 @@ FROM (
 )
 UNION ALL
 SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS user_type_id,
-       at.schema_id AS schema_id, 1 AS principal_id,
+       at.schema_id AS schema_id, NULL AS principal_id,
        at.max_length AS max_length, at.precision AS precision, at.scale AS scale,
        CASE WHEN at.system_type_id IN (175, 167, 239, 231, 35, 99) THEN (SELECT collation_name FROM __sys_databases_cache WHERE name = tsql_db_name()) ELSE NULL END AS collation_name,
        at.is_nullable AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
@@ -268,7 +274,7 @@ SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS 
 FROM __sys_alias_types at
 UNION ALL
 SELECT tt.name AS name, 243 AS system_type_id, tt.type_table_object_id AS user_type_id,
-       tt.schema_id AS schema_id, 1 AS principal_id,
+       tt.schema_id AS schema_id, NULL AS principal_id,
        -1 AS max_length, 0 AS precision, 0 AS scale,
        NULL AS collation_name,
        0 AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
@@ -438,11 +444,11 @@ DROP VIEW IF EXISTS __view_info_schemata;
 CREATE VIEW __view_info_schemata AS
 SELECT tsql_db_name() AS CATALOG_NAME,
        name AS SCHEMA_NAME,
-       'dbo' AS SCHEMA_OWNER,
+       CASE principal_id WHEN 1 THEN 'dbo' ELSE name END AS SCHEMA_OWNER,
        CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_CATALOG,
        CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_SCHEMA,
-       CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_NAME
-FROM __sys_schemas;
+       'iso_1' AS DEFAULT_CHARACTER_SET_NAME
+FROM __view_sys_schemas;
 
 DROP VIEW IF EXISTS __view_info_tables;
 CREATE VIEW __view_info_tables AS
@@ -860,6 +866,11 @@ SELECT
     'NO' AS INITIALLY_DEFERRED
 FROM __sys_fks f
 JOIN __sys_tables t ON t.object_id = f.parent_object_id
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+UNION ALL
+SELECT tsql_db_name(), s.name, k.name, tsql_db_name(), s.name, t.name, 'CHECK', 'NO', 'NO'
+FROM __sys_check_constraints k
+JOIN __sys_tables t ON t.object_id = k.parent_object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_info_key_column_usage;
@@ -899,7 +910,47 @@ DROP VIEW IF EXISTS __view_info_constraint_column_usage;
 CREATE VIEW __view_info_constraint_column_usage AS
 SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
        CONSTRAINT_CATALOG, CONSTRAINT_SCHEMA, CONSTRAINT_NAME
-FROM __view_info_key_column_usage;
+FROM __view_info_key_column_usage
+UNION ALL
+SELECT tsql_db_name(), s.name, t.name, c.name, tsql_db_name(), s.name, k.name
+FROM __sys_check_constraints k
+JOIN __sys_tables t ON t.object_id = k.parent_object_id
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+JOIN __sys_columns c ON c.object_id = t.object_id
+    AND instr(LOWER(k.tsql_definition), '[' || LOWER(REPLACE(c.name, ']', ']]')) || ']') > 0;
+
+DROP VIEW IF EXISTS __view_routine_types;
+CREATE VIEW __view_routine_types AS
+SELECT p.object_id, p.parameter_id, p.name, p.is_output,
+    CASE p.system_type_id WHEN 243 THEN 'table type' ELSE COALESCE(tp.name, 'sql_variant') END AS data_type,
+    CASE
+        WHEN p.system_type_id IN (167, 175, 165, 173) THEN p.max_length
+        WHEN p.system_type_id IN (231, 239) THEN CASE WHEN p.max_length = -1 THEN -1 ELSE p.max_length / 2 END
+        WHEN p.system_type_id IN (35, 34) THEN 2147483647
+        WHEN p.system_type_id = 99 THEN 1073741823
+        WHEN p.system_type_id = 241 THEN -1
+        WHEN p.system_type_id = 98 THEN 0
+    END AS character_length,
+    CASE
+        WHEN p.system_type_id IN (167, 175, 165, 173, 231, 239) THEN p.max_length
+        WHEN p.system_type_id IN (35, 34) THEN 2147483647
+        WHEN p.system_type_id = 99 THEN 2147483646
+        WHEN p.system_type_id = 241 THEN -1
+        WHEN p.system_type_id = 98 THEN 0
+    END AS octet_length,
+    CASE WHEN p.system_type_id IN (35, 99, 167, 175, 231, 239)
+        THEN (SELECT collation_name FROM __sys_databases_cache WHERE name = tsql_db_name()) END AS collation_name,
+    CASE WHEN p.system_type_id IN (231, 239, 99) THEN 'UNICODE' WHEN p.system_type_id IN (167, 175, 35) THEN 'iso_1' END AS character_set,
+    CASE p.system_type_id WHEN 106 THEN p.precision WHEN 108 THEN p.precision WHEN 48 THEN 3 WHEN 52 THEN 5 WHEN 56 THEN 10
+        WHEN 127 THEN 19 WHEN 60 THEN 19 WHEN 122 THEN 10 WHEN 62 THEN 53 WHEN 59 THEN 24 END AS numeric_precision,
+    CASE WHEN p.system_type_id IN (48, 52, 56, 127, 106, 108, 60, 122) THEN 10
+        WHEN p.system_type_id IN (59, 62) THEN 2 END AS numeric_radix,
+    CASE WHEN p.system_type_id IN (106, 108) THEN p.scale WHEN p.system_type_id IN (48, 52, 56, 127) THEN 0
+        WHEN p.system_type_id IN (60, 122) THEN 4 END AS numeric_scale,
+    CASE WHEN p.system_type_id IN (41, 42, 43) THEN p.scale WHEN p.system_type_id = 61 THEN 3
+        WHEN p.system_type_id IN (40, 58) THEN 0 END AS datetime_precision
+FROM __sys_parameters p
+LEFT JOIN __sys_types tp ON tp.system_type_id = p.system_type_id AND tp.user_type_id = p.system_type_id;
 
 DROP VIEW IF EXISTS __view_info_routines;
 CREATE VIEW __view_info_routines AS
@@ -917,19 +968,19 @@ SELECT
     CAST(NULL AS TEXT) AS UDT_CATALOG,
     CAST(NULL AS TEXT) AS UDT_SCHEMA,
     CAST(NULL AS TEXT) AS UDT_NAME,
-    CAST(NULL AS TEXT) AS DATA_TYPE,
-    CAST(NULL AS INTEGER) AS CHARACTER_MAXIMUM_LENGTH,
-    CAST(NULL AS INTEGER) AS CHARACTER_OCTET_LENGTH,
+    CASE WHEN m.object_type IN ('IF', 'TF') THEN 'TABLE' ELSE r.data_type END AS DATA_TYPE,
+    r.character_length AS CHARACTER_MAXIMUM_LENGTH,
+    r.octet_length AS CHARACTER_OCTET_LENGTH,
     CAST(NULL AS TEXT) AS COLLATION_CATALOG,
     CAST(NULL AS TEXT) AS COLLATION_SCHEMA,
-    CAST(NULL AS TEXT) AS COLLATION_NAME,
+    r.collation_name AS COLLATION_NAME,
     CAST(NULL AS TEXT) AS CHARACTER_SET_CATALOG,
     CAST(NULL AS TEXT) AS CHARACTER_SET_SCHEMA,
-    CAST(NULL AS TEXT) AS CHARACTER_SET_NAME,
-    CAST(NULL AS INTEGER) AS NUMERIC_PRECISION,
-    CAST(NULL AS INTEGER) AS NUMERIC_PRECISION_RADIX,
-    CAST(NULL AS INTEGER) AS NUMERIC_SCALE,
-    CAST(NULL AS INTEGER) AS DATETIME_PRECISION,
+    r.character_set AS CHARACTER_SET_NAME,
+    r.numeric_precision AS NUMERIC_PRECISION,
+    r.numeric_radix AS NUMERIC_PRECISION_RADIX,
+    r.numeric_scale AS NUMERIC_SCALE,
+    r.datetime_precision AS DATETIME_PRECISION,
     CAST(NULL AS TEXT) AS INTERVAL_TYPE,
     CAST(NULL AS INTEGER) AS INTERVAL_PRECISION,
     CAST(NULL AS TEXT) AS TYPE_UDT_CATALOG,
@@ -941,22 +992,23 @@ SELECT
     CAST(NULL AS INTEGER) AS MAXIMUM_CARDINALITY,
     CAST(NULL AS TEXT) AS DTD_IDENTIFIER,
     'SQL' AS ROUTINE_BODY,
-    m.definition AS ROUTINE_DEFINITION,
+    SUBSTR(m.definition, 1, 4000) AS ROUTINE_DEFINITION,
     CAST(NULL AS TEXT) AS EXTERNAL_NAME,
     CAST(NULL AS TEXT) AS EXTERNAL_LANGUAGE,
     CAST(NULL AS TEXT) AS PARAMETER_STYLE,
     'NO' AS IS_DETERMINISTIC,
-    'MODIFIES' AS SQL_DATA_ACCESS,
-    'NO' AS IS_NULL_CALL,
+    CASE WHEN m.object_type = 'P' THEN 'MODIFIES' ELSE 'READS' END AS SQL_DATA_ACCESS,
+    CASE WHEN m.object_type <> 'P' THEN 'NO' END AS IS_NULL_CALL,
     CAST(NULL AS TEXT) AS SQL_PATH,
     'YES' AS SCHEMA_LEVEL_ROUTINE,
-    0 AS MAX_DYNAMIC_RESULT_SETS,
+    CASE WHEN m.object_type = 'P' THEN -1 ELSE 0 END AS MAX_DYNAMIC_RESULT_SETS,
     'NO' AS IS_USER_DEFINED_CAST,
     'NO' AS IS_IMPLICITLY_INVOCABLE,
     m.create_date AS CREATED,
     m.modify_date AS LAST_ALTERED
 FROM __sys_modules m
 JOIN __sys_schemas s ON s.schema_id = m.schema_id
+LEFT JOIN __view_routine_types r ON m.object_type = 'FN' AND r.object_id = m.object_id AND r.parameter_id = 0
 WHERE m.object_type IN ('P', 'FN', 'IF', 'TF');
 
 DROP VIEW IF EXISTS __view_info_views;
@@ -965,7 +1017,7 @@ SELECT
     tsql_db_name() AS TABLE_CATALOG,
     s.name AS TABLE_SCHEMA,
     m.name AS TABLE_NAME,
-    m.definition AS VIEW_DEFINITION,
+    SUBSTR(m.definition, 1, 4000) AS VIEW_DEFINITION,
     'NONE' AS CHECK_OPTION,
     'NO' AS IS_UPDATABLE
 FROM __sys_modules m
@@ -1008,18 +1060,35 @@ SELECT
     tsql_db_name() AS SPECIFIC_CATALOG,
     s.name AS SPECIFIC_SCHEMA,
     m.name AS SPECIFIC_NAME,
-    p.parameter_id AS ORDINAL_POSITION,
-    CASE WHEN p.is_output = 1 THEN 'INOUT' ELSE 'IN' END AS PARAMETER_MODE,
-    'NO' AS IS_RESULT,
-    p.name AS PARAMETER_NAME,
-    COALESCE(tp.name, 'sql_variant') AS DATA_TYPE,
-    p.max_length AS CHARACTER_MAXIMUM_LENGTH,
-    p.precision AS NUMERIC_PRECISION,
-    p.scale AS NUMERIC_SCALE
-FROM __sys_parameters p
-JOIN __sys_modules m ON m.object_id = p.object_id
-JOIN __sys_schemas s ON s.schema_id = m.schema_id
-LEFT JOIN __sys_types tp ON tp.system_type_id = p.system_type_id AND tp.user_type_id = p.system_type_id;
+    r.parameter_id AS ORDINAL_POSITION,
+    CASE WHEN r.parameter_id = 0 THEN 'OUT' WHEN r.is_output = 1 THEN 'INOUT' ELSE 'IN' END AS PARAMETER_MODE,
+    CASE WHEN r.parameter_id = 0 THEN 'YES' ELSE 'NO' END AS IS_RESULT,
+    'NO' AS AS_LOCATOR,
+    r.name AS PARAMETER_NAME,
+    r.data_type AS DATA_TYPE,
+    r.character_length AS CHARACTER_MAXIMUM_LENGTH,
+    r.octet_length AS CHARACTER_OCTET_LENGTH,
+    CAST(NULL AS TEXT) AS COLLATION_CATALOG,
+    CAST(NULL AS TEXT) AS COLLATION_SCHEMA,
+    r.collation_name AS COLLATION_NAME,
+    CAST(NULL AS TEXT) AS CHARACTER_SET_CATALOG,
+    CAST(NULL AS TEXT) AS CHARACTER_SET_SCHEMA,
+    r.character_set AS CHARACTER_SET_NAME,
+    r.numeric_precision AS NUMERIC_PRECISION,
+    r.numeric_radix AS NUMERIC_PRECISION_RADIX,
+    r.numeric_scale AS NUMERIC_SCALE,
+    r.datetime_precision AS DATETIME_PRECISION,
+    CAST(NULL AS TEXT) AS INTERVAL_TYPE,
+    CAST(NULL AS INTEGER) AS INTERVAL_PRECISION,
+    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_CATALOG,
+    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_SCHEMA,
+    CAST(NULL AS TEXT) AS USER_DEFINED_TYPE_NAME,
+    CAST(NULL AS TEXT) AS SCOPE_CATALOG,
+    CAST(NULL AS TEXT) AS SCOPE_SCHEMA,
+    CAST(NULL AS TEXT) AS SCOPE_NAME
+FROM __view_routine_types r
+JOIN __sys_modules m ON m.object_id = r.object_id
+JOIN __sys_schemas s ON s.schema_id = m.schema_id;
 
 DROP VIEW IF EXISTS __view_info_domains;
 CREATE VIEW __view_info_domains AS
@@ -1193,7 +1262,7 @@ DROP VIEW IF EXISTS __view_sys_parameters;
 CREATE VIEW __view_sys_parameters AS
 SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
        max_length, precision, scale, is_output, 0 AS is_cursor_ref,
-       has_default_value, 0 AS is_xml_document, NULL AS default_value,
+       0 AS has_default_value, 0 AS is_xml_document, NULL AS default_value,
        0 AS xml_collection_id, is_readonly, 1 AS is_nullable,
        NULL AS encryption_type, NULL AS encryption_type_desc,
        NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
@@ -2052,13 +2121,14 @@ SELECT
     seq.precision AS NUMERIC_PRECISION,
     10 AS NUMERIC_PRECISION_RADIX,
     0 AS NUMERIC_SCALE,
-    CAST(coalesce(seq.start_value, seq.current_value) AS TEXT) AS START_VALUE,
-    CAST(seq.min_value AS TEXT) AS MINIMUM_VALUE,
-    CAST(seq.max_value AS TEXT) AS MAXIMUM_VALUE,
-    CAST(seq.increment_by AS TEXT) AS INCREMENT,
+    coalesce(seq.start_value, seq.current_value) AS START_VALUE,
+    seq.min_value AS MINIMUM_VALUE,
+    seq.max_value AS MAXIMUM_VALUE,
+    seq.increment_by AS INCREMENT,
     seq.is_cycling AS CYCLE_OPTION,
-    'bigint' AS DECLARED_DATA_TYPE,
-    19 AS DECLARED_NUMERIC_PRECISION,
+    CASE seq.system_type_id WHEN 56 THEN 'int' WHEN 52 THEN 'smallint' WHEN 48 THEN 'tinyint'
+        WHEN 106 THEN 'decimal' WHEN 108 THEN 'numeric' ELSE 'bigint' END AS DECLARED_DATA_TYPE,
+    seq.precision AS DECLARED_NUMERIC_PRECISION,
     0 AS DECLARED_NUMERIC_SCALE
 FROM __sys_sequences seq
 JOIN __sys_schemas s ON s.schema_id = seq.schema_id;

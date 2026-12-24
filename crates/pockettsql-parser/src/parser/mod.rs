@@ -18,6 +18,7 @@ mod expr;
 mod indexes;
 mod recovery;
 mod select;
+mod statement_end;
 mod table_hints;
 use table_hints::HintedTable;
 pub use recovery::batch_errors;
@@ -154,6 +155,10 @@ struct Parser<'a> {
     column_indexes: Vec<TableConstraint>,
     nested: nested_write::Nested,
     body: body_rules::Body,
+    /// The last place where WITH would go on with a statement.
+    open_with: Option<(usize, statement_end::OpenWith)>,
+    /// The parser went on at a WITH and has reported it.
+    after_error: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -175,6 +180,8 @@ impl<'a> Parser<'a> {
             nested: Default::default(),
             body: Default::default(),
             xml_namespaces: Vec::new(),
+            open_with: None,
+            after_error: false,
         }
     }
 
@@ -385,6 +392,7 @@ impl<'a> Parser<'a> {
         let whole_batch = std::mem::take(&mut self.batch_list);
         let in_try = std::mem::take(&mut self.body.in_try);
         let mut stmts = StmtList::default();
+        let start = self.pos;
         loop {
             self.skip_semicolons();
             if self.is_eof() {
@@ -397,6 +405,11 @@ impl<'a> Parser<'a> {
                 || self.check_kw("CATCH")
                 || self.check_kw("ELSE");
             if stray && !whole_batch {
+                if self.check_kw("END") && self.pos > start
+                    && self.tokens[start..self.pos].iter().all(|token| token.kind == TokenKind::Semicolon)
+                {
+                    return Err(self.stray_word());
+                }
                 break;
             }
             let before = self.pos;
@@ -408,7 +421,13 @@ impl<'a> Parser<'a> {
                 true if stmts.is_empty() && !self.has_failed() => Place::First,
                 true => Place::Later,
             };
-            let parsed = if stray { Err(self.stray_word()) } else { self.parse_stmt() };
+            let parsed = if stray {
+                Err(self.stray_word())
+            } else if let Some(error) = self.unseparated_with(stmts.last()) {
+                Err(error)
+            } else {
+                self.parse_stmt()
+            };
             match parsed {
                 Ok(_) if self.pos == before => return Err(self.unexpected()),
                 Ok(stmt) => stmts.push(stmt, line),
@@ -422,7 +441,9 @@ impl<'a> Parser<'a> {
 
     /// The single statement that IF, ELSE or WHILE controls.
     fn parse_branch(&mut self) -> Result<StmtList, SqlError> {
-        self.skip_semicolons();
+        if self.check_tok(&TokenKind::Semicolon) {
+            return Err(self.unexpected());
+        }
         let line = self.current_line();
         Ok(StmtList::single(self.parse_stmt()?, line))
     }
@@ -584,7 +605,17 @@ impl<'a> Parser<'a> {
                     return Ok(Stmt::Merge(m));
                 }
                 if self.check_kw("SELECT") {
-                    return self.parse_select_or_assign_with_ctes(ctes);
+                    let start = self.pos;
+                    let has_ctes = !ctes.is_empty();
+                    let stmt = self.parse_select_or_assign_with_ctes(ctes)?;
+                    // Any other clause makes a query of the list of values.
+                    let clauses = ["FROM", "SELECT", "INTO", "WHERE", "TOP", "DISTINCT", "ORDER", "FOR", "OPTION"];
+                    if has_ctes && !self.tokens[start + 1..self.pos].iter().any(|token| matches!(&token.kind,
+                        TokenKind::Ident(word) if clauses.iter().any(|clause| word.eq_ignore_ascii_case(clause))))
+                    {
+                        self.note(start, SqlError::new(422, 16, 4, "Common table expression defined but not used."));
+                    }
+                    return Ok(stmt);
                 }
             }
             return Ok(Stmt::Select(

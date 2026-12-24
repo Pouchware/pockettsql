@@ -351,6 +351,10 @@ fn read_tokens(input: &str, quoted_identifier: bool, tokens: &mut Vec<Token>) ->
                     if s.ends_with(['e', 'E', '+', '-']) {
                         s.push('0');
                     }
+                    // `0.` has one digit after the point, and `1.` has none.
+                    if s.ends_with('.') && s.bytes().all(|b| matches!(b, b'0' | b'.')) {
+                        s.push('0');
+                    }
                     TokenKind::FloatLit(s)
                 }
                 RawToken::Int => TokenKind::IntLit(slice.to_string()),

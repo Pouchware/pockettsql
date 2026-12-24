@@ -1175,7 +1175,9 @@ fn lower_call_body(
             };
             // ISNULL converts only the selected replacement, before any parent
             // expression observes it. Keep its source type off the first arm.
-            let fallback = if replacement != target && *replacement != SqlType::Null {
+            let fallback = if *target == SqlType::SqlVariant && !matches!(replacement, SqlType::SqlVariant | SqlType::Null) {
+                super::branch_sql(arg_sqls[1].clone(), replacement, target)
+            } else if replacement != target && *replacement != SqlType::Null {
                 let idx = ctx.push_param(SqlValue::String(target.serialize_spec()));
                 let source = conversion_source(replacement, target);
                 let value = match &args[0] {
@@ -1258,7 +1260,7 @@ fn lower_call_body(
                 format!("tsql_decimal_datalength({arg}, {scale})")
             } else if let Some(bytes) = ty.scalar_storage_bytes() {
                 format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
-            } else if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_)) {
+            } else if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_) | SqlType::Text) {
                 let coll = projected_collation(input, ctx).unwrap_or_else(|| database_collation().name);
                 format!("tsql_datalength_ansi({arg}, '{coll}')")
             } else {

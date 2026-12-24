@@ -2385,10 +2385,10 @@ pub(super) fn compute_soundex(s: &str) -> String {
 // Empty intermediate qualifiers are significant (tempdb..#t).
 fn multipart_identifier(input: &str) -> Option<Vec<String>> {
     let mut parts = Vec::with_capacity(4);
-    let mut chars = input.trim().chars().peekable();
+    // The server keeps every blank: none can stand outside the delimiters.
+    let mut chars = input.chars().peekable();
     loop {
         if parts.len() == 4 { return None; }
-        while chars.next_if(|c| c.is_whitespace()).is_some() {}
         let mut part = String::new();
         if let Some(open) = chars.next_if(|c| matches!(c, '[' | '"')) {
             let end = if open == '[' { ']' } else { '"' };
@@ -2397,19 +2397,16 @@ fn multipart_identifier(input: &str) -> Option<Vec<String>> {
                 if ch == end && chars.next_if_eq(&end).is_none() { break; }
                 part.push(ch);
             }
-            if part.is_empty() { return None; }
-            while chars.next_if(|c| c.is_whitespace()).is_some() {}
         } else {
             while let Some(c) = chars.next_if(|c| *c != '.') {
                 if matches!(c, '[' | ']' | '"') { return None; }
                 part.push(c);
             }
-            part.truncate(part.trim_end().len());
         }
         if part.encode_utf16().count() > 128 { return None; }
         parts.push(part);
         match chars.next() {
-            None => return Some(parts),
+            None => return parts.last().is_some_and(|name| !name.is_empty()).then_some(parts),
             Some('.') => (),
             _ => return None,
         }

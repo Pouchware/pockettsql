@@ -148,6 +148,9 @@ pub(super) fn bind_and_run_udf<'c>(
     body: &[Stmt],
     schema: Option<&str>,
 ) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
+    if super::inline_budget::must_stop(conn) {
+        return Err(SqlError::cancelled());
+    }
     let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
     for (i, p) in params.iter().enumerate() {
         let (eff_ty, _) = resolve_sql_type_alias(conn, &p.sql_type)?;
@@ -726,7 +729,7 @@ impl ScalarUdfVm<'_> {
                 }
                 FlowSignal::Goto(target) => {
                     if let Some(pos) = label_place(stmts, &target) {
-                        if self.conn.is_interrupted() {
+                        if super::inline_budget::must_stop(self.conn) {
                             return Err(SqlError::cancelled());
                         }
                         self.entering = Some(target);
@@ -875,7 +878,11 @@ impl ScalarUdfVm<'_> {
                         for row in rs.rows {
                             for (idx, val) in row.into_iter().enumerate() {
                                 let tk = format!("__sa_{idx}");
-                                self.vars.insert(tk, (val.default_type(), val));
+                                let ty = match &rs.columns[idx].sql_type {
+                            SqlType::Null => val.default_type(),
+                            ty => ty.clone(),
+                        };
+                        self.vars.insert(tk, (ty, val));
                             }
                             for ((var_name, _), rw_e) in
                                 sa.assignments.iter().zip(rewritten_rhs.iter())
@@ -932,12 +939,12 @@ impl ScalarUdfVm<'_> {
                 let rs = self.run_query(&sel)?;
                 self.rowcount = rs.rows.len() as i32;
                 for row in rs.rows {
-                    for ((var_name, _), val) in sa.assignments.iter().zip(row) {
+                    for (((var_name, _), val), column) in sa.assignments.iter().zip(row).zip(&rs.columns) {
                         let key = var_name.name_key();
                         let Some((ty, _)) = self.vars.get(&key).cloned() else {
                             return Err(undeclared_target(var_name));
                         };
-                        let next = coerce_value(val, &ty)?;
+                        let next = assigned_value(val, &column.sql_type, &ty)?;
                         self.vars.insert(key, (ty, next));
                     }
                 }
@@ -963,7 +970,7 @@ impl ScalarUdfVm<'_> {
             Stmt::While { condition, body } => {
                 while self.entering.is_some() || self.eval_condition(condition)? {
                     // The interrupt of the calling statement reaches this loop.
-                    if self.conn.is_interrupted() {
+                    if super::inline_budget::must_stop(self.conn) {
                         return Err(SqlError::cancelled());
                     }
                     match self.exec_stmt_list(body)? {

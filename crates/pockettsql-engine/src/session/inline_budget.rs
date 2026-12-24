@@ -25,12 +25,18 @@ pub(super) struct InlineBudget {
     db: *mut ffi::sqlite3,
 }
 
-unsafe extern "C" fn stop(_: *mut c_void) -> c_int {
+extern "C" fn stop(_: *mut c_void) -> c_int {
     let over = END.get().is_some_and(|end| Instant::now() >= end);
     if over {
         SPENT.set(true);
     }
     c_int::from(over)
+}
+
+/// Whether a function that runs in a statement has to end. SQLite does not
+/// count the work of a function, so the function looks at the clock itself.
+pub(super) fn must_stop(conn: &rusqlite::Connection) -> bool {
+    conn.is_interrupted() || stop(std::ptr::null_mut()) != 0
 }
 
 impl InlineBudget {

@@ -62,7 +62,8 @@ impl Parser<'_> {
         }
         self.pos = resume;
         if self.check_kw("WITH") {
-            self.note(resume, SqlError::new(319, 15, 1, "Incorrect syntax near the keyword 'with'. If this statement is a common table expression, an xmlnamespaces clause or a change tracking context clause, the previous statement must be terminated with a semicolon."));
+            self.note(resume, super::statement_end::needs_semicolon());
+            self.after_error = true;
         }
         self.marks.skipped.push((at, resume));
         self.found.failures.push(Failure { at, resume, error });

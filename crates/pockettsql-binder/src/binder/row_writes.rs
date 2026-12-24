@@ -262,6 +262,19 @@ pub fn sole_target<'a>(target: &ObjectName, from: &'a [TableRef]) -> Option<(&'a
     (joins.is_empty() && find_target(target, from).ok()?.is_some()).then_some((name, alias.as_ref()))
 }
 
+/// The queries that a set operation combines, and its operators.
+fn set_operands<'a>(body: &'a SetExpr, queries: &mut Vec<&'a QuerySpec>, operators: &mut Vec<(SetOp, bool)>) {
+    match body {
+        SetExpr::Query(q) => queries.push(q),
+        SetExpr::Parenthesized(inner) => set_operands(&inner.body, queries, operators),
+        SetExpr::SetOp { op, all, left, right } => {
+            operators.push((*op, *all));
+            set_operands(left, queries, operators);
+            set_operands(right, queries, operators);
+        }
+    }
+}
+
 /// Find the base table behind a target, and add its row key to every query
 /// between them.
 struct Opener<'c, 'a> {
@@ -353,21 +366,53 @@ impl Opener<'_, '_> {
         }
     }
 
+    /// The error of a write to a relation that combines several queries.
+    fn set_operation(&self, body: &SetExpr, columns: &[String], ctes: &[Cte], wanted: Option<&[String]>) -> SqlError {
+        let mut queries = Vec::new();
+        let mut operators = Vec::new();
+        set_operands(body, &mut queries, &mut operators);
+        let unknown = queries.first().and_then(|q| {
+            let outputs = output_columns(q, columns, &self.relations(&q.from, ctes));
+            wanted?.iter().find(|name| !outputs.iter().any(|(column, _)| column.same_name(name)))
+        });
+        if let Some(name) = unknown {
+            return SqlError::invalid_column(name);
+        }
+        let reason = "the definition contains a UNION operator";
+        if self.derived {
+            return if self.insert || wanted.is_some() { self.computed() } else { self.not_updatable(4426, 4417, reason) };
+        }
+        if operators.iter().any(|(op, _)| *op != SetOp::Union) {
+            return self.grouped();
+        }
+        let mut tables: Vec<&ObjectName> = queries.iter().flat_map(|q| &q.from).flat_map(TableRef::relations)
+            .filter_map(|factor| if let TableFactor::Table { name, .. } = factor { Some(name) } else { None }).collect();
+        if operators.iter().any(|(_, all)| !all) || tables.is_empty() {
+            return if self.insert || wanted.is_some() || tables.is_empty() {
+                self.computed()
+            } else {
+                SqlError::new(4426, 16, 1, format!("View '{}' is not updatable because {reason}.", self.shown))
+            };
+        }
+        let database = self.ctx.vars.current_database();
+        let view = self.views.last().map_or(self.shown.as_str(), |(name, _)| name.table_name());
+        let schema = self.views.last().and_then(|(name, _)| name.schema_name()).unwrap_or("dbo");
+        while let Some(table) = tables.pop() {
+            if tables.iter().any(|other| same_object(other, table)) {
+                return SqlError::new(4442, 16, 7, format!(
+                    "UNION ALL view '{database}.{schema}.{view}' is not updatable because base table '[{database}].[{}].[{}]' is used multiple times.",
+                    table.schema_name().unwrap_or("dbo"), table.table_name()));
+            }
+        }
+        SqlError::new(4436, 16, 12, format!(
+            "UNION ALL view '{database}.{schema}.{view}' is not updatable because a partitioning column was not found."))
+    }
+
     fn query(
         &mut self, query: &mut SelectStmt, columns: &mut Vec<String>, ctes: &mut [Cte], wanted: Option<&[String]>,
     ) -> Result<Access, SqlError> {
         let ctes = if query.ctes.is_empty() { ctes } else { query.ctes.as_mut_slice() };
-        let SetExpr::Query(q) = &mut query.body else {
-            if self.insert || (wanted.is_some() && self.derived) {
-                return Err(self.computed());
-            }
-            let reason = "the definition contains a UNION operator";
-            return Err(if self.derived {
-                self.not_updatable(4426, 4417, reason)
-            } else {
-                SqlError::new(4426, 16, 1, format!("View '{}' is not updatable because {reason}.", self.shown))
-            });
-        };
+        let SetExpr::Query(q) = &mut query.body else { return Err(self.set_operation(&query.body, columns, ctes, wanted)) };
         let names = self.relations(&q.from, ctes);
         let outputs = output_columns(q, columns, &names);
         let grouped = q.distinct || !q.group_by.is_empty() || q.group_by_sets.is_some() || q.having.is_some()

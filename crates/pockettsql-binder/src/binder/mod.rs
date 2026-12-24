@@ -396,6 +396,8 @@ pub struct BindContext<'a> {
     pub order_by_consumed: bool,
     /// The next query gives the order of the rows that the statement returns.
     pub(crate) natural_order: bool,
+    /// The next query says DISTINCT, but its rows differ without it.
+    pub(crate) unique_rows: bool,
     pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
     pub force_column_aliases: bool,
@@ -477,6 +479,7 @@ impl<'a> BindContext<'a> {
             window_defs: HashMap::new(),
             order_by_consumed: false,
             natural_order: true,
+            unique_rows: false,
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
             force_column_aliases: false,

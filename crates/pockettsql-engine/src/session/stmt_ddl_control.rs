@@ -1919,7 +1919,11 @@ impl Session {
                 for row in rs.rows {
                     for (idx, val) in row.into_iter().enumerate() {
                         let tk = format!("__sa_{idx}");
-                        self.vars.insert(tk, (val.default_type(), val));
+                        let ty = match &rs.columns[idx].sql_type {
+                            SqlType::Null => val.default_type(),
+                            ty => ty.clone(),
+                        };
+                        self.vars.insert(tk, (ty, val));
                     }
                     for ((var_name, _), rw_e) in
                         sa.assignments.iter().zip(rewritten_rhs.iter())
@@ -1960,12 +1964,12 @@ impl Session {
         let rs = rs_res?;
         self.rowcount = rs.rows.len() as i32;
         for row in rs.rows {
-            for ((var_name, _), val) in sa.assignments.iter().zip(row) {
+            for (((var_name, _), val), column) in sa.assignments.iter().zip(row).zip(&rs.columns) {
                 let key = var_name.name_key();
                 let Some((ty, _)) = self.vars.get(&key).cloned() else {
                     return Err(undeclared_target(var_name));
                 };
-                let next = coerce_value(val, &ty)?;
+                let next = assigned_value(val, &column.sql_type, &ty)?;
                 self.vars.insert(key, (ty, next));
             }
         }

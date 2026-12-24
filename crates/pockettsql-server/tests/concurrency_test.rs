@@ -333,3 +333,45 @@ async fn transaction_manager_resetconnection_rolls_back_leaked_tx() {
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The client reads nothing until the statement ends, so a server that does
+/// not see the attention answers far too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_select_takes_an_attention_from_the_client() {
+    let (addr, _, server) = start_server_with_options(ServerOptions {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        storage: ServerStorage::Memory,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut sock = connect_raw_tds(addr, "master").await;
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, v int)",
+        "INSERT t SELECT value, 1 FROM GENERATE_SERIES(1, 20000)",
+        "CREATE FUNCTION f(@n int) RETURNS int AS BEGIN DECLARE @i int = 0; WHILE @i < 5000 SET @i += 1; RETURN @i END",
+        "CREATE FUNCTION g() RETURNS int AS BEGIN DECLARE @i int = 0; WHILE @i < 100000000 SET @i += 1; RETURN @i END",
+    ] {
+        write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &raw_sql_batch(sql)).await.unwrap();
+        read_tds_message(&mut sock).await.unwrap().unwrap();
+    }
+    for sql in [
+        "SELECT SUM(dbo.f(id)) FROM t",
+        "SELECT dbo.f(id) FROM t WHERE dbo.f(id) < 0",
+        "SELECT dbo.g()",
+        "SELECT (SELECT SUM(dbo.f(id)) FROM t)",
+    ] {
+        write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &raw_sql_batch(sql)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = Instant::now();
+        write_tds_message(&mut sock, PacketType::Attention, 0, 4096, &[]).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), read_tds_message(&mut sock)).await;
+        let (_, _, body) = answer.unwrap_or_else(|_| panic!("{sql}: no answer")).unwrap().unwrap();
+        // DONE with the bit that answers an attention.
+        let done = &body[body.len() - 13..];
+        assert_eq!((done[0], done[1] & 0x20), (0xFD, 0x20), "{sql}: {:?}", sent.elapsed());
+        write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &raw_sql_batch("SELECT COUNT(*) FROM t")).await.unwrap();
+        read_tds_message(&mut sock).await.unwrap().unwrap();
+    }
+    server.abort();
+}

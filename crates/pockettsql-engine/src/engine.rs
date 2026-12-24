@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, QueryStoreEntry, SessionRuntimeInfo};
-use pockettsql_parser::{Batch, Expr, SelectStmt, SetExpr, Stmt, TableFactor, parse_batches};
+use pockettsql_parser::{Batch, Expr, SelectItem, SetExpr, Stmt, parse_batches};
 use pockettsql_types::{ColumnMeta, SqlError, SqlType};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
@@ -951,26 +951,18 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
     )
 }
 
-fn is_fast_inline_select(sel: &SelectStmt) -> bool {
+/// Whether a statement can run on the thread that reads from the client. That
+/// thread cannot see an attention meanwhile, and other connections wait for it.
+/// So the statement must not read a table or call a function of the user.
+fn is_fast_inline_select(stmt: &Stmt) -> bool {
+    let Stmt::Select(sel) = stmt else { return false };
     sel.ctes.is_empty()
         && sel.for_json.is_none()
         && sel.for_xml.is_none()
-        && sel.query_hints.join_hint.is_none()
-        && sel.query_hints.maxdop.is_none()
-        && matches!(
-            &sel.body,
-            SetExpr::Query(q)
-                if q.into.is_none()
-                    && q.group_by.is_empty()
-                    && q.from.len() <= 1
-                    && q.from.first().is_none_or(|t| {
-                        t.joins.is_empty()
-                            && matches!(
-                                &t.factor,
-                                TableFactor::Table { name, .. } if name.parts.len() < 4
-                            )
-                    })
-        )
+        && matches!(&sel.body, SetExpr::Query(q) if q.into.is_none() && q.from.is_empty() && q.group_by.is_empty()
+            && q.where_clause.is_none() && q.having.is_none()
+            && q.projection.iter().all(|item| matches!(item, SelectItem::Expr { expr, .. } if !expr.has_query())))
+        && stmt.reads().calls.is_empty()
 }
 
 pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry {
@@ -982,7 +974,7 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
         && batches[0].variables.check([]).is_ok()
     {
         match &batches[0].statements[0] {
-            Stmt::Select(sel) => is_fast_inline_select(sel),
+            stmt @ Stmt::Select(_) => is_fast_inline_select(stmt),
             Stmt::Exec(exec)
                 if exec.at_server.is_none()
                     && exec.return_var.is_none()
@@ -998,7 +990,7 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
                 {
                     inner_batches.len() == 1
                         && inner_batches[0].statements.len() == 1
-                        && matches!(&inner_batches[0].statements[0], Stmt::Select(sel) if is_fast_inline_select(sel))
+                        && is_fast_inline_select(&inner_batches[0].statements[0])
                 } else {
                     false
                 }

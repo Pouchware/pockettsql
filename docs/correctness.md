@@ -6006,6 +6006,12 @@ interrupt that comes between two statements. An error that a search of the
 catalog gives because of the attention is not sent
 (`cancel_function_test.rs`).
 
+The thread that reads from the client cannot see an attention while it runs a
+statement. A SELECT of one table that was not finished after 50 ms ran again
+on this thread without a limit, and other connections of the thread waited for
+it. Now only a SELECT without tables, subqueries and user functions runs there
+outside the compiled path (`concurrency_test.rs`).
+
 ## Aggregates over parameters and outer columns
 
 Measured on SQL Server 2022 (sets q123 and q124).

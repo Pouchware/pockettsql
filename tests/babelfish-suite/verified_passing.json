@@ -1,7 +1,7 @@
 {
   "upstream_commit": "b55c6fb9fb3ae3d3b363f583b3a7a16c76802664",
   "total_suites": 1465,
-  "passed_count": 526,
+  "passed_count": 525,
   "passing": [
     "JDBC/1034_1",
     "JDBC/1051_1",
@@ -166,7 +166,6 @@
     "JDBC/BABEL-2984",
     "JDBC/BABEL-2988",
     "JDBC/BABEL-3005",
-    "JDBC/BABEL-3036",
     "JDBC/BABEL-3050",
     "JDBC/BABEL-3088",
     "JDBC/BABEL-3101",

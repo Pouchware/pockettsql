@@ -264,25 +264,25 @@ unsafe impl VTabCursor for ListingCursor {
         let object = &SYSTEM.objects[self.at];
         if self.kind == Kind::Objects {
             return match column {
-                0 => ctx.set_result(&object.id),
-                1 => ctx.set_result(&object.schema_id),
-                2 => ctx.set_result(&object.kind),
-                3 => ctx.set_result(&object.name),
-                4 => ctx.set_result(&object.parent),
-                _ => ctx.set_result(&object.in_database),
+                0 => ctx.set_result(object.id),
+                1 => ctx.set_result(object.schema_id),
+                2 => ctx.set_result(object.kind),
+                3 => ctx.set_result(object.name),
+                4 => ctx.set_result(object.parent),
+                _ => ctx.set_result(object.in_database),
             };
         }
         let (ty, name) = object.columns[self.column];
         match column {
-            0 => ctx.set_result(&object.id),
+            0 => ctx.set_result(object.id),
             1 => ctx.set_result(self.column as i64 + 1),
             2 => ctx.set_result(name),
-            3 => ctx.set_result(&object.in_database),
+            3 => ctx.set_result(object.in_database),
             9 => match SYSTEM.types[ty][5] {
-                "-" => ctx.set_result(&Null),
-                collation => ctx.set_result(&collation),
+                "-" => ctx.set_result(Null),
+                collation => ctx.set_result(collation),
             },
-            _ => ctx.set_result(&number(SYSTEM.types[ty][column as usize - 4])),
+            _ => ctx.set_result(number(SYSTEM.types[ty][column as usize - 4])),
         }
     }
 

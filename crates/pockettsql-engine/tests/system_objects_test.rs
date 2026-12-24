@@ -31,7 +31,7 @@ fn system_objects_have_ids_and_columns() {
         WHERE o.name IN ('t', 'schemas') ORDER BY o.name, c.column_id"), "schemas name;schemas schema_id;schemas principal_id;t a");
     assert_eq!(text(&mut s, "SELECT name FROM sys.objects WHERE is_ms_shipped = 0"), "t");
     assert_eq!(text(&mut s, "SELECT COUNT(*) FROM sys.objects WHERE is_ms_shipped = 1"), "110");
-    for name in ["objects", "tables", "columns"] {
+    for name in ["objects", "tables", "columns", "database_principals"] {
         assert_eq!(s.execute_batch(&format!("SELECT * FROM {name}")).unwrap_err().number, 208, "{name}");
     }
 }

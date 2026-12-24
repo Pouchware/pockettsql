@@ -5425,6 +5425,10 @@ database, and the rows of `master.dbo.spt_values` are part of the engine. `sys.o
 queries that take many rows from these views to make numbers give the same count as the server. An object in these lists
 can still be one that the engine does not have.
 
+A system view needs its schema: `SELECT * FROM database_principals` gives error 208, as on the server. Only the old
+`sys*` views, such as `sysobjects`, are found without one. Babelfish accepts both forms, so its suite `JDBC/BABEL-3036`,
+which reads `database_principals`, is no longer in the list of passing suites.
+
 A window with `ORDER BY (SELECT NULL)`, a variable or the like reads the rows in the order of the index that the server
 scans.
 

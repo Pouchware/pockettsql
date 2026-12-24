@@ -158,7 +158,6 @@ fn babelfish_upstream_suites_harness_and_baseline() {
     let pinned = [
         "JDBC/BABEL-1531",
         "JDBC/BABEL-2079",
-        "JDBC/BABEL-3036",
         "JDBC/BABEL-2347",
         "isolation/fk-contention",
     ];

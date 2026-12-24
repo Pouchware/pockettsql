@@ -26,7 +26,7 @@ fn wave3_babelfish_tsql_compat() {
                     ISNULL(NULL, 0),
                     USER,
                     @u,
-                    (SELECT COUNT(*) FROM database_principals WHERE name = 'dbo');",
+                    (SELECT COUNT(*) FROM sys.database_principals WHERE name = 'dbo');",
         )
         .unwrap(),
     );
@@ -180,7 +180,7 @@ fn wave4_babelfish_tsql_compat() {
     .unwrap();
     let rs_sid = first_rs(
         sess.execute_batch(
-            "SELECT SUSER_SNAME(sid) FROM database_principals WHERE name = 'test_user';",
+            "SELECT SUSER_SNAME(sid) FROM sys.database_principals WHERE name = 'test_user';",
         )
         .unwrap(),
     );

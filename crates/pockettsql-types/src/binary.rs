@@ -167,6 +167,15 @@ fn read_temporal(bytes: &[u8], target: &SqlType) -> Option<SqlValue> {
     if *target == SqlType::Date {
         return read_date(bytes).map(|d| SqlValue::DateTime2(d.and_time(NaiveTime::MIN)));
     }
+    // CAST(0x AS binary) has only zeros, which is the first instant.
+    if bytes.len() > 10 && bytes.iter().all(|byte| *byte == 0) {
+        let first = NaiveDate::from_ymd_opt(1, 1, 1)?.and_time(NaiveTime::MIN);
+        return Some(match target {
+            SqlType::Time(_) => SqlValue::DateTime2(legacy_epoch().and_time(NaiveTime::MIN)),
+            SqlType::DateTimeOffset(_) => SqlValue::DateTimeOffset { dt: first, offset_minutes: 0 },
+            _ => SqlValue::DateTime2(first),
+        });
+    }
     let (time, rest) = read_time(bytes)?;
     match (target, rest) {
         (SqlType::Time(_), []) => Some(SqlValue::DateTime2(legacy_epoch().and_time(time))),

@@ -367,6 +367,8 @@ pub struct BindContext<'a> {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub ctes: HashMap<String, Vec<ScopeColumn>>,
+    /// The same table expressions as the statement has them.
+    pub(crate) table_expressions: Vec<pockettsql_parser::Cte>,
     /// The number of steps after which a recursive CTE fails.
     max_recursion: Option<u32>,
     /// FOR SYSTEM_TIME of the view that is being read.
@@ -455,6 +457,7 @@ impl<'a> BindContext<'a> {
             param_origins: Vec::new(),
             has_volatile_sysvar: false,
             ctes: HashMap::new(),
+            table_expressions: Vec::new(),
             max_recursion: Some(100),
             view_time: None,
             outer_scope: Vec::new(),

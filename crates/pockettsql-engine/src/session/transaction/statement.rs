@@ -345,8 +345,8 @@ mod cleanup_failures {
         assert!(s.conn.is_autocommit());
         assert_eq!(s.transaction.xact_state(), -1);
         assert_eq!(s.execute_batch("INSERT dbo.abort_test VALUES(42)").unwrap_err().number, 3930);
-        assert_eq!(s.commit_tx().unwrap_err().number, 3930);
-        s.rollback_tx(None).unwrap();
+        // The end of the batch rolls the transaction back.
+        assert_eq!(s.commit_tx().unwrap_err().number, 3902);
         assert_eq!(s.transaction.depth(), 0);
         s.execute_batch("INSERT dbo.abort_test VALUES(42)").unwrap();
     }

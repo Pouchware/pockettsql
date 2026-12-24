@@ -1218,6 +1218,11 @@ fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTi
     if let Some(dt) = parse_tsql_datetime_flex(t, dateformat) {
         return Some(dt);
     }
+    // Another order must not read a date that the order of the session refuses.
+    let mut parts = t.split([' ', 'T']).next().unwrap_or_default().split(['-', '/', '.']);
+    if parts.clone().count() == 3 && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
     let df_fmts: &[&str] = match dateformat.to_ascii_lowercase().as_str() {
         "dmy" => &[
             "%d/%m/%y %H:%M:%S%.f",

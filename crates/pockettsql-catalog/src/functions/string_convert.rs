@@ -1454,7 +1454,13 @@ pub(super) fn typed_convert(
     } else {
         None
     };
-    let input = instant.as_ref().map_or(val, |s| ValueRef::Text(s.as_bytes()));
+    let mut input = instant.as_ref().map_or(val, |s| ValueRef::Text(s.as_bytes()));
+    // The last instant of datetime2 does not round into the next year.
+    if to == SqlType::DateTime && matches!(source, SqlType::DateTime2(_))
+        && value_ref_to_string(val).strip_prefix("9999-12-31 23:59:59.").is_some_and(|rest| rest.starts_with("999") || rest.starts_with("9985"))
+    {
+        input = ValueRef::Text(b"9999-12-31 23:59:59.997");
+    }
     convert_value_with_style_fmt(target, input, style, order, round_abort, "").map_err(|text| {
         let Some(mut e) = SqlError::from_storage_function(&text) else { return SqlError::internal(text) };
         if legacy && e.number == 241 && source.is_string() {

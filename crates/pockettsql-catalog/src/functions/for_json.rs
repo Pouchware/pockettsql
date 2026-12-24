@@ -53,8 +53,8 @@ pub struct Cell(String);
 /// The rows of a FOR JSON query.
 pub struct Document<'a> {
     pub names: Vec<&'a str>,
-    /// The table of every column in AUTO mode, and empty in PATH mode.
-    pub tables: Vec<String>,
+    /// The table of every column in AUTO mode, with its place, and empty in PATH mode.
+    pub tables: Vec<(String, usize)>,
     pub include_nulls: bool,
 }
 
@@ -62,7 +62,7 @@ impl Document<'_> {
     /// One JSON object for every row, or for every row of the first table.
     pub fn objects(&self, rows: &[Vec<Option<Cell>>]) -> Result<Vec<String>, SqlError> {
         if !self.tables.is_empty() {
-            let groups = crate::for_xml::auto_groups(self.tables.iter().map(String::as_str));
+            let groups = crate::for_xml::auto_groups(self.tables.iter().map(|(name, place)| (name.as_str(), *place)));
             return Ok(self.level(&groups, &rows.iter().collect::<Vec<_>>()));
         }
         rows.iter().map(|row| {

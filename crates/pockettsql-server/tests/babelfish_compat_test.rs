@@ -659,8 +659,9 @@ fn babelfish_odbc_catalog_sps_and_api_cursors() {
     let rs_dt = first_rs(sess.execute_batch("EXEC sp_datatype_info;").unwrap());
     assert!(rs_dt.rows.len() >= 15);
     let rs_dt4 = first_rs(sess.execute_batch("EXEC sp_datatype_info @data_type = 4;").unwrap());
-    assert_eq!(rs_dt4.rows.len(), 1);
-    assert_eq!(rs_dt4.rows[0][0], SqlValue::String("int".into()));
+    // The server has a row for the type, and one for the type with IDENTITY.
+    let names: Vec<_> = rs_dt4.rows.iter().map(|row| row[0].to_display_string()).collect();
+    assert_eq!(names, ["int", "int identity"]);
 
     let rs_srv = first_rs(sess.execute_batch("EXEC sp_server_info @attribute_id = 2;").unwrap());
     assert_eq!(rs_srv.rows.len(), 1);

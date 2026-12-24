@@ -285,3 +285,76 @@ fn text_converts_to_dates_as_recorded() {
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+#[test]
+fn auto_mode_looks_through_a_table_expression_with_an_alias() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE c (id int, name varchar(9)); INSERT c VALUES (1, 'x')");
+    let with = "WITH e AS (SELECT id, name FROM c)";
+    for (query, expected) in [
+        ("SELECT a.id, a.name FROM e a FOR XML AUTO", r#"<c id="1" name="x"/>"#),
+        ("SELECT e.id, e.name FROM e FOR XML AUTO", r#"<e id="1" name="x"/>"#),
+        ("SELECT * FROM (SELECT a.id FROM e a FOR XML AUTO) q(r) FOR XML AUTO", r#"<q r="&lt;c id=&quot;1&quot;/&gt;"/>"#),
+        // Two readers of one table have different elements.
+        ("SELECT a.id, b.name FROM e a JOIN e b ON a.id = b.id FOR JSON AUTO", r#"[{"id":1,"c":[{"name":"x"}]}]"#),
+    ] {
+        assert_eq!(run(&mut s, &format!("{with} {query}")), expected, "{query}");
+    }
+}
+
+#[test]
+fn valid_statements_that_were_refused() {
+    let mut s = session();
+    for sql in [
+        "CREATE FUNCTION f (@a int, @b int) RETURNS TABLE AS RETURN SELECT v FROM (VALUES (@a), (@b)) q(v)",
+        "CREATE FUNCTION inner_f (@a int) RETURNS int AS BEGIN RETURN @a * 2 END",
+        "CREATE FUNCTION outer_f (@a int) RETURNS int AS BEGIN DECLARE @r int; EXEC @r = inner_f @a; RETURN @r END",
+        "CREATE PROC cut @c varbinary, @f binary AS SELECT DATALENGTH(@c), DATALENGTH(@f)",
+        "CREATE TABLE #o (n int IDENTITY, a int); CREATE TABLE t (a int); INSERT t VALUES (1); SET IDENTITY_INSERT #o ON; UPDATE t SET a = 2 OUTPUT inserted.a INTO #o",
+    ] {
+        assert_eq!(run(&mut s, sql), "", "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT v FROM f(3, 4) ORDER BY v", "3;4"),
+        ("SELECT dbo.outer_f(5)", "10"),
+        ("DECLARE @c varbinary(2) = 0xABCD, @f binary(2) = 0x1234; EXEC cut @c, @f", "1 1"),
+        ("SELECT n, a FROM #o", "1 2"),
+        ("SELECT TOP 2147483648 a FROM t", "2"),
+        ("SELECT CAST(CAST('9999-12-31 23:59:59.9999999' AS datetime2) AS datetime)", "9999-12-31 23:59:59.997"),
+        ("SELECT CONVERT(varchar(30), CAST(CAST(0x AS binary) AS datetime2(0)), 121)", "0001-01-01 00:00:00"),
+        ("SELECT CAST('\\ .6431,,7431,85,12,97 ' AS money)", "0.6432"),
+        ("DECLARE @h int, @v int; EXEC sp_prepexec @h OUT, N'@a int, @o int OUTPUT', N'SET @o = @a', 30, @v OUTPUT; SELECT @v; EXEC sp_unprepare @h", "30"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_table_parameter_is_read_only() {
+    let mut s = session();
+    run(&mut s, "CREATE TYPE tt AS TABLE (a int)");
+    run(&mut s, "CREATE TYPE al FROM int");
+    assert_eq!(run(&mut s, "CREATE FUNCTION f (@t tt) RETURNS int AS BEGIN RETURN 1 END"), "E352.1");
+    assert_eq!(run(&mut s, "CREATE FUNCTION f (@a int, @b int READONLY) RETURNS int AS BEGIN RETURN 1 END"), "E346.1");
+    assert_eq!(run(&mut s, "CREATE FUNCTION f (@t tt READONLY, @a al) RETURNS int AS BEGIN RETURN 1 END"), "");
+}
+
+#[test]
+fn a_trigger_is_in_the_schema_of_its_table() {
+    let mut s = session();
+    run(&mut s, "CREATE SCHEMA x");
+    run(&mut s, "CREATE TABLE x.t (a int)");
+    assert_eq!(run(&mut s, "CREATE TRIGGER dbo.r ON x.t AFTER INSERT AS SELECT 1"), "E2103.1");
+    assert_eq!(run(&mut s, "CREATE TRIGGER r ON x.t AFTER INSERT AS SELECT 1"), "");
+    assert_eq!(run(&mut s, "SELECT IIF(OBJECT_ID('x.r') IS NULL, 0, 1)"), "1");
+}
+
+#[test]
+fn an_unknown_column_of_a_default_ends_only_the_procedure() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int)");
+    run(&mut s, "CREATE PROC p AS ALTER TABLE t ADD CONSTRAINT d DEFAULT 1 FOR b; SELECT 'inside'");
+    assert_eq!(run(&mut s, "ALTER TABLE t ADD CONSTRAINT d DEFAULT 1 FOR b; SELECT 'after'"), "E1752.0");
+    assert!(run(&mut s, "EXEC p; SELECT 'after'").ends_with("after"));
+    assert_eq!(run(&mut s, "BEGIN TRY BEGIN TRAN; EXEC p END TRY BEGIN CATCH SELECT XACT_STATE() END CATCH; ROLLBACK"), "1");
+}

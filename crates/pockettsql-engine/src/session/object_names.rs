@@ -202,6 +202,27 @@ impl Session {
         Err(error)
     }
 
+    /// A parameter is READONLY exactly when its type is a table type.
+    fn check_read_only(&self, params: &[pockettsql_parser::ProcParam]) -> Result<(), SqlError> {
+        for param in params {
+            let declared = match &param.table_type {
+                Some(name) => find_table_type(&self.conn, name.schema_name().unwrap_or("dbo"), name.table_name())?.is_some(),
+                None => false,
+            };
+            let is_table = declared || self.table_type_name(&param.sql_type)?.is_some();
+            let name = param.name.trim_start_matches('@');
+            if is_table && !param.is_readonly {
+                return Err(SqlError::new(352, 15, 1, format!(
+                    "The table-valued parameter \"@{name}\" must be declared with the READONLY option.")));
+            }
+            if param.is_readonly && !is_table && param.table_type.is_none() && !matches!(param.sql_type, SqlType::UserDefined(_)) {
+                return Err(SqlError::new(346, 15, 1, format!(
+                    "The parameter \"@{name}\" can not be declared READONLY since it is not a table-valued parameter.")));
+            }
+        }
+        Ok(())
+    }
+
     fn check_module(&self, name: &ObjectName, kind: Kind, write: ModuleWrite) -> Result<(), SqlError> {
         let state = if kind == Kind::Trigger { 2 } else { 3 };
         if write == ModuleWrite::Create {
@@ -392,16 +413,32 @@ impl Session {
                 Ok(())
             }
             Stmt::CreateProcedure(procedure) if procedure.name.table_name().starts_with('#') => Ok(()),
-            Stmt::CreateProcedure(procedure) => self.check_module(&procedure.name, Kind::Procedure, procedure.write),
-            Stmt::CreateFunction(function) => self.check_module(&function.name, Kind::Function, function.write),
+            Stmt::CreateProcedure(procedure) => {
+                self.check_read_only(&procedure.params)?;
+                self.check_module(&procedure.name, Kind::Procedure, procedure.write)
+            }
+            Stmt::CreateFunction(function) => {
+                self.check_read_only(&function.params)?;
+                self.check_module(&function.name, Kind::Function, function.write)
+            }
             Stmt::CreateTrigger(trigger) if matches!(trigger.scope, TriggerScope::Table(_)) => {
                 let invalid = |state| Err(SqlError::new(8197, 16, state, format!(
                     "The object '{}' does not exist or is invalid for this operation.", trigger.table.display())));
                 if self.require_schema(&trigger.name).is_err() {
                     return invalid(4);
                 }
+                let kind = self.object_kind(&trigger.table)?;
+                if kind.is_none() {
+                    return invalid(4);
+                }
+                let schema = |name: &ObjectName| name.schema_name().filter(|s| !s.is_empty()).unwrap_or("dbo").to_owned();
+                if !schema(&trigger.name).same_name(&schema(&trigger.table)) {
+                    return Err(SqlError::new(2103, 15, 1, format!(
+                        "Cannot create trigger '{}' because its schema is different from the schema of the target table or view.",
+                        trigger.name.display())));
+                }
                 self.check_module(&trigger.name, Kind::Trigger, trigger.write)?;
-                match self.object_kind(&trigger.table)? {
+                match kind {
                     Some(Kind::Table) => match self.resolve_user_table(&trigger.table) {
                         Ok(table) if is_columnstore(&self.conn, table.object_id)? => Err(SqlError::new(35358, 16, 1, format!(
                             "CREATE TRIGGER on table '{}' failed because you cannot create a trigger on a table with a clustered columnstore index. Consider enforcing the logic of the trigger in some other way, or if you must use a trigger, use a heap or B-tree index instead.",

@@ -5454,6 +5454,21 @@ Our answers are compared with that record, not with the output of Babelfish. The
 - A trigger can roll back to a savepoint of the trigger that fired it.
 - `UNIQUE (a DESC)`, `PRIMARY KEY (a)` and `FOREIGN KEY (a)` can follow a column without a comma.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.
+- `FOR XML AUTO` and `FOR JSON AUTO` look through a table expression that has an alias, and name the element after the
+  table inside it. Without an alias the table expression gives its own name. Two readers of one table have two elements.
+- A date with the year first is read as year, day, month under `dmy`, `ydm` and `dym`, for `datetime` and `smalldatetime`.
+- `COMMIT` in the source of `INSERT EXEC` gives 3916 only when it would end the transaction of the `INSERT`.
+- An error that ends the batch also ends a transaction that cannot be committed. The client gets no 3998 then.
+- Error 1752 ends the batch or the procedure in which it occurs, and `CATCH` in the caller finds a usable transaction.
+- A trigger is in the schema of its table: another schema gives 2103.
+- A parameter with a table type needs `READONLY` (352), and no other parameter can have it (346).
+- A binary argument is cut to the length of its parameter, like text.
+- `OUTPUT INTO` a table with an identity column works while `IDENTITY_INSERT` is `ON`, and makes the value itself.
+- In a function, `EXEC` can call another scalar function. A procedure gives 557.
+- The last instant of `datetime2` becomes `9999-12-31 23:59:59.997` as `datetime`. The same `datetimeoffset` gives 242.
+
+Known difference: the server does not calculate a computed column when a row is written, unless the column is `PERSISTED`
+or in an index. SQLite calculates it, so a row for which the expression fails (such as a division by zero) is refused here.
 
 ## Random queries compared with the server
 

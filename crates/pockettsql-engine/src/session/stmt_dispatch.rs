@@ -2349,9 +2349,9 @@ fn written_name<'a>(name: &'a ObjectName, alias: Option<&'a str>, target: &'a Wr
 pub(super) fn failed_at_run_time(error: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
     matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
-        || matches!(error.number, 220 | 229 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 281 | 289 | 296 | 512 | 515 | 517 | 535 | 537
+        || matches!(error.number, 220 | 229 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 281 | 289 | 295 | 296 | 512 | 515 | 517 | 535 | 537
             | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169
-            | 3623 | 4199 | 8672 | 9809 | 9810 | 9812 | 9818..=9820 | 9828 | 13607..=13609 | 13622)
+            | 3623 | 4199 | 8672 | 9400..=9499 | 9809 | 9810 | 9812 | 9818..=9820 | 9828 | 13607..=13609 | 13622)
         || (matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
         || (error.origin == ErrorOrigin::Dml && matches!(error.number, 547 | 16917 | 16929 | 16931..=16933 | 16947))
 }

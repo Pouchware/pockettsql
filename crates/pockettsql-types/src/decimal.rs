@@ -12,7 +12,7 @@ pub struct SqlDecimal {
 fn is_sql_currency_symbol(ch: char) -> bool {
     matches!(
         ch,
-        '$' | '¢'
+        '$' | '¢' | '\\'
             | '£'
             | '¤'
             | '¥'
@@ -225,9 +225,6 @@ impl SqlDecimal {
                 continue;
             }
             if ch == ',' {
-                if saw_dot {
-                    return Err(syntax_err());
-                }
                 continue;
             }
             if ch.is_ascii_digit() {

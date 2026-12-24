@@ -1300,6 +1300,9 @@ impl Session {
         if fatal.is_none() && let Err(err) = self.finish_transaction_request(&outputs) {
             outputs.push(ExecOutput::Error(err.clone()));
             fatal = Some(err);
+        } else if fatal.is_some() {
+            // The batch has an error already, so the end of the transaction gives none.
+            let _ = self.finish_transaction_request(&outputs);
         }
         self.finish_attention();
         (outputs, fatal)

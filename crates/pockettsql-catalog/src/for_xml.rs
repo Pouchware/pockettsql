@@ -7,6 +7,8 @@ pub struct Column {
     pub name: String,
     /// Element that owns the column in AUTO mode.
     pub table: String,
+    /// Two tables with the same name have different elements.
+    pub place: usize,
     /// XML values are inserted as markup, everything else is escaped.
     pub xml: bool,
     pub binary: bool,
@@ -46,6 +48,8 @@ struct Element {
     content: Vec<Node>,
     // The last value came from data(), so the next one needs a separator.
     atom: bool,
+    // The next column begins a new element.
+    closed: bool,
 }
 
 enum Node {
@@ -67,10 +71,19 @@ impl Element {
         self.atom = true;
     }
 
+    /// A column without a value stands between its neighbours all the same.
+    fn pass(&mut self, path: &[&str]) {
+        let Some((name, rest)) = path.split_first() else { return };
+        match self.content.last_mut() {
+            Some(Node::Element(last, element)) if last == name => element.pass(rest),
+            _ => self.closed = true,
+        }
+    }
+
     /// Only directly adjacent columns share an element.
     fn child(&mut self, name: &str) -> &mut Self {
         self.atom = false;
-        if !matches!(self.content.last(), Some(Node::Element(n, _)) if n == name) {
+        if std::mem::take(&mut self.closed) || !matches!(self.content.last(), Some(Node::Element(n, _)) if n == name) {
             self.content.push(Node::Element(name.to_owned(), Self::default()));
         }
         match self.content.last_mut() {
@@ -117,7 +130,7 @@ pub fn render(spec: &Spec, rows: &[Row]) -> Result<Option<String>, SqlError> {
     match &spec.mode {
         Mode::Explicit => explicit(spec, rows, inner, &mut out),
         Mode::Auto => {
-            let groups = auto_groups(spec.columns.iter().map(|column| column.table.as_str()));
+            let groups = auto_groups(spec.columns.iter().map(|column| (column.table.as_str(), column.place)));
             for (name, element) in auto_level(spec, &groups, rows) {
                 element.write(&name, inner, &mut out);
             }
@@ -128,7 +141,11 @@ pub fn render(spec: &Spec, rows: &[Row]) -> Result<Option<String>, SqlError> {
                 for (column, value) in spec.columns.iter().zip(row) {
                     plain_column(spec, column, value.as_deref(), &mut element);
                 }
-                element.write(&encode_name(tag), inner, &mut out);
+                if tag.is_empty() {
+                    element.write_content(inner, &mut out);
+                } else {
+                    element.write(&encode_name(tag), inner, &mut out);
+                }
             }
         }
         Mode::Path(tag) => {
@@ -157,8 +174,14 @@ pub fn render(spec: &Spec, rows: &[Row]) -> Result<Option<String>, SqlError> {
     }))
 }
 
-fn validate(spec: &Spec) -> Result<(), SqlError> {
+pub fn validate(spec: &Spec) -> Result<(), SqlError> {
     let path = matches!(spec.mode, Mode::Path(_));
+    if spec.mode == Mode::Explicit && spec.columns.len() < 3 {
+        return Err(SqlError::new(6801, 16, 1, "FOR XML EXPLICIT requires at least three columns, including the tag column, the parent column, and at least one data column."));
+    }
+    if matches!(&spec.mode, Mode::Raw(tag) if tag.is_empty()) && !spec.elements {
+        return Err(SqlError::new(6864, 16, 1, "Row tag omission (empty row tag name) cannot be used with attribute-centric FOR XML serialization."));
+    }
     if let Mode::Path(tag) = &spec.mode {
         check_identifier("Row name", tag, tag)?;
     }
@@ -243,8 +266,10 @@ fn check_identifier(kind: &str, name: &str, full: &str) -> Result<(), SqlError> 
 /// RAW and AUTO accept any column name and encode what XML does not allow.
 fn encode_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    for (i, c) in name.chars().enumerate() {
-        let valid = if i == 0 { name_start(c) } else { name_char(c) || c == ':' };
+    for (i, c) in name.char_indices() {
+        // Text that looks like such a code is written as one.
+        let coded = c == '_' && name[i..].starts_with("_x");
+        let valid = !coded && if i == 0 { name_start(c) } else { name_char(c) || c == ':' };
         if valid {
             out.push(c);
         } else {
@@ -295,6 +320,7 @@ fn path_column(spec: &Spec, column: &Column, value: Option<&str>, row: &mut Elem
     let segments: Vec<&str> = column.name.split('/').collect();
     let (last, parents) = segments.split_last().unwrap_or((&"", &[]));
     if value.is_none() && (!spec.xsinil || is_node_test(last) || last.starts_with('@')) {
+        row.pass(&segments);
         return;
     }
     let target = parents.iter().fold(row, |element, name| element.child(name));
@@ -319,12 +345,16 @@ fn path_column(spec: &Spec, column: &Column, value: Option<&str>, row: &mut Elem
 
 /// Consecutive rows with equal columns share the element of their table.
 /// The columns of every table in AUTO mode. The first table is the outermost.
-pub(crate) fn auto_groups<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, Vec<usize>)> {
+pub(crate) fn auto_groups<'a>(tables: impl IntoIterator<Item = (&'a str, usize)>) -> Vec<(&'a str, Vec<usize>)> {
+    let mut places: Vec<usize> = Vec::new();
     let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-    for (i, table) in tables.into_iter().enumerate() {
-        match groups.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(table)) {
-            Some((_, columns)) => columns.push(i),
-            None => groups.push((table, vec![i])),
+    for (i, (table, place)) in tables.into_iter().enumerate() {
+        match places.iter().position(|known| *known == place) {
+            Some(at) => groups[at].1.push(i),
+            None => {
+                places.push(place);
+                groups.push((table, vec![i]));
+            }
         }
     }
     groups
@@ -420,9 +450,13 @@ fn explicit(spec: &Spec, rows: &[Row], declarations: &str, out: &mut String) {
 }
 
 fn escape_text(text: &str) -> String {
-    // Whitespace alone would be lost by a parser, so it is written as entities.
+    // A parser would lose whitespace alone, so its last character is a code.
     let blank = text.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
-    escape(text, |c| blank || (c < ' ' && !matches!(c, '\t' | '\n')))
+    let written = escape(text, |c| c < ' ' && !matches!(c, '\t' | '\n'));
+    match text.chars().last() {
+        Some(last) if blank && !matches!(last, '\r') => format!("{}&#x{:02X};", &written[..written.len() - 1], u32::from(last)),
+        _ => written,
+    }
 }
 
 fn escape_attribute(text: &str) -> String {
@@ -450,7 +484,7 @@ mod tests {
     fn path(names: &[&str], rows: &[&[Option<&str>]], tag: &str) -> Result<Option<String>, i32> {
         let spec = Spec {
             mode: Mode::Path(tag.into()), root: None, elements: false, xsinil: false, base64: false, namespaces: vec![],
-            columns: names.iter().map(|n| Column { name: (*n).into(), table: String::new(), xml: false, binary: false }).collect(),
+            columns: names.iter().map(|n| Column { name: (*n).into(), table: String::new(), place: 0, xml: false, binary: false }).collect(),
         };
         let rows: Vec<Row> = rows.iter().map(|r| r.iter().map(|v| v.map(str::to_owned)).collect()).collect();
         render(&spec, &rows).map_err(|e| e.number)

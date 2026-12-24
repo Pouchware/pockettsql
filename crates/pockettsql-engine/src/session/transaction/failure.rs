@@ -127,7 +127,7 @@ impl Session {
     pub(in crate::session) fn ends_scope_only(&self, error: &SqlError) -> bool {
         let ends_batch = matches!(error.number, 0 | 1088 | 2760 | 4701 | 50000..);
         self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
-            && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml) && !ends_batch && !self.xact_abort
+            && (error.number == 1752 || matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml)) && !ends_batch && !self.xact_abort
             && ((error.number == 2714 && error.state != 6) || self.statement_failure(error, false).disposition == Disposition::EndBatch)
     }
 
@@ -165,7 +165,7 @@ fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
     matches!(
         num,
         155 | 201 | 206 | 213 | 220 | 229 | 230 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
-            | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
+            | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6602 | 6603 | 6607 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
             | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 9812 | 9818 | 9819 | 9820 | 9828 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925
             | 16929 | 16931..=16933 | 16947 | 16950

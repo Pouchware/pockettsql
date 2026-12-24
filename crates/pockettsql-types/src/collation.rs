@@ -420,7 +420,7 @@ impl CollationInfo {
         }
         let key = raw.trim().trim_matches(|c| matches!(c, '[' | ']' | '"')).to_ascii_uppercase();
         let key = match key.as_str() {
-            "DATABASE_DEFAULT" | "DEFAULT" => return Some(database_collation()),
+            "DATABASE_DEFAULT" | "CATALOG_DEFAULT" | "DEFAULT" => return Some(database_collation()),
             // Names in schemas of earlier versions and of other servers.
             "LATIN1_GENERAL_100_CI_AS_UTF8" => "LATIN1_GENERAL_100_CI_AS_SC_UTF8".to_owned(),
             "LATIN1_GENERAL_100_CI_AI_UTF8" => "LATIN1_GENERAL_100_CI_AI_SC_UTF8".to_owned(),

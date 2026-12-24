@@ -999,9 +999,12 @@ impl Session {
                     Err(err) => {
                         // CATCH observes the final diagnostic in an
                         // error chain. Uncaught failures retain the entire chain.
+                        let keeps_transaction = err.number == 1752;
                         let err = err.caught();
                         self.last_error = err.number;
-                        self.apply_caught_failure(&err);
+                        if !keeps_transaction {
+                            self.apply_caught_failure(&err);
+                        }
                         let caught_proc = err.procedure.as_deref().map(str::to_owned);
                         let prev = self.last_catch_error.replace(err);
                         let prev_proc = std::mem::replace(&mut self.last_catch_procedure, caught_proc);

@@ -1770,7 +1770,7 @@ impl SessionVarsView for Session {
             && self.temp_tables.get(&name.table_name().name_key())
                 .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
         {
-            return self.validate_identity_insert(target, names);
+            return self.validate_output_identity(target, names);
         }
         if name.db_name().is_some_and(|db| !db.same_name(&self.current_db_cached))
             || name.table_name().starts_with("##")
@@ -1779,7 +1779,7 @@ impl SessionVarsView for Session {
         }
         let oid = target.object_id;
         let display = name.display();
-        self.validate_identity_insert(target, names)?;
+        self.validate_output_identity(target, names)?;
         self.check_table_clustered_index_enabled(oid, &display)?;
         if !self.is_current_principal_sysadmin() {
             crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,

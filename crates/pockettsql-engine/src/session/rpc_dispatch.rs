@@ -424,7 +424,7 @@ impl Session {
                     self.run_sp_fkeys(&call.params, &mut outputs)?;
                 }
                 "SP_DATATYPE_INFO" | "DBO.SP_DATATYPE_INFO" | "SYS.SP_DATATYPE_INFO" => {
-                    self.run_sp_datatype_info(&call.params, &mut outputs)?;
+                    self.run_sp_datatype_info(&call.params, true, &mut outputs)?;
                 }
                 "SP_SERVER_INFO" | "DBO.SP_SERVER_INFO" | "SYS.SP_SERVER_INFO" => {
                     self.run_sp_server_info(&call.params, &mut outputs)?;
@@ -1486,7 +1486,7 @@ impl Session {
     }
 
     /// The name of a table type that a parameter declares, if it is one.
-    fn table_type_name(&self, declared: &SqlType) -> Result<Option<ObjectName>, SqlError> {
+    pub(super) fn table_type_name(&self, declared: &SqlType) -> Result<Option<ObjectName>, SqlError> {
         let SqlType::UserDefined(name) = declared else { return Ok(None) };
         let name = pockettsql_parser::parse_object_name(name)?;
         if self.resolve_alias_obj(&name)?.is_some() {
@@ -1785,13 +1785,17 @@ impl Session {
             ),
         ];
         synth.extend(params.iter().skip(3).cloned());
+        let start = outputs.len();
         self.run_sp_executesql_rpc(&synth, outputs)?;
         self.prepared.insert(handle, statement);
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())
             .unwrap_or_else(|| "@handle".into());
-        outputs.push(ExecOutput::ReturnValue {
+        // The handle is the first parameter, so it is also the first value.
+        let first = outputs[start..].iter().position(|o| matches!(o, ExecOutput::ReturnValue { .. }))
+            .map_or(outputs.len(), |at| start + at);
+        outputs.insert(first, ExecOutput::ReturnValue {
             name: out_name,
             sql_type: SqlType::Int,
             value: SqlValue::Int(handle),

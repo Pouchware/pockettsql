@@ -97,6 +97,21 @@ fn check_commas(date: &str, legacy: bool) -> Result<(), Refused> {
     if year { Ok(()) } else { Err(Refused::Unreadable) }
 }
 
+/// `16-Jan-2024` and `2024/Jan/16` with spaces. The older types take also
+/// `16. Jan 2024`, but no point after a name.
+fn without_signs(date: &str, legacy: bool) -> Result<String, Refused> {
+    let point = date.match_indices('.').map(|(at, _)| date[..at].ends_with(|c: char| c.is_ascii_digit()));
+    for after_number in point {
+        match (legacy, after_number) {
+            (true, true) => {}
+            (true, false) => return Err(Refused::OutOfRange),
+            (false, _) => return Err(Refused::Unreadable),
+        }
+    }
+    let spaced = date.replace(['.', '-', '/'], " ");
+    Ok(if spaced.split_whitespace().count() == 3 { spaced } else { date.to_owned() })
+}
+
 /// A numeric date has one kind of separator, and its year is not in the middle.
 fn is_numeric_date(date: &str, order: &str) -> bool {
     let separators: Vec<char> = date.chars().filter(|c| matches!(c, '-' | '/' | '.')).collect();
@@ -180,8 +195,13 @@ pub(super) fn canonical<'a>(
     }
     let mut parts = split(text);
     let named = parts.date.contains(char::is_alphabetic);
+    let spaced;
     if named {
         check_commas(parts.date, legacy)?;
+        if parts.date.contains(['.', '-', '/']) {
+            spaced = without_signs(parts.date, legacy)?;
+            parts.date = &spaced;
+        }
     }
     let date = parts.date.trim();
     if is_number(date) && !matches!(date.len(), 4 | 6 | 8) {
@@ -204,7 +224,8 @@ pub(super) fn canonical<'a>(
         return ordered(hijri_text(&parts, legacy, style, only_time)?, 0).map(|(text, _)| (text, "ymd"));
     }
     if legacy {
-        return ordered(raw.to_owned(), style);
+        let read = if named { format!("{date} {}{}", parts.time, parts.zone) } else { raw.to_owned() };
+        return ordered(read, style);
     }
     // A month and two digits are a month and a year.
     let numbers = numbers(date);

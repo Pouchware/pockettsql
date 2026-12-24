@@ -152,6 +152,17 @@ pub(super) fn bind_and_run_udf<'c>(
     for (i, p) in params.iter().enumerate() {
         let (eff_ty, _) = resolve_sql_type_alias(conn, &p.sql_type)?;
         let coerced = match raw_args.get(i) {
+            // An integer takes the last bytes of a binary value.
+            Some(rusqlite::types::Value::Blob(bytes)) if eff_ty.is_integer() => {
+                let last = bytes[bytes.len().saturating_sub(8)..].iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+                match eff_ty {
+                    SqlType::Bit => SqlValue::Bit(last != 0),
+                    SqlType::TinyInt => SqlValue::TinyInt(last as u8),
+                    SqlType::SmallInt => SqlValue::SmallInt(last as i16),
+                    SqlType::Int => SqlValue::Int(last as i32),
+                    _ => SqlValue::BigInt(last as i64),
+                }
+            }
             Some(v) => {
                 let sql_val =
                     sqlite_value_to_sql_value(rusqlite::types::ValueRef::from(v), &eff_ty)?;
@@ -990,9 +1001,32 @@ impl ScalarUdfVm<'_> {
                     }
                     return Ok(FlowSignal::None);
                 }
-                Err(SqlError::internal(format!(
-                    "EXEC '{pname}' is not permitted inside a scalar UDF."
-                )))
+                // EXEC can call another function here, but no procedure.
+                let named = exec_stmt.args.iter().any(|arg| arg.name.is_some() || arg.is_output);
+                let name = &exec_stmt.proc_name;
+                let schema = name.schema_name().filter(|schema| !schema.is_empty()).unwrap_or("dbo").to_owned();
+                let is_function = pockettsql_catalog::schema::find_module(self.conn, &schema, name.table_name(), Some("FN"))?.is_some();
+                if named || !is_function || exec_stmt.name_variable.is_some() {
+                    return Err(SqlError::new(557, 16, 2,
+                        "Only functions and some extended stored procedures can be executed from within a function."));
+                }
+                let call = Expr::FunctionCall {
+                    name: ObjectName { parts: vec![schema, name.table_name().to_owned()] },
+                    distinct: false,
+                    args: exec_stmt.args.iter().map(|arg| pockettsql_parser::FunctionArg::Expr(arg.value.clone())).collect(),
+                    within_group: None,
+                    over: None,
+                    ignore_nulls: false,
+                };
+                let value = self.eval_expr(&call, None)?;
+                if let Some(target) = &exec_stmt.return_var {
+                    let key = target.name_key();
+                    if let Some((ty, _)) = self.vars.get(&key).cloned() {
+                        let value = coerce_value(value, &ty)?;
+                        self.vars.insert(key, (ty, value));
+                    }
+                }
+                Ok(FlowSignal::None)
             }
             Stmt::DeclareTable { name, columns, constraints } => {
                 self.declare_table(name, columns, constraints)?;

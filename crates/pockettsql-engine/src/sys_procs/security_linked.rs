@@ -186,34 +186,28 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let filter = s_opt(find_param(params, "dbfixedrole", 0));
-        let roles: &[(&str, &str)] = &[
-            ("db_owner", "Can perform all configuration and maintenance activities on the database, and can also drop the database."),
-            ("db_accessadmin", "Can add or remove access to the database for Windows logins, Windows groups, and SQL Server logins."),
-            ("db_securityadmin", "Can modify role membership and manage permissions."),
-            ("db_ddladmin", "Can run any Data Definition Language (DDL) command in a database."),
-            ("db_backupoperator", "Can back up the database."),
-            ("db_datareader", "Can read all data from all user tables."),
-            ("db_datawriter", "Can add, delete, or change data in all user tables."),
-            ("db_denydatareader", "Cannot read any data in the user tables within a database."),
-            ("db_denydatawriter", "Cannot add, modify, or delete any data in the user tables within a database."),
+        let roles = [
+            ("db_owner", "DB Owners"),
+            ("db_accessadmin", "DB Access Administrators"),
+            ("db_securityadmin", "DB Security Administrators"),
+            ("db_ddladmin", "DB DDL Administrators"),
+            ("db_backupoperator", "DB Backup Operator"),
+            ("db_datareader", "DB Data Reader"),
+            ("db_datawriter", "DB Data Writer"),
+            ("db_denydatareader", "DB Deny Data Reader"),
+            ("db_denydatawriter", "DB Deny Data Writer"),
         ];
-        let rows = roles
-            .iter()
-            .filter(|(r, _)| match &filter {
-                Some(f) => sql_like_match(f, r),
-                None => true,
-            })
-            .map(|(r, d)| {
-                vec![
-                    SqlValue::String((*r).to_string()),
-                    SqlValue::String((*d).to_string()),
-                ]
-            })
+        let rows: Vec<Vec<SqlValue>> = roles.into_iter()
+            .filter(|(role, _)| filter.as_ref().is_none_or(|name| role.same_name(name.trim_end_matches(' '))))
+            .map(|(role, text)| vec![SqlValue::String(role.into()), SqlValue::String(text.into())])
             .collect();
+        if let Some(name) = filter.filter(|_| rows.is_empty()) {
+            return Err(SqlError::new(15412, 11, 1, format!("'{name}' is not a known fixed role.")));
+        }
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
                 col("DbFixedRole", SqlType::NVarChar(Some(128)), false),
-                col("Description", SqlType::NVarChar(Some(255)), false),
+                col("Description", SqlType::NVarChar(Some(64)), true),
             ],
             rows,
         }));
@@ -645,7 +639,7 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        self.run_sp_datatype_info(params, outputs)
+        self.run_sp_datatype_info(params, false, outputs)
     }
 
     pub(crate) fn run_sp_special_columns_100(

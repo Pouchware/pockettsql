@@ -263,6 +263,7 @@ pub(super) fn lower_ctes_into_prefix(
     let mut cte_sqls = Vec::with_capacity(ctes.len());
     let mut any_recursive = false;
     for cte in ctes {
+        ctx.table_expressions.push(cte.clone());
         let mut hidden_depth_col = false;
         let (anchor, steps) = recursive_parts(cte)?;
         let sub_sql = if !steps.is_empty() {
@@ -2021,24 +2022,121 @@ fn has_named_relation(body: &SetExpr) -> bool {
         if q.from.iter().flat_map(TableRef::relations).all(|r| relation_name(r, false).is_empty()))
 }
 
+/// Where AUTO mode finds a column of a query.
+enum Origin {
+    /// The name of the table, and the way to it through the table expressions.
+    Table(String, Vec<usize>),
+    /// A calculated column, also one of a recursive table expression.
+    Nowhere,
+    Unknown,
+}
+
+/// The table inside a table expression that has the column `wanted`.
+fn origin_in(query: &SelectStmt, columns: &[String], outer: &[&Cte], wanted: &str, mut way: Vec<usize>) -> Origin {
+    let SetExpr::Query(body) = &query.body else { return Origin::Nowhere };
+    let ctes: Vec<&Cte> = query.ctes.iter().chain(outer.iter().copied()).collect();
+    let last = |expr: &Expr| match expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => Some((None, name.clone())),
+        Expr::CompoundIdent(parts) => {
+            let (name, table) = parts.split_last()?;
+            Some((table.last().cloned(), name.clone()))
+        }
+        _ => None,
+    };
+    let at = columns.iter().position(|name| name.same_name(wanted));
+    let item = body.projection.iter().enumerate().find_map(|(i, item)| match item {
+        SelectItem::Expr { expr, alias } => {
+            let source = last(expr);
+            let named = at.map_or_else(
+                || alias.as_ref().or(source.as_ref().map(|(_, name)| name)).is_some_and(|name| name.same_name(wanted)),
+                |at| at == i);
+            named.then_some(source)
+        }
+        _ => None,
+    });
+    let (qualifier, name) = match item {
+        Some(Some(source)) => source,
+        Some(None) => return Origin::Nowhere,
+        None if at.is_none() => (None, wanted.to_owned()),
+        None => return Origin::Unknown,
+    };
+    let relations: Vec<&TableFactor> = body.from.iter().flat_map(TableRef::relations).collect();
+    let relation = match &qualifier {
+        Some(table) => relations.iter().position(|r| relation_name(r, false).same_name(table)),
+        None if relations.len() == 1 => Some(0),
+        None => None,
+    };
+    let Some(at) = relation else { return Origin::Unknown };
+    way.push(at);
+    match relations[at] {
+        TableFactor::Derived { query, columns, .. } => origin_in(query, columns, &ctes, &name, way),
+        relation => origin_of(relation, &ctes, &name, way),
+    }
+}
+
+/// AUTO mode looks through a table expression, but not through a derived table.
+fn origin_of(relation: &TableFactor, ctes: &[&Cte], column: &str, way: Vec<usize>) -> Origin {
+    if let TableFactor::Table { name, .. } = relation
+        && name.parts.len() == 1
+        && let Some(at) = ctes.iter().position(|cte| cte.name.same_name(name.table_name()))
+    {
+        let cte = ctes[at];
+        // The names after this one are not its own, but a recursive one is.
+        let others: Vec<&Cte> = ctes.iter().copied().filter(|other| !other.name.same_name(&cte.name)).collect();
+        return origin_in(&cte.query, &cte.columns, &others, column, way);
+    }
+    Origin::Table(relation_name(relation, true), way)
+}
+
 /// The table of every column in AUTO mode. An expression belongs to the
-/// column before it, or to the first column of a table.
-pub fn auto_tables(sel: &SelectStmt, columns: &[ProjectionSemantics]) -> Vec<String> {
+/// column before it, or to the first column of a table. The number is the same
+/// for the columns of one table.
+pub fn auto_tables(sel: &SelectStmt, columns: &[ProjectionSemantics], shown: &[ColumnMeta], outer: &[Cte]) -> Vec<(String, usize)> {
     let mut body = &sel.body;
     while let SetExpr::SetOp { left, .. } = body {
         body = left;
     }
-    let names: Vec<String> = match body {
-        SetExpr::Query(q) => q.from.iter().flat_map(TableRef::relations).map(|r| relation_name(r, true)).collect(),
-        _ => Vec::new(),
+    let (relations, items): (Vec<&TableFactor>, &[SelectItem]) = match body {
+        SetExpr::Query(q) => (q.from.iter().flat_map(TableRef::relations).collect(), &q.projection),
+        _ => Default::default(),
     };
-    let mut current = columns.iter().map(|c| c.source).find(|&source| source > 0)
-        .or_else(|| names.iter().position(|name| !name.is_empty()).map(|i| i + 1)).unwrap_or(1);
-    columns.iter().map(|column| {
-        if column.source > 0 {
-            current = column.source;
+    let names: Vec<String> = relations.iter().map(|r| relation_name(r, true)).collect();
+    let ctes: Vec<&Cte> = sel.ctes.iter().chain(outer.iter().rev()).collect();
+    let tables: Vec<Option<(String, Vec<usize>)>> = columns.iter().enumerate().map(|(i, column)| {
+        let at = column.source.checked_sub(1)?;
+        let read = match items.get(i) {
+            Some(SelectItem::Expr { expr, .. }) if items.len() == columns.len() => match expr {
+                Expr::Ident(name) | Expr::QuotedIdent(name) => Some(name.as_str()),
+                Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
+                _ => None,
+            },
+            _ => shown.get(i).map(|column| column.name.as_str()),
+        };
+        let origin = match (relations.get(at), read) {
+            // A table expression without an alias keeps its own name.
+            (Some(relation @ TableFactor::Table { alias: Some(_), .. }), Some(name)) if !ctes.is_empty() =>
+                origin_of(relation, &ctes, name, vec![at]),
+            _ => Origin::Unknown,
+        };
+        match origin {
+            Origin::Table(name, way) => Some((name, way)),
+            Origin::Nowhere => None,
+            Origin::Unknown => names.get(at).map(|name| (name.clone(), vec![at])),
         }
-        names.get(current - 1).cloned().unwrap_or_else(|| "row".into())
+    }).collect();
+    let mut current = tables.iter().flatten().next()
+        .cloned().or_else(|| names.iter().position(|name| !name.is_empty()).map(|at| (names[at].clone(), vec![at])))
+        .unwrap_or_else(|| ("row".into(), Vec::new()));
+    let mut ways: Vec<Vec<usize>> = Vec::new();
+    tables.into_iter().map(|table| {
+        if let Some(table) = table {
+            current = table;
+        }
+        let place = ways.iter().position(|way| *way == current.1).unwrap_or_else(|| {
+            ways.push(current.1.clone());
+            ways.len() - 1
+        });
+        (current.0.clone(), place)
     }).collect()
 }
 
@@ -2047,6 +2145,7 @@ pub fn for_xml_spec(
     fx: &ForXmlSpec,
     columns: &[pockettsql_types::ColumnMeta],
     semantics: &[ProjectionSemantics],
+    outer: &[Cte],
 ) -> Result<pockettsql_catalog::for_xml::Spec, SqlError> {
     use pockettsql_catalog::for_xml::{Column, Mode, Spec};
     let mode = match &fx.mode {
@@ -2060,7 +2159,7 @@ pub fn for_xml_spec(
             Mode::Auto
         }
     };
-    let tables = if mode == Mode::Auto { auto_tables(sel, semantics) } else { vec![String::new(); columns.len()] };
+    let tables = if mode == Mode::Auto { auto_tables(sel, semantics, columns, outer) } else { vec![Default::default(); columns.len()] };
     Ok(Spec {
         mode,
         root: fx.root.clone(),
@@ -2068,9 +2167,10 @@ pub fn for_xml_spec(
         xsinil: fx.elements_xsinil,
         base64: fx.binary_base64,
         namespaces: sel.xml_namespaces.clone(),
-        columns: columns.iter().zip(tables).map(|(column, table)| Column {
+        columns: columns.iter().zip(tables).map(|(column, (table, place))| Column {
             name: column.name.clone(),
             table,
+            place,
             xml: column.sql_type == SqlType::Xml,
             binary: column.sql_type.is_binary(),
         }).collect(),
@@ -2086,7 +2186,8 @@ pub(crate) fn lower_for_xml_scalar(
     let mut inner = sq.clone();
     inner.for_xml = None;
     let sub = lower_correlated_subquery(&inner, ctx, outer_scope)?;
-    let spec = for_xml_spec(sq, fx, &sub.columns, &sub.projection_semantics)?;
+    let spec = for_xml_spec(sq, fx, &sub.columns, &sub.projection_semantics, &ctx.table_expressions)?;
+    pockettsql_catalog::for_xml::validate(&spec)?;
     let spec = ctx.push_param(SqlValue::String(spec.encode()?));
     // Column names may repeat or be empty, so address them by position.
     let names: Vec<String> = (1..=sub.columns.len()).map(|i| format!("c{i}")).collect();
@@ -2182,7 +2283,7 @@ pub(crate) fn lower_for_json_scalar(
 ) -> Result<crate::expr::BoundExpr, SqlError> {
     let sub = lower_correlated_subquery(sq, ctx, outer_scope)?;
     let json_flags = &sub.projection_semantics;
-    let tables = if fj.auto_mode { auto_tables(sq, json_flags) } else { Vec::new() };
+    let tables = if fj.auto_mode { auto_tables(sq, json_flags, &sub.columns, &ctx.table_expressions) } else { Vec::new() };
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
@@ -2220,7 +2321,8 @@ pub(crate) fn lower_for_json_scalar(
                     _ => "other",
                 }
             };
-            format!("{{\"name\":{},\"kind\":\"{kind}\",\"table\":{}}}", json_esc(&c.name), opt_str(tables.get(i).map(String::as_str)))
+            format!("{{\"name\":{},\"kind\":\"{kind}\",\"table\":{},\"place\":{}}}", json_esc(&c.name),
+                opt_str(tables.get(i).map(|(name, _)| name.as_str())), tables.get(i).map_or(0, |(_, place)| *place))
         })
         .collect();
     let arr_args: Vec<String> = sub

@@ -839,6 +839,41 @@ pub struct SelectStmt {
     pub query_hints: QueryHints,
 }
 
+impl SelectStmt {
+    /// The query of a view or a table expression. With FOR XML or FOR JSON it
+    /// has one row with one column that has no name.
+    pub fn into_relation(self) -> Self {
+        if self.for_json.is_none() && self.for_xml.is_none() {
+            return self;
+        }
+        let projection = vec![SelectItem::Expr { expr: Expr::Subquery(Box::new(self)), alias: None }];
+        Self {
+            ctes: Vec::new(),
+            xml_namespaces: Vec::new(),
+            body: SetExpr::Query(QuerySpec {
+                distinct: false,
+                top: None,
+                projection,
+                into: None,
+                from: Vec::new(),
+                where_clause: None,
+                group_by: Vec::new(),
+                group_by_sets: None,
+                group_all: false,
+                having: None,
+                window_defs: Vec::new(),
+            }),
+            order_by: Vec::new(),
+            offset: None,
+            fetch: None,
+            for_json: None,
+            for_xml: None,
+            max_recursion: None,
+            query_hints: QueryHints::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForXmlMode {
     Raw(Option<String>),

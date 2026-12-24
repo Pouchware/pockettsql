@@ -1740,7 +1740,8 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
     let text = |key: &'static str| cols.iter().map(move |spec| spec.get(key).and_then(|v| v.as_str()).unwrap_or_default());
     let document = for_json::Document {
         names: text("name").collect(),
-        tables: if auto_mode { text("table").map(str::to_owned).collect() } else { Vec::new() },
+        tables: if auto_mode { text("table").map(str::to_owned)
+            .zip(cols.iter().map(|spec| spec.get("place").and_then(|place| place.as_u64()).unwrap_or_default() as usize)).collect() } else { Vec::new() },
         include_nulls,
     };
     let row_strs = document.objects(&cells_of_rows)

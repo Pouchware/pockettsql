@@ -65,7 +65,10 @@ impl RowLimit {
             return Ok(if ty.is_string() { format!("tsql_convert('FLOAT', {}, 0, 0)", value.sql) } else { value.sql });
         }
         let computed = matches!(ty, SqlType::Decimal { scale: 0, .. } | SqlType::Numeric { scale: 0, .. })
-            && matches!(expr, Expr::FunctionCall { .. });
+            && match expr {
+                Expr::Int(n) => n.parse::<i64>().is_ok(),
+                _ => matches!(expr, Expr::FunctionCall { .. }),
+            };
         if always_null(expr) || *ty == SqlType::Bit || !(ty.is_integer() || computed) {
             return Err(self.not_integer());
         }

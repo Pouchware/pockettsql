@@ -466,7 +466,7 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("AS")?;
             self.expect_tok(&TokenKind::LParen)?;
-            let query = Box::new(self.parse_subquery()?);
+            let query = Box::new(self.parse_subquery()?.into_relation());
             self.expect_tok(&TokenKind::RParen)?;
             ctes.push(Cte {
                 name,
@@ -1010,6 +1010,10 @@ impl<'a> Parser<'a> {
             return Ok(Some(self.parse_new_name()?));
         }
 
+        // `SELECT 1 next: SELECT 2` has a label.
+        if self.check_tok_at(1, &TokenKind::Colon) {
+            return Ok(None);
+        }
         match self.peek() {
             Some(Token {
                 kind: TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s),
@@ -1252,7 +1256,17 @@ impl<'a> Parser<'a> {
                 let for_col = self.parse_new_name()?;
                 self.expect_kw("IN")?;
                 self.expect_tok(&TokenKind::LParen)?;
-                let in_cols = self.parse_ident_list()?;
+                let mut in_cols = Vec::new();
+                loop {
+                    let mut name = self.parse_new_name()?;
+                    while self.eat_tok(&TokenKind::Dot) {
+                        name = self.parse_identifier()?;
+                    }
+                    in_cols.push(name);
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
                 self.expect_tok(&TokenKind::RParen)?;
                 self.expect_tok(&TokenKind::RParen)?;
                 let alias = self.parse_optional_alias(false)?;

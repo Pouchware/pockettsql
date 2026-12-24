@@ -412,6 +412,11 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             alias: alias.clone(),
             col_alias: col_alias.clone(),
         },
-        other => other.clone(),
+        TableFactor::Values { rows, alias, columns } => TableFactor::Values {
+            rows: rows.iter().map(|row| row.iter().map(|value| subst_expr(value, map)).collect()).collect(),
+            alias: alias.clone(),
+            columns: columns.clone(),
+        },
+        TableFactor::Table { .. } => tf.clone(),
     }
 }

@@ -12,12 +12,14 @@ use parking_lot::RwLock;
 use rusqlite::{OptionalExtension, params};
 
 use crate::rpc::RpcParam;
+use data_types::{DATA_TYPES, DATA_TYPES_AS_TEXT, DataType};
 use crate::session::{Session, find_param, split_two_part_name};
 
 
 mod who;
 mod catalog_admin;
 mod columns;
+mod data_types;
 mod p2_procs;
 pub(crate) mod scripts;
 mod security_linked;
@@ -587,81 +589,52 @@ impl Session {
         Ok(())
     }
 
+    /// `as_text` is the older procedure, which gives newer types as text.
     pub(crate) fn run_sp_datatype_info(
         &mut self,
         params: &[RpcParam],
+        as_text: bool,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let filter_dt = find_param(params, "data_type", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .filter(|&dt| dt != 0);
-
-        struct DtRow(&'static str, i16, i32, Option<&'static str>, Option<&'static str>, Option<&'static str>, i16, i16, i16, i16);
-        let catalog = [
-            DtRow("int", 4, 10, None, None, None, 1, 0, 2, 56),
-            DtRow("bigint", -5, 19, None, None, None, 1, 0, 2, 127),
-            DtRow("smallint", 5, 5, None, None, None, 1, 0, 2, 52),
-            DtRow("tinyint", -6, 3, None, None, None, 1, 0, 2, 48),
-            DtRow("bit", -7, 1, None, None, None, 1, 0, 2, 104),
-            DtRow("decimal", 3, 38, None, None, Some("precision,scale"), 1, 0, 2, 106),
-            DtRow("numeric", 2, 38, None, None, Some("precision,scale"), 1, 0, 2, 108),
-            DtRow("money", 3, 19, Some("$"), None, None, 1, 0, 2, 60),
-            DtRow("smallmoney", 3, 10, Some("$"), None, None, 1, 0, 2, 122),
-            DtRow("float", 8, 53, None, None, None, 1, 0, 2, 62),
-            DtRow("real", 7, 24, None, None, None, 1, 0, 2, 59),
-            DtRow("varchar", 12, 8000, Some("'"), Some("'"), Some("max length"), 1, 0, 3, 167),
-            DtRow("nvarchar", -9, 4000, Some("N'"), Some("'"), Some("max length"), 1, 0, 3, 231),
-            DtRow("char", 1, 8000, Some("'"), Some("'"), Some("length"), 1, 0, 3, 175),
-            DtRow("nchar", -8, 4000, Some("N'"), Some("'"), Some("length"), 1, 0, 3, 239),
-            DtRow("text", -1, 2_147_483_647, Some("'"), Some("'"), None, 1, 0, 1, 35),
-            DtRow("ntext", -10, 1_073_741_823, Some("N'"), Some("'"), None, 1, 0, 1, 99),
-            DtRow("varbinary", -3, 8000, Some("0x"), None, Some("max length"), 1, 0, 2, 165),
-            DtRow("binary", -2, 8000, Some("0x"), None, Some("length"), 1, 0, 2, 173),
-            DtRow("image", -4, 2_147_483_647, Some("0x"), None, None, 1, 0, 0, 34),
-            DtRow("date", 91, 10, Some("'"), Some("'"), None, 1, 0, 2, 40),
-            DtRow("time", -154, 16, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 41),
-            DtRow("datetime", 93, 23, Some("'"), Some("'"), None, 1, 0, 2, 61),
-            DtRow("datetime2", 93, 27, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 42),
-            DtRow("datetimeoffset", -155, 34, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 43),
-            DtRow("uniqueidentifier", -11, 36, Some("'"), Some("'"), None, 1, 0, 2, 36),
-            DtRow("xml", -152, 2_147_483_647, Some("N'"), Some("'"), None, 1, 1, 0, 241),
-        ];
-
-        let mut rows = Vec::new();
-        for d in catalog {
-            if let Some(f) = filter_dt
-                && i64::from(d.1) != f
-            {
-                continue;
+        // No parameter and zero stand for all types, and NULL for none.
+        let wanted = find_param(params, "data_type", 0).map_or(Some(0), |p| p.value.as_i64().ok().flatten());
+        let mut types: Vec<&DataType> = DATA_TYPES.iter().collect();
+        if as_text {
+            types.retain(|t| !DATA_TYPES_AS_TEXT.iter().any(|old| old.name == t.name));
+            for old in &DATA_TYPES_AS_TEXT {
+                let end = types.iter().position(|t| t.id > old.id).unwrap_or(types.len());
+                types.insert(end, old);
             }
-            let is_money = i16::from(d.0.contains("money"));
-            rows.push(vec![
-                SqlValue::String(d.0.into()),
-                SqlValue::SmallInt(d.1),
-                SqlValue::Int(d.2),
-                d.3.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
-                d.4.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
-                d.5.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
-                SqlValue::SmallInt(d.6),
-                SqlValue::SmallInt(d.7),
-                SqlValue::SmallInt(d.8),
-                SqlValue::SmallInt(0),
-                SqlValue::SmallInt(is_money),
-                SqlValue::SmallInt(i16::from(matches!(d.0, "int" | "bigint" | "smallint" | "tinyint"))),
-                SqlValue::String(d.0.into()),
-                SqlValue::SmallInt(0),
-                SqlValue::SmallInt(if matches!(d.0, "decimal" | "numeric") { 38 } else { 0 }),
-                SqlValue::SmallInt(d.1),
-                SqlValue::Null,
-                SqlValue::Int(10),
-                SqlValue::Null,
-                SqlValue::SmallInt(d.9),
-            ]);
         }
+        types.retain(|t| wanted.is_some_and(|id| id == 0 || id == i64::from(t.id)));
+        let text = |s: Option<&str>| s.map_or(SqlValue::Null, |s| SqlValue::String(s.into()));
+        let small = |n: Option<i16>| n.map_or(SqlValue::Null, SqlValue::SmallInt);
+        let rows = types.into_iter().map(|t| vec![
+            text(Some(t.name)),
+            SqlValue::SmallInt(t.id),
+            SqlValue::Int(t.precision),
+            text(t.prefix),
+            text(t.suffix),
+            text(t.params),
+            SqlValue::SmallInt(t.nullable),
+            SqlValue::SmallInt(t.case),
+            SqlValue::SmallInt(t.search),
+            small(t.unsigned),
+            SqlValue::SmallInt(t.money),
+            small(t.auto),
+            text(Some(t.name)),
+            small(t.min_scale),
+            small(t.max_scale),
+            SqlValue::SmallInt(t.sql_type),
+            small(t.sub),
+            t.radix.map_or(SqlValue::Null, SqlValue::Int),
+            SqlValue::Null,
+            SqlValue::SmallInt(t.user_type),
+        ]).collect();
 
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
-                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), true),
                 col("DATA_TYPE", SqlType::SmallInt, false),
                 col("PRECISION", SqlType::Int, true),
                 col("LITERAL_PREFIX", SqlType::VarChar(Some(32)), true),
@@ -669,9 +642,9 @@ impl Session {
                 col("CREATE_PARAMS", SqlType::VarChar(Some(32)), true),
                 col("NULLABLE", SqlType::SmallInt, true),
                 col("CASE_SENSITIVE", SqlType::SmallInt, true),
-                col("SEARCHABLE", SqlType::SmallInt, true),
+                col("SEARCHABLE", SqlType::SmallInt, false),
                 col("UNSIGNED_ATTRIBUTE", SqlType::SmallInt, true),
-                col("MONEY", SqlType::SmallInt, true),
+                col("MONEY", SqlType::SmallInt, false),
                 col("AUTO_INCREMENT", SqlType::SmallInt, true),
                 col("LOCAL_TYPE_NAME", SqlType::NVarChar(Some(128)), true),
                 col("MINIMUM_SCALE", SqlType::SmallInt, true),

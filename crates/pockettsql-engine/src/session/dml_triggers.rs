@@ -700,6 +700,14 @@ impl Session {
         self.validate_identity_in(table, columns, None)
     }
 
+    /// OUTPUT INTO gives an identity value also while IDENTITY_INSERT is ON.
+    pub(super) fn validate_output_identity(&self, table: &TableMeta, columns: &[String]) -> Result<(), SqlError> {
+        if !table.columns.iter().any(|c| c.is_identity && columns.iter().any(|name| name.same_name(&c.name))) {
+            return Ok(());
+        }
+        self.validate_identity_insert(table, columns)
+    }
+
     fn validate_identity_in(&self, table: &TableMeta, columns: &[String], alias: Option<&str>) -> Result<(), SqlError> {
         let Some(id) = table.columns.iter().find(|c| c.is_identity) else { return Ok(()) };
         if !columns.iter().any(|name| name.same_name(&id.name)) {

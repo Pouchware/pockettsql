@@ -1870,7 +1870,7 @@ impl<'a> Parser<'a> {
         };
         self.module_options("VIEW")?;
         self.expect_kw("AS")?;
-        let query = Box::new(self.parse_subquery()?);
+        let query = Box::new(self.parse_subquery()?.into_relation());
         let check_option = self.check_kw("WITH") && self.check_kw_at(1, "CHECK");
         if check_option {
             self.advance();
@@ -2057,7 +2057,7 @@ impl<'a> Parser<'a> {
             } else {
                 Box::new(self.parse_subquery()?)
             };
-            FunctionKind::InlineTable { query }
+            FunctionKind::InlineTable { query: Box::new(query.into_relation()) }
         } else if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
             let return_var = match self.advance() {
                 Some(Token {
@@ -2205,6 +2205,13 @@ impl<'a> Parser<'a> {
             self.parse_stmt_list(true)?
         };
         let raw_sql = self.module_text(start_tok_idx);
+        // A trigger is in the schema of its table.
+        let mut name = name;
+        if matches!(scope, TriggerScope::Table(_)) && name.parts.len() == 1
+            && let Some(schema) = table.schema_name().filter(|schema| !schema.is_empty())
+        {
+            name.parts.insert(0, schema.to_owned());
+        }
         Ok(Stmt::CreateTrigger(CreateTriggerStmt {
             name,
             write,

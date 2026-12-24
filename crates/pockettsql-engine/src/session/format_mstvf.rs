@@ -779,7 +779,7 @@ pub(super) fn format_resultset_as_json(
     }).collect::<Result<Vec<_>, _>>()?;
     let row_strs = Document {
         names: rs.columns.iter().map(|column| column.name.as_str()).collect(),
-        tables: if fj.auto_mode { pockettsql_binder::binder::auto_tables(sel, semantics) } else { Vec::new() },
+        tables: if fj.auto_mode { pockettsql_binder::binder::auto_tables(sel, semantics, &rs.columns, &[]) } else { Vec::new() },
         include_nulls: fj.include_null_values,
     }.objects(&rows)?;
     if fj.without_array_wrapper && fj.root.is_none() {
@@ -805,7 +805,7 @@ pub(super) fn format_resultset_as_json(
 pub(super) fn format_resultset_as_xml(
     sel: &SelectStmt, rs: &ResultSet, fx: &ForXmlSpec, semantics: &[pockettsql_binder::binder::ProjectionSemantics],
 ) -> Result<Option<String>, SqlError> {
-    let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns, semantics)?;
+    let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns, semantics, &[])?;
     let rows = rs.rows.iter().map(|row| {
         row.iter().zip(&rs.columns).map(|(value, column)| {
             Ok(match value {

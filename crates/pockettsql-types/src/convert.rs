@@ -373,6 +373,11 @@ pub fn looks_like_date(text: &str) -> bool {
         [a, b, c] => [a, b, c].iter().all(|p| digits(p) && p.len() <= 4),
         _ => false,
     };
+    let end = time.len().saturating_sub(2);
+    let time = match time.get(end..) {
+        Some(m) if m.eq_ignore_ascii_case("AM") || m.eq_ignore_ascii_case("PM") => &time[..end],
+        _ => time,
+    };
     dated && time.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b' '))
 }
 

@@ -129,7 +129,9 @@ impl Session {
         execute: impl FnOnce(&mut Self) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
-        self.require_committable()?;
+        if !self.variable_write {
+            self.require_committable()?;
+        }
         let outer = reserve_writer && self.conn.is_autocommit();
         if outer {
             retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
@@ -344,7 +346,11 @@ mod cleanup_failures {
         assert!(result.is_err());
         assert!(s.conn.is_autocommit());
         assert_eq!(s.transaction.xact_state(), -1);
-        assert_eq!(s.execute_batch("INSERT dbo.abort_test VALUES(42)").unwrap_err().number, 3930);
+        let errors: Vec<i32> = s.execute_batch_stream("INSERT dbo.abort_test VALUES(42)").iter().filter_map(|output| match output {
+            pockettsql_types::ExecOutput::Error(error) => Some(error.number),
+            _ => None,
+        }).collect();
+        assert_eq!(errors, [3930, 3998]);
         // The end of the batch rolls the transaction back.
         assert_eq!(s.commit_tx().unwrap_err().number, 3902);
         assert_eq!(s.transaction.depth(), 0);

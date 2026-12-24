@@ -620,6 +620,10 @@ fn lower_call_body(
                     check_large_argument(&fn_upper, position, &be.sql_type, text, distinct)?;
                 }
                 if position == 0 { first_type = be.sql_type.clone(); }
+                // A binary value cannot be searched in text.
+                if fn_upper == "CHARINDEX" && position == 1 && super::is_binary_value(&first_type) {
+                    be.sql_type.validate_assignment_pair(&SqlType::VarBinary(Some(8000)))?;
+                }
                 let kept = concat && (be.sql_type == SqlType::SqlVariant || super::is_binary_value(&be.sql_type));
                 // These two read binary values as UTF-16.
                 let wide = matches!(fn_upper.as_str(), "QUOTENAME" | "UNICODE");
@@ -2328,9 +2332,11 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "APPROX_COUNT_DISTINCT" if distinct => return Err(SqlError::new(16200, 15, 1,
-            "The statement failed because 'APPROX_COUNT_DISTINCT' does not support DISTINCT <column-name> parameters. \
-             Consider using 'APPROX_COUNT_DISTINCT' without DISTINCT, or COUNT or COUNT_BIG with DISTINCT.")),
+        // A default binds it on its own.
+        "NEWSEQUENTIALID" => return Err(SqlError::new(302, 16, 0,
+            "The newsequentialid() built-in function can only be used in a DEFAULT expression for a column of type \
+             'uniqueidentifier' in a CREATE TABLE or ALTER TABLE statement. It cannot be combined with other operators \
+             to form a complex scalar expression.")),
         "APPROX_COUNT_DISTINCT" if matches!(first_type, SqlType::SqlVariant | SqlType::Xml) => {
             let mut error = super::invalid_operand(&first_type, "approx_count_distinct");
             error.state = if first_type == SqlType::Xml { 2 } else { 1 };
@@ -2491,7 +2497,7 @@ fn check_large_argument(function: &str, position: usize, ty: &SqlType, text: boo
         "Implicit conversion from data type xml to {target} is not allowed. Use the CONVERT function to run this query."));
     match function {
         "COUNT" | "COUNT_BIG" if distinct || !xml => Err(SqlError::new(8117, 16, if distinct { 2 } else { 1 },
-            format!("Operand data type {} is invalid for count operator.", ty.sql_server_name()))),
+            format!("Operand data type {} is invalid for {} operator.", ty.sql_server_name(), function.to_ascii_lowercase()))),
         "CONCAT" | "CONCAT_WS" | "CHARINDEX" if xml => Err(implicit("varchar")),
         "QUOTENAME" if xml => Err(implicit("nvarchar")),
         "CONCAT" | "CONCAT_WS" | "CHARINDEX" | "QUOTENAME" => Ok(()),
@@ -2530,7 +2536,7 @@ fn takes_text(function: &str, position: usize) -> bool {
         "CHARINDEX" | "PATINDEX" | "DIFFERENCE" => position < 2,
         "STUFF" => matches!(position, 0 | 3),
         "LEN" | "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" | "REVERSE" | "ASCII" | "UNICODE" | "SOUNDEX"
-        | "QUOTENAME" | "LEFT" | "RIGHT" | "REPLICATE" | "STRING_AGG" | "STRING_ESCAPE" => position == 0,
+        | "QUOTENAME" | "PARSENAME" | "LEFT" | "RIGHT" | "REPLICATE" | "STRING_AGG" | "STRING_ESCAPE" => position == 0,
         _ => false,
     }
 }
@@ -2623,7 +2629,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EOMONTH", 0, false, "tsql_eomonth", SqlType::Date, true),
         ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::SqlVariant, true),
         ("DATABASEPROPERTYEX", 0, false, "tsql_databasepropertyex", SqlType::SqlVariant, true),
-        ("NEWSEQUENTIALID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
         ("HOST_ID", 0, true, "tsql_host_id()", SqlType::Char(10), false),
         ("MAX_CONNECTIONS", 0, true, "32767", SqlType::Int, false),
         ("DECOMPRESS", 0, false, "tsql_decompress", SqlType::VarBinary(None), true),

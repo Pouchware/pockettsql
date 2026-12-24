@@ -1297,12 +1297,9 @@ impl Session {
             return (vec![ExecOutput::Error(error.clone())], Some(error));
         }
         let (mut outputs, mut fatal) = self.execute_batch_request(sql);
-        if fatal.is_none() && let Err(err) = self.finish_transaction_request(&outputs) {
+        if let Err(err) = self.finish_transaction_request(&outputs) {
             outputs.push(ExecOutput::Error(err.clone()));
-            fatal = Some(err);
-        } else if fatal.is_some() {
-            // The batch has an error already, so the end of the transaction gives none.
-            let _ = self.finish_transaction_request(&outputs);
+            fatal.get_or_insert(err);
         }
         self.finish_attention();
         (outputs, fatal)

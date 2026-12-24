@@ -61,6 +61,10 @@ fn aggregate_overflow() -> SqlError {
     SqlError::arithmetic_overflow("Arithmetic overflow in aggregate.")
 }
 
+fn overflow_of(ty: &SqlType) -> SqlError {
+    SqlError::arithmetic_overflow(format!("Arithmetic overflow error converting expression to data type {}.", ty.sql_server_name()))
+}
+
 impl IntegerTotals {
     fn append(&mut self, value: i128, count: i64) -> Result<(), SqlError> {
         self.total = self.total.checked_add(value).ok_or_else(aggregate_overflow)?;
@@ -79,11 +83,11 @@ impl IntegerTotals {
     fn result(self, ty: &SqlType, average: bool) -> Result<SqlValue, SqlError> {
         if self.count == 0 { return Ok(SqlValue::Null); }
         for bound in [self.low, self.high] {
-            let value = i64::try_from(bound).map_err(|_| aggregate_overflow())?;
-            if !ty.accepts_integer_storage(value) { return Err(aggregate_overflow()); }
+            let value = i64::try_from(bound).map_err(|_| overflow_of(ty))?;
+            if !ty.accepts_integer_storage(value) { return Err(overflow_of(ty)); }
         }
         let value = if average { self.total / i128::from(self.count) } else { self.total };
-        ty.checked_integer(i64::try_from(value).map_err(|_| aggregate_overflow())?)
+        ty.checked_integer(i64::try_from(value).map_err(|_| overflow_of(ty))?)
     }
 }
 

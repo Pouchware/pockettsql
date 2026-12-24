@@ -91,7 +91,9 @@ fn find_object(
         _ => None,
     };
     let other = database.and_then(|database| Some((other_database(&database, ctx)?, database)));
-    let name = lower_expr(name, ctx, scope)?.sql;
+    let name = lower_expr(name, ctx, scope)?;
+    name.sql_type.validate_assignment_pair(&SqlType::NVarChar(Some(128)))?;
+    let name = name.sql;
     let kind = match kind {
         Some(kind) => lower_expr(kind, ctx, scope)?.sql,
         None => "NULL".to_owned(),

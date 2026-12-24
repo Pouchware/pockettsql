@@ -69,6 +69,18 @@ fn writes_table(stmt: &Stmt) -> bool {
     target.is_some_and(|name| !name.table_name().starts_with('@'))
 }
 
+/// Whether INSERT, UPDATE or DELETE writes only to a table variable.
+fn writes_table_variable(stmt: &Stmt) -> bool {
+    let variable = |name: &ObjectName| name.table_name().starts_with('@');
+    let (target, output) = match stmt {
+        Stmt::Insert(ins) if !matches!(ins.source, pockettsql_parser::InsertSource::Exec(_)) => (variable(&ins.table), &ins.output),
+        Stmt::Update(upd) => (helpers::fn_dml_target_is_table_var(&upd.target, &upd.from), &upd.output),
+        Stmt::Delete(del) => (helpers::fn_dml_target_is_table_var(&del.target, &del.from), &del.output),
+        _ => return false,
+    };
+    target && output.as_ref().and_then(|output| output.into_table.as_ref()).is_none_or(|(table, _)| variable(table))
+}
+
 impl Session {
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
     /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
@@ -257,7 +269,6 @@ impl Session {
                     | Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::BeginEnd(_)
-                    | Stmt::TryCatch { .. }
                     | Stmt::Return(_)
                     | Stmt::RaisError { set_error: true, .. }
             ) && !matches!(cur_stmt, Stmt::Exec(call) if runs_statements(call)) {
@@ -496,7 +507,9 @@ impl Session {
             _ => false,
         };
         if self.transaction.doomed() {
-            let writes_log = matches!(
+            // A table variable is outside the transaction.
+            self.variable_write = writes_table_variable(stmt);
+            let writes_log = !self.variable_write && matches!(
                 stmt,
                 Stmt::Insert(_)
                     | Stmt::Update(_)
@@ -524,9 +537,33 @@ impl Session {
                     | Stmt::CreateSequence { .. }
                     | Stmt::AlterSequence { .. }
                     | Stmt::DropSequence { .. }
+                    | Stmt::PermissionStmt { .. }
+                    | Stmt::CreateUser { .. }
+                    | Stmt::AlterUser { .. }
+                    | Stmt::DropUser { .. }
+                    | Stmt::CreateRole { .. }
+                    | Stmt::AlterRole { .. }
+                    | Stmt::DropRole { .. }
+                    | Stmt::CreateTypeTable { .. }
+                    | Stmt::CreateTypeAlias { .. }
+                    | Stmt::DropType { .. }
+                    | Stmt::CreateSynonym { .. }
+                    | Stmt::DropSynonym { .. }
+                    | Stmt::CreateStatistics { .. }
+                    | Stmt::UpdateStatistics { .. }
+                    | Stmt::DropStatistics { .. }
+                    | Stmt::AlterSchemaTransfer { .. }
+                    | Stmt::ToggleTrigger { .. }
+                    | Stmt::DbccCheckIdent { .. }
             ) || into.is_some();
             if writes_log {
-                self.require_committable()?;
+                self.require_committable().map_err(|mut error| {
+                    // DROP of an object ends the batch and the transaction.
+                    error.aborts_batch = matches!(stmt, Stmt::DropTable { .. } | Stmt::DropTables { .. } | Stmt::DropIndex { .. }
+                        | Stmt::DropView { .. } | Stmt::DropProcedure { .. } | Stmt::DropFunction { .. } | Stmt::DropTrigger { .. }
+                        | Stmt::DropSequence { .. } | Stmt::DropSynonym { .. } | Stmt::DropStatistics { .. });
+                    error
+                })?;
             }
         }
         if self.instance.lock_manager.has_holders() {

@@ -690,6 +690,14 @@ fn functions_convert_ids_and_refuse_other_types() {
         ("SELECT ROUND(1.55, 1.9)", "1.60"),
         ("SELECT PARSENAME('a.b', 2.5)", "a"),
         ("SELECT FORMATMESSAGE(1.5)", "E8116.1"),
+        ("DECLARE @a money = 1.9; SELECT PARSENAME(@a, 1)", "90"),
+        ("DECLARE @a xml = '<a/>'; SELECT OBJECT_ID(@a)", "E257.3"),
+        ("SELECT NEWSEQUENTIALID()", "E302.0"),
+        ("DECLARE @a varbinary(4) = 0x61; SELECT CHARINDEX(@a, 'abc')", "E257.3"),
+        ("DECLARE @a varbinary(4) = 0x02; SELECT CHARINDEX(@a, 0x0102)", "2"),
+        ("SELECT CAST(CAST(0x0102 AS binary(4)) AS date)", "0002-05-29"),
+        ("DECLARE @x xml = '<a/>'; SELECT CONVERT(varchar(40), @x, 126)", "E6358.1"),
+        ("SELECT CAST(0x00 AS xml)", "E9403.1"),
         ("SELECT APPROX_COUNT_DISTINCT(DISTINCT object_id) FROM sys.objects", "E16200.1"),
         ("SELECT VARP(v) FROM (VALUES (1e200)) t(v)", "E8115.2"),
         ("DECLARE @a bigint = 300; SELECT CAST(@a AS tinyint)", "E8115.2"),
@@ -700,4 +708,55 @@ fn functions_convert_ids_and_refuse_other_types() {
     ] {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
+}
+
+/// Every value and error of a batch, in their order.
+fn trace(session: &mut Session, sql: &str) -> String {
+    session.execute_batch_stream(sql).into_iter().flat_map(|output| match output {
+        ExecOutput::ResultSet(set) => set.rows.iter()
+            .map(|row| row.iter().map(|v| v.to_display_string()).collect::<Vec<_>>().join(" ")).collect(),
+        ExecOutput::Error(error) => vec![format!("E{}", error.number)],
+        _ => vec![],
+    }).collect::<Vec<_>>().join(";")
+}
+
+#[test]
+fn a_thrown_error_ends_the_batch_whatever_its_number() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int PRIMARY KEY); INSERT t VALUES (1)");
+    for (body, expected) in [
+        ("SELECT 1/0", "E8134"), ("INSERT t VALUES (1)", "E2627"), ("SELECT CAST(300 AS tinyint)", "E220"),
+        ("DECLARE @i int = 'z'", "E245"), ("DECLARE @f float = 'z'", "E8114"),
+    ] {
+        for start in ["", "BEGIN TRAN; "] {
+            let sql = format!("{start}BEGIN TRY {body} END TRY BEGIN CATCH THROW END CATCH; SELECT 'after'");
+            assert_eq!(trace(&mut s, &sql), expected, "{sql}");
+            // Only a conversion error rolls the transaction back.
+            let left = if start.is_empty() || matches!(expected, "E245" | "E8114") { "0" } else { "1" };
+            assert_eq!(trace(&mut s, "SELECT @@TRANCOUNT; IF @@TRANCOUNT > 0 ROLLBACK"), left, "{sql}");
+        }
+    }
+    assert_eq!(trace(&mut s, "BEGIN TRY SELECT 1/0 END TRY BEGIN CATCH RAISERROR('q', 16, 1) END CATCH; SELECT @@ERROR"), "E50000;0");
+    assert_eq!(trace(&mut s, "BEGIN TRY SELECT 1/0 END TRY BEGIN CATCH END CATCH; SELECT @@ERROR"), "0");
+}
+
+#[test]
+fn a_write_in_a_doomed_transaction_ends_only_the_statement() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int); CREATE TABLE d (a int)");
+    let doom = "BEGIN TRAN; BEGIN TRY DECLARE @i int = 'z' END TRY BEGIN CATCH END CATCH; ";
+    for (body, expected) in [
+        ("INSERT t VALUES (1)", "E3930;3930 1 -1;E3998"),
+        ("GRANT SELECT ON t TO public", "E3930;3930 1 -1;E3998"),
+        ("CREATE TYPE ty FROM int", "E3930;3930 1 -1;E3998"),
+        ("EXEC('INSERT t VALUES (1); SELECT 4')", "E3930;4;0 1 -1;E3998"),
+        ("DECLARE @t TABLE (a int); INSERT @t VALUES (1); UPDATE @t SET a = 2; SELECT a FROM @t", "2;0 1 -1;E3998"),
+        ("DROP TABLE d", "E3930"),
+        ("SELECT * FROM nope", "E208;E3998"),
+        ("THROW 50001, 'q', 1", "E50001;E3998"),
+    ] {
+        assert_eq!(trace(&mut s, &format!("{doom}{body}; SELECT @@ERROR, @@TRANCOUNT, XACT_STATE()")), expected, "{body}");
+        assert_eq!(trace(&mut s, "SELECT @@TRANCOUNT"), "0", "{body}");
+    }
+    assert_eq!(trace(&mut s, &format!("SET XACT_ABORT ON; {doom}INSERT t VALUES (1); SELECT 'after'")), "E3930");
 }

@@ -24,11 +24,17 @@ pub(super) struct SessionAggregate {
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 }
 
-fn overflow() -> rusqlite::Error {
-    tsql_udf_err(8115, 16, 2, "Arithmetic overflow in aggregate.")
-}
-
 impl ExactAggregate {
+    fn overflow(self) -> rusqlite::Error {
+        let name = match self {
+            Self::IntSum | Self::IntAverage => "int",
+            Self::BigIntSum | Self::BigIntAverage => "bigint",
+            Self::MoneySum | Self::MoneyAverage => "money",
+            Self::DecimalSum | Self::DecimalAverage => "numeric",
+        };
+        tsql_udf_err(8115, 16, 2, format!("Arithmetic overflow error converting expression to data type {name}."))
+    }
+
     pub(super) fn with_runtime(self, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> SessionAggregate {
         SessionAggregate { kind: self, runtime }
     }
@@ -49,7 +55,7 @@ impl ExactAggregate {
         } else {
             state.sum.checked_add(value)
         }
-        .map_err(|_| overflow())?;
+        .map_err(|_| self.overflow())?;
         let fits = match self {
             Self::IntSum | Self::IntAverage => i32::try_from(sum.unscaled).is_ok(),
             Self::BigIntSum | Self::BigIntAverage => i64::try_from(sum.unscaled).is_ok(),
@@ -57,7 +63,7 @@ impl ExactAggregate {
             _ => sum.unscaled.unsigned_abs() < 10_u128.pow(38),
         };
         if !fits && !state.null_on_error {
-            return Err(overflow());
+            return Err(self.overflow());
         }
         // A cumulative frame stays NULL after overflow. A moving frame
         // can recover when the offending prefix leaves the frame.
@@ -88,11 +94,11 @@ impl ExactAggregate {
                 match avg {
                     Ok(d) => Value::Text(d.to_string()),
                     Err(_) if s.null_on_error => Value::Null,
-                    Err(_) => return Err(overflow()),
+                    Err(_) => return Err(self.overflow()),
                 }
             }
             Self::IntSum | Self::BigIntSum | Self::IntAverage | Self::BigIntAverage => {
-                let sum = i64::try_from(s.sum.unscaled).map_err(|_| overflow())?;
+                let sum = i64::try_from(s.sum.unscaled).map_err(|_| self.overflow())?;
                 Value::Integer(if matches!(self, Self::IntAverage | Self::BigIntAverage) {
                     sum / s.count
                 } else {

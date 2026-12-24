@@ -360,6 +360,8 @@ pub struct Session {
     failed_at_start: std::cell::Cell<bool>,
     /// Savepoints of statements that have not ended.
     open_boundaries: u32,
+    /// The current statement of a doomed transaction writes only to a table variable.
+    variable_write: bool,
     /// The table functions whose bodies run now.
     function_depth: u32,
     nestlevel: i32,
@@ -928,6 +930,7 @@ impl Session {
             finds_bad_row: false,
             failed_at_start: std::cell::Cell::new(false),
             open_boundaries: 0,
+            variable_write: false,
             function_depth: 0,
             nestlevel: 0,
             trancount_shown: TranCount::Depth,

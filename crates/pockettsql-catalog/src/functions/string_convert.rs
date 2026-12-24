@@ -1005,6 +1005,9 @@ pub(super) fn register_string_and_convert_udfs(
             return Ok(Value::Null);
         }
         let source = if ctx.len() > 4 { ctx.get_raw(4).as_str()? } else { "" };
+        if source == "xml" && !(0..=3).contains(&style) && !is_try {
+            return Err(tsql_udf_err(6358, 16, 1, format!("{style} is not a valid style number when converting to XML.")));
+        }
         // `=TYPE` carries an explicit style, `~TYPE` none and `^TYPE` asks for
         // the FOR XML and FOR JSON form.
         if let Some(spec) = source.strip_prefix(['=', '~', '^']) {
@@ -1919,6 +1922,8 @@ pub(super) fn convert_value_with_style_fmt(
                 _ => Source::Unknown,
             };
             let text = match val {
+                ValueRef::Blob([0..=0x08, ..]) =>
+                    return Err("TSQL_ERR_9403_16_1:XML parsing: line 0, character 0, unrecognized input signature".into()),
                 ValueRef::Blob([0xff, 0xfe, rest @ ..]) => String::from_utf16_lossy(
                     &rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect::<Vec<_>>()),
                 ValueRef::Blob(bytes) => String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).into_owned(),

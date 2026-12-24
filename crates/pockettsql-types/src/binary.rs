@@ -146,7 +146,12 @@ pub(crate) fn decimal(bytes: &[u8]) -> Option<SqlDecimal> {
 }
 
 fn read_date(bytes: &[u8]) -> Option<NaiveDate> {
-    let [a, b, c] = *bytes else { return None };
+    // A binary(n) value can have zeros behind the date.
+    let [a, b, c, rest @ ..] = bytes else { return None };
+    let (a, b, c) = (*a, *b, *c);
+    if rest.iter().any(|byte| *byte != 0) {
+        return None;
+    }
     day_zero().checked_add_signed(Duration::days(i64::from(u32::from_le_bytes([a, b, c, 0]))))
         .filter(|d| *d <= NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or_default())
 }

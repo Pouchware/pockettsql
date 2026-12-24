@@ -59,7 +59,9 @@ impl Policy {
         let runtime = matches!(error.origin,
             ErrorOrigin::Engine | ErrorOrigin::StorageLock | ErrorOrigin::Dml | ErrorOrigin::Projection
                 | ErrorOrigin::ExecutedRow);
-        let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
+        // THROW without arguments keeps the number, and always ends the batch.
+        let thrown = error.origin == ErrorOrigin::Throw;
+        let conversion = (runtime || thrown) && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
         let abort = error.aborts_batch || conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
@@ -72,7 +74,7 @@ impl Policy {
             // Only the argument of a procedure has the wrong type; elsewhere the statement does not compile.
             || (matches!(error.origin, ErrorOrigin::ParameterBinding | ErrorOrigin::ExecutedRow) && error.number == 206)
             || (runtime && matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
-            || is_statement_terminating_error(error.number, is_dml)
+            || (!thrown && (error.number == 3930 || is_statement_terminating_error(error.number, is_dml)))
         {
             Disposition::Continue
         } else {
@@ -87,7 +89,7 @@ impl Policy {
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || error.number == 266
                 || (self.xact_abort && (error.number == 3701 || error.origin == ErrorOrigin::RaiseError)),
-            report_statement_end: is_dml && disposition != Disposition::Rollback,
+            report_statement_end: is_dml && error.number != 3930 && disposition != Disposition::Rollback,
             inside_trigger: false,
         }
     }

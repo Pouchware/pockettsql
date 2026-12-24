@@ -800,6 +800,11 @@ impl<'a> Parser<'a> {
                         });
                     }
                     let distinct = self.eat_kw("DISTINCT") || self.eat_all(obj.table_name());
+                    if distinct && obj.table_name().eq_ignore_ascii_case("APPROX_COUNT_DISTINCT") {
+                        return Err(SqlError::new(16200, 15, 1,
+                            "The statement failed because 'APPROX_COUNT_DISTINCT' does not support DISTINCT <column-name> parameters. \
+                             Consider using 'APPROX_COUNT_DISTINCT' without DISTINCT, or COUNT or COUNT_BIG with DISTINCT."));
+                    }
                     let mut args = Vec::new();
                     if obj.table_name().eq_ignore_ascii_case("TRIM")
                         && !self.check_tok(&TokenKind::RParen)
@@ -1070,6 +1075,11 @@ impl<'a> Parser<'a> {
                         });
                     }
                     let distinct = self.eat_kw("DISTINCT") || self.eat_all(obj.table_name());
+                    if distinct && obj.table_name().eq_ignore_ascii_case("APPROX_COUNT_DISTINCT") {
+                        return Err(SqlError::new(16200, 15, 1,
+                            "The statement failed because 'APPROX_COUNT_DISTINCT' does not support DISTINCT <column-name> parameters. \
+                             Consider using 'APPROX_COUNT_DISTINCT' without DISTINCT, or COUNT or COUNT_BIG with DISTINCT."));
+                    }
                     let mut args = Vec::new();
                     if obj.table_name().eq_ignore_ascii_case("TRIM")
                         && !self.check_tok(&TokenKind::RParen)

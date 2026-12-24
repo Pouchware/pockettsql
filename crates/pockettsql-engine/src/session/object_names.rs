@@ -376,7 +376,12 @@ impl Session {
                 return Err(duplicate_column(4, name, &shown));
             }
         }
-        Ok(())
+        let old = table.columns.iter().filter(|column| !column.is_computed).map(|column| &column.sql_type);
+        let new = stmt.actions.iter().filter_map(|action| match action {
+            AlterTableAction::AddColumn(column) if column.computed_expr.is_none() && !column.is_sparse => Some(&column.sql_type),
+            _ => None,
+        });
+        pockettsql_binder::ddl::check_row_size(&table.table_name, old.chain(new))
     }
 
     pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {

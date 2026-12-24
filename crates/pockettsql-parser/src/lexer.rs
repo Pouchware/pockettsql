@@ -94,10 +94,10 @@ enum RawToken {
     #[regex(r"@[\p{L}_0-9][\p{L}0-9_]*")]
     Var,
 
-    #[regex(r"##[\p{L}_][\p{L}0-9_$#]*")]
+    #[regex(r"##[\p{L}0-9_$#]*")]
     GlobalTemp,
 
-    #[regex(r"#[\p{L}_][\p{L}0-9_$#]*")]
+    #[regex(r"#([\p{L}0-9_$][\p{L}0-9_$#]*)?")]
     Temp,
 
     #[regex(r"\$[\p{L}_][\p{L}0-9_$]*")]
@@ -272,8 +272,20 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
 }
 
 pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Token>, SqlError> {
+    let mut tokens = Vec::new();
+    read_tokens(input, quoted_identifier, &mut tokens)?;
+    Ok(tokens)
+}
+
+/// The tokens up to the first text that is no token, and its error.
+pub(crate) fn tokens_before_error(input: &str, quoted_identifier: bool) -> (Vec<Token>, Option<SqlError>) {
+    let mut tokens = Vec::new();
+    let error = read_tokens(input, quoted_identifier, &mut tokens).err();
+    (tokens, error)
+}
+
+fn read_tokens(input: &str, quoted_identifier: bool, tokens: &mut Vec<Token>) -> Result<(), SqlError> {
     let line_starts = compute_line_starts(input);
-    let mut tokens: Vec<Token> = Vec::new();
     let mut lexer = RawToken::lexer(input);
 
     while let Some(res) = lexer.next() {
@@ -399,7 +411,7 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
         });
     }
 
-    Ok(tokens)
+    Ok(())
 }
 
 /// The error of a text without its closing quotation mark. The parser takes

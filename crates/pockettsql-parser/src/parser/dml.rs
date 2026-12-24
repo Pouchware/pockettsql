@@ -16,7 +16,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_object_name()?
         };
-        let hints = self.parse_table_hints()?;
+        let hints = self.parse_table_hints(HintedTable::InsertTarget)?;
 
         let columns = if self.check_tok(&TokenKind::LParen)
             && !self.check_kw_at(1, "SELECT")
@@ -38,16 +38,14 @@ impl<'a> Parser<'a> {
             loop {
                 self.expect_tok(&TokenKind::LParen)?;
                 let mut row = Vec::new();
-                if !self.check_tok(&TokenKind::RParen) {
-                    loop {
-                        if self.eat_kw("DEFAULT") {
-                            row.push(Expr::Default);
-                        } else {
-                            row.push(self.parse_expr()?);
-                        }
-                        if !self.eat_tok(&TokenKind::Comma) {
-                            break;
-                        }
+                loop {
+                    if self.eat_kw("DEFAULT") {
+                        row.push(Expr::Default);
+                    } else {
+                        row.push(self.parse_expr()?);
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
                     }
                 }
                 self.expect_tok(&TokenKind::RParen)?;
@@ -214,7 +212,7 @@ impl<'a> Parser<'a> {
         }
         let top = self.parse_top_clause()?;
         let target = self.parse_object_name_or_var()?;
-        let hints = self.parse_table_hints()?;
+        let hints = self.parse_table_hints(HintedTable::Target)?;
         self.expect_kw("SET")?;
 
         let mut assignments = Vec::new();
@@ -362,9 +360,9 @@ impl<'a> Parser<'a> {
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("FROM");
         let target = self.parse_object_name_or_var()?;
-        let mut hints = self.parse_table_hints()?;
+        let mut hints = self.parse_table_hints(HintedTable::Target)?;
         let alias = self.parse_optional_alias(false)?;
-        hints.extend(self.parse_table_hints()?);
+        hints.extend(self.parse_table_hints(HintedTable::Target)?);
         let output = self.parse_output_clause()?;
         let from = if self.eat_kw("FROM") {
             self.parse_from_list()?
@@ -403,9 +401,9 @@ impl<'a> Parser<'a> {
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;
-        let mut hints = self.parse_table_hints()?;
+        let mut hints = self.parse_table_hints(HintedTable::Target)?;
         let target_alias = self.parse_optional_alias(false)?;
-        hints.extend(self.parse_table_hints()?);
+        hints.extend(self.parse_table_hints(HintedTable::Target)?);
         self.expect_kw("USING")?;
         let source = self.parse_table_factor()?;
         self.expect_kw("ON")?;

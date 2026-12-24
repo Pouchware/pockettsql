@@ -7,7 +7,52 @@ fn refused(number: i32, message: &str, line: i32) -> SqlError {
     SqlError::new(number, 15, 1, message).with_line(line)
 }
 
+/// Whether each comparison of a filter has a column on its left and a constant
+/// on its right.
+pub(super) fn is_index_filter(expr: &Expr) -> bool {
+    fn constant(expr: &Expr) -> bool {
+        match expr {
+            Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Unary { expr, .. } => constant(expr),
+            Expr::Ident(_) | Expr::CompoundIdent(_) | Expr::FunctionCall { .. } | Expr::BinaryOp { .. } | Expr::Subquery(_) => false,
+            _ => true,
+        }
+    }
+    let column = |expr: &Expr| matches!(expr, Expr::Ident(_) | Expr::CompoundIdent(_));
+    match expr {
+        Expr::BinaryOp { op: BinaryOp::And, left, right } => is_index_filter(left) && is_index_filter(right),
+        Expr::BinaryOp { left, right, .. } => column(left) && constant(right),
+        Expr::IsNull { expr, .. } => column(expr),
+        Expr::InList { expr, list, .. } => column(expr) && list.iter().all(constant),
+        _ => true,
+    }
+}
+
 impl Parser<'_> {
+    /// The predicate of a filtered index: comparisons, IS NULL and IN, joined by AND.
+    pub(super) fn parse_index_filter(&mut self) -> Result<Expr, SqlError> {
+        let start = self.pos;
+        for at in start..self.tokens.len() {
+            let TokenKind::Ident(word) = &self.tokens[at].kind else { continue };
+            let word = word.to_ascii_uppercase();
+            if is_stmt_start_kw(&word) || word == "GO" {
+                break;
+            }
+            let before = &self.tokens[at - 1].lexeme;
+            if !matches!(word.as_str(), "OR" | "BETWEEN" | "LIKE" | "NOT") || word == "NOT" && before.eq_ignore_ascii_case("IS") {
+                continue;
+            }
+            self.pos = at;
+            let begins = at == start || before == "(" || before.eq_ignore_ascii_case("AND");
+            return Err(if word == "NOT" && !begins {
+                let token = &self.tokens[at];
+                SqlError::syntax(format!("Incorrect syntax near '{}'.", token.lexeme), token.span.line)
+            } else {
+                self.unexpected()
+            });
+        }
+        self.parse_condition()
+    }
+
     /// The text of the filter of a columnstore index that begins at a token.
     pub(super) fn filter_text(&self, start: usize) -> String {
         let find = |from: usize, words: &[&str]| (from..self.pos)
@@ -72,7 +117,7 @@ impl Parser<'_> {
             self.parse_ident_list()?;
             self.expect_tok(&TokenKind::RParen)?;
         }
-        let where_clause = if !clustered && self.eat_kw("WHERE") { Some(self.parse_condition()?) } else { None };
+        let where_clause = if !clustered && self.eat_kw("WHERE") { Some(self.parse_index_filter()?) } else { None };
         let mut drop_existing = false;
         if self.eat_kw("WITH") {
             self.expect_tok(&TokenKind::LParen)?;

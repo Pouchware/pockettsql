@@ -36,6 +36,8 @@ pub use special_indexes::is_columnstore;
 mod nullable_keys;
 pub mod partitions;
 mod rename;
+mod row_size;
+pub use row_size::check_row_size;
 mod special_indexes;
 mod system_versioning;
 pub use system_versioning::{period_default, refused};
@@ -205,6 +207,7 @@ fn create_table_inner(
     }
 
     declaration::check_table(stmt)?;
+    declaration::check_columns_size(stmt.name.table_name(), &stmt.columns)?;
     check_column_properties(table_name, &stmt.columns)?;
     validate_rowversion_count(stmt.name.table_name(), stmt.columns.iter().map(|col| (col.name.as_str(), &col.sql_type)))?;
 

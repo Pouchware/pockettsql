@@ -4201,8 +4201,7 @@ a failed statement in TRY sends no DONE.
   permission covers its objects, and CONTROL includes the other permissions.
 - A scalar function in FROM returned one row. The server rejects it with 208.
 
-Known differences: errors of a cursor name have line 1, not 0; the errors that
-the server finds after a first syntax error are mostly not sent; CREATE DEFAULT and
+Known differences: errors of a cursor name have line 1, not 0; CREATE DEFAULT and
 CREATE RULE are unsupported.
 
 ## Keys, foreign keys and ALTER TABLE
@@ -4897,8 +4896,53 @@ Known differences:
 
 A text, a name in brackets or a name in quotation marks without its end gives
 error 105, and error 102 as well where a value was expected. A comment without
-its end gives error 113. A syntax error earlier in the batch is not reported
-beside them, and the errors do not carry the name of the module.
+its end gives error 113. Syntax errors earlier in the batch come before them.
+
+## After a syntax error
+
+Measured with about 400 batches on SQL Server 2022. The server does not stop at
+the first syntax error, and neither does the parser here.
+
+- It goes on at the next word that begins a statement, or at a semicolon. The word
+  with the error can be that word: `SELECT 1 + SELECT 2 +` has two errors.
+- A further 102 or 156 comes only after three accepted tokens. `SELECT 1) SELECT 2)`
+  has one error, and `SELECT 1) SELECT 2, 3)` has two. Other errors always come.
+- An undeclared variable and an unknown function also end their statement.
+- A block stays open after an error in it, unless the error is its first word.
+  Then its END has no BEGIN and gives another error.
+- The rest of the batch does not open it. A module there gives 111, and a scalar
+  function 178 as well. An error at the first word of the module body hides 111.
+- A failed DECLARE declares nothing, so later uses of its names give 137.
+- A name that opens a batch is the name of a procedure: `foo bar baz` gives 102
+  near `baz`. `#` alone is a name too.
+
+CAST to `decimal(50)` is `decimal(38)`, and to `float(60)` is `float`. A variable
+or a column with these types gives 2750, and `decimal(50, 1)` gives 2717 for a
+variable and in CAST.
+
+Known differences: a date part that does not exist is found after the text is
+parsed, so its error 155 does not come beside syntax errors; `EXEC p @a 1` with an
+undeclared `@a` gives 137 and not 102; an unknown table hint gives 208 and not 321;
+`CATCH` is not a name; `BREAK` after an error in a WHILE without a block gives 135.
+
+## Table hints, row size and names of functions
+
+Measured on SQL Server 2022.
+
+- The hints in `WITH (...)` have to be known (321) and may not contradict each other
+  (1047). A target of a write takes no NOLOCK (1065), FORCESEEK (10724) or FORCESCAN
+  (10745), and INSERT also no READPAST (4102) or READCOMMITTEDLOCK (4140). In FROM
+  they are allowed. Only a single hint can stand without WITH, and not at a target.
+- A table whose smallest row has more than 8060 bytes gives 1701.
+- A built-in function has no brackets around its name, and only a function with a
+  schema takes DEFAULT.
+- A filtered index compares columns with constants, joined by AND. BETWEEN, OR, LIKE
+  and NOT are errors, and any other comparison gives 10735.
+
+Known differences: an index that a hint names need not exist (307, 308); SNAPSHOT,
+NOEXPAND, IGNORE_TRIGGERS and READPAST beside another isolation level are accepted
+(367, 8171, 650); an index entry above 900 or 1700 bytes is stored and does not give
+1946; ALTER COLUMN and SELECT INTO do not check the row size.
 
 `CATCH` sees the first error of a batch that does not compile, and the last
 error of a statement that fails while it runs. `@@ERROR` has the last one. A

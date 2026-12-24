@@ -214,10 +214,7 @@ impl<'a> Parser<'a> {
                         include_null_values = true;
                     } else if self.eat_kw("ROOT") {
                         if self.eat_tok(&TokenKind::LParen) {
-                            if let Expr::String { value, .. } = self.parse_expr()? {
-                                root = Some(value);
-                            }
-                            self.expect_tok(&TokenKind::RParen)?;
+                            root = Some(self.parse_tag_name()?);
                         } else {
                             root = Some("root".to_string());
                         }
@@ -242,15 +239,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("XML") {
                 let mode = if self.eat_kw("RAW") {
                     let row_name = if self.eat_tok(&TokenKind::LParen) {
-                        let s = if !self.check_tok(&TokenKind::RParen)
-                            && let Expr::String { value, .. } = self.parse_expr()?
-                        {
-                            Some(value)
-                        } else {
-                            None
-                        };
-                        self.expect_tok(&TokenKind::RParen)?;
-                        s
+                        Some(self.parse_tag_name()?)
                     } else {
                         None
                     };
@@ -262,15 +251,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.expect_kw("PATH")?;
                     let row_name = if self.eat_tok(&TokenKind::LParen) {
-                        let s = if !self.check_tok(&TokenKind::RParen)
-                            && let Expr::String { value, .. } = self.parse_expr()?
-                        {
-                            Some(value)
-                        } else {
-                            None
-                        };
-                        self.expect_tok(&TokenKind::RParen)?;
-                        s
+                        Some(self.parse_tag_name()?)
                     } else {
                         None
                     };
@@ -305,12 +286,7 @@ impl<'a> Parser<'a> {
                         }
                     } else if self.eat_kw("ROOT") {
                         if self.eat_tok(&TokenKind::LParen) {
-                            if !self.check_tok(&TokenKind::RParen)
-                                && let Expr::String { value, .. } = self.parse_expr()?
-                            {
-                                root = Some(value);
-                            }
-                            self.expect_tok(&TokenKind::RParen)?;
+                            root = Some(self.parse_tag_name()?);
                         } else {
                             root = Some("root".into());
                         }
@@ -1018,7 +994,8 @@ impl<'a> Parser<'a> {
         }
         match self.peek() {
             Some(Token {
-                kind: TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s),
+                kind: TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s)
+                    | TokenKind::TempTable(s) | TokenKind::GlobalTempTable(s),
                 ..
             }) => {
                 let s = s.clone();
@@ -1245,7 +1222,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_tok(&TokenKind::RParen)?;
                 self.expect_tok(&TokenKind::RParen)?;
-                let alias = self.parse_optional_alias(false)?;
+                let alias = Some(self.parse_optional_alias(false)?.ok_or_else(|| self.unexpected())?);
                 tf = TableFactor::Pivot {
                     source: Box::new(tf),
                     agg_func,
@@ -1275,7 +1252,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_tok(&TokenKind::RParen)?;
                 self.expect_tok(&TokenKind::RParen)?;
-                let alias = self.parse_optional_alias(false)?;
+                let alias = Some(self.parse_optional_alias(false)?.ok_or_else(|| self.unexpected())?);
                 tf = TableFactor::Unpivot {
                     source: Box::new(tf),
                     val_col,
@@ -1441,19 +1418,12 @@ impl<'a> Parser<'a> {
                 alias,
             });
         }
+        if self.is_bare_hint() {
+            let hints = self.parse_table_hints(HintedTable::Source)?;
+            let alias = self.parse_optional_alias(false)?;
+            return Ok(TableFactor::Table { name, system_time: None, tablesample: None, hints, alias });
+        }
         if self.eat_tok(&TokenKind::LParen) {
-            // Check if table-valued function or bare table hint `(NOLOCK)`
-            if self.is_table_hint_kw_at(0) {
-                let mut hints = self.collect_paren_hints()?;
-                hints.extend(self.parse_table_hints()?);
-                return Ok(TableFactor::Table {
-                    name,
-                    system_time: None,
-                    tablesample: None,
-                    hints,
-                    alias: None,
-                });
-            }
             let fn_up = name.table_name().to_ascii_uppercase();
             let mut args = Vec::new();
             if !self.check_tok(&TokenKind::RParen) {
@@ -1589,7 +1559,7 @@ impl<'a> Parser<'a> {
         } else {
             alias
         };
-        let hints = self.parse_table_hints()?;
+        let hints = self.parse_table_hints(HintedTable::Source)?;
         Ok(TableFactor::Table {
             name,
             system_time,
@@ -1691,47 +1661,14 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    pub(super) fn is_table_hint_kw_at(&self, offset: usize) -> bool {
-        matches!(
-            self.peek_n(offset),
-            Some(Token { kind: TokenKind::Ident(s), .. }) if is_table_hint_kw(s)
-        )
-    }
-
-    pub(super) fn parse_table_hints(&mut self) -> Result<Vec<String>, SqlError> {
-        if self.check_kw("WITH") && matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
-            self.advance(); // WITH
-            self.advance(); // (
-            return self.collect_paren_hints();
-        } else if self.check_tok(&TokenKind::LParen) && self.is_table_hint_kw_at(1) {
-            self.advance(); // (
-            return self.collect_paren_hints();
-        }
-        Ok(Vec::new())
-    }
-
-    pub(super) fn collect_paren_hints(&mut self) -> Result<Vec<String>, SqlError> {
-        let mut hints = Vec::new();
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.advance() {
-                Some(Token {
-                    kind: TokenKind::LParen,
-                    ..
-                }) => depth += 1,
-                Some(Token {
-                    kind: TokenKind::RParen,
-                    ..
-                }) => depth -= 1,
-                Some(Token {
-                    kind: TokenKind::Ident(id),
-                    ..
-                }) if depth == 1 => hints.push(id.to_ascii_uppercase()),
-                None => return Err(self.syntax_err("Unterminated table hint list.")),
-                _ => {}
-            }
-        }
-        Ok(hints)
+    /// The text of a tag and the closing parenthesis.
+    fn parse_tag_name(&mut self) -> Result<String, SqlError> {
+        let Some(TokenKind::StringLit { value, .. }) = self.peek().map(|t| t.kind.clone()) else {
+            return Err(self.unexpected());
+        };
+        self.advance();
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok(value)
     }
 
     pub(super) fn skip_paren_contents(&mut self) -> Result<(), SqlError> {

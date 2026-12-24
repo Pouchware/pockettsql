@@ -14,7 +14,7 @@ pub(super) enum TypePlace {
 
 /// The type is known, but not with this size.
 pub(super) fn is_type_size_error(error: &SqlError) -> bool {
-    matches!(error.number, 131 | 192 | 291 | 1001 | 1002 | 2716 | 2717 | 2750)
+    matches!(error.number, 131 | 183 | 192 | 291 | 1001 | 1002 | 2716 | 2717 | 2750)
 }
 
 #[derive(Default)]
@@ -31,6 +31,14 @@ pub(super) struct Body {
     /// RETURN can have a value in a procedure and in a scalar function.
     pub(super) returns_value: bool,
     pub(super) at_start: bool,
+    /// The statement opens the batch.
+    pub(super) first: bool,
+    /// The first token of the body of a module that does not open its batch.
+    pub(super) start: Option<usize>,
+    /// The body belongs to a function that does not open its batch.
+    pub(super) misplaced: bool,
+    /// The next statement list is that of TRY or CATCH.
+    pub(super) in_try: bool,
     pub(super) type_place: TypePlace,
     /// Parameters and variables so far.
     pub(super) variables: usize,
@@ -85,19 +93,40 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn check_precision(&self, ty: &str, precision: u64, scale: u64) -> Result<(), SqlError> {
-        if scale > precision {
-            return Err(self.type_error(192, 15, 1, "The scale must be less than or equal to the precision.".into()));
+    /// The precision of a decimal type. Without a scale CAST takes the largest
+    /// precision for a higher one.
+    pub(super) fn check_precision(&self, ty: &str, precision: u64, scale: Option<u64>) -> Result<u64, SqlError> {
+        let too_large = precision > 38;
+        if let (TypePlace::Column(name, _), Some(scale)) = (&self.body.type_place, scale)
+            && scale > precision && too_large
+        {
+            return Err(self.type_error(183, 15, 1, format!(
+                "The scale ({scale}) for column '{name}' must be within the range 0 to {precision}.")));
         }
-        if precision <= 38 {
-            return Ok(());
+        match (&self.body.type_place, scale) {
+            (TypePlace::Column(_, at), _) | (TypePlace::Variable(_, at), None) if too_large => Err(self.precision_error(*at, precision, 38)),
+            (_, Some(_)) if too_large => Err(self.type_error(2717, 16, 1, format!(
+                "The size ({precision}) given to the type '{}' exceeds the maximum allowed (38).", ty.to_lowercase()))),
+            (_, Some(scale)) if scale > precision =>
+                Err(self.type_error(192, 15, 1, "The scale must be less than or equal to the precision.".into())),
+            _ => Ok(precision.min(38)),
         }
-        Err(match &self.body.type_place {
-            TypePlace::Column(_, at) | TypePlace::Variable(_, at) => self.type_error(2750, 16, 1, format!(
-                "Column or parameter #{at}: Specified column precision {precision} is greater than the maximum precision of 38.")),
-            TypePlace::Conversion => self.type_error(2717, 16, 1, format!(
-                "The size ({precision}) given to the type '{}' exceeds the maximum allowed (38).", ty.to_lowercase())),
-        })
+    }
+
+    fn precision_error(&self, at: usize, precision: u64, max: u64) -> SqlError {
+        self.type_error(2750, 16, 1, format!(
+            "Column or parameter #{at}: Specified column precision {precision} is greater than the maximum precision of {max}."))
+    }
+
+    /// The precision of FLOAT. CAST takes 53 for a higher one.
+    pub(super) fn parse_float_precision(&mut self) -> Result<u64, SqlError> {
+        let precision = self.parse_type_size()?;
+        match self.body.type_place {
+            TypePlace::Column(_, at) | TypePlace::Variable(_, at) if precision > 53 => Err(self.precision_error(at, precision, 53)),
+            TypePlace::Conversion if precision > 8000 => Err(self.type_error(131, 15, 3, format!(
+                "The size ({precision}) given to the type 'float' exceeds the maximum allowed for any data type (8000)."))),
+            _ => Ok(precision),
+        }
     }
 
     pub(super) fn parse_bounded_len(&mut self, ty: &str, max: u64) -> Result<u16, SqlError> {
@@ -215,6 +244,7 @@ impl Parser<'_> {
     /// The statements of a TRY or CATCH block.
     pub(super) fn parse_scope(&mut self) -> Result<StmtList, SqlError> {
         self.body.scope.push(self.pos);
+        self.body.in_try = true;
         let body = self.parse_stmt_list(true)?;
         self.body.scope.pop();
         Ok(body)
@@ -250,18 +280,8 @@ impl Parser<'_> {
         }
     }
 
-    /// The result of a batch, with the errors that did not stop the parser.
-    pub(super) fn finish(&mut self, parsed: Result<StmtList, SqlError>) -> Result<StmtList, SqlError> {
-        let noted = self.take_noted(parsed.is_ok());
-        let error = noted.into_iter().chain(self.errors.take()).reduce(SqlError::followed_by);
-        match (parsed, error) {
-            (Ok(stmts), None) => Ok(stmts),
-            (Ok(_), Some(error)) | (Err(error), None) => Err(error),
-            (Err(last), Some(first)) => Err(first.followed_by(last)),
-        }
-    }
-
-    fn take_noted(&mut self, complete: bool) -> Option<SqlError> {
+    /// Hands over the errors that did not stop the parser.
+    pub(super) fn collect_noted(&mut self, complete: bool) {
         let mut body = std::mem::take(&mut self.body);
         for (at, label, from) in body.jumps.iter().filter(|_| complete) {
             let target = body.labels.iter().find(|(_, name, _)| name.to_lowercase() == label.to_lowercase());
@@ -273,7 +293,9 @@ impl Parser<'_> {
             };
             body.noted.insert(*at, error.with_line(self.tokens[*at].span.line));
         }
-        body.noted.into_values().reduce(SqlError::followed_by)
+        for (at, error) in body.noted {
+            self.add_noted(at, error);
+        }
     }
 }
 

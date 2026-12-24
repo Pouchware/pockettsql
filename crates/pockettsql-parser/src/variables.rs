@@ -39,6 +39,8 @@ pub(crate) struct Marks {
     pub resumes: BTreeSet<usize>,
     /// Targets by the position after their value.
     pub targets: BTreeMap<usize, (usize, u8)>,
+    /// Tokens between a syntax error and the place where the parser went on.
+    pub skipped: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,13 +81,16 @@ impl Variables {
         let (mut statement, mut segment) = (first, first);
         let mut targets = marks.targets.range(first + 1..).peekable();
         let mut resolve = |uses: &mut Vec<Use>, pos: usize| {
-            while let Some((_, &(target, state))) = targets.next_if(|(end, _)| **end <= pos) {
+            while let Some((&end, &(target, state))) = targets.next_if(|(end, _)| **end <= pos) {
                 let Some(at) = uses.iter().rposition(|u| u.position == target) else { continue };
-                uses.push(Use { role: Some(Role::Resolve { state }), ..uses[at].clone() });
+                uses.push(Use { role: Some(Role::Resolve { state }), position: end - 1, ..uses[at].clone() });
             }
         };
         for (pos, token) in tokens.iter().enumerate().skip(first) {
             resolve(&mut uses, pos);
+            if marks.skipped.iter().any(|&(from, to)| (from..to).contains(&pos)) {
+                continue;
+            }
             if marks.statements.contains(&pos) {
                 (statement, segment) = (pos, pos);
             }
@@ -107,12 +112,6 @@ impl Variables {
         Self { uses, module }
     }
 
-    /// Whether the server also reports a syntax error at `end`. After an
-    /// unresolved name it first has to accept more than three tokens.
-    pub(crate) fn hides_error_at(&self, end: usize) -> bool {
-        self.uses.last().is_some_and(|last| end <= last.position + 4)
-    }
-
     /// The compile errors of the batch as one chain. `parameters` are
     /// declared outside the text.
     pub fn check<'a>(&self, parameters: impl IntoIterator<Item = &'a str>) -> Result<(), SqlError> {
@@ -121,14 +120,24 @@ impl Variables {
 
     /// Like `check`. The flag tells that a parameter is a table.
     pub fn check_with_tables<'a>(&self, parameters: impl IntoIterator<Item = (&'a str, bool)>) -> Result<(), SqlError> {
+        self.undeclared(parameters, false).into_iter().map(|(_, error)| error).rev()
+            .reduce(|next, error| error.followed_by(next))
+            .map_or(Ok(()), |error| Err(error.in_module(self.module.clone())))
+    }
+
+    /// The compile errors with the token that each belongs to. After a syntax
+    /// error the server does not check the kinds of variables.
+    pub(crate) fn undeclared<'a>(
+        &self, parameters: impl IntoIterator<Item = (&'a str, bool)>, failed: bool,
+    ) -> Vec<(usize, SqlError)> {
         if self.uses.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let mut declared: HashMap<String, Kind> = parameters.into_iter()
             .map(|(name, table)| {
                 (name.trim_start_matches('@').name_key(), if table { Kind::Other } else { Kind::Scalar })
             }).collect();
-        let mut errors: Vec<SqlError> = Vec::new();
+        let mut errors: Vec<(usize, SqlError)> = Vec::new();
         let mut mismatch = None;
         let mut failed_segment = None;
         for statement in self.uses.chunk_by(|a, b| a.statement == b.statement) {
@@ -145,9 +154,9 @@ impl Variables {
                 };
                 if let Some(kind) = kind {
                     if declared.contains_key(&key) || pending.iter().any(|(name, _)| *name == key) {
-                        errors.push(SqlError::new(134, 15, 1, format!(
+                        errors.push((item.position, SqlError::new(134, 15, 1, format!(
                             "The variable name '@{}' has already been declared. Variable names must be unique within a query batch or stored procedure.",
-                            item.name)).with_line(item.line));
+                            item.name)).with_line(item.line)));
                     } else if item.role == Some(Role::Parameter) {
                         declared.insert(key, kind);
                     } else {
@@ -166,14 +175,14 @@ impl Variables {
                 let table = item.role == Some(Role::Source);
                 match declared.get(&key) {
                     Some(Kind::Scalar) if table =>
-                        drop(mismatch.get_or_insert_with(|| table_error(&item.name, 16, 1, item.line))),
+                        drop(mismatch.get_or_insert_with(|| (item.position, table_error(&item.name, 16, 1, item.line)))),
                     Some(Kind::Table) if !table =>
-                        drop(mismatch.get_or_insert_with(|| scalar_error(&item.name, 16, 1, item.line))),
+                        drop(mismatch.get_or_insert_with(|| (item.position, scalar_error(&item.name, 16, 1, item.line)))),
                     Some(_) => {}
                     None if failed_segment == Some(item.segment) => {}
                     None => {
                         failed_segment = Some(item.segment);
-                        errors.push(if table {
+                        errors.push((item.position, if table {
                             table_error(&item.name, 15, 2, item.line)
                         } else {
                             scalar_error(&item.name, 15, match item.role {
@@ -181,35 +190,32 @@ impl Variables {
                                 Some(Role::Resolve { state }) => state,
                                 _ => 2,
                             }, item.line)
-                        });
+                        }));
                     }
                 }
             }
             // A declaration with an unresolved initial value declares nothing.
-            if !errors[before..].iter().any(|e| e.number != 134) {
+            if !errors[before..].iter().any(|(_, e)| e.number != 134) {
                 declared.extend(pending);
             }
         }
-        let chain = errors.into_iter().chain(mismatch).collect::<Vec<_>>();
         // The kind of a variable is checked only when every name resolves.
-        let count = if chain.len() > 1 && chain[chain.len() - 1].severity == 16 { chain.len() - 1 } else { chain.len() };
-        chain.into_iter().take(count).rev().reduce(|next, mut error| {
-            error.trailing_info = Some(Box::new(next));
-            error
-        }).map_or(Ok(()), |error| Err(error.in_module(self.module.clone())))
+        if errors.is_empty() && !failed {
+            errors.extend(mismatch);
+        }
+        errors
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::parser::{parse_batches, variables_before_error};
+    use crate::parser::{batch_errors, parse_batches};
 
     fn errors(sql: &str, parameters: &[&str]) -> Vec<(i32, u8, String)> {
-        let variables = match parse_batches(sql) {
-            Ok(mut batches) => batches.remove(0).variables,
-            Err(_) => variables_before_error(sql, true).0,
+        let mut next = match parse_batches(sql) {
+            Ok(mut batches) => batches.remove(0).variables.check(parameters.iter().copied()).err(),
+            Err(_) => batch_errors(sql, true, parameters.iter().map(|name| (*name, false))),
         };
-        let mut next = variables.check(parameters.iter().copied()).err();
         std::iter::from_fn(|| {
             let mut error = next.take()?;
             next = error.trailing_info.take().map(|e| *e);

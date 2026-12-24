@@ -891,6 +891,10 @@ impl<'a> Parser<'a> {
             self.expect_kw("TABLE")?;
             let start = self.pos;
             let (columns, constraints, _) = self.parse_table_body()?;
+            if matches!(self.tokens[self.pos - 2].kind, TokenKind::Comma) {
+                self.pos -= 1;
+                return Err(self.unexpected());
+            }
             let foreign = columns.iter().any(|c| c.references.is_some())
                 || constraints.iter().any(|c| matches!(c, TableConstraint::ForeignKey { .. }));
             if foreign && let Some(at) = (start..self.pos).find(|&i| matches!(&self.tokens[i].kind,
@@ -905,16 +909,22 @@ impl<'a> Parser<'a> {
                 constraints,
             });
         }
+        // Without a sign the name can only be that of a cursor.
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Ident(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_)))
+            && let Some(Token { kind: TokenKind::Ident(option), .. }) = self.peek_n(1).cloned()
+            && !is_reserved_word(&option)
+        {
+            self.pos += 1;
+            return Err(SqlError::new(155, 15, 2, format!("'{option}' is not a recognized CURSOR option.")).with_line(self.current_line()));
+        }
         let mut decls = Vec::new();
         let mut cursor_vars = Vec::new();
         loop {
-            let name = match self.advance() {
-                Some(Token {
-                    kind: TokenKind::Var(v),
-                    ..
-                }) => v.clone(),
-                _ => return Err(self.unexpected()),
+            let Some(Token { kind: TokenKind::Var(name), .. }) = self.peek() else {
+                return Err(self.unexpected());
             };
+            let name = name.clone();
+            self.advance();
             self.mark_variable(Role::Scalar);
             let declared = self.pos - 1;
             let _ = self.eat_kw("AS");
@@ -1083,6 +1093,15 @@ impl<'a> Parser<'a> {
                 Expr::String { value, .. } => value.clone(),
                 _ => String::new(),
             };
+            let digits = value.trim_start_matches('-');
+            let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            if number && value.parse::<i32>().is_err() {
+                return Err(match option.to_ascii_uppercase().as_str() {
+                    "LOCK_TIMEOUT" => SqlError::new(102, 15, 3, "Incorrect syntax near 'LOCK_TIMEOUT'."),
+                    "DATEFIRST" => SqlError::new(2743, 16, 3, "SET DATEFIRST option requires integer parameter."),
+                    _ => SqlError::new(1080, 15, 1, format!("The integer value {value} is out of range.")),
+                }.with_line(self.current_line()));
+            }
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option,
                 value,
@@ -1429,9 +1448,10 @@ impl<'a> Parser<'a> {
         self.expect_kw("WHILE")?;
         let condition = self.parse_condition()?;
         self.body.loops += 1;
-        let body = self.parse_branch();
+        // BREAK is still in the loop after an error in its body.
+        let body = self.parse_branch()?;
         self.body.loops -= 1;
-        Ok(Stmt::While { condition, body: body? })
+        Ok(Stmt::While { condition, body })
     }
 
     fn parse_transaction_name(&mut self) -> Result<TransactionName, SqlError> {
@@ -1694,6 +1714,7 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::Eq | TokenKind::LParen | TokenKind::Star)
             )
         {
+            self.eat_tok(&TokenKind::LParen);
             return Err(self.unexpected());
         }
         let mut args = Vec::new();

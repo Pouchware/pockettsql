@@ -16,7 +16,11 @@ mod ddl;
 mod dml;
 mod expr;
 mod indexes;
+mod recovery;
 mod select;
+mod table_hints;
+use table_hints::HintedTable;
+pub use recovery::batch_errors;
 
 /// Parse a dynamic SQL signature with the same direction and type syntax
 /// as a procedure. Never interpret it as a batch of local declarations.
@@ -38,22 +42,6 @@ pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Resul
     let tokens = tokenize_with_options(input, quoted_identifier)?;
     let mut p = Parser::new(input, tokens);
     p.parse_batches().map_err(|error| error.in_module(p.module))
-}
-
-/// The variables up to a syntax error, and whether an undeclared name just
-/// before the syntax error hides it.
-pub fn variables_before_error(input: &str, quoted_identifier: bool) -> (Variables, bool) {
-    let Ok(tokens) = tokenize_with_options(input, quoted_identifier) else {
-        return Default::default();
-    };
-    let mut p = Parser::new(input, tokens);
-    if p.parse_batches().is_ok() {
-        return Default::default();
-    }
-    let end = p.pos.min(p.tokens.len());
-    let variables = Variables::collect(&p.tokens[..end], p.batch_start, &p.marks, p.module);
-    let hidden = variables.hides_error_at(end);
-    (variables, hidden)
 }
 
 /// Recover independently executable statement sources for one parsed batch.
@@ -153,8 +141,9 @@ struct Parser<'a> {
     place: Place,
     /// Whether the next statement list is a whole batch.
     batch_list: bool,
-    /// Errors that do not stop the parser.
-    errors: Option<SqlError>,
+    found: recovery::Errors,
+    /// The last statement called a procedure without EXECUTE.
+    called: bool,
     /// The module whose definition is being parsed.
     module: Option<Arc<str>>,
     /// How many CASE expressions, and functions that stand for one, are open.
@@ -178,7 +167,8 @@ impl<'a> Parser<'a> {
             batch_start: 0,
             place: Place::Nested,
             batch_list: false,
-            errors: None,
+            found: Default::default(),
+            called: false,
             module: None,
             open_cases: 0,
             column_indexes: Vec::new(),
@@ -285,7 +275,7 @@ impl<'a> Parser<'a> {
                     .with_line(t.span.line)
                 } else {
                     let near = match &t.kind {
-                        TokenKind::StringLit { value, .. } => value,
+                        TokenKind::StringLit { value, .. } | TokenKind::BracketIdent(value) | TokenKind::QuotedIdent(value) => value,
                         _ => &t.lexeme,
                     };
                     SqlError::syntax(format!("Incorrect syntax near '{near}'."), t.span.line)
@@ -393,6 +383,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt_list(&mut self, stop_on_go: bool) -> Result<StmtList, SqlError> {
         let whole_batch = std::mem::take(&mut self.batch_list);
+        let in_try = std::mem::take(&mut self.body.in_try);
         let mut stmts = StmtList::default();
         loop {
             self.skip_semicolons();
@@ -402,22 +393,28 @@ impl<'a> Parser<'a> {
             if stop_on_go && self.check_kw("GO") {
                 break;
             }
-            if self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION")
+            let stray = self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION")
                 || self.check_kw("CATCH")
-                || self.check_kw("ELSE")
-            {
+                || self.check_kw("ELSE");
+            if stray && !whole_batch {
                 break;
             }
             let before = self.pos;
             let line = self.current_line();
-            self.place = match (whole_batch, stmts.is_empty()) {
-                (false, _) => Place::Nested,
-                (true, true) => Place::First,
-                (true, false) => Place::Later,
+            // The name of a procedure hides that CREATE begins a statement.
+            let called = std::mem::take(&mut self.called);
+            self.place = match whole_batch && !called {
+                false => Place::Nested,
+                true if stmts.is_empty() && !self.has_failed() => Place::First,
+                true => Place::Later,
             };
-            stmts.push(self.parse_stmt()?, line);
-            if self.pos == before {
-                return Err(self.unexpected());
+            let parsed = if stray { Err(self.stray_word()) } else { self.parse_stmt() };
+            match parsed {
+                Ok(_) if self.pos == before => return Err(self.unexpected()),
+                Ok(stmt) => stmts.push(stmt, line),
+                // The server knows of the block only after a first word in it.
+                Err(error) if stmts.is_empty() && !whole_batch && !in_try && self.pos <= before => return Err(error),
+                Err(error) => self.recover(before, error, !whole_batch)?,
             }
         }
         Ok(stmts)
@@ -439,6 +436,7 @@ impl<'a> Parser<'a> {
         self.marks.statements.insert(self.pos);
         let place = std::mem::take(&mut self.place);
         // A procedure is called without EXECUTE only at the start.
+        self.body.first = place == Place::First;
         self.body.at_start = place == Place::First
             || self.pos.checked_sub(1).is_some_and(|before| self.tokens[before].lexeme.eq_ignore_ascii_case("AS"));
         if let Some((offset, name)) = self.module_definition() {
@@ -493,12 +491,7 @@ impl<'a> Parser<'a> {
                 if matches!(stmt, Stmt::CreateView(_) | Stmt::CreateFunction(_) | Stmt::CreateSchema { .. }) {
                     self.skip_semicolons();
                     if !self.is_eof() && !self.check_kw("GO") {
-                        let error = self.unexpected();
-                        return Err(match self.module_definition() {
-                            Some((_, name)) if matches!(stmt, Stmt::CreateView(_)) =>
-                                error.followed_by(not_first(name, self.current_line())),
-                            _ => error,
-                        });
+                        return Err(self.unexpected());
                     }
                 }
                 Ok(stmt)
@@ -506,31 +499,27 @@ impl<'a> Parser<'a> {
             Place::Later => {
                 let caller = self.module.take();
                 let line = self.tokens[start].span.line;
+                self.body.start = None;
+                self.body.misplaced = matches!(name, "CREATE FUNCTION" | "ALTER FUNCTION");
                 let stmt = self.parse_stmt_kind();
+                self.body.misplaced = false;
                 let end = self.pos.min(self.tokens.len());
                 // Only a procedure names itself and has the error at its end.
-                let mut error = if name == "CREATE/ALTER PROCEDURE" {
-                    not_first(name, self.tokens[end - 1].span.line)
+                let line = if name == "CREATE/ALTER PROCEDURE" {
+                    self.tokens[end - 1].span.line
                 } else {
                     self.module = caller;
-                    not_first(name, line)
+                    line
                 };
-                if matches!(stmt, Ok(Stmt::CreateFunction(_))) {
-                    for pair in self.tokens[start..end].windows(2) {
-                        if pair[0].lexeme.eq_ignore_ascii_case("RETURN")
-                            && (matches!(pair[1].kind, TokenKind::IntLit(_) | TokenKind::StringLit { .. } | TokenKind::LParen)
-                                || pair[1].lexeme.eq_ignore_ascii_case("NULL"))
-                        {
-                            error = error.followed_by(SqlError::new(178, 15, 1,
-                                "A RETURN statement with a return value cannot be used in this context.")
-                                .with_line(pair[0].span.line));
-                        }
-                    }
+                let at = match (&stmt, self.body.start.take()) {
+                    (_, Some(body)) if body < end => Some(body),
+                    (Ok(_), _) => Some(end - 1),
+                    // The server did not get as far as the body.
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    self.add_noted(at, not_first(name, line));
                 }
-                self.errors = Some(match self.errors.take() {
-                    Some(first) => first.followed_by(error),
-                    None => error,
-                });
                 stmt
             }
         }
@@ -933,11 +922,15 @@ impl<'a> Parser<'a> {
             let expr = if self.is_stmt_end() {
                 None
             } else {
-                if !self.body.returns_value {
-                    self.note(self.pos - 1, SqlError::new(178, 15, 1,
+                let at = self.pos - 1;
+                let constant = matches!(self.peek().map(|t| &t.kind),
+                    Some(TokenKind::IntLit(_) | TokenKind::StringLit { .. } | TokenKind::LParen)) || self.check_kw("NULL");
+                let value = self.parse_expr()?;
+                if !self.body.returns_value || self.body.misplaced && constant {
+                    self.note(at, SqlError::new(178, 15, 1,
                         "A RETURN statement with a return value cannot be used in this context."));
                 }
-                Some(self.parse_expr()?)
+                Some(value)
             };
             return Ok(Stmt::Return(expr));
         }
@@ -1163,7 +1156,9 @@ impl<'a> Parser<'a> {
             kind:
                 TokenKind::Ident(s)
                 | TokenKind::BracketIdent(s)
-                | TokenKind::QuotedIdent(s),
+                | TokenKind::QuotedIdent(s)
+                | TokenKind::TempTable(s)
+                | TokenKind::GlobalTempTable(s),
             ..
         }) = self.peek().cloned()
         {
@@ -1201,7 +1196,16 @@ impl<'a> Parser<'a> {
                         | "VALUES"
                         | "OUTPUT"
                 );
-            if self.body.at_start && !is_reserved_non_proc && !self.peek().is_some_and(|t| is_reserved_word(&t.lexeme)) {
+            let callable = !is_reserved_non_proc && !self.peek().is_some_and(|t| is_reserved_word(&t.lexeme));
+            if callable && self.body.first {
+                let call = self.parse_exec_body(true)?;
+                if !self.is_stmt_end() {
+                    return Err(self.unexpected());
+                }
+                self.called = true;
+                return Ok(Stmt::Exec(call));
+            }
+            if callable && self.body.at_start {
                 let saved = self.pos;
                 if let Ok(exec_stmt) = self.parse_exec_body(true)
                     && self.is_stmt_end()
@@ -1484,8 +1488,9 @@ impl<'a> Parser<'a> {
             let ty = match upper.as_str() {
                 "DECIMAL" | "NUMERIC" => {
                     let p = self.parse_type_size()?;
-                    let s = if self.eat_tok(&TokenKind::Comma) { self.parse_type_scale()? } else { 0 };
-                    self.check_precision(&upper, p, s)?;
+                    let scale = if self.eat_tok(&TokenKind::Comma) { Some(self.parse_type_scale()?) } else { None };
+                    let p = self.check_precision(&upper, p, scale)?;
+                    let s = scale.unwrap_or(0);
                     SqlType::fixed_decimal(p as u8, s as u8, upper == "NUMERIC")
                 }
                 "CHAR" => SqlType::Char(self.parse_bounded_len("char", 8000)?),
@@ -1516,9 +1521,7 @@ impl<'a> Parser<'a> {
                 "DATETIME2" => SqlType::DateTime2(self.parse_time_scale()?),
                 "DATETIMEOFFSET" => SqlType::DateTimeOffset(self.parse_time_scale()?),
                 "FLOAT" => {
-                    match self.parse_u16()? {
-                        0 => return Err(SqlError::new(1001, 15, 1, format!(
-                            "Line {0}: Length or precision specification 0 is invalid.", self.current_line())).with_line(self.current_line())),
+                    match self.parse_float_precision()? {
                         1..=24 => SqlType::Real,
                         _ => SqlType::Float,
                     }

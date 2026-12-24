@@ -494,9 +494,13 @@ impl<'a> Parser<'a> {
         {
             let is_parse = self.check_kw("PARSE") || self.check_kw("TRY_PARSE");
             let is_try = self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE");
+            let (function, line) = (self.tokens[self.pos].lexeme.clone(), self.current_line());
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
             let expr = Box::new(self.parse_value()?);
+            if self.check_tok(&TokenKind::RParen) {
+                return Err(SqlError::new(1035, 15, 10, format!("Incorrect syntax near '{function}', expected 'AS'.")).with_line(line));
+            }
             self.expect_kw("AS")?;
             let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
             if is_parse {
@@ -849,6 +853,8 @@ impl<'a> Parser<'a> {
                                 }));
                             } else if self.eat_tok(&TokenKind::Star) {
                                 args.push(FunctionArg::Star);
+                            } else if obj.parts.len() == 1 && self.check_kw("DEFAULT") {
+                                return Err(self.unexpected());
                             } else if self.check_kw("DEFAULT")
                                 && matches!(
                                     self.peek_n(1),
@@ -940,6 +946,10 @@ impl<'a> Parser<'a> {
                 let called_at = self.pos;
                 let obj = self.parse_object_name()?;
                 if self.eat_tok(&TokenKind::LParen) {
+                    // A name in brackets or quotation marks is no built-in function.
+                    if obj.parts.len() == 1 {
+                        return Err(self.unexpected());
+                    }
                     let fn_up = obj.table_name().to_ascii_uppercase();
                     if obj.parts.len() == 1 && fn_up == "JSON_OBJECT" {
                         let mut pairs = Vec::new();
@@ -1124,6 +1134,8 @@ impl<'a> Parser<'a> {
                                 }));
                             } else if self.eat_tok(&TokenKind::Star) {
                                 args.push(FunctionArg::Star);
+                            } else if obj.parts.len() == 1 && self.check_kw("DEFAULT") {
+                                return Err(self.unexpected());
                             } else if self.check_kw("DEFAULT")
                                 && matches!(
                                     self.peek_n(1),

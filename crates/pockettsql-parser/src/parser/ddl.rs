@@ -871,7 +871,7 @@ impl<'a> Parser<'a> {
             let columns = self.parse_ident_list()?;
             self.expect_tok(&TokenKind::RParen)?;
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_condition()?)
+                Some(self.parse_index_filter()?)
             } else {
                 None
             };
@@ -916,10 +916,14 @@ impl<'a> Parser<'a> {
                 return Err(SqlError::syntax("Incorrect syntax near 'WHERE'.", self.current_line()));
             }
             let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_condition()?)
+                Some(self.parse_index_filter()?)
             } else {
                 None
             };
+            if where_clause.as_ref().is_some_and(|filter| !super::indexes::is_index_filter(filter)) {
+                return Err(SqlError::new(10735, 15, 1, format!(
+                    "Incorrect WHERE clause for filtered index '{name}' on table '{}'.", table.display())).with_line(self.current_line()));
+            }
             let mut ignore_dup_key = false;
             let mut drop_existing = false;
             if self.eat_kw("WITH") {
@@ -1606,7 +1610,7 @@ impl<'a> Parser<'a> {
         let (mut where_clause, mut filter) = (None, None);
         if self.eat_kw("WHERE") {
             let start = self.pos;
-            where_clause = Some(self.parse_expr()?);
+            where_clause = Some(self.parse_index_filter()?);
             filter = Some(self.slice_raw(start, self.pos));
         }
         let (ignore_dup_key, data_space) = self.parse_index_constraint_tail()?;
@@ -1961,6 +1965,7 @@ impl<'a> Parser<'a> {
         };
         self.module_options("VIEW")?;
         self.expect_kw("AS")?;
+        self.body.start = Some(self.pos);
         let query = Box::new(self.parse_subquery()?.into_relation());
         let check_option = self.check_kw("WITH") && self.check_kw_at(1, "CHECK");
         if check_option {
@@ -1982,13 +1987,11 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_formal_parameters(&mut self) -> Result<Vec<ProcParam>, SqlError> {
         let mut params = Vec::new();
         loop {
-            let pname = match self.advance() {
-                Some(Token {
-                    kind: TokenKind::Var(v),
-                    ..
-                }) => v.clone(),
-                _ => return Err(self.unexpected()),
+            let Some(Token { kind: TokenKind::Var(pname), .. }) = self.peek() else {
+                return Err(self.unexpected());
             };
+            let pname = pname.clone();
+            self.advance();
             self.mark_variable(Role::Parameter);
             let _ = self.eat_kw("AS");
             let mut is_cursor = false;
@@ -2053,6 +2056,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_procedure_def(&mut self, start_tok_idx: usize, write: ModuleWrite) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.module = Some(name.table_name().into());
+        self.body.returns_value = true;
         let has_parens = self.eat_tok(&TokenKind::LParen);
         let mut params = Vec::new();
         if has_parens || matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
@@ -2066,7 +2070,7 @@ impl<'a> Parser<'a> {
         self.check_parameter_count("CREATE PROCEDURE", params.len());
         self.module_options("PROCEDURE")?;
         self.expect_kw("AS")?;
-        self.body.returns_value = true;
+        self.body.start = Some(self.pos);
         let body = if self.is_block_begin() {
             {
                 let line = self.current_line();
@@ -2092,13 +2096,11 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         if !self.check_tok(&TokenKind::RParen) {
             loop {
-                let pname = match self.advance() {
-                    Some(Token {
-                        kind: TokenKind::Var(v),
-                        ..
-                    }) => v.clone(),
-                    _ => return Err(self.unexpected()),
+                let Some(Token { kind: TokenKind::Var(pname), .. }) = self.peek() else {
+                    return Err(self.unexpected());
                 };
+                let pname = pname.clone();
+                self.advance();
                 self.mark_variable(Role::Parameter);
                 let _ = self.eat_kw("AS");
                 if self.check_kw("CURSOR") {
@@ -2141,6 +2143,7 @@ impl<'a> Parser<'a> {
         let kind = if self.eat_kw("TABLE") {
             self.module_options("FUNCTION")?;
             self.expect_kw("AS")?;
+        self.body.start = Some(self.pos);
             self.expect_kw("RETURN")?;
             let query = if self.eat_tok(&TokenKind::LParen) {
                 let q = Box::new(self.parse_subquery()?);
@@ -2163,6 +2166,7 @@ impl<'a> Parser<'a> {
             let (columns, constraints, _) = self.parse_table_body()?;
             self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
+            self.body.start = Some(self.pos);
             let body = if self.is_block_begin() {
                 {
                 let line = self.current_line();
@@ -2181,6 +2185,7 @@ impl<'a> Parser<'a> {
             let return_type = self.parse_sql_type_or_alias()?;
             null_on_null_input = self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
+            self.body.start = Some(self.pos);
             self.body.returns_value = true;
             let body = if self.is_block_begin() {
                 {
@@ -2288,6 +2293,7 @@ impl<'a> Parser<'a> {
         let _ = self.eat_not_for_replication();
         self.module_options("TRIGGER")?;
         self.expect_kw("AS")?;
+        self.body.start = Some(self.pos);
         let body = if self.is_block_begin() {
             {
                 let line = self.current_line();

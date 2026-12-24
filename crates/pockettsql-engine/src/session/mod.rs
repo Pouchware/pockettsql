@@ -1284,14 +1284,7 @@ impl Session {
         &self, sql: &str, parameters: impl IntoIterator<Item = (&'a str, bool)>,
     ) -> Result<ParsedBatchEntry, SqlError> {
         self.parse_cached(sql).map_err(|error| {
-            let (variables, hidden) = pockettsql_parser::variables_before_error(sql, self.quoted_identifier);
-            match variables.check_with_tables(parameters) {
-                Ok(()) => error,
-                Err(undeclared) if hidden => undeclared,
-                Err(undeclared) if error.number == 111 && undeclared.shown_line() >= error.shown_line() =>
-                    error.followed_by(undeclared),
-                Err(undeclared) => undeclared.followed_by(error),
-            }
+            pockettsql_parser::batch_errors(sql, self.quoted_identifier, parameters).unwrap_or(error)
         })
     }
 

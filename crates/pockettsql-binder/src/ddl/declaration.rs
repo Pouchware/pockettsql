@@ -2,7 +2,7 @@
 //! it compiles the batch, so no statement of the batch runs.
 use pockettsql_types::collation::Name;
 use super::*;
-use pockettsql_parser::{Expr, InlineIndex, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList, VarDecl};
+use pockettsql_parser::{CreateFunctionStmt, Expr, InlineIndex, FunctionKind, InsertSource, InsertStmt, MergeWhen, SelectItem, SetExpr, Stmt, StmtList, VarDecl};
 use pockettsql_types::message;
 
 /// Tells whether a table exists. The server compiles a statement on a missing
@@ -72,7 +72,13 @@ fn check_variables<'a>(stmt: &'a Stmt, refused: &mut Vec<&'a VarDecl>) -> Result
 pub fn check_statement(stmt: &Stmt, exists: Exists<'_>) -> Result<(), SqlError> {
     match stmt {
         Stmt::CreateTable(table) => check_table(table),
-        Stmt::DeclareTable { name, columns, constraints } => check_indexes(&ObjectName::single(name.as_str()), columns, constraints),
+        Stmt::DeclareTable { name, columns, constraints } => {
+            check_columns_size(&format!("@{}", name.trim_start_matches('@')), columns)?;
+            check_indexes(&ObjectName::single(name.as_str()), columns, constraints)
+        }
+        Stmt::CreateTypeTable { name, columns, .. } => check_columns_size(name.table_name(), columns),
+        Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::MultiStatementTable { return_var, columns, .. }, .. }) =>
+            check_columns_size(&format!("@{}", return_var.trim_start_matches('@')), columns),
         Stmt::Declare(variables) if variables.iter().any(|v| matches!(v.sql_type, SqlType::Text | SqlType::NText | SqlType::Image)) =>
             Err(SqlError::new(2739, 16, 1, "The text, ntext, and image data types are invalid for local variables.")),
         Stmt::CreateIndex(index) => check_index(index),
@@ -215,6 +221,10 @@ pub fn check_indexes(
         check_index(index)?;
     }
     Ok(())
+}
+
+pub(super) fn check_columns_size(table: &str, columns: &[ColumnDef]) -> Result<(), SqlError> {
+    super::check_row_size(table, columns.iter().filter(|c| c.computed_expr.is_none() && !c.is_sparse).map(|c| &c.sql_type))
 }
 
 pub(super) fn check_table(stmt: &CreateTableStmt) -> Result<(), SqlError> {

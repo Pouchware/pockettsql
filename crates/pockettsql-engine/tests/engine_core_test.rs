@@ -979,9 +979,9 @@ fn engine_insert_and_delete_table_hints() {
             r#"
             CREATE TABLE dbo.HintTbl (Id INT PRIMARY KEY, Val NVARCHAR(20) NOT NULL);
             INSERT INTO dbo.HintTbl WITH (ROWLOCK) (Id, Val) (SELECT 1, N'a');
-            INSERT TOP (1) INTO dbo.HintTbl WITH (ROWLOCK, READPAST) (Id, Val) VALUES (2, N'b');
+            INSERT TOP (1) INTO dbo.HintTbl WITH (ROWLOCK, UPDLOCK) (Id, Val) VALUES (2, N'b');
             DELETE TOP (1) FROM dbo.HintTbl WITH (ROWLOCK, READPAST) WHERE Id = 1;
-            DELETE FROM dbo.HintTbl (NOLOCK) WHERE Id = 999;
+            DELETE FROM dbo.HintTbl WITH (TABLOCK) WHERE Id = 999;
             SELECT Id, Val FROM dbo.HintTbl ORDER BY Id;
             "#,
         )

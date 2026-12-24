@@ -1224,3 +1224,108 @@ fn computed_text_of_a_join_has_the_order_of_its_inputs() {
         assert_eq!(trace(&mut s, &sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn the_text_after_a_syntax_error_is_checked() {
+    let errors = |sql: &str| {
+        let mut next = session().execute_batch(sql).err();
+        std::iter::from_fn(|| {
+            let mut error = next.take()?;
+            next = error.trailing_info.take().map(|e| *e);
+            Some(error.number)
+        }).collect::<Vec<_>>()
+    };
+    for (sql, expected) in [
+        ("SELECT 1) SELECT 2)", &[102][..]),
+        ("SELECT 1) SELECT 2, 3)", &[102, 102]),
+        ("SELECT 1 + SELECT 2 + SELECT 3 +", &[156, 156, 102]),
+        ("SELECT 1 + CREATE PROC p AS SELECT 1", &[156, 111]),
+        ("SELECT 1 CREATE PROC p AS SELECT 1) SELECT 2 SELECT 3 +", &[111, 102]),
+        ("SELECT 1 CREATE PROC p AS )", &[102]),
+        ("SELECT FROM t CREATE FUNCTION f() RETURNS int AS BEGIN RETURN 1 END", &[156, 111, 178]),
+        ("foo bar baz CREATE VIEW v AS SELECT 1 a", &[102, 111]),
+        ("# x CREATE PROC p AS SELECT 1", &[156]),
+        ("IF 1=1 BEGIN SELECT 1) SELECT 2 END SELECT 3)", &[102, 102]),
+        ("BEGIN ) SELECT 1 a END", &[102, 102]),
+        ("BEGIN SELECT + ) SELECT 1 a, 2 b END", &[102]),
+        ("DECLARE @a int = ) SELECT @a", &[102, 137]),
+        ("DECLARE @a int SELECT 1) SELECT @a, @b", &[102, 137]),
+        ("SELECT @a) SELECT @b", &[137, 137]),
+        ("PRINT @u PRINT 1 +", &[137, 102]),
+        ("SELECT 1) WITH a AS (SELECT 1 b) SELECT * FROM a )", &[102, 319, 102]),
+        ("SELECT 1) BREAK", &[102, 135]),
+        ("SELECT 1) SELECT 'abc", &[102, 105]),
+        ("SELECT 1 + /* x", &[113, 102]),
+        ("DECLARE x int SELECT 2 +", &[155, 102]),
+        ("DECLARE @a decimal(50,1)", &[2717]),
+        ("DECLARE @a float(60)", &[2750]),
+        ("CREATE TABLE t(a decimal(50,60))", &[183]),
+    ] {
+        assert_eq!(errors(sql), expected, "{sql}");
+    }
+    compare(&[("SELECT SQL_VARIANT_PROPERTY(CAST(1 AS decimal(50)), 'Precision')", "38"), ("CREATE TABLE #1(a int) INSERT #1 VALUES(1) SELECT a # FROM #1", "1")]);
+}
+
+#[test]
+fn table_hints_have_a_grammar_and_can_conflict() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int PRIMARY KEY, b int)");
+    for (sql, expected) in [
+        ("SELECT * FROM t WITH (NOLOCK, NOWAIT)", ""),
+        ("SELECT * FROM t (NOLOCK) x JOIN t y WITH (UPDLOCK HOLDLOCK) ON 1 = 0", ""),
+        ("SELECT * FROM t WITH (INDEX (1), FORCESEEK (1 (a)))", ""),
+        ("UPDATE x SET b = 1 FROM t x WITH (NOLOCK)", ""),
+        ("SELECT * FROM t WITH (foo)", "E321.1"),
+        ("SELECT * FROM t WITH ()", "E102.1"),
+        ("SELECT * FROM t WITH (NOLOCK,)", "E102.1"),
+        ("SELECT * FROM t WITH (NOLOCK, ROWLOCK, foo)", "E1047.1"),
+        ("SELECT * FROM t WITH (TABLOCK, PAGLOCK)", "E1047.1"),
+        ("SELECT * FROM t WITH (HOLDLOCK, READCOMMITTED)", "E1047.1"),
+        ("UPDATE t WITH (NOLOCK) SET b = 1", "E1065.1"),
+        ("DELETE t WITH (FORCESEEK)", "E10724.1"),
+        ("INSERT t WITH (READPAST) VALUES (1, 1)", "E4102.1"),
+        ("DELETE FROM t (NOLOCK)", "E102.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_row_has_to_fit_in_a_page() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("CREATE TABLE r1 (a char(8000), b char(53))", ""),
+        ("CREATE TABLE r2 (a char(8000), b char(54))", "E1701.1"),
+        ("CREATE TABLE #r (a nchar(4000), b nchar(100))", "E1701.1"),
+        ("DECLARE @t TABLE (a char(8000), b char(100))", "E1701.1"),
+        ("CREATE TYPE ry AS TABLE (a char(8000), b char(100))", "E1701.1"),
+        ("ALTER TABLE r1 ADD c int", "E1701.1"),
+        ("ALTER TABLE r1 ADD c varchar(100)", ""),
+        ("BEGIN TRY CREATE TABLE r2 (a char(8000), b char(100)) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH", "1701"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn words_that_only_some_places_take() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, b int)");
+    for (sql, expected) in [
+        ("SELECT [abs](1)", "E102.1"),
+        ("SELECT abs(default)", "E156.1"),
+        ("SELECT CAST(1)", "E1035.10"),
+        ("SELECT 1 a FOR XML PATH(NULL)", "E156.1"),
+        ("SELECT 1 a FOR JSON PATH, ROOT()", "E102.1"),
+        ("SELECT * FROM t UNPIVOT (v FOR n IN (a, b))", "E102.1"),
+        ("INSERT t VALUES ()", "E102.1"),
+        ("CREATE INDEX i ON t (a) WHERE a BETWEEN 1 AND 2", "E156.1"),
+        ("CREATE INDEX i ON t (a) WHERE a = 1 OR a = 2", "E156.1"),
+        ("CREATE INDEX i ON t (a) WHERE a = b", "E10735.1"),
+        ("CREATE INDEX i ON t (a) WHERE a IS NOT NULL AND b IN (1, 2)", ""),
+        ("SET LOCK_TIMEOUT 2147483648", "E102.3"),
+        ("SET ROWCOUNT 2147483648", "E1080.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

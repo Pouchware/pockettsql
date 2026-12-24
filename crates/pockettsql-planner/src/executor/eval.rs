@@ -272,10 +272,12 @@ pub fn eval_expr(
             if v.is_null() {
                 return Ok(SqlValue::Null);
             }
-            let collation = schema.col_collation(expr);
+            // Each side of the comparison can have the collation, not only the value.
+            let to_low = schema.comparison_collation(expr, low);
+            let to_high = schema.comparison_collation(expr, high);
             // One bound is enough to know that the value lies outside.
-            let outside = !l.is_null() && compare_sql_values(&v, &l, collation)? == Ordering::Less
-                || !h.is_null() && compare_sql_values(&v, &h, collation)? == Ordering::Greater;
+            let outside = !l.is_null() && compare_sql_values(&v, &l, to_low)? == Ordering::Less
+                || !h.is_null() && compare_sql_values(&v, &h, to_high)? == Ordering::Greater;
             if !outside && (l.is_null() || h.is_null()) {
                 return Ok(SqlValue::Null);
             }
@@ -290,13 +292,12 @@ pub fn eval_expr(
             if v.is_null() {
                 return Ok(SqlValue::Null);
             }
-            let collation = schema.col_collation(expr);
             let mut saw_null = false;
             for item in list {
                 let iv = eval_expr(item, row, schema, vars)?;
                 if iv.is_null() {
                     saw_null = true;
-                } else if compare_sql_values(&v, &iv, collation)? == Ordering::Equal {
+                } else if compare_sql_values(&v, &iv, schema.comparison_collation(expr, item))? == Ordering::Equal {
                     return Ok(SqlValue::Bit(!*negated));
                 }
             }
@@ -339,10 +340,9 @@ pub fn eval_expr(
             if let Some(op_expr) = operand {
                 let ov = eval_expr(op_expr, row, schema, vars)?;
                 if !ov.is_null() {
-                    let collation = schema.col_collation(op_expr);
                     for (w, t) in when_clauses {
                         let wv = eval_expr(w, row, schema, vars)?;
-                        if !wv.is_null() && compare_sql_values(&ov, &wv, collation)? == Ordering::Equal {
+                        if !wv.is_null() && compare_sql_values(&ov, &wv, schema.comparison_collation(op_expr, w))? == Ordering::Equal {
                             return eval_expr(t, row, schema, vars);
                         }
                     }

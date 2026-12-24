@@ -1142,3 +1142,22 @@ fn a_caught_constraint_error_reports_no_rows() {
         assert_eq!(counts, 1, "{sql}");
     }
 }
+
+/// A join has its own evaluator, and computed text has no collation of a column there.
+#[test]
+fn computed_text_of_a_join_has_the_order_of_its_inputs() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE c (id int PRIMARY KEY, city nvarchar(20), v varchar(20), t varchar(20) COLLATE Turkish_CI_AS);
+        INSERT c VALUES (1, N'İzmir', 'a-b', 'x'), (2, N'Köln', 'ab', 'y'), (3, N'zed', 'a c', 'z'), (4, N'ızgara', 'z', 'w')");
+    let from = "FROM c a FULL JOIN c d ON a.id = d.id LEFT JOIN c e ON e.id = d.id";
+    for (sql, expected) in [
+        (format!("SELECT a.id {from} WHERE 'open' BETWEEN 'a' AND a.city"), "3"),
+        (format!("SELECT a.id {from} WHERE 'OPEN' NOT BETWEEN 'a' AND a.city ORDER BY 1"), "1;2;4"),
+        (format!("SELECT a.id {from} ORDER BY IIF(a.id > 2, a.city, d.city)"), "4;1;2;3"),
+        (format!("SELECT MIN(a.id) {from} GROUP BY UPPER(a.city) ORDER BY UPPER(a.city)"), "4;1;2;3"),
+        (format!("SELECT MAX(CASE WHEN a.id > 2 THEN a.city ELSE d.city END) {from}"), "zed"),
+        (format!("SELECT COUNT(*) {from} JOIN c f ON UPPER(a.t) = f.v"), "E468"),
+    ] {
+        assert_eq!(trace(&mut s, &sql), expected, "{sql}");
+    }
+}

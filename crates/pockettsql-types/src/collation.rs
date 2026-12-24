@@ -110,6 +110,11 @@ impl Collation {
         if is_national(ty) { Self::known(self.info, true) } else { self }
     }
 
+    /// The same collation with the rules of `nvarchar` or of `varchar`.
+    pub fn with_national(self, national: bool) -> Self {
+        Self::known(self.info, national)
+    }
+
     pub fn supplementary_characters(self) -> bool {
         self.info.utf8 || ["_SC", "_140_", "_160_"].iter().any(|part| self.info.name.contains(part))
     }

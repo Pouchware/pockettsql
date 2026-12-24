@@ -75,8 +75,60 @@ impl RowSchema {
     }
 
     pub fn comparison_collation(&self, left: &Expr, right: &Expr) -> Collation {
-        self.collation_slot(left).or_else(|| self.collation_slot(right))
-            .map_or_else(Collation::of_database, |i| self.cols[i].collation)
+        self.collation_of(&[left, right])
+    }
+
+    /// A column gives its collation. Without one, the text has that of the
+    /// database. One `nvarchar` value gives all of them its order.
+    fn collation_of(&self, values: &[&Expr]) -> Collation {
+        let mut found = None;
+        let mut national = false;
+        for value in values {
+            self.add_text(value, &mut found, &mut national);
+        }
+        found.unwrap_or_else(Collation::of_database).with_national(national)
+    }
+
+    fn add_text(&self, expr: &Expr, found: &mut Option<Collation>, national: &mut bool) {
+        let is_national = |ty: &SqlType| matches!(ty, SqlType::NChar(_) | SqlType::NVarChar(_));
+        if let Some(slot) = self.resolve_slot(expr) {
+            let column = &self.cols[slot];
+            if column.sql_type.is_string() {
+                found.get_or_insert(column.collation);
+                *national |= is_national(&column.sql_type);
+            }
+            return;
+        }
+        match expr {
+            Expr::String { is_unicode, .. } => *national |= is_unicode,
+            Expr::Cast { expr, sql_type, .. } | Expr::Convert { expr, sql_type, .. } if sql_type.is_string() => {
+                self.add_text(expr, found, &mut false);
+                *national |= is_national(sql_type);
+            }
+            Expr::Case { when_clauses, else_clause, .. } => {
+                for value in when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref()) {
+                    self.add_text(value, found, national);
+                }
+            }
+            Expr::FunctionCall { name, args, .. } => {
+                let is = |names: &[&str]| names.iter().any(|f| name.table_name().eq_ignore_ascii_case(f));
+                let values = if is(&["COALESCE", "ISNULL"]) {
+                    &args[..]
+                } else if is(&["IIF"]) {
+                    args.get(1..).unwrap_or_default()
+                } else {
+                    let input = pockettsql_binder::expr::text_source(expr);
+                    if !std::ptr::eq(input, expr) {
+                        self.add_text(input, found, national);
+                    }
+                    return;
+                };
+                for value in values {
+                    if let FunctionArg::Expr(value) = value { self.add_text(value, found, national) }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn aggregate_collation(&self, kind: &AggFuncKind) -> Collation {
@@ -89,16 +141,8 @@ impl RowSchema {
         }
     }
 
-    // A computed value can inherit its input's collation without being
-    // interchangeable with the input slot for evaluation or indexing.
-    fn collation_slot(&self, expr: &Expr) -> Option<usize> {
-        self.resolve_slot(pockettsql_binder::expr::text_source(expr))
-    }
-
     pub fn col_collation(&self, expr: &Expr) -> Collation {
-        self.collation_slot(expr)
-            .map(|i| self.cols[i].collation)
-            .unwrap_or_default()
+        self.resolve_slot(expr).map_or_else(|| self.collation_of(&[expr]), |i| self.cols[i].collation)
     }
 
     pub fn len(&self) -> usize {

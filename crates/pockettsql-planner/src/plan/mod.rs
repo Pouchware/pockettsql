@@ -174,6 +174,19 @@ impl RelScanSpec {
         }
     }
 
+    /// The columns of the table, before the plan knows which of them it needs.
+    pub(super) fn every_column(&self) -> Vec<RowColMeta> {
+        self.table_meta.columns.iter().map(|column| RowColMeta {
+            rel_idx: self.rel_idx,
+            alias_lower: self.alias_lower.clone(),
+            col_name: column.name.clone(),
+            col_lower: column.name.to_ascii_lowercase(),
+            sql_type: column.sql_type.clone(),
+            nullable: column.nullable,
+            collation: crate::stats::column_collation(column),
+        }).collect()
+    }
+
     pub fn row_schema(&self) -> Vec<RowColMeta> {
         self.needed_cols
             .iter()
@@ -420,7 +433,7 @@ impl PhysicalPlan {
             PhysicalPlan::SeqScan { rel, .. }
             | PhysicalPlan::ParallelSeqScan { rel, .. }
             | PhysicalPlan::IndexSeek { rel, .. } => rel.row_schema(),
-            PhysicalPlan::MinMaxIndexAgg { targets, .. } => targets
+            PhysicalPlan::MinMaxIndexAgg { targets, rel, .. } => targets
                 .iter()
                 .map(|t| RowColMeta {
                     rel_idx: usize::MAX,
@@ -429,7 +442,8 @@ impl PhysicalPlan {
                     col_lower: t.agg_key.to_ascii_lowercase(),
                     sql_type: t.sql_type.clone(),
                     nullable: true,
-                    collation: Collation::default(),
+                    collation: rel.table_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&t.col_name))
+                        .map(crate::stats::column_collation).unwrap_or_default(),
                 })
                 .collect(),
             PhysicalPlan::Filter { child, .. }

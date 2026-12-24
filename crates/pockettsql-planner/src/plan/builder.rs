@@ -586,7 +586,7 @@ pub(super) fn build_plan_internal(
                 col_lower: format!("__gb_{gi}"),
                 sql_type: ty,
                 nullable,
-                collation: Collation::default(),
+                collation: RowSchema::from_vec(rels.iter().flat_map(RelScanSpec::every_column).collect()).col_collation(&can),
             },
         };
         group_by_can.push(can);

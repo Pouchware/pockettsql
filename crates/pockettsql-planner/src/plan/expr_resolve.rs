@@ -1,3 +1,4 @@
+use pockettsql_binder::expr::text_source;
 use super::*;
 
 pub fn expr_is_supported(expr: &Expr) -> bool {
@@ -484,7 +485,7 @@ pub(super) fn resolve_and_canonicalize_expr(
             return matches!(national, Expr::CompoundIdent(_)) && matches!(other, Expr::String { .. } | Expr::Var(_));
         }
         if l.is_string() && r.is_string()
-            && let (Some((_, left)), Some((_, right))) = (projection_origin(a, rels), projection_origin(b, rels))
+            && let (Some((_, left)), Some((_, right))) = (projection_origin(text_source(a), rels), projection_origin(text_source(b), rels))
         {
             // Distinct column collations need binder precedence checks.
             let name = |c: &pockettsql_catalog::ColumnCatalogMeta|

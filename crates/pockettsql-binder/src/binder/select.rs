@@ -1200,18 +1200,19 @@ fn with_rows(having: Option<&Expr>) -> Expr {
 }
 
 /// `SELECT x.*` in a subquery can name a table of a query around it.
-fn with_outer_stars(q: &QuerySpec, outer: &[ScopeColumn]) -> Option<QuerySpec> {
-    if outer.is_empty() || !q.projection.iter().any(|item| matches!(item, SelectItem::QualifiedWildcard(_))) {
+fn with_outer_stars(q: &QuerySpec, ctx: &BindContext<'_>) -> Option<QuerySpec> {
+    if ctx.outer_scope.is_empty() || !q.projection.iter().any(|item| matches!(item, SelectItem::QualifiedWildcard(_))) {
         return None;
     }
     let own = |name: &str| q.from.iter().flat_map(TableRef::relations).any(|relation| match relation {
-        TableFactor::TableFunction { name: function, alias: None, .. } => function.table_name().same_name(name),
+        TableFactor::TableFunction { name: function, alias, .. } =>
+            alias.as_deref().unwrap_or(function.table_name()).same_name(name),
         other => relation_name(other, false).same_name(name),
     });
     let mut found = false;
     let projection = q.projection.iter().flat_map(|item| {
         let columns = match item {
-            SelectItem::QualifiedWildcard(name) if !own(name.table_name()) => outer_columns(name.table_name(), outer),
+            SelectItem::QualifiedWildcard(name) if !own(name.table_name()) => outer_columns(name.table_name(), ctx),
             _ => Vec::new(),
         };
         if columns.is_empty() {
@@ -1224,11 +1225,16 @@ fn with_outer_stars(q: &QuerySpec, outer: &[ScopeColumn]) -> Option<QuerySpec> {
 }
 
 /// The columns of the nearest table with this name.
-fn outer_columns(table: &str, outer: &[ScopeColumn]) -> Vec<SelectItem> {
-    let named = |column: &ScopeColumn| column.qualifier.as_deref().is_some_and(|own| own.same_name(table));
-    let mut seen = std::collections::HashSet::new();
-    outer.iter().skip_while(|column| !named(column))
-        .take_while(|column| named(column) && seen.insert(column.display_name.name_key()))
+fn outer_columns(table: &str, ctx: &BindContext<'_>) -> Vec<SelectItem> {
+    let named = |column: &&ScopeColumn| column.qualifier.as_deref().is_some_and(|own| own.same_name(table));
+    // The nearest level comes first, as for the name of a column.
+    let mut rest = ctx.outer_scope.as_slice();
+    let level = ctx.outer_widths.iter().rev().find_map(|width| {
+        let (level, outer) = rest.split_at((*width).min(rest.len()));
+        rest = outer;
+        level.iter().any(|column| named(&column)).then_some(level)
+    });
+    level.unwrap_or_default().iter().filter(named)
         .filter(|column| !column.hidden)
         .map(|column| SelectItem::Expr {
             expr: Expr::CompoundIdent(vec![table.to_owned(), column.display_name.clone()]),
@@ -1242,7 +1248,7 @@ fn lower_query_spec(
     outer_order_by: &[OrderByExpr],
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
-    if let Some(query) = with_outer_stars(q, &ctx.outer_scope) {
+    if let Some(query) = with_outer_stars(q, ctx) {
         return lower_query_spec(&query, ctx, outer_order_by, rank_page);
     }
     if q.group_all && let Some((query, order)) = grouping::with_empty_groups(q, outer_order_by, ctx)? {
@@ -2049,7 +2055,7 @@ fn lower_group_branch(
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
-            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.sort_key()?.sql);
+            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.group_key()?.sql);
         }
         groups = gs.join(", ");
         sql.push_str(&format!(" GROUP BY {groups}"));

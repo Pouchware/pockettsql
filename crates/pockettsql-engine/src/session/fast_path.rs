@@ -1,4 +1,5 @@
 use pockettsql_types::collation::Name;
+use super::inline_budget::InlineBudget;
 use super::*;
 use pockettsql_binder::lower::storage_text;
 
@@ -397,6 +398,7 @@ impl Session {
                         colmeta_wire: std::sync::OnceLock::new(),
                         colmeta_ce_wire: std::sync::OnceLock::new(),
                         parallel_agg,
+                        slow: false.into(),
                     })))
                 })();
 
@@ -442,6 +444,9 @@ impl Session {
             None
         };
         let cached = &self.local_plan_l1[l1_idx].plan;
+        if cached.slow.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         // DDL can win between initial admission and gate acquisition.
         if self.instance.lock_manager.has_holders()
             || self.db_schema_ver.load(Ordering::Acquire) != cur_ver
@@ -537,6 +542,7 @@ impl Session {
             return sink.take_error().map_or(Ok(None), Err);
         }
         let mut row_count = 0u64;
+        let budget = InlineBudget::start(&self.conn);
         loop {
             let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
             if rc == rusqlite::ffi::SQLITE_ROW {
@@ -559,6 +565,10 @@ impl Session {
             } else {
                 let error = raw_sqlite_error(&self.conn, rc);
                 drop(guard);
+                if budget.spent() {
+                    plan.slow.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
                 if row_count == 0 && is_storage_lock(&error) {
                     return Ok(None);
                 }
@@ -566,6 +576,7 @@ impl Session {
             }
         }
         drop(guard);
+        drop(budget);
 
         self.rowcount = row_count as i32;
         if let Some(started_at) = started {
@@ -988,6 +999,7 @@ impl Session {
                         allow_write_coordinator,
                         tds_cur_cmd,
                         qs_entry,
+                        slow: false.into(),
                     })))
                 })();
 
@@ -1024,6 +1036,9 @@ impl Session {
         };
 
         let cached = &self.local_write_l1[l1_idx].plan;
+        if cached.slow.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Some(bindings) = compiled_arguments(
             cached.declarations.as_deref(), &cached.unused_params, rpc_args, pdef_trimmed, sql,
         )? else {
@@ -1189,10 +1204,17 @@ impl Session {
             }
         }
 
+        let budget = InlineBudget::start(&self.conn);
         let rc = unsafe { pockettsql_catalog::writer::finish_write(raw_stmt) };
         if rc != rusqlite::ffi::SQLITE_DONE {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
+            // SQLite has undone the whole statement.
+            if budget.spent() {
+                plan.slow.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+            drop(budget);
             // The general path knows the target and names the foreign key.
             // It also keeps the identity value of the row that failed.
             if is_storage_lock(&error) || foreign_key_errors::is_foreign_key_failure(&error)

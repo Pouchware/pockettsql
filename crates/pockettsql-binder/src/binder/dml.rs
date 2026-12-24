@@ -1043,7 +1043,7 @@ fn lower_output_clause(
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 if let SelectItem::QualifiedWildcard(q) = item
-                    && (target_qual.is_some_and(|target| target.same_name(q.table_name()))
+                    && (target_qual.is_some_and(|target| target.same_name(q.table_name()) && !["inserted", "deleted"].iter().any(|row| target.same_name(row)))
                         || !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.same_name(q.table_name()))))
                 {
                     return Err(SqlError::unknown_prefix(&q.display()));

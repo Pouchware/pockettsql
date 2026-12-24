@@ -4933,7 +4933,8 @@ Measured on SQL Server 2022.
   read a table with the same name or alias as a table of its caller. Each argument
   still belongs to the caller: `FROM t CROSS APPLY f(t.a)`.
 - `x.*` in a subquery can name a table of a query around it, as in
-  `CROSS APPLY (SELECT x.*)` and `(SELECT x.* FOR JSON PATH)`. A name that no table
+  `CROSS APPLY (SELECT x.*)` and `(SELECT x.* FOR JSON PATH)`. The nearest query with
+  that name counts. A name that no table
   has gives 107, after 208 for a table that does not exist.
 - A scalar function whose body has a query can stand in an aggregate, in GROUP BY and
   in a default, a CHECK or a computed column, where a query itself cannot.
@@ -4949,7 +4950,21 @@ Measured on SQL Server 2022.
 Known differences: several names that do not resolve in nested queries of one statement
 give one error instead of one for each; an unqualified column inside a subquery that is
 itself the argument of an inline function can bind to a table of the body; `deleted.rn`
-of a CTE with ROW_NUMBER shows the number before the DELETE.
+of a CTE with ROW_NUMBER shows the number before the DELETE. An error of a module that
+is used more than once in a statement is shown once.
+
+`varbinary` values that differ only in zeros at the end (`0x41` and `0x4100`) are equal in
+comparisons, joins, GROUP BY, PARTITION BY and COUNT(DISTINCT). SELECT DISTINCT, UNION,
+INTERSECT, EXCEPT, RANK and UNIQUE or PRIMARY KEY still take them as different values,
+where SQL Server takes them as equal.
+
+## Cancellation of single statements
+
+A batch of one SELECT, INSERT, UPDATE or DELETE can run on the thread of its connection,
+which does not read the attention of the client in that time. Such a statement stops
+after 50 ms and starts again on the general path, where a command timeout or a cancel
+ends it, undoes its changes and leaves the connection open. Writes that go through the
+group commit of a database on disk do not have this limit.
 
 ## Table hints, row size and names of functions
 

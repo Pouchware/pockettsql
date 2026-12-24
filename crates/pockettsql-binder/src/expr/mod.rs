@@ -62,6 +62,16 @@ impl BoundExpr {
         Ok(self.with_key_collation())
     }
 
+    /// The key of GROUP BY or PARTITION BY: also binary values that differ only
+    /// in the zeros at the end are equal.
+    pub(crate) fn group_key(self) -> Result<Self, SqlError> {
+        let mut key = self.sort_key()?;
+        if matches!(key.sql_type, SqlType::VarBinary(_)) {
+            key.sql = format!("tsql_bin_key({})", key.sql);
+        }
+        Ok(key)
+    }
+
     /// Computed keys cannot inherit comparison semantics from a declaration.
     /// Collation preserves the original value, including its time zone offset.
     pub(crate) fn with_key_collation(mut self) -> Self {

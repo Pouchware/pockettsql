@@ -49,6 +49,7 @@ use crate::engine::{
 };
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
+mod inline_budget;
 mod cascades;
 mod catalog_scope;
 mod dml_triggers;

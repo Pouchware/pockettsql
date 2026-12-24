@@ -1441,3 +1441,36 @@ fn a_function_with_a_query_can_stand_where_a_query_cannot() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_star_of_an_outer_table_means_the_nearest_table_of_that_name() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE a (id int, x int); INSERT a VALUES (1, 7), (2, 8)");
+    run(&mut s, "CREATE VIEW v AS SELECT q.n id FROM (SELECT t.id n FROM a t) q CROSS APPLY (SELECT q.*) w");
+    run(&mut s, "CREATE FUNCTION f (@i int) RETURNS TABLE AS RETURN SELECT @i + 100 AS n");
+    for (sql, expected) in [
+        ("SELECT (SELECT MIN(v.id) FROM v) FROM v q", "1;1"),
+        ("SELECT q.x, (SELECT SUM(w.n) FROM (SELECT t.id n FROM a t) q CROSS APPLY (SELECT q.*) w) FROM a q ORDER BY 1", "7 3;8 3"),
+        ("SELECT q.x, (SELECT SUM(w.x) FROM a t CROSS APPLY (SELECT q.*) w) FROM a q ORDER BY 1", "7 14;8 16"),
+        ("SELECT q.x, w.* FROM a q CROSS APPLY (SELECT TOP 1 q.* FROM f(q.id) q) w ORDER BY 1", "7 101;8 102"),
+        ("SELECT q.x FROM a q WHERE EXISTS (SELECT q.* FROM f(1) q WHERE q.n = 101) ORDER BY 1", "7;8"),
+        ("CREATE TABLE inserted (n int); INSERT inserted OUTPUT inserted.* VALUES (5)", "5"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn zeros_at_the_end_of_a_binary_do_not_make_a_group_and_are_not_lost() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int, b varbinary(8)); INSERT t VALUES (1, 0x41), (2, 0x4100), (3, 0x42)");
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM t GROUP BY b ORDER BY 1", "1;2"),
+        ("SELECT COUNT(DISTINCT b), COUNT(b) FROM t", "2 3"),
+        ("SELECT id, COUNT(*) OVER (PARTITION BY b) FROM t ORDER BY id", "1 2;2 2;3 1"),
+        ("DECLARE @a binary(4) = 0x0102; SELECT DATALENGTH(NULLIF(@a, 0x41)), DATALENGTH(NULLIF(b, 0x01)) FROM t WHERE id = 2", "4 2"),
+        ("DECLARE @a binary(4) = 0x0102; SELECT ISNULL(DATALENGTH(NULLIF(@a, 0x0102)), -1)", "-1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

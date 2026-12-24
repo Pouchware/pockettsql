@@ -599,6 +599,9 @@ fn lower_call_body(
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
                 } else if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
                     let mut key = be.with_key_collation();
+                    if matches!(fn_upper.as_str(), "COUNT" | "COUNT_BIG") && matches!(key.sql_type, SqlType::VarBinary(_)) {
+                        key.sql = format!("tsql_bin_key({})", key.sql);
+                    }
                     key.sql.push_str(&unicode_order_suffix(&key.sql_type, projected_collation(e, ctx)));
                     key
                 } else {
@@ -843,8 +846,8 @@ fn lower_call_body(
             }).collect::<Vec<_>>();
             super::check_all_compared(plain_arguments(args), &keys)?;
             comparison_keys(&mut keys, coll, ctx)?;
-            // Return the original value, preserving leading zeros and the first type.
-            let sql = if keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
+            // Return the original value and not its key, which has no zeros at the end of a binary.
+            let sql = if keys[0].sql != arg_sqls[0] || keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
                 format!("CASE WHEN ({}) = ({}) THEN NULL ELSE {} END", keys[0].sql, keys[1].sql, arg_sqls[0])
             } else {
                 format!("NULLIF({}, {})", keys[0].sql, keys[1].sql)
@@ -2487,7 +2490,7 @@ fn lower_call_body(
         if !resolved_w.partition_by.is_empty() {
             let mut p_sqls = Vec::new();
             for p in &resolved_w.partition_by {
-                p_sqls.push(lower_expr(p, ctx, scope)?.sort_key()?.sql);
+                p_sqls.push(lower_expr(p, ctx, scope)?.group_key()?.sql);
             }
             over_parts.push(format!("PARTITION BY {}", p_sqls.join(", ")));
         }
@@ -2955,7 +2958,7 @@ fn lower_percentile_fn(
         if !resolved_w.partition_by.is_empty() {
             let mut ps = Vec::new();
             for p in &resolved_w.partition_by {
-                ps.push(lower_expr(p, ctx, scope)?.sort_key()?.sql);
+                ps.push(lower_expr(p, ctx, scope)?.group_key()?.sql);
             }
             parts.push(format!("PARTITION BY {}", ps.join(", ")));
         }

@@ -491,6 +491,8 @@ pub struct CompiledSelectPlan {
     pub colmeta_wire: std::sync::OnceLock<Box<[u8]>>,
     pub colmeta_ce_wire: std::sync::OnceLock<Box<[u8]>>,
     pub parallel_agg: Option<Box<ParallelGroupByPlan>>,
+    /// It took too long for the thread of a connection.
+    pub(crate) slow: std::sync::atomic::AtomicBool,
 }
 
 struct PlanBucketEntry {
@@ -643,6 +645,8 @@ pub struct CompiledWritePlan {
     pub allow_write_coordinator: bool,
     pub tds_cur_cmd: u16,
     pub qs_entry: Option<Arc<QueryStoreEntry>>,
+    /// It took too long for the thread of a connection.
+    pub(crate) slow: std::sync::atomic::AtomicBool,
 }
 
 struct WritePlanBucketEntry {

@@ -669,7 +669,9 @@ impl Session {
     // EXEC reports a depth mismatch after execution. Never undo a completed
     // COMMIT or ROLLBACK in an attempt to restore the caller's depth.
     pub(super) fn check_execution_depth(&self, entry_trancount: i32) -> Result<(), SqlError> {
-        if !self.implicit_transactions && self.transaction.depth() != entry_trancount {
+        // A trigger that ends the transaction gives 3609.
+        let ended = self.trigger_depth > 0 && self.transaction.depth() == 0;
+        if !self.implicit_transactions && !ended && self.transaction.depth() != entry_trancount {
             return Err(SqlError::new(
                 266,
                 16,

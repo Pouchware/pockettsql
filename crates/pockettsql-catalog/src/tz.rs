@@ -405,7 +405,7 @@ fn given_offset(raw: ValueRef<'_>, function: &str, state: u8) -> rusqlite::Resul
         other => {
             let text = value_str(other);
             let text = text.trim_end();
-            if text.len() == 6 && text.starts_with(['+', '-']) { parse_offset_spec(text) } else { None }
+            if text.len() == 6 && text.starts_with(['+', '-']) { parse_offset_spec(text).filter(|m| (-840..=840).contains(m)) } else { None }
         }
     };
     offset.ok_or_else(|| crate::functions::tsql_udf_err(9812, 16, state + u8::from(matches!(raw, ValueRef::Integer(_))),

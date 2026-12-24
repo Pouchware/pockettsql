@@ -262,6 +262,7 @@ fn history_column(col: &ColumnCatalogMeta) -> ColumnDef {
 
 fn create_history(conn: &Connection, meta: &TableMeta, name: &ObjectName, start: &str, end: &str) -> Result<(), SqlError> {
     let stmt = CreateTableStmt {
+        text_place: false,
         name: name.clone(),
         columns: meta.columns.iter().map(history_column).collect(),
         constraints: Vec::new(),

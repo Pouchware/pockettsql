@@ -1058,7 +1058,8 @@ impl<'a> Parser<'a> {
         if self.eat_kw("GOTO") {
             let at = self.pos;
             let label = self.parse_identifier()?;
-            self.body.jumps.push((at, label.clone()));
+            let scope = self.body.scope.clone();
+            self.body.jumps.push((at, label.clone(), scope));
             return Ok(Stmt::Goto(label));
         }
         if self.eat_kw("WAITFOR") {
@@ -1322,6 +1323,7 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         };
         let name = s.clone();
+        self.note_empty_name(self.pos, &name);
         self.pos += 1;
         Ok(name)
     }

@@ -22,9 +22,11 @@ pub(super) struct Body {
     /// Errors by the token that they belong to. A token that is read twice has
     /// one error.
     noted: std::collections::BTreeMap<usize, SqlError>,
-    labels: Vec<(usize, String)>,
+    labels: Vec<(usize, String, Vec<usize>)>,
+    /// The TRY and CATCH blocks around the current statement.
+    pub(super) scope: Vec<usize>,
     /// The labels that GOTO names.
-    pub(super) jumps: Vec<(usize, String)>,
+    pub(super) jumps: Vec<(usize, String, Vec<usize>)>,
     pub(super) loops: usize,
     /// RETURN cannot have a value here.
     pub(super) refuses_value: bool,
@@ -202,11 +204,28 @@ impl Parser<'_> {
     }
 
     pub(super) fn note_label(&mut self, at: usize, label: &str) {
-        if self.body.labels.iter().any(|(place, name)| *place != at && name.to_lowercase() == label.to_lowercase()) {
+        if self.body.labels.iter().any(|(place, name, _)| *place != at && name.to_lowercase() == label.to_lowercase()) {
             self.note(at, SqlError::new(132, 15, 1, format!(
                 "The label '{label}' has already been declared. Label names must be unique within a query batch or stored procedure.")));
         }
-        self.body.labels.push((at, label.to_owned()));
+        let scope = self.body.scope.clone();
+        self.body.labels.push((at, label.to_owned(), scope));
+    }
+
+    /// The statements of a TRY or CATCH block.
+    pub(super) fn parse_scope(&mut self) -> Result<StmtList, SqlError> {
+        self.body.scope.push(self.pos);
+        let body = self.parse_stmt_list(true)?;
+        self.body.scope.pop();
+        Ok(body)
+    }
+
+    /// No object, column or alias has an empty name. `""` can be the empty text
+    /// of a module from a session without QUOTED_IDENTIFIER.
+    pub(super) fn note_empty_name(&mut self, at: usize, name: &str) {
+        if name.is_empty() && !matches!(self.tokens.get(at), Some(Token { kind: TokenKind::QuotedIdent(_), .. })) {
+            self.note(at, SqlError::empty_name(4));
+        }
     }
 
     pub(super) fn check_parameter_count(&mut self, statement: &str, count: usize) {
@@ -243,12 +262,15 @@ impl Parser<'_> {
 
     fn take_noted(&mut self, complete: bool) -> Option<SqlError> {
         let mut body = std::mem::take(&mut self.body);
-        for (at, label) in body.jumps.iter().filter(|_| complete) {
-            if !body.labels.iter().any(|(_, name)| name.to_lowercase() == label.to_lowercase()) {
-                body.noted.insert(*at, SqlError::new(133, 15, 1, format!(
-                    "A GOTO statement references the label '{label}' but the label has not been declared."))
-                    .with_line(self.tokens[*at].span.line));
-            }
+        for (at, label, from) in body.jumps.iter().filter(|_| complete) {
+            let target = body.labels.iter().find(|(_, name, _)| name.to_lowercase() == label.to_lowercase());
+            let error = match target {
+                Some((_, _, scope)) if from.starts_with(scope) => continue,
+                Some(_) => SqlError::new(1026, 15, 0, "GOTO cannot be used to jump into a TRY or CATCH scope."),
+                None => SqlError::new(133, 15, 1, format!(
+                    "A GOTO statement references the label '{label}' but the label has not been declared.")),
+            };
+            body.noted.insert(*at, error.with_line(self.tokens[*at].span.line));
         }
         body.noted.into_values().reduce(SqlError::followed_by)
     }

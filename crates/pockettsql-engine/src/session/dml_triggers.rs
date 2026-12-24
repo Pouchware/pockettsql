@@ -10,7 +10,7 @@ fn create_copy(
 ) -> Result<(), SqlError> {
     let ct = CreateTableStmt {
         name: dest.clone(), columns, constraints: Vec::new(),
-        period_system_time: None, system_versioning: false, history_table: None, partitioned_on: None, filegroup: None,
+        period_system_time: None, system_versioning: false, history_table: None, partitioned_on: None, filegroup: None, text_place: false,
     };
     pockettsql_binder::ddl::create_table_with_initial_rows(conn, &ct, rows)
 }
@@ -785,14 +785,28 @@ impl Session {
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
+            if self.feeds_insert {
+                return Err(SqlError::new(8164, 16, 1, "An INSERT EXEC statement cannot be nested."));
+            }
             let tmeta = target.table;
             let mut proc_outputs = Vec::new();
             let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
-                |s| s.run_exec_stmt(exec_stmt, &mut proc_outputs));
+                |s| {
+                    s.feeds_insert = true;
+                    let result = s.run_exec_stmt(exec_stmt, &mut proc_outputs);
+                    s.feeds_insert = false;
+                    result
+                });
             // The caller sees the messages before the row count.
             outputs.extend(proc_outputs.iter()
                 .filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))).cloned());
             result?;
+            let after = pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(&ins.table)?.table;
+            let shape = |c: &pockettsql_catalog::ColumnCatalogMeta| (c.name.clone(), c.sql_type.clone(), c.nullable);
+            if !after.columns.iter().map(shape).eq(tmeta.columns.iter().map(shape)) {
+                return Err(SqlError::new(556, 16, 3,
+                    "INSERT EXEC failed because the stored procedure altered the schema of the target table."));
+            }
             let mut batches = Vec::new();
             let mut total = 0usize;
             for output in proc_outputs {

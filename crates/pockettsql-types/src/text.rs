@@ -165,6 +165,8 @@ fn temporal_text(
         other => other,
     };
     // One entry is a date format, an optional separator and a time format.
+    let unknown_style = || SqlError::new(281, 16, 1, format!(
+        "{style} is not a valid style number when converting from {} to a character string.", source.sql_server_name()));
     let (date, separator, time) = match style {
         0 | 100 => ("%b %e %Y", " ", Time::Short),
         9 | 109 => ("%b %e %Y", " ", Time::Full12),
@@ -197,10 +199,11 @@ fn temporal_text(
         112 => ("%Y%m%d", "", Time::None),
         126 | 127 => ("%Y-%m-%d", "T", Time::Iso),
         130 | 131 => ("hijri", " ", Time::Full12),
-        _ => return Err(SqlError::new(281, 16, 1, format!(
-            "{style} is not a valid style number when converting from {} to a character string.",
-            source.sql_server_name()))),
+        _ => return Err(unknown_style()),
     };
+    if *source == SqlType::Date && matches!(style, 14 | 114) {
+        return Err(unknown_style());
+    }
     let missing = || SqlError::new(8114, 16, 5, format!("Error converting data type {} to {}.",
         source.sql_server_name(), if unicode { "nvarchar" } else { "varchar" }));
     // Style 127 presents an offset value in UTC.

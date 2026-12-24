@@ -1733,6 +1733,10 @@ fn lower_value(
         Expr::NextValueFor { name, over } => next_value(name, over.as_ref(), ctx, scope),
         Expr::Collate { expr, collation } => {
             let be = lower_expr(expr, ctx, scope)?;
+            if be.sql_type.renders_as_text() || matches!(be.sql_type, SqlType::Binary(_) | SqlType::VarBinary(_)) {
+                return Err(SqlError::new(447, 16, 0, format!(
+                    "Expression type {} is invalid for COLLATE clause.", be.sql_type.sql_server_name())));
+            }
             let canon = pockettsql_types::canonical_collation_name(collation).ok_or_else(|| {
                 SqlError::new(448, 16, 1, format!("Invalid collation '{collation}'."))
             })?;

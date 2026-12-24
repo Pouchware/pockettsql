@@ -71,10 +71,7 @@ pub fn bind_select_into(
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
     bound.startup = ctx.startup.finish(&bound.params);
     if stmt.body.into_target().is_some() && bound.columns.iter().any(|column| column.name.is_empty()) {
-        return Err(SqlError::new(1038, 15, 5, concat!(
-            "An object or column name is missing or empty. For SELECT INTO statements, verify each column has a name. ",
-            "For other statements, look for empty alias names. Aliases defined as \"\" or [] are not allowed. ",
-            "Change the alias to a valid name.")));
+        return Err(SqlError::empty_name(5));
     }
     let copied = match &stmt.body {
         SetExpr::Query(q) if q.into.is_some() => ctx.copied_identity,
@@ -717,8 +714,10 @@ fn lower_select(
         scope_for_order.columns.extend_from_slice(&ctx.outer_scope);
         // After a constant OFFSET 0 the server treats FETCH as TOP.
         let count = if crate::expr::known_int(off) == Some(0) { "tsql_top_limit" } else { "tsql_fetch" };
-        let offset = lower_limit_expr(RowLimit::Offset, off, ctx, &scope_for_order.columns)?;
+        let offset = lower_limit_expr(RowLimit::Offset, off, ctx, &scope_for_order.columns);
+        // The type of FETCH is checked first.
         let fetch = stmt.fetch.as_ref().map(|fet| lower_limit_expr(RowLimit::Fetch, fet, ctx, &scope_for_order.columns)).transpose()?;
+        let offset = offset?;
         if rank_page {
             let rn = "__top.__pockettsql_top_rn";
             let mut predicate = format!("{rn} > tsql_offset({offset})");

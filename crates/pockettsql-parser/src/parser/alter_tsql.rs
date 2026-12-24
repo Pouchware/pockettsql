@@ -1516,12 +1516,12 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("TRY") {
-            let try_body = self.parse_stmt_list(true)?;
+            let try_body = self.parse_scope()?;
             self.expect_kw("END")?;
             self.expect_kw("TRY")?;
             self.expect_kw("BEGIN")?;
             self.expect_kw("CATCH")?;
-            let catch_body = self.parse_stmt_list(true)?;
+            let catch_body = self.parse_scope()?;
             self.expect_kw("END")?;
             self.expect_kw("CATCH")?;
             return Ok(Stmt::TryCatch {

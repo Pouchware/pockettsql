@@ -1041,7 +1041,7 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name()?;
         let (columns, constraints, period_system_time) = self.parse_table_body()?;
         let (system_versioning, history_table) = self.parse_system_versioning_with()?;
-        let (mut filegroup, mut partitioned_on) = (None, None);
+        let (mut filegroup, mut partitioned_on, mut text_place) = (None, None, false);
         loop {
             if let Some(space) = self.parse_data_space()? {
                 if space.column.is_some() {
@@ -1051,6 +1051,7 @@ impl<'a> Parser<'a> {
                 }
             } else if self.check_kw("TEXTIMAGE_ON") || self.check_kw("FILESTREAM_ON") {
                 let ends = self.eat_kw("TEXTIMAGE_ON");
+                text_place |= ends;
                 self.pos += usize::from(!ends);
                 let _ = self.parse_ident_or_string()?;
                 if ends && self.check_kw("ON") {
@@ -1063,6 +1064,7 @@ impl<'a> Parser<'a> {
 
         Ok(CreateTableStmt {
             name,
+            text_place,
             columns,
             constraints,
             period_system_time,

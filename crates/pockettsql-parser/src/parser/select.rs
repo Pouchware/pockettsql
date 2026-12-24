@@ -907,6 +907,7 @@ impl<'a> Parser<'a> {
         {
             let alias = match self.peek().map(|t| t.kind.clone()) {
                 Some(TokenKind::StringLit { value, .. }) => {
+                    self.note_empty_name(self.pos, &value);
                     self.advance();
                     value
                 }
@@ -1004,6 +1005,7 @@ impl<'a> Parser<'a> {
                     ..
                 }) = self.peek().cloned()
             {
+                self.note_empty_name(self.pos, &value);
                 self.advance();
                 return Ok(Some(value));
             }
@@ -1020,6 +1022,7 @@ impl<'a> Parser<'a> {
                 ..
             }) => {
                 let s = s.clone();
+                self.note_empty_name(self.pos, &s);
                 self.advance();
                 Ok(Some(s))
             }
@@ -1028,6 +1031,7 @@ impl<'a> Parser<'a> {
                 ..
             }) if allow_string_alias => {
                 let v = value.clone();
+                self.note_empty_name(self.pos, &v);
                 self.advance();
                 Ok(Some(v))
             }

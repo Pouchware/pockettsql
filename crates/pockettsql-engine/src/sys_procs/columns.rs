@@ -112,6 +112,11 @@ impl Session {
         &mut self, params: &[RpcParam], modern: bool, outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let text = |name, at| s_opt(find_param(params, name, at));
+        if find_param(params, "table_name", 0).is_none() {
+            let procedure = if modern { "sp_columns_100" } else { "sp_columns" };
+            return Err(SqlError::new(201, 16, 4, format!(
+                "Procedure or function '{procedure}' expects parameter '@table_name', which was not supplied.")));
+        }
         let database = self.current_db();
         if text("table_qualifier", 2).is_some_and(|q| !q.same_name(&database)) {
             return Err(SqlError::new(15250, 16, 1,

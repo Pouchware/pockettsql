@@ -346,6 +346,8 @@ pub struct Session {
     compiled: RefCell<Option<compile_check::Compiled>>,
     known_texts: RefCell<compile_check::KnownTexts>,
     trigger_depth: u8,
+    /// An INSERT takes the rows of the procedure that runs.
+    feeds_insert: bool,
     /// An INSERT reads the OUTPUT rows of the current write.
     pub(crate) nested_write: bool,
     /// The rows of OUTPUT before the row that fails, for the client.
@@ -917,6 +919,7 @@ impl Session {
             compiled: RefCell::new(None),
             known_texts: RefCell::default(),
             trigger_depth: 0,
+            feeds_insert: false,
             nested_write: false,
             sent_rows: None,
             finds_bad_row: false,

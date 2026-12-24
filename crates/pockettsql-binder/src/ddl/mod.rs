@@ -842,6 +842,13 @@ pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection
     lower_ddl_expr(expr, conn, &DdlScope::complete(columns, conn, &DdlScope::definitions(columns))?)
 }
 
+/// An alias can name a large type.
+fn may_be_large(ty: &SqlType) -> bool {
+    !(ty.is_numeric() || ty.is_datetime() || matches!(ty, SqlType::UniqueIdentifier | SqlType::RowVersion | SqlType::SqlVariant
+        | SqlType::Char(_) | SqlType::NChar(_) | SqlType::Binary(_)
+        | SqlType::VarChar(Some(_)) | SqlType::NVarChar(Some(_)) | SqlType::VarBinary(Some(_))))
+}
+
 fn is_computed(columns: &[ColumnDef], name: &str) -> bool {
     columns.iter().any(|c| c.computed_expr.is_some() && c.name.same_name(name))
 }
@@ -894,6 +901,10 @@ fn name_constraints<'a>(
     let mut stmt = stmt.clone();
     for column in &mut stmt.columns {
         generator.column(column)?;
+    }
+    if stmt.text_place && !stmt.columns.iter().any(|c| may_be_large(&c.sql_type)) {
+        return Err(SqlError::new(1709, 16, 1,
+            "Cannot use TEXTIMAGE_ON when a table has no text, ntext, image, varchar(max), nvarchar(max), non-FILESTREAM varbinary(max), xml or large CLR type columns."));
     }
     check_computed(conn, stmt.name.table_name(), &stmt.columns, &stmt.constraints)?;
     let scope = DdlScope::complete(&stmt.columns, conn, &DdlScope::definitions(&stmt.columns))?;

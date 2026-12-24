@@ -178,6 +178,8 @@ impl SqlDecimal {
         if s.is_empty() {
             return Ok(Self::zero(4));
         }
+        // Only blanks can stand before a number.
+        let leading = input.trim_start_matches(' ').starts_with(char::is_whitespace);
         let mut saw_sign = false;
         let mut saw_currency = false;
         let mut saw_dot = false;
@@ -191,6 +193,9 @@ impl SqlDecimal {
                 SqlError::new(235, 16, 0, "Cannot convert a char value to money. The char value has incorrect syntax.")
             }
         };
+        if leading {
+            return Err(syntax_err());
+        }
         let overflow = || {
             if is_smallmoney {
                 SqlError::new(294, 16, 0,

@@ -5462,6 +5462,16 @@ Our answers are compared with that record, not with the output of Babelfish. The
 - A computed column cannot use another computed column: 1759. `VALUES` without column names gives 8155.
 - `sysname` in `CREATE TABLE` takes no NULL by default, but `ALTER TABLE … ADD` lets it take NULL.
 - `GROUPING_ID()` without arguments is 0.
+- `INSERT … EXEC` cannot be nested: 8164, and the procedure goes on. If the procedure changes the target table, the
+  error is 556. Rows of `FOR XML` give 6819.
+- Arguments for a procedure without parameters give 8146.
+- `GOTO` cannot jump into a `TRY` or `CATCH` block from outside: 1026.
+- An alias `''` and a name `[]` give 1038. `""` as an object name is still accepted (known difference).
+- The type of `FETCH NEXT` is checked before that of `OFFSET`: 1060, then 10743. `FETCH` from a variable that is not a
+  cursor gives 16948 before the batch runs.
+- Only blanks can stand before the digits of a `money` text. `COLLATE` on a number, date or binary value gives 447.
+- `TEXTIMAGE_ON` for a table without large values gives 1709.
+- A procedure that ends the transaction inside a trigger gives 3609, without 266.
 - After `SET LANGUAGE`, a repeated `SELECT` or `INSERT` uses the names of the new language. The compiled statements serve
   only `us_english`, because they kept the names of the language before.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.

@@ -458,3 +458,47 @@ fn repeated_statements_follow_the_language_of_the_session() {
         assert_eq!(run(&mut s, "SELECT DISTINCT r FROM d; DELETE d"), day);
     }
 }
+
+#[test]
+fn insert_exec_follows_the_recorded_rules() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int); CREATE TABLE u (a int)");
+    run(&mut s, "CREATE PROC inside AS SELECT 1");
+    run(&mut s, "CREATE PROC outside AS INSERT t EXEC inside; SELECT 2");
+    run(&mut s, "CREATE PROC alters AS ALTER TABLE u ADD b int");
+    run(&mut s, "CREATE PROC xml_rows AS SELECT 1 AS a FOR XML RAW");
+    run(&mut s, "INSERT u EXEC outside");
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM t"), "0");
+    assert_eq!(run(&mut s, "SELECT a FROM u"), "2");
+    for _ in 0..2 {
+        assert_eq!(run(&mut s, "INSERT u EXEC alters"), "E556.3");
+    }
+    assert_eq!(run(&mut s, "CREATE TABLE x (v ntext); INSERT x EXEC xml_rows"), "E6819.5");
+    assert_eq!(run(&mut s, "EXEC inside 1"), "E8146.2");
+}
+
+#[test]
+fn the_parser_refuses_what_the_record_shows() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, d date); INSERT t VALUES (1, '2024-01-15')");
+    for (sql, expected) in [
+        ("GOTO x BEGIN TRY x: SELECT 1 END TRY BEGIN CATCH END CATCH", "E1026.0"),
+        ("BEGIN TRY x: SELECT 1 END TRY BEGIN CATCH GOTO x END CATCH", "E1026.0"),
+        ("BEGIN TRY GOTO x END TRY BEGIN CATCH END CATCH x: SELECT 1", "1"),
+        ("CREATE TABLE [] (a int)", "E1038.4"),
+        ("SELECT a AS '' FROM t", "E1038.4"),
+        ("DECLARE @n int, @c int; DECLARE k CURSOR FOR SELECT a FROM t; FETCH NEXT FROM @n INTO @c", "E16948.4"),
+        ("SELECT a FROM t ORDER BY a OFFSET 1.5 ROWS FETCH NEXT 1.5 ROWS ONLY", "E1060.1"),
+        ("SELECT a FROM t ORDER BY a OFFSET 1.5 ROWS FETCH NEXT 1 ROWS ONLY", "E10743.1"),
+        ("SELECT CONVERT(varchar(30), d, 14) FROM t", "E281.1"),
+        ("SELECT CONVERT(varchar(30), d, 8) FROM t", "E8114.5"),
+        ("SELECT CAST(CHAR(9) + '100' AS money)", "E235.0"),
+        ("SELECT CAST(CHAR(9) AS money)", "0.0000"),
+        ("SELECT CAST(1.5 AS decimal(5, 2)) COLLATE Latin1_General_CI_AS", "E447.0"),
+        ("SELECT SWITCHOFFSET('2001-04-22 17:34:56.345', '+14:01')", "E9812.0"),
+        ("CREATE TABLE w (a int) TEXTIMAGE_ON [PRIMARY]", "E1709.1"),
+        ("CREATE TABLE w (a varchar(max)) TEXTIMAGE_ON [PRIMARY]", ""),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

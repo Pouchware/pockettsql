@@ -1371,6 +1371,8 @@ pub struct CreateTableStmt {
     pub system_versioning: bool,
     pub history_table: Option<ObjectName>,
     pub filegroup: Option<String>,
+    /// TEXTIMAGE_ON is only for a table with large values.
+    pub text_place: bool,
     /// The partition scheme and column that spread the rows.
     pub partitioned_on: Option<DataSpace>,
 }

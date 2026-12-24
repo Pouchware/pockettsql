@@ -258,6 +258,11 @@ impl Session {
                     self.run_sp_set_session_context(&call.params)?;
                 }
                 "SP_GETAPPLOCK" | "SP_RELEASEAPPLOCK" => {
+                    let names = || call.params.iter().filter_map(|p| p.name.as_deref()).filter(|name| !name.is_empty());
+                    if let Some(name) = names().enumerate().find_map(|(i, name)| names().take(i).any(|n| n.same_name(name)).then_some(name)) {
+                        return Err(SqlError::new(8143, 16, 1,
+                            format!("Parameter '@{}' was supplied multiple times.", name.trim_start_matches('@'))));
+                    }
                     let result = if name_upper == "SP_GETAPPLOCK" {
                         self.run_sp_getapplock(&call.params, &mut outputs)
                     } else {

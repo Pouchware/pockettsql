@@ -12,7 +12,7 @@ use pockettsql_types::collation::Name;
 const COMPILE_ERRORS: &[i32] = &[
     108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
     264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 529, 1013, 1015, 1033, 4104, 4108, 4109, 8101, 8102, 8116, 8117, 8120,
-    8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 6506, 10760,
+    8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 1060, 6506, 10743, 10760, 16948,
 ];
 
 /// What the check of one batch or module knows and finds out.
@@ -300,6 +300,9 @@ impl Session {
             }
             Stmt::DeclareCursor { cursor, .. } => bind_select(&cursor.query, &self.conn, self).map(drop),
             Stmt::SetVar { name, value } => self.check_assignment(name, &self.bind_scalar_expression(value)?.columns[0].sql_type),
+            Stmt::FetchCursor { name, is_var: true, .. } if self.compiled_variable(&name.name_key()).flatten().is_some() =>
+                Err(SqlError::new(16948, 16, 4, format!(
+                    "The variable '@{name}' is not a cursor variable, but it is used in a place where a cursor variable is expected."))),
             Stmt::Return(Some(value)) => self.bind_scalar_expression(value).map(drop),
             Stmt::Insert(insert) if !matches!(insert.source, InsertSource::Exec(_)) && self.resolves(&insert.table) => {
                 if self.resolve_instead_of_target(&insert.table, TriggerEvent::Insert)?.is_some() {

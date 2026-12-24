@@ -336,6 +336,14 @@ impl SqlError {
         Self::new(number, severity, state, message)
     }
 
+    /// An object, a column or an alias without a name.
+    pub fn empty_name(state: u8) -> Self {
+        Self::new(1038, 15, state, concat!(
+            "An object or column name is missing or empty. For SELECT INTO statements, verify each column has a name. ",
+            "For other statements, look for empty alias names. Aliases defined as \"\" or [] are not allowed. ",
+            "Change the alias to a valid name."))
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         let message = message.into();
         // Catalog, binder and engine code all report SQLite failures as text.

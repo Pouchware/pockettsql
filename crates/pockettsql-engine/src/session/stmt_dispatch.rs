@@ -1516,6 +1516,9 @@ impl Session {
             // The completion counts source rows, not the single document.
             self.rowcount = count as i32;
         } else if let Some(fx) = &sel.for_xml {
+            if self.feeds_insert {
+                return Err(SqlError::new(6819, 16, 5, "The FOR XML clause is not allowed in a INSERT statement."));
+            }
             let xml = format_resultset_as_xml(sel, &rs, fx, &semantics)?;
             let (name, sql_type) = if fx.type_directive {
                 ("", SqlType::Xml)

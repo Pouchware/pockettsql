@@ -1761,7 +1761,7 @@ fn wave19_babelfish_tsql_compat() {
             .unwrap()
     };
 
-    // 1. JSON_MODIFY append lax NULL on missing key + FOR JSON AUTO empty alias & raw propagation
+    // 1. JSON_MODIFY append lax NULL on missing key + FOR JSON AUTO & raw propagation
     sess.execute_batch(
         "CREATE TABLE dbo.w19_j (id INT, j NVARCHAR(MAX));
          INSERT INTO dbo.w19_j VALUES (1, N'{\"c\":{\"e\":\"a@b.com\"}}');
@@ -1772,7 +1772,7 @@ GO
     let rs_j = first_rs(
         sess.execute_batch(
             "SELECT JSON_MODIFY(N'{}', N'append $.k', NULL),
-                    (SELECT id AS '', j AS '' FROM dbo.w19_j FOR JSON AUTO),
+                    (SELECT id AS a, j AS b FROM dbo.w19_j FOR JSON AUTO),
                     (SELECT JSON_MODIFY(N'{\"a\":\"b\"}', N'$.a', x) FROM (SELECT id FROM dbo.w19_j FOR JSON PATH) a ([x])),
                     (SELECT JSON_MODIFY(N'{\"a\":\"b\"}', N'$.a', x) FROM (SELECT id FROM dbo.w19_j FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) a ([x])),
                     (SELECT id, (SELECT JSON_QUERY(j, '$.c') FROM dbo.w19_j) AS sub_c FROM dbo.w19_j FOR JSON PATH),
@@ -1783,7 +1783,7 @@ GO
     assert_eq!(rs_j.rows[0][0].to_display_string(), "{\"k\":[null]}");
     assert_eq!(
         rs_j.rows[0][1].to_display_string(),
-        "[{\"\":1,\"\":\"{\\\"c\\\":{\\\"e\\\":\\\"a@b.com\\\"}}\"}]"
+        "[{\"a\":1,\"b\":\"{\\\"c\\\":{\\\"e\\\":\\\"a@b.com\\\"}}\"}]"
     );
     assert_eq!(rs_j.rows[0][2].to_display_string(), "{\"a\":[{\"id\":1}]}");
     assert_eq!(rs_j.rows[0][3].to_display_string(), "{\"a\":\"{\\\"id\\\":1}\"}");

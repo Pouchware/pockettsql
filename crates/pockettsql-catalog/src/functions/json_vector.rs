@@ -646,6 +646,8 @@ pub(super) fn register_json_format_udfs(
             return Ok(Value::Null);
         };
         let name = match id {
+            0 => "void type",
+            1 => "table",
             34 => "image",
             35 => "text",
             36 => "uniqueidentifier",

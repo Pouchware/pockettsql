@@ -506,6 +506,7 @@ fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
             SqlType::TinyInt | SqlType::Bit => ", 'byte'",
             SqlType::SmallInt => ", 'smallint'",
             SqlType::Int => ", 'int'",
+            SqlType::Xml => ", 'xml'",
             _ => "",
         };
     }
@@ -513,6 +514,7 @@ fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
         return "";
     }
     match source {
+        SqlType::BigInt if matches!(target, SqlType::TinyInt | SqlType::SmallInt) => ", 'bigint'",
         SqlType::Decimal { .. } | SqlType::Numeric { .. } => ", 'decimal'",
         SqlType::Char(_) | SqlType::VarChar(_) => ", 'varchar'",
         ty if ty.is_string() => ", 'text'",

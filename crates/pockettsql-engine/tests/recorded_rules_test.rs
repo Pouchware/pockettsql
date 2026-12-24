@@ -649,3 +649,55 @@ fn texts_and_styles_that_a_conversion_refuses() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_type_clash_ends_the_batch_but_not_the_caller() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("CREATE TABLE #t (v date); INSERT #t SELECT CAST(1 AS bit); SELECT 'after'", "E206.2"),
+        ("BEGIN TRAN; SELECT v + 1 FROM #t; SELECT 'after'", "E206.2"),
+        ("SELECT @@TRANCOUNT", "0"),
+        ("INSERT #t VALUES (1, 2); SELECT 'after'", "E213.1"),
+        ("CREATE PROCEDURE p AS CREATE TABLE #p (v date); INSERT #p SELECT CAST(1 AS bit); SELECT 'in'", ""),
+        ("EXEC p; SELECT 'after', @@ERROR", "E206.2;after 206"),
+        ("CREATE PROCEDURE pd @d date AS SELECT 1", ""),
+        ("EXEC pd 5; SELECT 'after'", "E206.2;after"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_caught_266_or_3701_dooms_the_transaction() {
+    let mut s = session();
+    run(&mut s, "CREATE PROCEDURE pt AS BEGIN TRAN");
+    assert_eq!(run(&mut s, "BEGIN TRY EXEC pt END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH; ROLLBACK"), "266 -1");
+    assert_eq!(run(&mut s, "SET XACT_ABORT ON; BEGIN TRAN; BEGIN TRY DROP TABLE nope END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH; ROLLBACK"),
+        "3701 -1");
+}
+
+#[test]
+fn functions_convert_ids_and_refuse_other_types() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("SELECT TYPE_NAME(1), TYPE_NAME(0), TYPE_NAME(56.9), DB_NAME(1.5), SCHEMA_NAME('1'), SUSER_NAME(0x01), SUSER_NAME(2)", "table void type int master dbo sa public"),
+        ("DECLARE @a varchar(9) = 'x'; SELECT DB_NAME(@a)", "E245.1"),
+        ("DECLARE @a date = '2020-01-01'; SELECT TYPE_NAME(@a)", "E206.2"),
+        ("DECLARE @a datetime = '2020-01-01'; SELECT COL_NAME(1, @a)", "E257.3"),
+        ("SELECT CHARINDEX(1, 'a1b')", "E8116.1"),
+        ("DECLARE @a money = 1; SELECT SUBSTRING('abc', @a, 1)", "E8116.1"),
+        ("SELECT ROUND(1.55, '1')", "E8116.1"),
+        ("SELECT ROUND(1.55, 1.9)", "1.60"),
+        ("SELECT PARSENAME('a.b', 2.5)", "a"),
+        ("SELECT FORMATMESSAGE(1.5)", "E8116.1"),
+        ("SELECT APPROX_COUNT_DISTINCT(DISTINCT object_id) FROM sys.objects", "E16200.1"),
+        ("SELECT VARP(v) FROM (VALUES (1e200)) t(v)", "E8115.2"),
+        ("DECLARE @a bigint = 300; SELECT CAST(@a AS tinyint)", "E8115.2"),
+        ("DECLARE @a int = 300; SELECT CAST(@a AS tinyint)", "E220.2"),
+        ("SELECT CAST(12345 AS char(3)) + '|'", "*  |"),
+        ("SELECT CONVERT(varchar(20), CAST(CAST('<a/>' AS xml) AS varbinary(max)), 2)", "FFFE3C0061002F003E00"),
+        ("SELECT CAST(CAST('<a/>' AS xml) AS varbinary(4))", "E6354.10"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

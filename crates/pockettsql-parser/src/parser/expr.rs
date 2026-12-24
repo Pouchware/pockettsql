@@ -4,7 +4,8 @@ impl<'a> Parser<'a> {
     /// ALL in an aggregate says what holds without it. The result is false,
     /// because the values are not DISTINCT.
     fn eat_all(&mut self, function: &str) -> bool {
-        if ["COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP", "CHECKSUM_AGG"]
+        if ["COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX", "STDEV", "STDEVP", "VAR", "VARP", "CHECKSUM_AGG",
+            "APPROX_COUNT_DISTINCT"]
             .iter().any(|name| function.eq_ignore_ascii_case(name))
         {
             self.eat_kw("ALL");

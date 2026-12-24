@@ -5501,6 +5501,18 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24:
 - `DATEDIFF` and `DATEDIFF_BIG` give 535 if the number does not fit, also for nanoseconds.
 - `CONVERT(varbinary(n), text, style)` takes only the styles 0, 1 and 2: 9809. `varbinary(max)` ignores another style.
 - `STR` takes only integers for its length and its decimals: 8116.
+- An operand type clash (206) and a wrong number of values (213) end the batch, or the procedure, and keep the
+  transaction. Only 206 of a procedure argument lets the batch continue.
+- A caught 266 dooms the transaction, and so does a caught 3701 with `XACT_ABORT ON`.
+- `DB_NAME`, `TYPE_NAME`, `SCHEMA_NAME`, `COL_NAME`, `STATS_DATE` and the like convert their ids to `int`, with the errors
+  of that conversion. The functions that take a name refuse `xml` and `sql_variant` with 257.
+- `CHARINDEX` searches only character and binary values. `SUBSTRING` and `STUFF` take no `money`, and `ROUND` takes no text
+  for its length: 8116.
+- `bigint` that does not fit `tinyint` or `smallint` is 8115, not 220. An `int` that does not fit `char(n)` is `*` and spaces.
+- `xml` becomes UTF-16 with a byte order mark as a binary value, and 6354 if it does not fit.
+- `STDEV`, `VAR` and their relatives give 8115 if the sum of the squares is too large for `float`.
+- A comparison of a `tinyint` or `smallint` variable with a text variable converts the text to `int` on the server. Here
+  it converts to the smaller type, so a text such as `300` is an error (known difference; with a column both agree).
 - After `SET LANGUAGE`, a repeated `SELECT` or `INSERT` uses the names of the new language. The compiled statements serve
   only `us_english`, because they kept the names of the language before.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.

@@ -31,10 +31,11 @@ pub fn convert(value: &SqlValue, source: &SqlType, style: i64, target: &SqlType)
         SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => (usize::from(*n), false),
         _ => return Ok(text),
     };
-    let used = if unicode { text.encode_utf16().count() } else { text.chars().count() };
+    let mut used = if unicode { text.encode_utf16().count() } else { text.chars().count() };
     if used > width {
         if !source.is_datetime() {
             text = overflow(value, source, unicode)?;
+            used = text.len();
         } else {
             text = text.chars().take(width).collect();
         }

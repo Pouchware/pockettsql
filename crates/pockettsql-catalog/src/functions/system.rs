@@ -36,6 +36,10 @@ pub(super) fn register_system_udfs(
                     Ok(Value::Null)
                 }
             }
+            ValueRef::Integer(2) => Ok(Value::Text("public".into())),
+            ValueRef::Integer(id) => Ok(rt.principals.read().logins.iter()
+                .find(|(login, _, _)| i64::from(*login) == id)
+                .map_or(Value::Null, |(_, name, _)| Value::Text(name.clone()))),
             _ => Ok(Value::Null),
         }
     })?;

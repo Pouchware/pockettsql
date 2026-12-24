@@ -53,7 +53,11 @@ pub(super) fn check(function: &str, position: usize, count: usize, ty: &SqlType)
         (name, 0) if is_shift(name) => integer || bytes,
         (name, _) if is_shift(name) => integer,
         ("SUBSTRING" | "STUFF", 1 | 2) | ("CHARINDEX", 2) =>
-            null || ty.is_numeric() && !matches!(ty, SqlType::Bit | SqlType::Float | SqlType::Real),
+            null || ty.is_numeric() && !matches!(ty, SqlType::Bit | SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney),
+        ("CHARINDEX", 0) => text || large || bytes || null,
+        ("ROUND", 1) => null || ty.is_numeric() && *ty != SqlType::Bit,
+        ("PARSENAME", 0) => !matches!(ty, SqlType::SqlVariant | SqlType::Xml),
+        ("FORMATMESSAGE", 0) => text || integer || null,
         _ => true,
     };
     if taken {

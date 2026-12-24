@@ -611,7 +611,7 @@ fn lower_call_body(
                 let concat = matches!(fn_upper.as_str(), "CONCAT" | "CONCAT_WS");
                 if be.sql_type == SqlType::SqlVariant && !concat && (text || fn_upper == "SUBSTRING" && position == 0) {
                     return Err(match fn_upper.as_str() {
-                        "CHARINDEX" | "PATINDEX" => SqlError::implicit_variant("varchar"),
+                        "CHARINDEX" if position == 1 => SqlError::implicit_variant("varchar"),
                         "TRIM" => super::invalid_variant_argument(position, "Trim"),
                         _ => super::invalid_variant_argument(position, &fn_upper.to_ascii_lowercase()),
                     });
@@ -646,7 +646,15 @@ fn lower_call_body(
     let positions: &[(usize, SqlType)] = match fn_upper.as_str() {
         "REPLICATE" | "LEFT" | "RIGHT" => &[(1, SqlType::Int)],
         "CHOOSE" => &[(0, SqlType::Int)],
-        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" => &[(0, SqlType::Int), (1, SqlType::Int)],
+        "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "COL_NAME" | "STATS_DATE" => &[(0, SqlType::Int), (1, SqlType::Int)],
+        "DB_NAME" | "TYPE_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME" | "FILE_NAME" | "OBJECT_DEFINITION"
+        | "OBJECTPROPERTY" | "OBJECTPROPERTYEX" | "RAND" => &[(0, SqlType::Int)],
+        "FILEGROUP_NAME" => &[(0, SqlType::SmallInt)],
+        "PARSENAME" | "ROUND" => &[(1, SqlType::Int)],
+        "OBJECT_ID" | "DB_ID" | "TYPE_ID" | "SCHEMA_ID" | "COL_LENGTH" | "INDEX_COL" | "HAS_DBACCESS" | "DATABASEPROPERTYEX" =>
+            &const { [(0, SqlType::NVarChar(Some(128)))] },
+        "SERVERPROPERTY" | "SESSIONPROPERTY" => &const { [(0, SqlType::VarChar(Some(128)))] },
+        "SUSER_SNAME" => &const { [(0, SqlType::VarBinary(Some(85)))] },
         "STR" => &[(0, SqlType::Float)],
         "ATN2" | "POWER" | "LOG" => &[(1, SqlType::Float)],
         name if name.ends_with("FROMPARTS") => &const { [
@@ -660,14 +668,19 @@ fn lower_call_body(
             ty.validate_assignment_pair(target)?;
         }
     }
-    if fn_upper.ends_with("FROMPARTS") || matches!(fn_upper.as_str(), "OBJECT_NAME" | "OBJECT_SCHEMA_NAME") {
-        for (sql, ty) in arg_sqls.iter_mut().zip(arg_types.iter_mut()).filter(|(_, ty)| !ty.widens_integer_to(&SqlType::Int) && **ty != SqlType::Null) {
-            *sql = super::convert_sql(std::mem::take(sql), ty, &SqlType::Int);
-            *ty = SqlType::Int;
+    // An id of another type becomes an integer.
+    let ids = fn_upper.ends_with("FROMPARTS") || matches!(fn_upper.as_str(), "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "COL_NAME"
+        | "STATS_DATE" | "DB_NAME" | "TYPE_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME" | "FILE_NAME" | "OBJECT_DEFINITION"
+        | "OBJECTPROPERTY" | "OBJECTPROPERTYEX" | "RAND" | "FILEGROUP_NAME" | "PARSENAME" | "ROUND");
+    for (at, target) in positions.iter().filter(|_| ids) {
+        if let (Some(sql), Some(ty)) = (arg_sqls.get_mut(*at), arg_types.get_mut(*at))
+            && !ty.widens_integer_to(target) && *ty != SqlType::Null
+        {
+            *sql = super::convert_sql(std::mem::take(sql), ty, target);
+            *ty = target.clone();
         }
     }
     let refused = match fn_upper.as_str() {
-        "ROUND" => arg_types.get(1).filter(|ty| ty.is_datetime()).map(|ty| (ty, 1)),
         "STR" => arg_types.iter().enumerate().skip(1).map(|(at, ty)| (ty, at)).find(|(ty, _)| !matches!(ty,
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null)),
         _ => None,
@@ -870,7 +883,8 @@ fn lower_call_body(
         "DB_NAME" => {
             if let Some(arg0) = arg_sqls.first() {
                 BoundExpr {
-                    sql: format!("(SELECT name FROM __sys_databases_cache WHERE database_id = ({arg0}) LIMIT 1)"),
+                    sql: format!("(SELECT IIF(a.id = 0, tsql_db_name(), (SELECT name FROM __sys_databases_cache WHERE database_id = a.id LIMIT 1)) \
+                        FROM (SELECT ({arg0}) AS id) a)"),
                     sql_type: SqlType::NVarChar(Some(128)),
                     nullable: true,
                 }
@@ -949,7 +963,7 @@ fn lower_call_body(
                                    (SELECT modify_date FROM __sys_tables t WHERE t.object_id = ({oid}) LIMIT 1)) \
                      ELSE NULL END)"
                 ),
-                sql_type: SqlType::DateTime2(7),
+                sql_type: SqlType::DateTime,
                 nullable: true,
             }
         }
@@ -1660,7 +1674,7 @@ fn lower_call_body(
         "TYPE_ID" if !arg_sqls.is_empty() => super::object_names::type_id(&arg_sqls[0], ctx),
         "FILE_NAME" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
-                "(CASE CAST(({0}) AS INTEGER) WHEN 1 THEN 'PRIMARY' WHEN 2 THEN 'LOG' ELSE NULL END)",
+                "(SELECT name FROM __view_sys_database_files WHERE file_id = ({0}) LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::NVarChar(Some(128)),
@@ -1668,7 +1682,7 @@ fn lower_call_body(
         },
         "FILE_IDEX" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
-                "(CASE LOWER(TRIM(({0}))) WHEN 'primary' THEN 1 WHEN 'log' THEN 2 ELSE NULL END)",
+                "(SELECT file_id FROM __view_sys_database_files WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::Int,
@@ -1784,7 +1798,7 @@ fn lower_call_body(
         },
         "FILE_ID" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
-                "(CASE WHEN UPPER(TRIM(({0}))) IN ('PRIMARY', 'DATA', UPPER(tsql_db_name())) THEN 1 WHEN UPPER(TRIM(({0}))) IN ('LOG', UPPER(tsql_db_name()) || '_LOG') THEN 2 ELSE NULL END)",
+                "(SELECT file_id FROM __view_sys_database_files WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::SmallInt,
@@ -2313,6 +2327,14 @@ fn lower_call_body(
                 sql_type,
                 nullable: true,
             }
+        }
+        "APPROX_COUNT_DISTINCT" if distinct => return Err(SqlError::new(16200, 15, 1,
+            "The statement failed because 'APPROX_COUNT_DISTINCT' does not support DISTINCT <column-name> parameters. \
+             Consider using 'APPROX_COUNT_DISTINCT' without DISTINCT, or COUNT or COUNT_BIG with DISTINCT.")),
+        "APPROX_COUNT_DISTINCT" if matches!(first_type, SqlType::SqlVariant | SqlType::Xml) => {
+            let mut error = super::invalid_operand(&first_type, "approx_count_distinct");
+            error.state = if first_type == SqlType::Xml { 2 } else { 1 };
+            return Err(error);
         }
         "APPROX_COUNT_DISTINCT" => BoundExpr {
             sql: format!("COUNT(DISTINCT {})", arg_sqls.join(", ")),

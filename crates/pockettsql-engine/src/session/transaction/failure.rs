@@ -69,9 +69,10 @@ impl Policy {
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
             || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
+            // Only the argument of a procedure has the wrong type; elsewhere the statement does not compile.
+            || (matches!(error.origin, ErrorOrigin::ParameterBinding | ErrorOrigin::ExecutedRow) && error.number == 206)
             || (runtime && matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
-            || (is_statement_terminating_error(error.number, is_dml)
-                && !(error.origin == ErrorOrigin::ExecutedRow && error.number == 213))
+            || is_statement_terminating_error(error.number, is_dml)
         {
             Disposition::Continue
         } else {
@@ -84,7 +85,8 @@ impl Policy {
                 || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13611 | 13622))
                 || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
-                || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
+                || error.number == 266
+                || (self.xact_abort && (error.number == 3701 || error.origin == ErrorOrigin::RaiseError)),
             report_statement_end: is_dml && disposition != Disposition::Rollback,
             inside_trigger: false,
         }
@@ -164,7 +166,7 @@ fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
     }
     matches!(
         num,
-        155 | 201 | 206 | 213 | 214 | 220 | 229 | 230 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
+        155 | 201 | 214 | 220 | 229 | 230 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
             | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6602 | 6603 | 6607 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
             | 8146 | 8152 | 8164 | 8169 | 8179 | 9809 | 9810 | 9812 | 9818 | 9819 | 9820 | 9828 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925

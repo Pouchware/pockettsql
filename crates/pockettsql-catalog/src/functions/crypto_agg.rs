@@ -447,10 +447,10 @@ impl VarianceAgg {
         }
     }
 
-    fn result(&self, state: &mut VarianceState) -> Option<f64> {
+    fn result(&self, state: &mut VarianceState) -> rusqlite::Result<Option<f64>> {
         let count = state.values.len();
-        if count == 0 || (!self.population && count < 2) {
-            return None;
+        if count == 0 {
+            return Ok(None);
         }
         if std::mem::take(&mut state.stale) {
             (state.sum, state.squares) = (0.0, 0.0);
@@ -458,9 +458,15 @@ impl VarianceAgg {
                 state.add(state.values[at]);
             }
         }
+        if !(state.sum.is_finite() && state.squares.is_finite()) {
+            return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type float."));
+        }
+        if !self.population && count < 2 {
+            return Ok(None);
+        }
         let divisor = if self.population { count } else { count - 1 };
         let variance = ((state.squares - state.sum * state.sum / count as f64) / divisor as f64).max(0.0);
-        Some(if self.stddev { variance.sqrt() } else { variance })
+        Ok(Some(if self.stddev { variance.sqrt() } else { variance }))
     }
 }
 
@@ -478,13 +484,13 @@ impl Aggregate<VarianceState, Option<f64>> for VarianceAgg {
     }
 
     fn finalize(&self, _ctx: &mut FnContext<'_>, state: Option<VarianceState>) -> rusqlite::Result<Option<f64>> {
-        Ok(state.and_then(|mut state| self.result(&mut state)))
+        state.map_or(Ok(None), |mut state| self.result(&mut state))
     }
 }
 
 impl WindowAggregate<VarianceState, Option<f64>> for VarianceAgg {
     fn value(&self, state: Option<&mut VarianceState>) -> rusqlite::Result<Option<f64>> {
-        Ok(state.and_then(|state| self.result(state)))
+        state.map_or(Ok(None), |state| self.result(state))
     }
 
     fn inverse(&self, ctx: &mut FnContext<'_>, state: &mut VarianceState) -> rusqlite::Result<()> {

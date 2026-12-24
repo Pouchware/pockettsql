@@ -1695,8 +1695,8 @@ pub(super) fn convert_value_with_style_fmt(
                 };
                 if in_range {
                     Ok(Value::Integer(i))
-                } else if base_lower == "int" {
-                    Err("TSQL_ERR_8115_16_2:Arithmetic overflow error converting expression to data type int.".into())
+                } else if base_lower == "int" || source == "bigint" {
+                    Err(format!("TSQL_ERR_8115_16_2:Arithmetic overflow error converting expression to data type {base_lower}."))
                 } else {
                     let st = if base_lower == "tinyint" { 2 } else { 1 };
                     Err(format!(
@@ -2136,6 +2136,15 @@ pub(super) fn convert_value_with_style_fmt(
             let written = if source == "unicode" { "nvarchar" } else { "varchar" };
             let mut bytes = match val {
                 ValueRef::Blob(b) => b.to_vec(),
+                // The binary form of xml is UTF-16 with its mark.
+                ValueRef::Text(t) if source == "xml" => {
+                    let text = std::str::from_utf8(t).map_err(|_| "TSQL_ERR_9420_16_1:XML parsing: illegal xml character")?;
+                    let bytes: Vec<u8> = std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+                    if width.is_some_and(|n| bytes.len() > n) {
+                        return Err("TSQL_ERR_6354_16_10:Target string size is too small to represent the XML instance".into());
+                    }
+                    bytes
+                }
                 // A target of varbinary(max) ignores another style.
                 ValueRef::Text(_) if !matches!(style, 0..=2) && width.is_some() && (matches!(source, "ansi" | "unicode") || source.starts_with("cp")) =>
                     return Err(format!("TSQL_ERR_9809_16_1:The style {style} is not supported for conversions from {written} to varbinary.")),

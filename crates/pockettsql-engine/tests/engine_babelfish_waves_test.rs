@@ -1968,7 +1968,7 @@ fn wave20_babelfish_100_compat() {
                     TYPE_ID('int'),
                     TYPE_ID('nvarchar'),
                     FILE_NAME(1),
-                    FILE_IDEX('PRIMARY'),
+                    FILE_IDEX('master'),
                     FILEPROPERTY('PRIMARY', 'IsPrimaryFile'),
                     FILEGROUPPROPERTY('PRIMARY', 'IsDefault'),
                     GETANSINULL('master'),
@@ -1985,7 +1985,7 @@ fn wave20_babelfish_100_compat() {
     assert_eq!(rs_fn.rows[0][1], SqlValue::String("S530".into()));
     assert_eq!(rs_fn.rows[0][2], SqlValue::Int(56));
     assert_eq!(rs_fn.rows[0][3], SqlValue::Int(231));
-    assert_eq!(rs_fn.rows[0][4], SqlValue::String("PRIMARY".into()));
+    assert_eq!(rs_fn.rows[0][4], SqlValue::String("master".into()));
     assert_eq!(rs_fn.rows[0][5], SqlValue::Int(1));
     assert_eq!(rs_fn.rows[0][6], SqlValue::Int(1));
     assert_eq!(rs_fn.rows[0][7], SqlValue::Int(1));
@@ -2552,7 +2552,7 @@ GO
             "SELECT FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 'd'),
                     FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 's'),
                     FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 'yyyy-MMM-dd'),
-                    FILE_ID('PRIMARY'),
+                    FILE_ID('master'),
                     CHANGE_TRACKING_IS_COLUMN_IN_MASK(1, 0x01);",
         )
         .unwrap(),

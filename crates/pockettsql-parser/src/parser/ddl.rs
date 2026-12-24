@@ -427,9 +427,24 @@ impl<'a> Parser<'a> {
             return self.parse_view_def(start_tok_idx, write);
         }
         if !or_alter && self.eat_kw("TYPE") {
-            let name = self.parse_object_name()?;
+            let name = self.parse_type_name()?;
             if self.eat_kw("FROM") {
-                let base_type = self.parse_sql_type_or_alias()?;
+                if self.check_kw("TABLE") || self.check_kw("CURSOR") {
+                    return Err(self.unexpected());
+                }
+                let from = self.pos;
+                let mut base_type = self.parse_sql_type_or_alias()?;
+                // An alias has a type of the system as its base, but not each of them.
+                let written = self.tokens[from..self.pos].iter().take_while(|token| token.kind != TokenKind::LParen)
+                    .map(|token| token.lexeme.trim_matches(['[', ']', '"'])).collect::<String>();
+                let last = written.rsplit('.').next().unwrap_or_default();
+                if matches!(base_type, SqlType::UserDefined(_) | SqlType::Geometry | SqlType::Geography | SqlType::HierarchyId
+                    | SqlType::Json) || last.eq_ignore_ascii_case("sysname") || last.eq_ignore_ascii_case("vector")
+                {
+                    base_type = SqlType::UserDefined(Box::new(written));
+                } else if base_type == SqlType::RowVersion {
+                    base_type = SqlType::UserDefined(Box::new("timestamp".to_owned()));
+                }
                 let written = self.tokens[self.pos - 1].lexeme.trim_matches(['[', ']', '"']).to_ascii_lowercase();
                 if matches!(written.as_str(), "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary") {
                     let line = self.current_line();
@@ -1005,17 +1020,44 @@ impl<'a> Parser<'a> {
         Ok((columns, constraints, period_system_time))
     }
 
-    pub(super) fn parse_system_versioning_with(&mut self) -> Result<(bool, Option<ObjectName>), SqlError> {
+    /// The name of a type has a schema, but no database.
+    fn parse_type_name(&mut self) -> Result<ObjectName, SqlError> {
+        let line = self.current_line();
+        let name = self.parse_object_name()?;
+        if name.parts.len() > 2 {
+            return Err(SqlError::new(117, 15, 2, format!(
+                "The type name '{}' contains more than the maximum number of prefixes. The maximum is 1.", name.parts[..3].join(".")))
+                .with_line(line));
+        }
+        Ok(name)
+    }
+
+    fn parse_on_off(&mut self) -> Result<bool, SqlError> {
+        if self.eat_kw("ON") {
+            Ok(true)
+        } else if self.eat_kw("OFF") {
+            Ok(false)
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    /// The options of a table, which are the last part of its definition.
+    pub(super) fn parse_table_options(&mut self) -> Result<(bool, Option<ObjectName>), SqlError> {
         let mut enabled = false;
         let mut history_table = None;
-        if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
-            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
-                if self.eat_kw("SYSTEM_VERSIONING") {
-                    self.expect_tok(&TokenKind::Eq)?;
-                    enabled = self.eat_kw("ON");
-                    if !enabled {
-                        let _ = self.eat_kw("OFF");
-                    }
+        if !(self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen)) {
+            return Ok((enabled, history_table));
+        }
+        loop {
+            let Some(option) = ["SYSTEM_VERSIONING", "DATA_COMPRESSION", "XML_COMPRESSION", "MEMORY_OPTIMIZED", "LEDGER",
+                "REMOTE_DATA_ARCHIVE", "DURABILITY", "FILETABLE_DIRECTORY", "FILETABLE_COLLATE_FILENAME"]
+                .into_iter().find(|option| self.check_kw(option)) else { return Err(self.unexpected()) };
+            self.advance();
+            self.expect_tok(&TokenKind::Eq)?;
+            match option {
+                "SYSTEM_VERSIONING" => {
+                    enabled = self.parse_on_off()?;
                     if self.eat_tok(&TokenKind::LParen) {
                         while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
                             if self.eat_kw("HISTORY_TABLE") {
@@ -1027,20 +1069,57 @@ impl<'a> Parser<'a> {
                         }
                         self.expect_tok(&TokenKind::RParen)?;
                     }
-                } else {
-                    self.advance();
                 }
-                let _ = self.eat_tok(&TokenKind::Comma);
+                "DATA_COMPRESSION" => {
+                    if self.check_kw("COLUMNSTORE") || self.check_kw("COLUMNSTORE_ARCHIVE") {
+                        return Err(SqlError::new(10798, 15, 1, "This is not a valid data compression setting for this object. \
+                            It can only be used with columnstore indexes. Please choose NONE, PAGE, or ROW compression.")
+                            .with_line(self.current_line()));
+                    }
+                    if !["NONE", "ROW", "PAGE"].into_iter().any(|kind| self.eat_kw(kind)) {
+                        return Err(self.unexpected());
+                    }
+                    if self.eat_kw("ON") {
+                        self.expect_kw("PARTITIONS")?;
+                        self.expect_tok(&TokenKind::LParen)?;
+                        self.skip_to_close()?;
+                    }
+                }
+                "XML_COMPRESSION" | "MEMORY_OPTIMIZED" | "LEDGER" | "REMOTE_DATA_ARCHIVE" => {
+                    let on = self.parse_on_off()?;
+                    if self.eat_tok(&TokenKind::LParen) {
+                        self.skip_to_close()?;
+                    } else if option == "REMOTE_DATA_ARCHIVE" && !on {
+                        return Err(self.unexpected());
+                    }
+                }
+                _ => self.pos += 1,
             }
-            self.expect_tok(&TokenKind::RParen)?;
+            if !self.eat_tok(&TokenKind::Comma) {
+                break;
+            }
         }
+        self.expect_tok(&TokenKind::RParen)?;
         Ok((enabled, history_table))
+    }
+
+    /// Skip to the end of parentheses that are open.
+    pub(super) fn skip_to_close(&mut self) -> Result<(), SqlError> {
+        let mut depth = 1usize;
+        while depth > 0 && !self.is_eof() {
+            if self.check_tok(&TokenKind::LParen) {
+                depth += 1;
+            } else if self.check_tok(&TokenKind::RParen) {
+                depth -= 1;
+            }
+            self.advance();
+        }
+        if depth > 0 { Err(self.unexpected()) } else { Ok(()) }
     }
 
     pub(super) fn parse_create_table(&mut self) -> Result<CreateTableStmt, SqlError> {
         let name = self.parse_object_name()?;
         let (columns, constraints, period_system_time) = self.parse_table_body()?;
-        let (system_versioning, history_table) = self.parse_system_versioning_with()?;
         let (mut filegroup, mut partitioned_on, mut text_place) = (None, None, false);
         loop {
             if let Some(space) = self.parse_data_space()? {
@@ -1061,6 +1140,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let (system_versioning, history_table) = self.parse_table_options()?;
 
         Ok(CreateTableStmt {
             name,
@@ -1743,7 +1823,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("TYPE") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
+            let name = self.parse_type_name()?;
             return Ok(Stmt::DropType { name, if_exists });
         }
         if self.eat_kw("PARTITION") {

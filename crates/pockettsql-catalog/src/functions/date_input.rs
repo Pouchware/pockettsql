@@ -2,7 +2,7 @@
 //! SQL Server 2022. The result has a form that `parse_datetime_any` knows.
 use pockettsql_types::text::{HIJRI_MONTHS, from_hijri};
 
-use super::datetime::date_text_order;
+use super::datetime::{date_text_order, joined_hour};
 
 pub(super) enum Refused {
     Unreadable,
@@ -193,7 +193,16 @@ pub(super) fn canonical<'a>(
         // Leading spaces matter here.
         return ordered(raw.trim_end_matches(' ').to_owned(), style);
     }
+    if joined_hour(text) {
+        return Err(Refused::Unreadable);
+    }
     let mut parts = split(text);
+    // The older types also take the time first.
+    if legacy && parts.date.is_empty() && let Some((clock, date)) = parts.time.split_once(' ')
+        && crate::tz::is_iso_date(date.trim()) && parts.zone.is_empty()
+    {
+        return canonical(&format!("{} {clock}", date.trim()), legacy, only_time, style, dateformat);
+    }
     let named = parts.date.contains(char::is_alphabetic);
     let spaced;
     if named {
@@ -215,7 +224,7 @@ pub(super) fn canonical<'a>(
         parts.time = close_up(&parts.time);
         let fraction = parts.time.split_once('.').map_or(0, |(_, f)| f.bytes().take_while(u8::is_ascii_digit).count());
         let without_seconds = parts.time.contains('.') && parts.time.matches(':').count() == 1;
-        let lone_zone = parts.time.is_empty() && text.ends_with(" Z");
+        let lone_zone = parts.time.is_empty() && parts.zone.starts_with(' ');
         if fraction > 9 || without_seconds || lone_zone {
             return Err(Refused::Unreadable);
         }

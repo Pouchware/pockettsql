@@ -5485,6 +5485,22 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24:
 - An unknown handle gives 8179 with state 4 for `sp_execute` by name, 1 by number, 6 for `sp_prepexec` and 8 for
   `sp_unprepare`.
 - `sp_executesql` with an empty text ignores its arguments.
+- `geometry`, `geography` and `hierarchyid` are in the table of type pairs too (207 more pairs for each operation). They
+  have no operators: 403, also with NULL. `hierarchyid` compares with character and binary values. A conversion to or
+  from another type is 529 if it is explicit, and 206 or 257 if it is not. The server sends these values with their CLR
+  type; here a client gets text (known difference).
+- `CREATE TYPE … FROM` refuses `sysname`, `rowversion`, the CLR types and other alias types with 222, and `xml` with
+  15226. The name of a type has at most a schema: 117. 218 and 222 roll back the transaction.
+- The options of `CREATE TABLE` are after `ON`, `TEXTIMAGE_ON` and `FILESTREAM_ON`. `WITH (…) ON …` is 156, and an
+  option of an index, such as `PAD_INDEX`, is 102. The errors of memory-optimized, ledger and FILESTREAM options
+  (41321, 10779, 37349, 33411, 1716) are missing here.
+- The words `lax`, `strict` and `append` of a JSON path are in lower case and need no space behind them.
+- `OPENJSON` gives no row for an empty object, also with a `WITH` clause. With `strict`, an empty or scalar value is
+  13611. A document that is a scalar is 13609 up to SQL Server 2022, for each JSON function.
+- A date text needs a space before the hour: `2025-06-0314:30` is 241. `2025-06-03+01:59` is a date with an offset.
+- `DATEDIFF` and `DATEDIFF_BIG` give 535 if the number does not fit, also for nanoseconds.
+- `CONVERT(varbinary(n), text, style)` takes only the styles 0, 1 and 2: 9809. `varbinary(max)` ignores another style.
+- `STR` takes only integers for its length and its decimals: 8116.
 - After `SET LANGUAGE`, a repeated `SELECT` or `INSERT` uses the names of the new language. The compiled statements serve
   only `us_english`, because they kept the names of the language before.
 - The arguments of `DATEFROMPARTS` and its relatives, and of `OBJECT_NAME`, become integers by the rules of an assignment.

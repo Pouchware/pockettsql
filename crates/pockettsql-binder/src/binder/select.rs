@@ -1915,7 +1915,8 @@ fn lower_group_branch(
 
     let mut sql = String::from("SELECT ");
     if q.distinct {
-        let errors = out_cols.iter().filter(|c| !c.sql_type.is_comparable()).map(|c| SqlError::new(421, 16, 1, format!(
+        let errors = out_cols.iter()
+            .filter(|c| !c.sql_type.is_comparable() || matches!(c.sql_type, SqlType::Geometry | SqlType::Geography)).map(|c| SqlError::new(421, 16, 1, format!(
             "The {} data type cannot be selected as DISTINCT because it is not comparable.", c.sql_type.sql_server_name())));
         if let Some(error) = errors.reduce(SqlError::followed_by) { return Err(error); }
         sql.push_str("DISTINCT ");

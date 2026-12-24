@@ -19,7 +19,7 @@ pub(super) fn register_json_format_udfs(
         }
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let path = value_ref_to_string(ctx.get_raw(1));
-        json_path::read(&json_str, &path, true, true, grammar)
+        json_path::read_document(&json_str, &path, true, grammar)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
@@ -41,7 +41,7 @@ pub(super) fn register_json_format_udfs(
             "$".to_string()
         };
         let json_str = value_ref_to_string(ctx.get_raw(0));
-        json_path::read(&json_str, &path, false, false, grammar)
+        json_path::read_document(&json_str, &path, false, grammar)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
@@ -142,6 +142,7 @@ pub(super) fn register_json_format_udfs(
         let target_spec = ctx.get::<String>(2)?;
         let as_json = ctx.get::<i64>(3)? != 0;
         let value = json_path::read(&input, &path, !as_json, false, grammar)
+            .map_err(json_path::of_column)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         if as_json { return Ok(value); }
         let Value::Text(scalar_str) = value else { return Ok(Value::Null); };
@@ -1541,17 +1542,9 @@ pub(super) fn register_sql2025_udfs(
     Ok(())
 }
 
+/// The words of a path are in lower case, and need no space behind them.
 pub(super) fn strip_json_path_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    let prefix = s.get(..kw.len())?;
-    if !prefix.eq_ignore_ascii_case(kw) {
-        return None;
-    }
-    let rest = &s[kw.len()..];
-    if rest.starts_with(char::is_whitespace) {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
+    s.strip_prefix(kw).map(str::trim_start)
 }
 
 fn resolve_json_path<'a>(cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {

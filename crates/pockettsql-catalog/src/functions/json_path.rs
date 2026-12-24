@@ -119,6 +119,11 @@ fn lookup<'a>(json: &'a str, path: &str, grammar: PathGrammar) -> Result<(Option
 }
 
 const MISSING: &str = "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.";
+/// The state tells who looked for the property.
+const MISSING_ROWS: &str = "TSQL_ERR_13608_16_3:Property cannot be found on the specified JSON path.";
+const MISSING_TYPED_ROWS: &str = "TSQL_ERR_13608_16_4:Property cannot be found on the specified JSON path.";
+const MISSING_COLUMN: &str = "TSQL_ERR_13608_16_6:Property cannot be found on the specified JSON path.";
+const MISSING_CHANGED: &str = "TSQL_ERR_13608_16_2:Property cannot be found on the specified JSON path.";
 const NO_ARRAY: &str = "TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.";
 
 fn locate<'a>(json: &'a str, steps: &[Seg], strict: bool) -> Result<Option<&'a str>, &'static str> {
@@ -199,12 +204,49 @@ impl<'de> Visitor<'de> for Members {
     }
 }
 
+/// Up to SQL Server 2022 a document is an object or an array.
+fn check_document(json: &str, grammar: PathGrammar, error: &'static str) -> Result<(), &'static str> {
+    let scalar = matches!(grammar, PathGrammar::Legacy) && !json.trim_start().starts_with(['{', '[']);
+    if scalar { Err(error) } else { Ok(()) }
+}
+
+pub(super) fn read_document(json: &str, path: &str, scalar: bool, grammar: PathGrammar) -> Result<Value, &'static str> {
+    check_document(json, grammar, BAD_JSON)?;
+    read(json, path, scalar, scalar, grammar)
+}
+
+const BAD_ROWS: &str = "TSQL_ERR_13609_16_4:JSON text is not properly formatted.";
+const NOT_OPENED: [&str; 2] = [
+    "TSQL_ERR_13611_16_1:Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON.",
+    "TSQL_ERR_13611_16_2:Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON.",
+];
+
+/// The error of a value in a column of OPENJSON.
+pub(super) fn of_column(error: &'static str) -> &'static str {
+    if error == MISSING {
+        MISSING_COLUMN
+    } else if error.starts_with("TSQL_ERR_13623") || error.starts_with("TSQL_ERR_13624") {
+        "TSQL_ERR_13624_16_1:Object or array cannot be found in the specified JSON path."
+    } else {
+        error
+    }
+}
+
 pub(super) fn open(json: &str, path: &str, typed: bool, grammar: PathGrammar) -> Result<String, &'static str> {
-    let (target, strict) = lookup(json, path, grammar)?;
+    check_document(json, grammar, BAD_ROWS)?;
+    let (target, strict) = lookup(json, path, grammar)
+        .map_err(|e| if e == BAD_JSON { BAD_ROWS } else if e != MISSING { e } else if typed { MISSING_TYPED_ROWS } else { MISSING_ROWS })?;
     let Some(raw) = target else {
         return Ok("[]".into());
     };
-    let members = if raw.starts_with('[') {
+    // An empty object has no row, also with columns.
+    let empty = raw.starts_with(['{', '[']) && raw[1..raw.len() - 1].trim().is_empty();
+    if empty && !strict {
+        return Ok("[]".into());
+    }
+    let members = if empty {
+        return Err(NOT_OPENED[usize::from(typed)]);
+    } else if raw.starts_with('[') {
         let items = serde_json::from_str::<Vec<&RawValue>>(raw).map_err(|_| BAD_JSON)?;
         if typed {
             return serde_json::to_string(&items.iter().map(|v| v.get()).collect::<Vec<_>>())
@@ -223,9 +265,7 @@ pub(super) fn open(json: &str, path: &str, typed: bool, grammar: PathGrammar) ->
             .deserialize_map(Members)
             .map_err(|_| BAD_JSON)?
     } else if strict {
-        return Err(
-            "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.",
-        );
+        return Err(NOT_OPENED[usize::from(typed)]);
     } else {
         return Ok("[]".into());
     };
@@ -276,6 +316,7 @@ fn append_to(input: &str, container: &str, field: &str) -> Result<String, &'stat
 pub(super) fn modify(input: &str, path: &str, value: Option<&str>, grammar: PathGrammar) -> Result<String, &'static str> {
     let append = strip_json_path_kw(path.trim(), "append");
     let (steps, strict) = parse(append.unwrap_or(path), grammar)?;
+    check_document(input, grammar, "TSQL_ERR_13609_16_7:JSON text is not properly formatted.")?;
     let new = value.unwrap_or("null");
     let target = locate(input, &steps, false)?;
     if append.is_some() {
@@ -293,7 +334,7 @@ pub(super) fn modify(input: &str, path: &str, value: Option<&str>, grammar: Path
             return substitute(input, old, new);
         }
     } else if strict {
-        return Err(MISSING);
+        return Err(MISSING_CHANGED);
     }
     let Some((Seg::Key(key), parent_steps)) = steps.split_last() else {
         return Ok(input.into());

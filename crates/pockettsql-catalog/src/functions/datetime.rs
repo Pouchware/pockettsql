@@ -156,7 +156,7 @@ pub(super) fn register_datetime_udfs(
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
         let u2 = d2 - chrono::Duration::minutes(o2 as i64);
         let diff = apply_datediff(&part, u1, u2).ok_or_else(|| {
-            tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datediff option."))
+            datediff_failure("datediff", &part, u1)
         })?;
         if diff < i32::MIN as i64 || diff > i32::MAX as i64 {
             return Err(tsql_udf_err(
@@ -184,7 +184,7 @@ pub(super) fn register_datetime_udfs(
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
         let u2 = d2 - chrono::Duration::minutes(o2 as i64);
         let diff = apply_datediff_big(&part, u1, u2).ok_or_else(|| {
-            tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datediff_big option."))
+            datediff_failure("datediff_big", &part, u1)
         })?;
         Ok(Value::Integer(diff))
     })?;
@@ -1151,14 +1151,14 @@ pub fn date_text_order<'a>(raw: &str, legacy: bool, style: i64, dateformat: &'a 
         {
             return None;
         }
-    } else if start.ends_with('z') || offset.is_some_and(|(local, _)| !local.contains(':')) {
+    } else if start.ends_with('z') || offset.is_some_and(|(local, _)| !local.contains(':') && !crate::tz::is_iso_date(local)) {
         return None;
     }
 
     // Only a numeric date with separators depends on the style.
     let parts: Vec<&str> = date.split(['-', '/', '.']).collect();
     let [first, second, third] = parts[..] else { return Some(dateformat) };
-    if ![first, second, third].iter().all(|p| digits(p)) || !(rest.is_empty() || rest.starts_with(' ')) {
+    if ![first, second, third].iter().all(|p| digits(p)) || !(rest.is_empty() || rest.starts_with([' ', '+'])) {
         return Some(dateformat);
     }
     let long = first.len() == 4 || second.len() == 4 || third.len() == 4;
@@ -1199,8 +1199,19 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
     None
 }
 
+/// `2024-01-0510:30`, where the hour has no space before it.
+pub(super) fn joined_hour(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(before, _)| {
+        let digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+        digits > 3 && digits < before.trim_start().len()
+    })
+}
+
 pub fn parse_datetime_with_dateformat(s: &str, dateformat: &str) -> Option<NaiveDateTime> {
     let t = s.trim();
+    if joined_hour(t) {
+        return None;
+    }
     if let Some(dt) = parse_datetime_plain_with_df(t, dateformat) {
         // chrono reads second 60 as a leap second.
         return (dt.nanosecond() < 1_000_000_000).then_some(dt);
@@ -1464,6 +1475,15 @@ pub(super) fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<Nai
         return None;
     }
     Some(out)
+}
+
+/// A known part of a date fails only for a number that is too large.
+fn datediff_failure(function: &str, part: &str, at: NaiveDateTime) -> rusqlite::Error {
+    if apply_datediff(part, at, at).is_none() {
+        return tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized {function} option."));
+    }
+    tsql_udf_err(535, 16, 0, format!(
+        "The {function} function resulted in an overflow. The number of dateparts separating two date/time instances is too large. Try to use {function} with a less precise datepart."))
 }
 
 pub(super) fn apply_datediff_big(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -> Option<i64> {

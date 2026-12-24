@@ -549,3 +549,103 @@ fn sp_prepare_describes_a_query() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn clr_types_have_no_operators_and_few_conversions() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (g geometry, h hierarchyid, i int, v varchar(9))");
+    for (sql, expected) in [
+        ("SELECT 1 FROM t WHERE g = g", "E403.1"),
+        ("SELECT 1 FROM t WHERE i = g", "E403.1"),
+        ("SELECT 1 FROM t WHERE g = NULL", "E403.1"),
+        ("SELECT g + 1 FROM t", "E403.1"),
+        ("SELECT -h FROM t", "E403.1"),
+        ("SELECT 1 FROM t WHERE h = i", "E206.2"),
+        ("SELECT CAST(g AS int) FROM t", "E529.1"),
+        ("SELECT TRY_CAST(i AS geometry) FROM t", "E529.1"),
+        ("SELECT ISNULL(v, h) FROM t", "E257.3"),
+        ("INSERT t (i) SELECT g FROM t", "E206.2"),
+        ("SELECT DISTINCT g FROM t", "E421.1"),
+        ("SELECT COUNT(*) FROM t WHERE h = '/1/' OR h = v", "0"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_alias_type_needs_a_plain_base() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("CREATE TYPE a FROM sysname", "E222.1"),
+        ("CREATE TYPE a FROM hierarchyid", "E222.1"),
+        ("CREATE TYPE a FROM rowversion", "E222.1"),
+        ("CREATE TYPE a FROM nosuch", "E222.1"),
+        ("CREATE TYPE a FROM xml", "E15226.1"),
+        ("CREATE TYPE a FROM table", "E156.1"),
+        ("CREATE TYPE x.y.a FROM int", "E117.2"),
+        ("CREATE TYPE a FROM int", ""),
+        ("CREATE TYPE b FROM a", "E222.1"),
+        ("BEGIN TRAN; DROP TYPE nosuch", "E218.1"),
+        ("SELECT @@TRANCOUNT", "0"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn table_options_are_the_last_part_of_a_table() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("CREATE TABLE t (a int) ON [PRIMARY] WITH (DATA_COMPRESSION = PAGE, XML_COMPRESSION = OFF)", ""),
+        ("CREATE TABLE u (a int) WITH (DATA_COMPRESSION = PAGE) ON [PRIMARY]", "E156.1"),
+        ("CREATE TABLE u (a int) WITH (PAD_INDEX = OFF)", "E102.1"),
+        ("CREATE TABLE u (a int) WITH (DATA_COMPRESSION = COLUMNSTORE)", "E10798.1"),
+        ("CREATE TABLE u (a int) WITH ()", "E102.1"),
+        ("ALTER TABLE t SET (LOCK_ESCALATION = AUTO)", ""),
+        ("ALTER TABLE t SET (LOCK_ESCALATION = x)", "E155.1"),
+        ("ALTER TABLE t SET (nothing = 1)", "E102.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn json_paths_and_documents_follow_the_record() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("SELECT JSON_VALUE('{\"a\":1}', 'lax$.a')", "1"),
+        ("SELECT JSON_VALUE('{\"a\":1}', 'LAX $.a')", "E13607.3"),
+        ("SELECT JSON_MODIFY('{\"a\":[1]}', 'append$.a', 2)", "{\"a\":[1,2]}"),
+        ("SELECT JSON_MODIFY('{}', 'strict $.a', 1)", "E13608.2"),
+        ("SELECT JSON_VALUE('5', '$')", "E13609.1"),
+        ("SELECT COUNT(*) FROM OPENJSON('{}') WITH (a int)", "0"),
+        ("SELECT COUNT(*) FROM OPENJSON('[{}]') WITH (a int)", "1"),
+        ("SELECT * FROM OPENJSON('[1,2]') WITH (a int '$')", "1;2"),
+        ("SELECT * FROM OPENJSON('{\"a\":1}', 'strict $.a')", "E13611.1"),
+        ("SELECT * FROM OPENJSON('{\"a\":[]}', 'strict $.a') WITH (b int)", "E13611.2"),
+        ("SELECT * FROM OPENJSON('{}', 'strict $.a')", "E13608.3"),
+        ("SELECT * FROM OPENJSON('[{}]') WITH (a int 'strict $.a')", "E13608.6"),
+        ("SELECT * FROM OPENJSON('5')", "E13609.4"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn texts_and_styles_that_a_conversion_refuses() {
+    let mut s = session();
+    for (sql, expected) in [
+        ("SELECT CAST('2025-06-0314:30' AS datetime2)", "E241.1"),
+        ("SELECT CAST('Jun 3 202514:30' AS datetime)", "E241.1"),
+        ("SELECT CONVERT(varchar(30), CAST('2025-06-03+01:59' AS datetimeoffset), 121)", "2025-06-03 00:00:00.0000000 +0"),
+        ("SELECT CONVERT(varchar(23), CAST('14:30 2025-06-03' AS datetime), 121)", "2025-06-03 14:30:00.000"),
+        ("SELECT DATEDIFF_BIG(nanosecond, '1900-01-01', '3000-01-01')", "E535.0"),
+        ("SELECT CONVERT(varbinary(4), 'ab', 3)", "E9809.1"),
+        ("SELECT TRY_CONVERT(varbinary(4), 'ab', 3)", "NULL"),
+        ("SELECT CONVERT(varchar(9), CONVERT(varbinary(max), 'ab', 3))", "ab"),
+        ("SELECT STR(1.5, 5.0)", "E8116.1"),
+        ("SELECT STR(1.5, CAST(5 AS bigint), CAST(1 AS tinyint))", "  1.5"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

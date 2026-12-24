@@ -179,6 +179,9 @@ fn check_all_compared<'a>(operands: impl IntoIterator<Item = &'a Expr>, keys: &[
 }
 
 pub(crate) fn check_comparable(l: &SqlType, r: &SqlType, operator: &str) -> Result<(), SqlError> {
+    if [l, r].into_iter().any(|ty| matches!(ty, SqlType::Geometry | SqlType::Geography)) {
+        return type_pair::check(Operation::Compare(operator), l, r);
+    }
     if [l, r].into_iter().all(type_pair::knows) && *l != SqlType::Null && *r != SqlType::Null {
         return type_pair::check(Operation::Compare(operator), l, r);
     }
@@ -349,6 +352,9 @@ pub(crate) fn invalid_argument(ty: &SqlType, position: usize, function: &str) ->
 }
 
 pub(crate) fn invalid_operand(ty: &SqlType, operator: &str) -> SqlError {
+    if matches!(ty, SqlType::Geometry | SqlType::Geography | SqlType::HierarchyId) && matches!(operator, "minus" | "'~'") {
+        return type_pair::no_operator(ty, operator);
+    }
     SqlError::new(8117, 16, 1, format!("Operand data type {} is invalid for {operator} operator.", type_pair::shown(ty)))
 }
 
@@ -1425,7 +1431,7 @@ fn lower_value(
             let lhs = lower_expr(expr, ctx, scope)?.text_argument();
             let pat = lower_expr(pattern, ctx, scope)?.text_argument();
             for (position, side) in [&lhs, &pat].into_iter().enumerate() {
-                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml) {
+                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml | SqlType::Geometry | SqlType::Geography) {
                     return Err(invalid_argument(&side.sql_type, position, "like"));
                 }
             }

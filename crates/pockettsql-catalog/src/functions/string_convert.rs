@@ -2133,10 +2133,14 @@ pub(super) fn convert_value_with_style_fmt(
             let width = upper.split_once('(')
                 .and_then(|(_, n)| n.trim_end_matches(')').trim().parse::<usize>().ok())
                 .filter(|n| *n <= 8000);
+            let written = if source == "unicode" { "nvarchar" } else { "varchar" };
             let mut bytes = match val {
                 ValueRef::Blob(b) => b.to_vec(),
+                // A target of varbinary(max) ignores another style.
+                ValueRef::Text(_) if !matches!(style, 0..=2) && width.is_some() && (matches!(source, "ansi" | "unicode") || source.starts_with("cp")) =>
+                    return Err(format!("TSQL_ERR_9809_16_1:The style {style} is not supported for conversions from {written} to varbinary.")),
                 ValueRef::Text(t) if matches!(style, 1 | 2) => {
-                    let invalid = || "TSQL_ERR_8114_16_5:Error converting data type varchar to varbinary.".to_string();
+                    let invalid = || format!("TSQL_ERR_8114_16_5:Error converting data type {written} to varbinary.");
                     // A char value has blanks behind it.
                     let text = std::str::from_utf8(t).map_err(|_| invalid())?.trim_end_matches(' ');
                     let hex = if style == 1 {

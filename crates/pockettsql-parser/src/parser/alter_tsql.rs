@@ -720,16 +720,19 @@ impl<'a> Parser<'a> {
                     history_table,
                     consistency_check,
                 });
-            } else {
-                let mut depth = 1usize;
-                while depth > 0 && !self.is_eof() {
-                    if self.check_tok(&TokenKind::LParen) {
-                        depth += 1;
-                    } else if self.check_tok(&TokenKind::RParen) {
-                        depth -= 1;
-                    }
-                    self.advance();
+            } else if self.eat_kw("LOCK_ESCALATION") {
+                self.expect_tok(&TokenKind::Eq)?;
+                if !["AUTO", "TABLE", "DISABLE"].into_iter().any(|kind| self.eat_kw(kind)) {
+                    let Some(token) = self.peek().filter(|token| token.kind != TokenKind::RParen) else { return Err(self.unexpected()) };
+                    return Err(SqlError::new(155, 15, 1, format!("'{}' is not a recognized ALTER TABLE option.", token.lexeme))
+                        .with_line(token.span.line));
                 }
+                self.skip_to_close()?;
+            } else if self.eat_kw("FILESTREAM_ON") || self.eat_kw("REMOTE_DATA_ARCHIVE") {
+                self.expect_tok(&TokenKind::Eq)?;
+                self.skip_to_close()?;
+            } else {
+                return Err(self.unexpected());
             }
         } else if self.eat_kw("ENABLE") {
             if self.eat_kw("TRIGGER") {

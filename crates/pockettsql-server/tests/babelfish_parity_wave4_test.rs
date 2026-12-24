@@ -58,7 +58,7 @@ fn wave4_upstream_babelfish_openjson_scenarios() {
     assert_eq!(rs_quoted.rows[0][1].to_display_string(), "en-GB");
     assert_eq!(rs_quoted.rows[1][1].to_display_string(), "de-AT");
 
-    // lax missing / scalar path returns empty rows; strict raises Msg 13607/13608; invalid JSON raises Msg 13609
+    // lax missing / scalar path returns empty rows; strict raises Msg 13611/13608; invalid JSON raises Msg 13609
     let rs_lax = first_rs(
         sess.execute_batch("SELECT * FROM OPENJSON(N'{\"obj\":{\"a\":1}}', N'lax $.a');")
             .unwrap(),
@@ -73,7 +73,7 @@ fn wave4_upstream_babelfish_openjson_scenarios() {
     let err_strict_scalar = sess
         .execute_batch("SELECT * FROM OPENJSON(N'{\"a\":1}', N'strict $.a');")
         .unwrap_err();
-    assert_eq!(err_strict_scalar.number, 13607);
+    assert_eq!(err_strict_scalar.number, 13611);
 
     let err_bad_json = sess
         .execute_batch("SELECT * FROM OPENJSON(N'{\"a\"') WITH (a NVARCHAR(20));")

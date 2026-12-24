@@ -647,7 +647,7 @@ fn lower_call_body(
         "REPLICATE" | "LEFT" | "RIGHT" => &[(1, SqlType::Int)],
         "CHOOSE" => &[(0, SqlType::Int)],
         "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" => &[(0, SqlType::Int), (1, SqlType::Int)],
-        "STR" => &[(0, SqlType::Float), (1, SqlType::Int), (2, SqlType::Int)],
+        "STR" => &[(0, SqlType::Float)],
         "ATN2" | "POWER" | "LOG" => &[(1, SqlType::Float)],
         name if name.ends_with("FROMPARTS") => &const { [
             (0, SqlType::Int), (1, SqlType::Int), (2, SqlType::Int), (3, SqlType::Int), (4, SqlType::Int),
@@ -668,6 +668,8 @@ fn lower_call_body(
     }
     let refused = match fn_upper.as_str() {
         "ROUND" => arg_types.get(1).filter(|ty| ty.is_datetime()).map(|ty| (ty, 1)),
+        "STR" => arg_types.iter().enumerate().skip(1).map(|(at, ty)| (ty, at)).find(|(ty, _)| !matches!(ty,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null)),
         _ => None,
     };
     if let Some((ty, at)) = refused {

@@ -253,6 +253,11 @@ pub fn parse_offset_spec(raw: &str) -> Option<i16> {
     Some(sign * (hh * 60 + mm))
 }
 
+/// `2024-01-05+02:00` needs no time, but both digits of the hour.
+pub(crate) fn is_iso_date(text: &str) -> bool {
+    text.len() == 10 && text.bytes().enumerate().all(|(at, b)| if matches!(at, 4 | 7) { b == b'-' } else { b.is_ascii_digit() })
+}
+
 pub fn split_trailing_tz_offset(raw: &str) -> Option<(&str, i16)> {
     let t = raw.trim();
     let bytes = t.as_bytes();
@@ -268,7 +273,7 @@ pub fn split_trailing_tz_offset(raw: &str) -> Option<(&str, i16)> {
             return None;
         }
         let prefix = t[..pos].trim_end();
-        if prefix.is_empty() || (!bytes[pos - 1].is_ascii_whitespace() && !prefix.contains(':')) {
+        if prefix.is_empty() || (!bytes[pos - 1].is_ascii_whitespace() && !prefix.contains(':') && !(is_iso_date(prefix) && len - pos == 6)) {
             return None;
         }
         let tail = &t[pos + 1..];

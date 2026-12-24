@@ -728,6 +728,12 @@ impl Session {
                 nullable,
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
+                match base_type {
+                    SqlType::UserDefined(base) => return Err(SqlError::new(222, 16, 1, format!(
+                        "The base type \"{base}\" is not a valid base type for the alias data type."))),
+                    SqlType::Xml => return Err(SqlError::new(15226, 16, 1, "Cannot create alias types from an XML datatype.")),
+                    _ => {}
+                }
                 create_alias_type(&self.conn, schema, name.table_name(), base_type, *nullable)?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)

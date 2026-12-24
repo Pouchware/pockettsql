@@ -81,7 +81,7 @@ impl Policy {
             disposition,
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
             doom_if_caught: abort || (error.number != 3726 && is_batch_txn_aborting_error(error.number, is_dml))
-                || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13622))
+                || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13611 | 13622))
                 || matches!(error.number, 218 | 1088 | 1750 | 1767 | 1911 | 1913 | 2760 | 3727 | 4701 | 4922 | 4924 | 9400)
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
@@ -180,10 +180,10 @@ fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
     }
     matches!(
         num,
-        217 | 219 | 222 | 289 | 293 | 556 | 628 | 911 | 1088 | 1205 | 1505 | 1715 | 1750 | 1765 | 1767 | 1768 | 1778 | 1946
+        217..=219 | 222 | 289 | 293 | 556 | 628 | 911 | 1088 | 1205 | 1505 | 1715 | 1750 | 1765 | 1767 | 1768 | 1778 | 1946
             | 2714 | 3609 | 3915 | 3916 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
             | 4701 | 4901 | 4920 | 4936 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
-            | 11705 | 11706 | 11708
+            | 11705 | 11706 | 11708 | 15226
     )
 }
 

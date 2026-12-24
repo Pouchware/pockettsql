@@ -446,10 +446,12 @@ fn engine_v02_prepared_rpcs() {
             ],
         })
         .unwrap();
-    let handle = match &prep_out[0] {
-        ExecOutput::ReturnValue { value, .. } => value.as_i64().unwrap().unwrap() as i32,
-        other => panic!("expected ReturnValue handle, got {other:?}"),
-    };
+    // The columns of the query come before the handle.
+    assert!(matches!(&prep_out[0], ExecOutput::ResultSet(rs) if rs.rows.is_empty() && rs.columns.len() == 1));
+    let handle = prep_out.iter().find_map(|output| match output {
+        ExecOutput::ReturnValue { value, .. } => Some(value.as_i64().unwrap().unwrap() as i32),
+        _ => None,
+    }).unwrap();
     assert!(handle >= 1);
 
     // sp_execute (12)

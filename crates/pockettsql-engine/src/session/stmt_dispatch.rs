@@ -171,12 +171,18 @@ impl Session {
         // Consume once at the outer list, never inside a trigger. RPC
         // parameter declarations must run before the captured registers.
         let inputs = self.replay_inputs.take();
-        let mut pc = 0usize;
+        let mut pc = match self.entering.take() {
+            Some(label) => label_place(stmts, &label).inspect(|_| self.entering = Some(label)).unwrap_or_default(),
+            None => 0,
+        };
         while pc < stmts.len() {
             if pc + 1 == stmts.len() && let Some(inputs) = inputs {
                 inputs.restore(self);
             }
             let cur_stmt = &stmts[pc];
+            if matches!(cur_stmt, Stmt::Label(_)) {
+                self.entering = None;
+            }
             let first_output = outputs.len();
             let outcome = if let Some(parts) = sources
                 && crate::engine::stmt_contains_write(cur_stmt)
@@ -262,14 +268,12 @@ impl Session {
                     pc += 1;
                 }
                 FlowSignal::Goto(target) => {
-                    if let Some(pos) = stmts
-                        .iter()
-                        .position(|st| matches!(st, Stmt::Label(l) if l.same_name(&target)))
-                    {
+                    if let Some(pos) = label_place(stmts, &target) {
                         if self.cancel_flag.load(Ordering::Relaxed) {
                             return Err(SqlError::cancelled());
                         }
-                        pc = pos + 1;
+                        self.entering = Some(target);
+                        pc = pos;
                     } else {
                         return Ok(FlowSignal::Goto(target));
                     }
@@ -1500,6 +1504,9 @@ impl Session {
         }
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {
+            if self.feeds_insert {
+                return Err(SqlError::new(13602, 16, 5, "The FOR JSON clause is not allowed in a INSERT statement."));
+            }
             let mut rows = Vec::new();
             if count > 0 {
                 rows.push(vec![SqlValue::String(format_resultset_as_json(sel, &rs, fj, &semantics)?)]);
@@ -1516,7 +1523,7 @@ impl Session {
             // The completion counts source rows, not the single document.
             self.rowcount = count as i32;
         } else if let Some(fx) = &sel.for_xml {
-            if self.feeds_insert {
+            if self.feeds_insert && !fx.type_directive {
                 return Err(SqlError::new(6819, 16, 5, "The FOR XML clause is not allowed in a INSERT statement."));
             }
             let xml = format_resultset_as_xml(sel, &rs, fx, &semantics)?;

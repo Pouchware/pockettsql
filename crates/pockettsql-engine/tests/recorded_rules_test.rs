@@ -502,3 +502,50 @@ fn the_parser_refuses_what_the_record_shows() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_rollback_ends_its_savepoint() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int)");
+    for (sql, expected) in [
+        ("BEGIN TRAN; SAVE TRAN s; ROLLBACK TRAN s; ROLLBACK TRAN s; SELECT @@TRANCOUNT; ROLLBACK", "E6401.1;1"),
+        ("BEGIN TRAN; SAVE TRAN s; SAVE TRAN u; ROLLBACK TRAN s; ROLLBACK TRAN u; SELECT @@TRANCOUNT; ROLLBACK", "E6401.1;1"),
+        ("BEGIN TRAN; SAVE TRAN a; INSERT t VALUES (1); SAVE TRAN b; INSERT t VALUES (2); ROLLBACK TRAN b; INSERT t VALUES (3); ROLLBACK TRAN b; SELECT SUM(a) FROM t; ROLLBACK TRAN a; SELECT COUNT(*) FROM t; ROLLBACK", "E6401.1;4;0"),
+        ("BEGIN TRAN s; SAVE TRAN s; INSERT t VALUES (2); ROLLBACK TRAN s; SELECT @@TRANCOUNT; ROLLBACK TRAN s; SELECT @@TRANCOUNT", "1;0"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn goto_enters_a_block() {
+    let mut s = session();
+    run(&mut s, "CREATE FUNCTION gf() RETURNS int AS BEGIN DECLARE @i int = 0; GOTO x; WHILE @i < 3 BEGIN SET @i += 10; x: SET @i += 1 END; RETURN @i END");
+    for (sql, expected) in [
+        ("SELECT dbo.gf()", "12"),
+        ("GOTO x; IF 1=1 SELECT 1 ELSE BEGIN x: SELECT 2 END; SELECT 3", "2;3"),
+        ("GOTO x; BEGIN SELECT 1; BEGIN SELECT 2; x: SELECT 3 END; SELECT 4 END", "3;4"),
+        ("IF 1=1 BEGIN GOTO y END ELSE BEGIN y: SELECT 9 END", "9"),
+        ("DECLARE @i int = 0; GOTO x; WHILE @i < 3 BEGIN SELECT 100; x: SET @i += 1; SELECT @i END", "1;100;2;100;3"),
+        ("RETURN 5", "E178.1"),
+        ("CREATE TRIGGER trq ON q AFTER INSERT AS RETURN 1", "E178.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn sp_prepare_describes_a_query() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int)");
+    for (sql, expected) in [
+        ("DECLARE @h int; EXEC sp_prepare @h OUT, N'', N'SELECT nocol FROM t'; SELECT @h", "E207.1;NULL"),
+        ("DECLARE @h int; EXEC sp_prepare @h OUT, N'', N'SELECT * FROM nothere'; SELECT @h", "E208.1;NULL"),
+        ("DECLARE @h int; EXEC sp_prepare @h OUT, N'', N'SELECT 1', 0; SELECT @h", "E214.3;NULL"),
+        ("DECLARE @h int = 55; EXEC sp_prepexec @h OUT, N'', N'SELECT 1'; SELECT @h", "E8179.6;55"),
+        ("EXEC sp_executesql N'', N'', @x = 1", ""),
+        ("EXEC sp_executesql N'SELECT 1', N'', 5", "E8146.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

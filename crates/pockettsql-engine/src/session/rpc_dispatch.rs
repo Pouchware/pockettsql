@@ -201,9 +201,20 @@ impl Session {
                     self.run_sp_prepare(&call.params, &mut outputs)?;
                 }
                 "SP_EXECUTE" | "DBO.SP_EXECUTE" => {
+                    if call.proc_id == Some(12) && let Err(mut error) = prepared_handle(&call.params).and_then(|h| self.prepared_sql(h).map(drop)) {
+                        // A call by number has another state than one by name.
+                        if error.number == 8179 { error.state = 1; }
+                        return Err(error);
+                    }
                     self.run_sp_execute(&call.params, &mut outputs)?;
                 }
                 "SP_PREPEXEC" | "DBO.SP_PREPEXEC" => {
+                    // A given handle is one to replace.
+                    if call.proc_id.is_none() && let Ok(handle) = prepared_handle(&call.params)
+                        && handle > 0 && !self.prepared.contains_key(&handle)
+                    {
+                        return Err(missing_handle(handle, 6));
+                    }
                     self.run_sp_prepexec(&call.params, &mut outputs)?;
                 }
                 "SP_UNPREPARE" | "DBO.SP_UNPREPARE" => {
@@ -1533,7 +1544,8 @@ impl Session {
             .map(|p| p.value.to_display_string()).unwrap_or_default();
         let pdef_trimmed = pdef_str.trim();
         let arguments = params.get(2..).unwrap_or_default();
-        if !pdef_trimmed.is_empty() || !arguments.is_empty() {
+        // An empty text does not look at its arguments.
+        if !pdef_trimmed.is_empty() || !arguments.is_empty() && !stmt_sql.trim().is_empty() {
             use crate::engine::BoundSignature;
             let key = self.signature_key(None, &stmt_sql, pdef_trimmed);
             let (decls, cached) = match self.pdef_cache.signature(&key) {
@@ -1542,7 +1554,7 @@ impl Session {
                 _ => (self.parse_pdef_shared(pdef_trimmed)?, false),
             };
             let bindings = super::rpc_arguments::bind(
-                "sp_executesql", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
+                "", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
                 |d| d.default_init.is_none().then(|| d.missing_argument(pdef_trimmed, &stmt_sql)),
             )?;
             child_vars.reserve(decls.len());
@@ -1694,6 +1706,31 @@ impl Session {
         self.check_execution_depth(entry_trancount)
     }
 
+    /// The columns of a text with one query, without rows. This also finds the
+    /// errors of its names.
+    fn describe_prepared(&mut self, pdef: &str, sql: &str, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
+        let batch = parse_batch(sql)?;
+        let mut statements = &batch.statements;
+        while let (1, Some(Stmt::BeginEnd(inner))) = (statements.len(), statements.first()) {
+            statements = inner;
+        }
+        let (1, Some(Stmt::Select(_))) = (statements.len(), statements.first()) else { return Ok(()) };
+        let text = |name: &str, value: &str| RpcParam::simple(Some(name.into()), SqlValue::String(value.into()), SqlType::NVarChar(None), false);
+        let mut params = vec![text("@statement", sql), text("@params", pdef)];
+        if !pdef.trim().is_empty() {
+            for declared in self.parse_pdef_shared(pdef.trim())?.iter() {
+                if self.table_type_name(&declared.sql_type)?.is_some() {
+                    return Ok(());
+                }
+                params.push(RpcParam::simple(Some(declared.orig_name.to_string()), SqlValue::Null, declared.sql_type.clone(), false));
+            }
+        }
+        let before = std::mem::replace(&mut self.fmtonly, true);
+        let result = self.run_sp_executesql_rpc(&params, outputs);
+        self.fmtonly = before;
+        result
+    }
+
     pub(super) fn run_sp_prepare(
         &mut self,
         params: &[RpcParam],
@@ -1701,8 +1738,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         // sp_prepare(@handle OUTPUT, @params, @stmt [, @options])
         check_prepared_types(params)?;
-        // The record has 10, and drivers send 1.
-        if params.get(3).is_some_and(|options| !options.sql_type.is_integer() || !matches!(options.value.as_i64(), Ok(None | Some(0 | 1)))) {
+        if params.get(3).is_some_and(|options| !options.sql_type.is_integer() || !matches!(options.value.as_i64(), Ok(Some(1)))) {
             return Err(SqlError::new(214, 16, 3, "Procedure expects parameter '@options' of type 'int'."));
         }
         let pdef = params
@@ -1715,9 +1751,22 @@ impl Session {
             .ok_or_else(|| SqlError::invalid_syntax("sp_prepare requires @stmt."))?
             .value
             .to_display_string();
-        let _ = parse_batch(&stmt_sql)?;
-        let handle = reserve_handle(&mut self.next_prep_handle)?;
-        self.prepared.insert(handle, self.prepare_sql(pdef, stmt_sql));
+        let handle = match self.describe_prepared(&pdef, &stmt_sql, outputs) {
+            Ok(()) => {
+                let handle = reserve_handle(&mut self.next_prep_handle)?;
+                self.prepared.insert(handle, self.prepare_sql(pdef, stmt_sql));
+                SqlValue::Int(handle)
+            }
+            Err(error) => {
+                let error = error.followed_by(SqlError::new(8180, 16, 1, "Statement(s) could not be prepared."));
+                if self.try_depth > 0 || error.is_attention() {
+                    return Err(error);
+                }
+                self.record_statement_error(&error);
+                outputs.push(ExecOutput::Error(error));
+                SqlValue::Null
+            }
+        };
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())
@@ -1725,7 +1774,7 @@ impl Session {
         outputs.push(ExecOutput::ReturnValue {
             name: out_name,
             sql_type: SqlType::Int,
-            value: SqlValue::Int(handle),
+            value: handle,
         });
         Ok(())
     }

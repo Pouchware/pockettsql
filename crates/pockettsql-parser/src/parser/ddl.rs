@@ -1986,6 +1986,7 @@ impl<'a> Parser<'a> {
         self.check_parameter_count("CREATE PROCEDURE", params.len());
         self.module_options("PROCEDURE")?;
         self.expect_kw("AS")?;
+        self.body.returns_value = true;
         let body = if self.is_block_begin() {
             {
                 let line = self.current_line();
@@ -2082,7 +2083,6 @@ impl<'a> Parser<'a> {
             let (columns, constraints, _) = self.parse_table_body()?;
             self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
-            self.body.refuses_value = true;
             let body = if self.is_block_begin() {
                 {
                 let line = self.current_line();
@@ -2101,6 +2101,7 @@ impl<'a> Parser<'a> {
             let return_type = self.parse_sql_type_or_alias()?;
             null_on_null_input = self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
+            self.body.returns_value = true;
             let body = if self.is_block_begin() {
                 {
                 let line = self.current_line();

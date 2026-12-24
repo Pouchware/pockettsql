@@ -1453,7 +1453,7 @@ fn compiled_arguments(
 ) -> Result<Option<super::rpc_arguments::Bindings>, SqlError> {
     let declarations = declarations.unwrap_or_default();
     let bindings = super::rpc_arguments::bind(
-        "sp_executesql", declarations, |d| &d.name_lower, args, |arg| arg.0,
+        "", declarations, |d| &d.name_lower, args, |arg| arg.0,
         |d| d.default_init.is_none().then(|| d.missing_argument(definition, sql)),
     )?;
     if args.len() != declarations.len() {

@@ -84,13 +84,15 @@ pub(super) fn bind<'d, 'a, D, A>(
 ) -> Result<Bindings, SqlError> {
     // Both live SQL Server profiles check arity before resolving names.
     if declarations.is_empty() && !args.is_empty() {
-        return Err(SqlError::new(8146, 16, 2,
+        // A text has no name.
+        return Err(SqlError::new(8146, 16, if procedure.is_empty() { 1 } else { 2 },
             format!("Procedure {procedure} has no parameters and arguments were supplied.")));
     }
     if args.len() > declarations.len() {
         return Err(SqlError::new(8144, 16, 2,
             format!("Procedure or function {procedure} has too many arguments specified.")));
     }
+    let procedure = if procedure.is_empty() { "sp_executesql" } else { procedure };
     let mut invalid_name = None;
     let mut bindings = Bindings {
         inline: [usize::MAX; 32],

@@ -187,6 +187,7 @@ pub(super) fn bind_and_run_udf<'c>(
         last_catch_error: None,
         return_type,
         nestlevel,
+        entering: None,
         schema: schema.map(Into::into),
     };
     vm.hoist_declares(body);
@@ -394,6 +395,8 @@ pub(super) struct ScalarUdfVm<'c> {
     last_catch_error: Option<SqlError>,
     return_type: SqlType,
     nestlevel: i32,
+    /// The label that GOTO looks for inside the next statement.
+    entering: Option<String>,
     /// The schema of the function.
     schema: Option<Box<str>>,
 }
@@ -703,8 +706,14 @@ impl ScalarUdfVm<'_> {
     }
 
     pub(super) fn exec_stmt_list(&mut self, stmts: &[Stmt]) -> Result<FlowSignal, SqlError> {
-        let mut pc = 0usize;
+        let mut pc = match self.entering.take() {
+            Some(label) => label_place(stmts, &label).inspect(|_| self.entering = Some(label)).unwrap_or_default(),
+            None => 0,
+        };
         while pc < stmts.len() {
+            if matches!(stmts[pc], Stmt::Label(_)) {
+                self.entering = None;
+            }
             let changes_rows = matches!(stmts[pc], Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_));
             let signal = self.exec_stmt(&stmts[pc]).map_err(|e| if changes_rows {
                 e.with_origin(pockettsql_types::error::ErrorOrigin::Dml)
@@ -716,14 +725,12 @@ impl ScalarUdfVm<'_> {
                     pc += 1;
                 }
                 FlowSignal::Goto(target) => {
-                    if let Some(pos) = stmts
-                        .iter()
-                        .position(|st| matches!(st, Stmt::Label(l) if l.same_name(&target)))
-                    {
+                    if let Some(pos) = label_place(stmts, &target) {
                         if self.conn.is_interrupted() {
                             return Err(SqlError::cancelled());
                         }
-                        pc = pos + 1;
+                        self.entering = Some(target);
+                        pc = pos;
                     } else {
                         return Ok(FlowSignal::Goto(target));
                     }
@@ -941,7 +948,11 @@ impl ScalarUdfVm<'_> {
                 then_branch,
                 else_branch,
             } => {
-                if self.eval_condition(condition)? {
+                let holds = match &self.entering {
+                    Some(label) => label_place(then_branch, label).is_some(),
+                    None => self.eval_condition(condition)?,
+                };
+                if holds {
                     self.exec_stmt_list(then_branch)
                 } else if let Some(el) = else_branch {
                     self.exec_stmt_list(el)
@@ -950,7 +961,7 @@ impl ScalarUdfVm<'_> {
                 }
             }
             Stmt::While { condition, body } => {
-                while self.eval_condition(condition)? {
+                while self.entering.is_some() || self.eval_condition(condition)? {
                     // The interrupt of the calling statement reaches this loop.
                     if self.conn.is_interrupted() {
                         return Err(SqlError::cancelled());

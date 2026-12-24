@@ -947,9 +947,14 @@ impl Session {
                 then_branch,
                 else_branch,
             } => {
-                let holds = self.eval_condition(condition)?;
-                self.note_condition(outputs);
-                self.rowcount = 0;
+                let holds = if let Some(label) = &self.entering {
+                    label_place(then_branch, label).is_some()
+                } else {
+                    let holds = self.eval_condition(condition)?;
+                    self.note_condition(outputs);
+                    self.rowcount = 0;
+                    holds
+                };
                 if holds {
                     self.exec_stmt_list(then_branch, outputs)
                 } else if let Some(el) = else_branch {
@@ -963,11 +968,13 @@ impl Session {
                     self.check_attention()?;
                     self.lock_reads(&stmt.read_queries())?;
                     self.store_writes_for(stmt)?;
-                    let holds = self.eval_condition(condition)?;
-                    self.note_condition(outputs);
-                    self.rowcount = 0;
-                    if !holds {
-                        break;
+                    if self.entering.is_none() {
+                        let holds = self.eval_condition(condition)?;
+                        self.note_condition(outputs);
+                        self.rowcount = 0;
+                        if !holds {
+                            break;
+                        }
                     }
                     match self.exec_stmt_list(body, outputs)? {
                         FlowSignal::None | FlowSignal::Continue => continue,

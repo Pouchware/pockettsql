@@ -757,6 +757,11 @@ impl Session {
         self.map_sqlite_err(error)
     }
 
+    fn index_count(&self, table: i64) -> Result<i64, SqlError> {
+        self.conn.query_row("SELECT COUNT(*) FROM __sys_indexes WHERE object_id = ?1", [table], |row| row.get(0))
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
     pub(super) fn exec_insert_with_triggers_inner(
         &mut self,
         ins: &InsertStmt,
@@ -790,6 +795,7 @@ impl Session {
             }
             let tmeta = target.table;
             let mut proc_outputs = Vec::new();
+            let indexes = self.index_count(tmeta.object_id)?;
             let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
                 |s| {
                     s.feeds_insert = true;
@@ -803,7 +809,7 @@ impl Session {
             result?;
             let after = pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(&ins.table)?.table;
             let shape = |c: &pockettsql_catalog::ColumnCatalogMeta| (c.name.clone(), c.sql_type.clone(), c.nullable);
-            if !after.columns.iter().map(shape).eq(tmeta.columns.iter().map(shape)) {
+            if !after.columns.iter().map(shape).eq(tmeta.columns.iter().map(shape)) || self.index_count(tmeta.object_id)? != indexes {
                 return Err(SqlError::new(556, 16, 3,
                     "INSERT EXEC failed because the stored procedure altered the schema of the target table."));
             }

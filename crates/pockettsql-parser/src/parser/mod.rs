@@ -921,7 +921,7 @@ impl<'a> Parser<'a> {
             let expr = if self.is_stmt_end() {
                 None
             } else {
-                if self.body.refuses_value {
+                if !self.body.returns_value {
                     self.note(self.pos - 1, SqlError::new(178, 15, 1,
                         "A RETURN statement with a return value cannot be used in this context."));
                 }

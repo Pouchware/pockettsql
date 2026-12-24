@@ -193,15 +193,10 @@ impl State {
         ))
     }
 
+    /// A rollback ends its savepoint. The next one with the same name goes to
+    /// the savepoint before, or fails.
     pub(super) fn rolled_back_to(&mut self, slot: usize) {
-        let kept = slot + usize::from(!self.hides_same_name(slot));
-        self.marks.truncate(kept);
-    }
-
-    /// A rollback to one of several savepoints with the same name ends it, so
-    /// that the next rollback goes to the one before.
-    pub(super) fn hides_same_name(&self, slot: usize) -> bool {
-        self.marks[..slot].contains(&self.marks[slot])
+        self.marks.truncate(slot);
     }
 }
 

@@ -28,8 +28,8 @@ pub(super) struct Body {
     /// The labels that GOTO names.
     pub(super) jumps: Vec<(usize, String, Vec<usize>)>,
     pub(super) loops: usize,
-    /// RETURN cannot have a value here.
-    pub(super) refuses_value: bool,
+    /// RETURN can have a value in a procedure and in a scalar function.
+    pub(super) returns_value: bool,
     pub(super) at_start: bool,
     pub(super) type_place: TypePlace,
     /// Parameters and variables so far.
@@ -223,7 +223,8 @@ impl Parser<'_> {
     /// No object, column or alias has an empty name. `""` can be the empty text
     /// of a module from a session without QUOTED_IDENTIFIER.
     pub(super) fn note_empty_name(&mut self, at: usize, name: &str) {
-        if name.is_empty() && !matches!(self.tokens.get(at), Some(Token { kind: TokenKind::QuotedIdent(_), .. })) {
+        let quoted = matches!(self.tokens.get(at), Some(Token { kind: TokenKind::QuotedIdent(_), .. }));
+        if name.is_empty() && !(quoted && self.module.is_some()) {
             self.note(at, SqlError::empty_name(4));
         }
     }

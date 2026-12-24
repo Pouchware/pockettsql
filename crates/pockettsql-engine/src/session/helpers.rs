@@ -23,6 +23,18 @@ pub(super) fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef])
     false
 }
 
+/// The statement of the list that has the label. GOTO can enter a block, but
+/// not TRY or CATCH.
+pub(super) fn label_place(stmts: &[Stmt], label: &str) -> Option<usize> {
+    stmts.iter().position(|stmt| matches!(stmt, Stmt::Label(name) if name.same_name(label)))
+        .or_else(|| stmts.iter().position(|stmt| match stmt {
+            Stmt::BeginEnd(body) | Stmt::While { body, .. } => label_place(body, label).is_some(),
+            Stmt::If { then_branch, else_branch, .. } => label_place(then_branch, label).is_some()
+                || else_branch.as_ref().is_some_and(|list| label_place(list, label).is_some()),
+            _ => false,
+        }))
+}
+
 pub(super) fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
     let refused = |op: &str, state: u8| {
         SqlError::new(443, 16, state, format!("Invalid use of a side-effecting operator '{op}' within a function."))

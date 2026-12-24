@@ -1147,9 +1147,7 @@ impl Session {
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
                 self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
                     .map_err(|e| self.map_sqlite_err(e))?;
-                if self.transaction.hides_same_name(slot) {
-                    self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
-                }
+                self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
                 // The savepoints of the statements that began after the mark
                 // are gone, but a trigger can roll back while they still run.
                 let kept = self.tx_resources.mark_boundaries.borrow().get(&slot).copied().unwrap_or(self.open_boundaries);
@@ -1170,7 +1168,7 @@ impl Session {
                 let index = self.tx_resources.staged_ops.iter()
                     .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
                     .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
-                self.tx_resources.staged_ops.truncate(index + usize::from(!self.transaction.hides_same_name(slot)));
+                self.tx_resources.staged_ops.truncate(index);
                 self.transaction.rolled_back_to(slot);
             }
             self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
@@ -2293,7 +2291,7 @@ mod tests {
             assert_eq!(s.save_tx("d").unwrap_err().number, 3930);
             assert_eq!(s.begin_tx().unwrap_err().number, 3930);
             assert_eq!(s.commit_tx().unwrap_err().number, 3930);
-            for (name, number) in [("b", 6401), ("A", 3931), ("C", 3931), ("d", 6401)] {
+            for (name, number) in [("b", 6401), ("A", 6401), ("C", 3931), ("d", 6401)] {
                 assert_eq!(s.rollback_tx(Some(name)).unwrap_err().number, number);
             }
             assert_eq!(s.trancount(), 1);

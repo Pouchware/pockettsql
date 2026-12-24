@@ -1809,3 +1809,16 @@ fn a_failed_statement_in_try_reports_no_rows() {
         assert_eq!(counts(&mut s, &format!("SET NOCOUNT ON {sql} SET NOCOUNT OFF")), [0u64; 0], "{sql}");
     }
 }
+
+#[test]
+fn a_bad_row_comes_before_a_missing_row_of_the_same_table() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE p(id int PRIMARY KEY, x int CONSTRAINT ckp CHECK(x<100), r int CONSTRAINT fk REFERENCES p(id)) INSERT p VALUES(1,1,NULL)");
+    run(&mut s, "CREATE TABLE s(n int IDENTITY PRIMARY KEY, id int, x int, r int) INSERT s(id,x,r) VALUES(7,1,77),(8,118,NULL)");
+    let mut failure = |sql: &str| match s.execute_batch(sql) {
+        Err(e) => e.message,
+        Ok(out) => out.into_iter().find_map(|o| match o { ExecOutput::Error(e) => Some(e.message), _ => None }).unwrap_or_default(),
+    };
+    assert!(failure("INSERT p SELECT id,x,r FROM s ORDER BY n").contains("\"ckp\""));
+    assert!(failure("INSERT p SELECT id,x,r FROM s WHERE x<100").contains("\"fk\""));
+}

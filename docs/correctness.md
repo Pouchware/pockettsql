@@ -6059,3 +6059,21 @@ Measured on SQL Server 2022 (sets q126 and q127).
 - A SELECT that fails in TRY after it sent its columns reports 0 rows, also
   when rows were sent. So does a write that fails with 3930 in TRY. With
   NOCOUNT ON there is no count.
+
+## Which of two broken rules a write reports
+
+Measured on SQL Server 2022 (set q128).
+
+- `INSERT ... SELECT` checks the references of a table to itself after all
+  rows. A row that breaks CHECK, NOT NULL or a key is reported before an
+  earlier row that has no parent. References to other tables are checked with
+  each row.
+- MERGE with one source row that breaks NOT NULL and another that breaks CHECK
+  reports either 515 or 547 on the server. The same rows give another error if
+  only ON or WHEN NOT MATCHED BY SOURCE changes, so this depends on the plan.
+  PocketTSQL reports 515. In both cases nothing is stored.
+- A scalar function that reads a function or view that does not exist: the
+  server reports 208, and can still send the rows of the query. PocketTSQL
+  sends the error only, and none if the function is never called.
+- A group of texts that differ only in case shows one of them. Which one can
+  change from run to run in PocketTSQL, and SQL Server does not define it.

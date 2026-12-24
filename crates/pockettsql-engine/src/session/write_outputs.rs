@@ -98,6 +98,8 @@ impl Session {
         // An UPDATE of some rows can repeat a key that all rows together do not.
         let moves_keys = matches!(stmt, Stmt::Update(_) | Stmt::Merge(_));
         let unique = |e: &SqlError| matches!(e.number, 2601 | 2627);
+        // A reference to the written table is checked after all rows.
+        let reference = |e: &SqlError| e.number == 547 && e.message.contains("FOREIGN KEY SAME TABLE");
         if rows == 1 && !sends { return Ok((1, None)) }
         let (mut first, mut sent) = (None, None);
         let identity = (self.last_identity, self.scope_identity);
@@ -123,6 +125,7 @@ impl Session {
             if stored { return Ok(false) }
             let found = undone.err();
             if moves_keys && found.as_ref().is_some_and(unique) { return Ok(false) }
+            if !reference(error) && found.as_ref().is_some_and(reference) { return Ok(false) }
             first = found;
             Ok(true)
         };

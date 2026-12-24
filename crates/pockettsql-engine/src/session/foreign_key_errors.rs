@@ -110,11 +110,11 @@ impl Session {
     /// The server checks each row completely before it writes the next one, and
     /// SQLite checks foreign keys at the end. After another broken constraint,
     /// look for a foreign key that a row before the failed one breaks. The
-    /// references to the written table come last on the server too.
+    /// references of the table to itself wait for all rows on the server too.
     pub(super) fn earlier_foreign_key(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
         let target = self.current_dml_target_oid?;
         let mut references = self.references(Some(target)).ok()?;
-        references.retain(|r| r.child.oid == target);
+        references.retain(|r| r.child.oid == target && r.parent.oid != target);
         if references.is_empty() { return None }
         // OR FAIL keeps the rows before the failed one.
         let sql = ["INSERT", "UPDATE"].iter().find_map(|verb| {

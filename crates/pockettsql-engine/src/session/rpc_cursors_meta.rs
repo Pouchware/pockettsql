@@ -1173,15 +1173,22 @@ impl Session {
             .first()
             .and_then(|p| p.name.clone())
             .unwrap_or_else(|| "@hdoc".into());
-        let xml_text = find_param(params, "xmltext", 1)
-            .filter(|p| !p.value.is_null())
-            .map(|p| p.value.to_display_string())
-            .unwrap_or_else(|| "<root/>".into());
-        pockettsql_catalog::xml::parse_xml(&xml_text)
-            .map_err(|e| SqlError::new(6603, 16, 1, format!("XML parsing error: {e}")))?;
+        let given = |name: &str, at: usize| find_param(params, name, at).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string());
+        let xml_text = given("xmltext", 1);
+        if let Some(text) = &xml_text
+            && let Err(reason) = pockettsql_catalog::xml::check_document(text)
+        {
+            let empty = text.trim().is_empty();
+            let (code, line) = if empty { ("0xc00ce558", 0) } else { ("0xc00ce56d", text.lines().count()) };
+            outputs.push(ExecOutput::Message(Box::new(SqlError::new(6601, 0, 1,
+                format!("The XML parse error {code} occurred on line number {line}, near the XML text \"{text}\".")))));
+            return Err(SqlError::new(6602, 16, 2, format!("The error description is '{reason}'.")));
+        }
+        let prolog = given("xpath_namespaces", 2).map_or(Ok(String::new()), |text| pockettsql_catalog::xml::namespaces_of(&text))
+            .map_err(|reason| SqlError::new(6602, 16, 2, format!("The error description is '{reason}'.")))?;
         let handle = self.next_xml_doc;
         self.next_xml_doc += 1;
-        self.xml_docs.insert(handle, xml_text);
+        self.xml_docs.insert(handle, (xml_text.unwrap_or_default(), prolog));
         outputs.push(ExecOutput::ReturnValue {
             name: h_name,
             sql_type: SqlType::Int,
@@ -1199,8 +1206,10 @@ impl Session {
         let handle = find_param(params, "hdoc", 0)
             .and_then(|p| p.value.as_i64().ok().flatten())
             .unwrap_or(0) as i32;
-        self.xml_docs.remove(&handle);
-        Ok(())
+        match self.xml_docs.remove(&handle) {
+            Some(_) => Ok(()),
+            None => Err(SqlError::new(6607, 16, 3, "sp_xml_removedocument: The value supplied for parameter number 1 is invalid.")),
+        }
     }
 
     pub(super) fn run_sp_describe_first_result_set(

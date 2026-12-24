@@ -145,12 +145,15 @@ impl<'a> Parser<'a> {
 
     fn parse_select_context(&mut self, nested: bool) -> Result<SelectStmt, SqlError> {
         pockettsql_types::stack::check_nesting()?;
+        let outer = self.xml_namespaces.clone();
         let (xml_namespaces, ctes) = if self.eat_kw("WITH") {
             self.parse_with_prefix()?
         } else {
             (Vec::new(), Vec::new())
         };
-        self.parse_query_body(ctes, xml_namespaces, nested)
+        let query = self.parse_query_body(ctes, xml_namespaces, nested);
+        self.xml_namespaces = outer;
+        query
     }
 
     pub(super) fn parse_select_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<SelectStmt, SqlError> {
@@ -332,6 +335,8 @@ impl<'a> Parser<'a> {
 
         let (max_recursion, query_hints) = self.parse_query_options()?;
 
+        // A query inside the statement writes the same namespaces.
+        let xml_namespaces = if for_xml.is_some() && xml_namespaces.is_empty() { self.xml_namespaces.clone() } else { xml_namespaces };
         Ok(SelectStmt {
             ctes,
             xml_namespaces,
@@ -437,6 +442,8 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_tok(&TokenKind::RParen)?;
+            check_xml_namespaces(&xml_ns)?;
+            self.xml_namespaces.clone_from(&xml_ns);
             if self.eat_tok(&TokenKind::Comma) {
                 ctes = self.parse_cte_list()?;
             }
@@ -1829,6 +1836,29 @@ fn validate_exposed_names(refs: &[TableRef]) -> Result<(), SqlError> {
                 _ => (1012, format!("The correlation name '{name}' has the same exposed name as table '{name}'.")),
             };
             return Err(SqlError::new(number, 16, 1, message));
+        }
+    }
+    Ok(())
+}
+
+const XML_URI: &str = "http://www.w3.org/XML/1998/namespace";
+
+fn check_xml_namespaces(all: &[(Option<String>, String)]) -> Result<(), SqlError> {
+    for (at, (prefix, uri)) in all.iter().enumerate() {
+        let Some(prefix) = prefix else { continue };
+        if all[..at].iter().any(|(other, _)| other.as_ref() == Some(prefix)) {
+            return Err(SqlError::new(6869, 16, 1, format!("Attempt to redefine namespace prefix '{prefix}'")));
+        }
+        if uri.is_empty() {
+            return Err(SqlError::new(6874, 16, 1, "Empty URI is not allowed in WITH XMLNAMESPACES clause."));
+        }
+        if prefix == "xmlns" {
+            return Err(SqlError::new(6871, 16, 1,
+                "Prefix 'xmlns' used in WITH XMLNAMESPACES is reserved and cannot be used as a user-defined prefix."));
+        }
+        if (prefix == "xml") != (uri == XML_URI) {
+            return Err(SqlError::new(6872, 16, 1, format!(
+                "XML namespace prefix 'xml' can only be associated with the URI {XML_URI}. This URI cannot be used with other prefixes.")));
         }
     }
     Ok(())

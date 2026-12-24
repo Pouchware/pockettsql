@@ -483,7 +483,7 @@ fn lower_call_body(
         } else {
             Expr::CompoundIdent(col_parts)
         };
-        if let Ok(target_be) = lower_expr(&target_expr, ctx, scope) {
+        if let Ok(target_be) = lower_method_target(&target_expr, ctx, scope) {
             let arg_exprs: Vec<Expr> = args
                 .iter()
                 .filter_map(|a| match a {
@@ -491,7 +491,7 @@ fn lower_call_body(
                     FunctionArg::Star => None,
                 })
                 .collect();
-            return lower_method_call(target_be, name.table_name(), &arg_exprs, ctx, scope);
+            return lower_method_call(&target_expr, target_be, name.table_name(), &arg_exprs, ctx, scope);
         }
     }
     // Only user-defined functions have a schema, and there is none like this.

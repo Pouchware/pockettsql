@@ -1912,10 +1912,32 @@ impl<'a> Parser<'a> {
             ..
         }) = self.peek().cloned()
         {
+            let value = self.with_xml_namespaces(value);
             self.advance();
             return Ok(value);
         }
         self.parse_identifier()
+    }
+
+    /// The text of a query on XML declares the namespaces of the statement.
+    pub(super) fn with_xml_namespaces(&self, text: String) -> String {
+        let before = |back: usize| self.pos.checked_sub(back).and_then(|at| self.tokens.get(at)).map(|t| &t.kind);
+        let query = !self.xml_namespaces.is_empty()
+            && matches!(before(1), Some(TokenKind::LParen))
+            && matches!(before(2), Some(TokenKind::Ident(name)) if ["value", "query", "exist", "nodes", "modify"].iter().any(|m| name.eq_ignore_ascii_case(m)))
+            && matches!(before(3), Some(TokenKind::Dot));
+        if !query {
+            return text;
+        }
+        let mut out = String::new();
+        for (prefix, uri) in &self.xml_namespaces {
+            let uri = uri.replace('&', "&amp;").replace('"', "\"\"");
+            match prefix {
+                Some(prefix) => out.push_str(&format!("declare namespace {prefix}=\"{uri}\";")),
+                None => out.push_str(&format!("declare default element namespace \"{uri}\";")),
+            }
+        }
+        out + &text
     }
 
     pub(super) fn parse_receive(&mut self) -> Result<Stmt, SqlError> {

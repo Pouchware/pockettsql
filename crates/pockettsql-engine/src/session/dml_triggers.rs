@@ -779,7 +779,7 @@ impl Session {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let tmeta = target.table;
             let mut proc_outputs = Vec::new();
-            let result = self.with_trancount(TranCount::Execute { more: i32::from(self.transaction.depth() == 0), base: self.transaction.depth() },
+            let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
                 |s| s.run_exec_stmt(exec_stmt, &mut proc_outputs));
             // The caller sees the messages before the row count.
             outputs.extend(proc_outputs.iter()

@@ -644,7 +644,7 @@ impl Session {
                         dml,
                         &vars_map,
                     )
-                    .map_err(|e| SqlError::internal(format!("XML modify error: {e}")))?;
+                    .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)))?;
                     self.vars.insert(key, (ty, SqlValue::String(next_xml)));
                 }
                 Ok(FlowSignal::None)
@@ -1027,7 +1027,8 @@ impl Session {
                 if let Some(n) = name {
                     let _ = self.resolve_tran_name(n)?;
                 }
-                if matches!(self.trancount_shown, TranCount::Execute { base, .. } if self.transaction.depth() <= base) {
+                // COMMIT can end an inner level, but not the transaction of INSERT.
+                if matches!(self.trancount_shown, TranCount::Execute(_)) && self.transaction.depth() <= 1 {
                     return Err(SqlError::new(3916, 16, 0,
                         "Cannot use the COMMIT statement within an INSERT-EXEC statement unless BEGIN TRANSACTION is used first."));
                 }
@@ -1035,7 +1036,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::RollbackTran { name } => {
-                if matches!(self.trancount_shown, TranCount::Execute { .. }) {
+                if matches!(self.trancount_shown, TranCount::Execute(_)) {
                     return Err(SqlError::new(3915, 16, 0,
                         "Cannot use the ROLLBACK statement within an INSERT-EXEC statement."));
                 }

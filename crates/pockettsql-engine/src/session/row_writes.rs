@@ -544,7 +544,7 @@ impl Session {
                 if let Some(xml_doc) = cur {
                     let next_xml =
                         pockettsql_catalog::xml::xml_modify(&xml_doc, dml, &vars_map)
-                            .map_err(|e| SqlError::internal(format!("XML modify error: {e}")))?;
+                            .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)))?;
                     self.conn
                         .execute(
                             &format!(

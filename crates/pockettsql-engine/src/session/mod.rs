@@ -300,8 +300,8 @@ enum TranCount {
     /// A statement that writes a table has its own transaction, and counts it
     /// even inside the transaction of the session.
     Write,
-    /// The module of INSERT ... EXECUTE, with the depth at which it started.
-    Execute { more: i32, base: i32 },
+    /// The module of INSERT ... EXECUTE.
+    Execute(i32),
 }
 
 pub struct Session {
@@ -363,7 +363,7 @@ pub struct Session {
     /// INSERT ... EXECUTE has begun the open transaction itself.
     own_execute: bool,
     active_instead_of: Vec<i64>,
-    xml_docs: HashMap<i32, String>,
+    xml_docs: HashMap<i32, (String, String)>,
     next_xml_doc: i32,
     pending_bulk: Option<PendingBulkInsert>,
     pub(crate) cancel_flag: Arc<AtomicBool>,
@@ -1723,7 +1723,7 @@ impl Session {
         match self.trancount_shown {
             TranCount::Depth => depth,
             TranCount::Write => depth.max(1) + 1,
-            TranCount::Execute { more, .. } => depth + more,
+            TranCount::Execute(more) => depth + more,
         }
     }
 
@@ -1925,7 +1925,7 @@ impl SessionVarsView for Session {
         self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).map(|(_, table)| table.clone()).collect()
     }
 
-    fn get_xml_doc(&self, handle: i32) -> Option<String> {
+    fn get_xml_doc(&self, handle: i32) -> Option<(String, String)> {
         self.xml_docs.get(&handle).cloned()
     }
 

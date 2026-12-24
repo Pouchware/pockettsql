@@ -716,12 +716,11 @@ fn lower_relation(
             alias,
             col_alias,
         } => {
-            let src_be = lower_expr(source, ctx, outer_scope)?;
-            let xp_be = lower_expr(xpath, ctx, outer_scope)?;
+            let src_be = crate::expr::lower_method_target(source, ctx, outer_scope)?;
+            let (query, values) = crate::expr::lower_xquery(source, "nodes", Some(xpath), ctx, outer_scope)?;
             let q_ident = sqlite_ident(alias);
             let sql = format!(
-                "json_each(tsql_xml_nodes_json({}, {})) AS {q_ident}",
-                src_be.sql, xp_be.sql
+                "json_each(tsql_xml_nodes_json({}, {query}{values})) AS {q_ident}", src_be.sql
             );
             let scope = vec![ScopeColumn {
                 qualifier: Some(alias.clone()),
@@ -732,7 +731,7 @@ fn lower_relation(
                 is_identity: false,
                 hidden: false,
                 rowguid: false,
-                computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
+                computed_sql: Some(format!("tsql_xml_node({}, {q_ident}.\"value\")", src_be.sql)),
             }];
             Ok((sql, scope))
         }
@@ -1435,25 +1434,41 @@ fn lower_table_function(
             if args.len() < 2 {
                 return Err(SqlError::invalid_syntax("OPENXML requires (@idoc, rowpattern [, flags])."));
             }
-            let handle_i32 = match &args[0] {
-                Expr::Var(v) => ctx
-                    .vars
-                    .get_var(v)
-                    .and_then(|(_, val)| val.as_i64().ok().flatten())
-                    .unwrap_or(0) as i32,
-                Expr::Int(s) => s.parse::<i32>().unwrap_or(0),
-                _ => 0,
+            let handle = match &args[0] {
+                Expr::Var(v) => ctx.vars.get_var(v).map(|(_, value)| value.to_display_string()).unwrap_or_default(),
+                Expr::Int(s) => s.clone(),
+                _ => String::new(),
             };
-            let xml_doc = ctx.vars.get_xml_doc(handle_i32).ok_or_else(|| {
-                SqlError::internal(format!("Invalid XML document handle {handle_i32}."))
-            })?;
+            let handle = handle.trim().split('.').next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            // A handle that is not there is an error of the run.
+            let (xml_doc, prolog) = ctx.vars.get_xml_doc(handle).unwrap_or_else(|| (format!("\u{1}{handle}"), String::new()));
             let xml_idx = ctx.push_param(SqlValue::String(xml_doc));
+            let prolog_idx = ctx.push_param(SqlValue::String(prolog));
             let pat_be = lower_expr(&args[1], ctx, outer_scope)?;
             let flags_sql = if let Some(fe) = args.get(2) {
                 lower_expr(fe, ctx, outer_scope)?.sql
             } else {
                 "1".into()
             };
+            if with_schema.is_empty() {
+                let q_ident = sqlite_ident(&qual);
+                let text = SqlType::NVarChar(Some(4000));
+                let scope = [
+                    ("id", SqlType::BigInt), ("parentid", SqlType::BigInt), ("nodetype", SqlType::Int), ("localname", text.clone()),
+                    ("prefix", text.clone()), ("namespaceuri", text.clone()), ("datatype", text), ("prev", SqlType::BigInt), ("text", SqlType::NText),
+                ].into_iter().enumerate().map(|(at, (name, sql_type))| ScopeColumn {
+                    qualifier: Some(qual.clone()),
+                    display_name: name.into(),
+                    physical_name: name.into(),
+                    sql_type,
+                    nullable: true,
+                    is_identity: false,
+                    hidden: false,
+                    rowguid: false,
+                    computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$[{at}]')")),
+                }).collect();
+                return Ok((format!("json_each(tsql_openxml_edges(?{xml_idx}, ?{prolog_idx}, {})) AS {q_ident}", pat_be.sql), scope));
+            }
             let specs_items: Vec<String> = with_schema
                 .iter()
                 .map(|c| {
@@ -1471,7 +1486,7 @@ fn lower_table_function(
             let specs_idx = ctx.push_param(SqlValue::String(specs_json));
             let q_ident = sqlite_ident(&qual);
             let sql = format!(
-                "json_each(tsql_openxml_json(?{xml_idx}, {}, {flags_sql}, ?{specs_idx})) AS {q_ident}",
+                "json_each(tsql_openxml_json(?{xml_idx}, ?{prolog_idx}, {}, {flags_sql}, ?{specs_idx})) AS {q_ident}",
                 pat_be.sql
             );
             let mut scope = Vec::with_capacity(with_schema.len());

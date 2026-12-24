@@ -27,6 +27,7 @@ pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
+pub(crate) use helpers::{lower_method_target, lower_xquery};
 pub(crate) use helpers::{fit_integer_literals, widen_branch_type, widen_set_type};
 use helpers::*;
 
@@ -767,6 +768,7 @@ fn lower_value(
             match found {
                 Ok(col) => {
                     ctx.check_output_column(col.qualifier.as_deref())?;
+                    ctx.check_nodes_column(&col)?;
                     *identity = col.is_identity;
                     Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
                 },
@@ -784,7 +786,7 @@ fn lower_value(
                         Expr::CompoundIdent(prefix)
                     };
                     let target_be = lower_expr(&tgt_e, ctx, scope)?;
-                    lower_method_call(target_be, col_name, &[], ctx, scope)
+                    lower_method_call(&tgt_e, target_be, col_name, &[], ctx, scope)
                 }
                 Err(e) => Err(e),
             }
@@ -1189,7 +1191,7 @@ fn lower_value(
             }
         }
         Expr::IsNull { expr, negated } => {
-            let inner = lower_expr(expr, ctx, scope)?;
+            let inner = lower_method_target(expr, ctx, scope)?;
             let kw = if *negated { "IS NOT NULL" } else { "IS NULL" };
             Ok(BoundExpr {
                 sql: format!("(({}) {kw})", inner.sql),
@@ -1708,8 +1710,8 @@ fn lower_value(
             method,
             args,
         } => {
-            let target_be = lower_expr(target, ctx, scope)?;
-            lower_method_call(target_be, method, args, ctx, scope)
+            let target_be = lower_method_target(target, ctx, scope)?;
+            lower_method_call(target, target_be, method, args, ctx, scope)
         }
         Expr::StaticMethodCall {
             type_name,

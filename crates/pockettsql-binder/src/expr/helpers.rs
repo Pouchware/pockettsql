@@ -51,7 +51,110 @@ pub(super) fn parse_type_str(s: &str) -> SqlType {
     SqlType::NVarChar(Some(4000))
 }
 
+/// The name that errors of XQuery show for a column.
+fn xml_method_name(target: &Expr, method: &str, scope: &[ScopeColumn]) -> String {
+    let method = method.to_ascii_lowercase();
+    match target {
+        Expr::CompoundIdent(parts) => format!("{}.{method}()", parts.join(".")),
+        Expr::Ident(name) => match scope.iter().find(|c| c.display_name.same_name(name)).and_then(|c| c.qualifier.as_ref()) {
+            Some(table) => format!("{table}.{name}.{method}()"),
+            None => format!("{name}.{method}()"),
+        },
+        _ => format!("{method}()"),
+    }
+}
+
+/// The value on which a method works. Only here a column of nodes() has a use.
+pub(crate) fn lower_method_target(target: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<BoundExpr, SqlError> {
+    let outer = std::mem::replace(&mut ctx.takes_nodes, matches!(target, Expr::Ident(_) | Expr::CompoundIdent(_)));
+    let result = lower_expr(target, ctx, scope);
+    ctx.takes_nodes = outer;
+    result
+}
+
+/// The arguments of an XML function: the text of the query, and the values
+/// that it takes from variables and columns.
+pub(crate) fn lower_xquery(
+    target: &Expr, method: &str, query: Option<&Expr>, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<(String, String), SqlError> {
+    let Some(Expr::String { value: text, .. }) = query else {
+        return Err(SqlError::new(8172, 16, 1, format!(
+            "The argument 1 of the XML data type method \"{}\" must be a string literal.", method.to_ascii_lowercase())));
+    };
+    let place = xml_method_name(target, method, scope);
+    let (mut out, mut values, mut count, mut rest) = (String::new(), String::new(), 0, text.as_str());
+    while let Some(at) = rest.find("sql:") {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        let call = ["sql:variable", "sql:column"].into_iter().find_map(|name| {
+            let inner = after.strip_prefix(name)?.trim_start().strip_prefix('(')?.trim_start();
+            let quote = inner.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (name_text, end) = inner[1..].split_once(quote)?;
+            Some((name, name_text, end.trim_start().strip_prefix(')')?))
+        });
+        let Some((kind, name, after)) = call else {
+            out.push_str("sql:");
+            rest = &after[4..];
+            continue;
+        };
+        let value = if kind == "sql:variable" {
+            Expr::Var(name.trim_start_matches('@').to_owned())
+        } else {
+            let parts = name.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect::<Vec<_>>();
+            if parts.len() == 1 { Expr::Ident(name.trim_matches(['[', ']']).to_owned()) } else { Expr::CompoundIdent(parts) }
+        };
+        let value = lower_expr(&value, ctx, scope)?;
+        let kind = match &value.sql_type {
+            SqlType::Bit => "b",
+            ty if ty.is_numeric() => "n",
+            _ => "s",
+        };
+        let sql = if kind == "b" { value.sql } else {
+            format!("tsql_convert('{}', {}, 126, 0, '{}')", SqlType::NVarChar(None).serialize_spec(), value.sql, value.sql_type.serialize_spec())
+        };
+        values.push_str(&format!(", '{kind}', {sql}"));
+        out.push_str(&format!("sql:variable({count})"));
+        count += 1;
+        rest = after;
+    }
+    out.push_str(rest);
+    pockettsql_catalog::xml::check_query(&out, method.eq_ignore_ascii_case("value")).map_err(|e| {
+        let mut error = SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e));
+        if error.number != 40510 {
+            error.message = format!("XQuery [{place}]: {}", error.message.trim_start_matches("XQuery: "));
+        }
+        error
+    })?;
+    Ok((format!("?{}", ctx.push_param(SqlValue::String(out))), values))
+}
+
+fn lower_xml_method(
+    target: &Expr, target_sql: &str, method: &str, args: &[Expr], ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    let (query, values) = lower_xquery(target, method, args.first(), ctx, scope)?;
+    let method = method.to_ascii_lowercase();
+    if method != "value" {
+        return Ok(BoundExpr {
+            sql: format!("tsql_xml_{method}({target_sql}, {query}{values})"),
+            sql_type: if method == "query" { SqlType::Xml } else { SqlType::Bit },
+            nullable: true,
+        });
+    }
+    let Some(Expr::String { value: ty, .. }) = args.get(1) else {
+        return Err(SqlError::new(8172, 16, 2, "The argument 2 of the XML data type method \"value\" must be a string literal."));
+    };
+    let sql_type = parse_type_str(ty);
+    let spec = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+    let kind = ctx.push_param(SqlValue::String(ty.clone()));
+    Ok(BoundExpr {
+        sql: format!("tsql_convert(?{spec}, tsql_xml_value({target_sql}, {query}, ?{kind}{values}), 0, 0)"),
+        sql_type,
+        nullable: true,
+    })
+}
+
 pub(super) fn lower_method_call(
+    target: &Expr,
     target_be: BoundExpr,
     method: &str,
     args: &[Expr],
@@ -59,38 +162,15 @@ pub(super) fn lower_method_call(
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
     let m_up = method.to_ascii_uppercase();
+    if target_be.sql_type == SqlType::Xml && matches!(m_up.as_str(), "VALUE" | "QUERY" | "EXIST") {
+        return lower_xml_method(target, &target_be.sql, method, args, ctx, scope);
+    }
     let mut arg_be = Vec::with_capacity(args.len());
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);
     }
 
     match m_up.as_str() {
-        "VALUE" if arg_be.len() >= 2 => {
-            let type_str = match &args[1] {
-                Expr::String { value, .. } => value.clone(),
-                _ => "NVARCHAR(4000)".into(),
-            };
-            let ret_ty = parse_type_str(&type_str);
-            let spec_idx = ctx.push_param(SqlValue::String(ret_ty.serialize_spec()));
-            Ok(BoundExpr {
-                sql: format!(
-                    "tsql_convert(?{spec_idx}, tsql_xml_value({}, {}, {}), 0, 0)",
-                    target_be.sql, arg_be[0].sql, arg_be[1].sql
-                ),
-                sql_type: ret_ty,
-                nullable: true,
-            })
-        }
-        "QUERY" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_xml_query({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Xml,
-            nullable: true,
-        }),
-        "EXIST" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_xml_exist({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
         "TOSTRING" => {
             let (fn_name, length) = if matches!(target_be.sql_type, SqlType::Geometry | SqlType::Geography) {
                 ("tsql_spatial_as_text", None)

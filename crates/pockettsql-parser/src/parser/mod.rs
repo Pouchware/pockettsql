@@ -159,6 +159,8 @@ struct Parser<'a> {
     module: Option<Arc<str>>,
     /// How many CASE expressions, and functions that stand for one, are open.
     open_cases: usize,
+    /// What WITH XMLNAMESPACES declares for the statement.
+    xml_namespaces: Vec<(Option<String>, String)>,
     /// Indexes of the last column definition.
     column_indexes: Vec<TableConstraint>,
     nested: nested_write::Nested,
@@ -182,6 +184,7 @@ impl<'a> Parser<'a> {
             column_indexes: Vec::new(),
             nested: Default::default(),
             body: Default::default(),
+            xml_namespaces: Vec::new(),
         }
     }
 
@@ -530,12 +533,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt_kind(&mut self) -> Result<Stmt, SqlError> {
+        let outer = std::mem::take(&mut self.xml_namespaces);
+        let stmt = self.parse_kind_of_stmt();
+        self.xml_namespaces = outer;
+        stmt
+    }
+
+    fn parse_kind_of_stmt(&mut self) -> Result<Stmt, SqlError> {
         if self.check_kw("WITH") {
             let (xml_namespaces, ctes) = {
                 self.expect_kw("WITH")?;
                 self.parse_with_prefix()?
             };
-            if xml_namespaces.is_empty() {
+            {
                 if self.check_kw("INSERT") {
                     let mut ins = self.parse_insert()?;
                     if ins.table.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(ins.table.table_name())) {

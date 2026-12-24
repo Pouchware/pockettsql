@@ -1697,6 +1697,7 @@ fn lower_group_branch(
                     return Err(SqlError::new(263, 16, 1, "Must specify table to select from."));
                 }
                 for col in scope.iter().filter(|c| !c.hidden) {
+                    ctx.check_nodes_column(col)?;
                     let ref_sql = apply_ddm_if_needed(
                         col.sql_ref(),
                         &local_aliases,
@@ -1739,6 +1740,7 @@ fn lower_group_branch(
                     return Err(SqlError::invalid_object(&obj.display()));
                 }
                 for col in matching.into_iter().filter(|c| !c.hidden) {
+                    ctx.check_nodes_column(col)?;
                     let ref_sql = apply_ddm_if_needed(
                         col.sql_ref(),
                         &local_aliases,

@@ -592,6 +592,7 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::StringLit { value, is_unicode },
                 ..
             }) => {
+                let value = self.with_xml_namespaces(value);
                 self.advance();
                 Ok(Expr::String { value, is_unicode })
             }

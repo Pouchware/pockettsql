@@ -82,7 +82,8 @@ pub trait SessionVarsView {
     fn attach_external_db(&self, _db: &str) -> Result<Option<String>, SqlError> {
         Ok(None)
     }
-    fn get_xml_doc(&self, _handle: i32) -> Option<String> {
+    /// The document of a handle, and the declarations of its namespaces.
+    fn get_xml_doc(&self, _handle: i32) -> Option<(String, String)> {
         None
     }
     fn current_user(&self) -> &str {
@@ -354,6 +355,8 @@ pub struct BindContext<'a> {
     /// The assigned values go to the table, and not to an INSTEAD OF trigger.
     pub(crate) stores_rows: bool,
     reads_relation: bool,
+    /// The expression is the target of a method of the xml type.
+    pub(crate) takes_nodes: bool,
     pending_xact_state: Vec<usize>,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
@@ -422,6 +425,16 @@ impl<'a> BindContext<'a> {
         }
     }
 
+    /// Only the methods of the xml type can use a column of nodes().
+    pub(crate) fn check_nodes_column(&self, column: &ScopeColumn) -> Result<(), SqlError> {
+        if self.takes_nodes || !column.computed_sql.as_ref().is_some_and(|sql| sql.starts_with("tsql_xml_node(")) {
+            return Ok(());
+        }
+        Err(SqlError::new(493, 16, 1, format!(
+            "The column '{}' that was returned from the nodes() method cannot be used directly. It can only be used with one of the four XML data type methods, exist(), nodes(), query(), and value(), or in IS NULL and IS NOT NULL checks.",
+            column.display_name)))
+    }
+
     pub fn new(conn: &'a Connection, vars: &'a dyn SessionVarsView) -> Self {
         Self {
             conn,
@@ -431,6 +444,7 @@ impl<'a> BindContext<'a> {
             storage_statement: false,
             stores_rows: false,
             reads_relation: false,
+            takes_nodes: false,
             pending_xact_state: Vec::new(),
             default_schema: "dbo",
             output_object: None,

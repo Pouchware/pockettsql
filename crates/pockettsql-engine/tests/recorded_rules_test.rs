@@ -799,6 +799,19 @@ fn an_error_of_a_definition_decides_what_happens_to_the_transaction() {
         let got = got.replace(";E3998", "");
         assert_eq!(format!("{got};{left}"), expected, "{sql}");
     }
+    // A module that does not compile leaves the transaction alone, unless a column of a view has no name of its own.
+    for (sql, expected) in [
+        ("CREATE PROC m AS SELECT q FROM t", "E207;1"), ("CREATE PROC m @a nope AS SELECT 1", "E2715;1"),
+        ("CREATE VIEW m AS SELECT q FROM t", "E207;1"), ("CREATE VIEW m AS SELECT 1 a, 2 a", "E4506;0"),
+        ("CREATE VIEW m AS SELECT 1", "E4511;0"), ("CREATE FUNCTION m() RETURNS TABLE AS RETURN SELECT q FROM t", "E207;1"),
+        ("CREATE FUNCTION m() RETURNS @r TABLE (a int, a int) AS BEGIN RETURN END", "E2705;1"),
+        ("CREATE FUNCTION m() RETURNS @r TABLE (a nope) AS BEGIN RETURN END", "E2715;1"),
+        ("CREATE TRIGGER m ON t AFTER INSERT AS SELECT q FROM t", "E207;1"),
+    ] {
+        run(&mut s, "BEGIN TRAN");
+        let got = trace(&mut s, sql);
+        assert_eq!(format!("{got};{}", trace(&mut s, "SELECT @@TRANCOUNT; IF @@TRANCOUNT > 0 ROLLBACK")), expected, "{sql}");
+    }
     // A text that does not parse never aborts its caller.
     assert_eq!(trace(&mut s, "SET XACT_ABORT ON; BEGIN TRAN; EXEC ('SELECT 1 FROM'); SELECT @@TRANCOUNT; ROLLBACK; SET XACT_ABORT OFF"), "E102;1");
 }

@@ -19,7 +19,11 @@ pub(super) fn runs_statements(call: &pockettsql_parser::ExecStmt) -> bool {
 
 /// Whether the definition in the statement does not compile. In the batch of
 /// the client that ends the transaction too, but not in a text or a module.
+/// A module that does not compile leaves the transaction alone.
 fn defines_wrongly(stmt: &Stmt, error: &SqlError) -> bool {
+    if matches!(stmt, Stmt::CreateProcedure(_) | Stmt::CreateFunction(_) | Stmt::CreateTrigger(_) | Stmt::CreateView(_)) {
+        return false;
+    }
     let in_a_change = matches!(error.number, 207 | 1909 | 8111);
     if matches!(stmt, Stmt::AlterTable { .. }) {
         return in_a_change;

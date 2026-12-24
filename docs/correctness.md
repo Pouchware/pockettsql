@@ -5686,6 +5686,8 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
   8111, 8147, 8168) in the batch of the client rolls the transaction back, and
   TRY in the same batch does not catch it. In the text of `EXEC` only the text
   ends.
+- A procedure, function, view or trigger that does not compile leaves the
+  transaction open. A view with 4506 or 4511 rolls it back.
 - A constraint whose key is missing (1750 with state 1) rolls back. One that is
   written wrong (1750 with state 0) ends the batch.
 - An error of severity 15 in the text of `EXEC` never ends the caller, also with

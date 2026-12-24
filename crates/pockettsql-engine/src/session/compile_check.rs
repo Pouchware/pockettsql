@@ -108,6 +108,21 @@ impl Session {
         if let Some(error) = unknown.reduce(SqlError::followed_by) {
             return Err(error.in_module(Some(name.table_name().into())));
         }
+        if let Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::MultiStatementTable { return_var, columns, .. }, .. }) = stmt {
+            let mut seen = std::collections::HashSet::new();
+            for (i, column) in columns.iter().enumerate() {
+                let error = if seen.insert(column.name.name_key()) {
+                    self.check_type_name(i + 1, &column.sql_type, None).map(|error| SqlError { state: 6, ..error })
+                } else {
+                    Some(SqlError::new(2705, 16, 3, format!(
+                        "Column names in each table must be unique. Column name '{}' in table '@{}' is specified more than once.",
+                        column.name, return_var.trim_start_matches('@'))))
+                };
+                if let Some(error) = error {
+                    return Err(error.in_module(Some(name.table_name().into())));
+                }
+            }
+        }
         self.check_compiled(body, parameter_types(parameters), true, schema).map(drop)
             .map_err(|error| error.in_module(Some(name.table_name().into())))
     }

@@ -66,7 +66,7 @@ pub fn create_null_guard(
         predicate.push(format!("{id} IS NULL"));
         terms.push(format!("({id} IS NULL)"));
         let collation = col.sql_type.storage_key_collation()
-            .or(col.collation_name.as_deref())
+            .or(col.collation_name.as_deref().map(|name| pockettsql_types::collation::comparison_name(name, &col.sql_type)))
             .map(|c| format!(" COLLATE {}", sqlite_ident(c)))
             .unwrap_or_default();
         terms.push(format!("IFNULL({id}, 0){collation}"));

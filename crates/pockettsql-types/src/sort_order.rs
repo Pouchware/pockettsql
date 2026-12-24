@@ -369,6 +369,13 @@ impl Order {
         result
     }
 
+    pub(crate) fn letters(&self, c: char, levels: Levels) -> Option<&[char]> {
+        match self.units.get(&c) {
+            Some(Unit::Letters(letters, accent)) if *accent == 0 || !levels.accent => Some(letters),
+            _ => None,
+        }
+    }
+
     /// One character for all characters that are equal, in their order.
     pub(crate) fn places(&self, levels: Levels) -> HashMap<char, char> {
         let mut all: Vec<([u16; 5], char)> = self.units.iter().map(|(c, unit)| {

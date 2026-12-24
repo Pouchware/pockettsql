@@ -1814,6 +1814,26 @@ Live SQL Server 2022 and 2025 checks remain pending. Mixed set operands,
 explicit inner collation precedence, views and computed results still
 need separate verification.
 
+### Equality of national text
+
+`nvarchar` columns are stored with the order that the server gives national
+text. In it some characters equal two or three letters (`ß` and `ss`, `æ` and
+`ae`), for `=`, grouping, `DISTINCT`, set operations, unique keys, `LIKE`,
+`CHARINDEX`, `REPLACE` and `CHECKSUM`. A character is never matched in part.
+`varchar` text keeps them apart.
+
+Limit: a database file made by an earlier version keeps the declaration of its
+columns. Its comparisons are right, but they do not use an index on such a
+column, and a unique index still keeps `ß` and `ss` apart until the table is
+made again.
+
+### Dates and text
+
+Text that meets `datetime2(n)`, `datetimeoffset(n)` or `time(n)` has all seven
+digits; it is not rounded to the digits of the column. The values of an `IN`
+list or a simple `CASE` meet the first operand one by one, each by the types of
+that pair, when they have different types.
+
 ### Set-operation collation precedence
 
 A literal on the left of UNION caused SQLite to use its default comparison

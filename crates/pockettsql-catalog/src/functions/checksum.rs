@@ -49,7 +49,7 @@ fn text(value: String, ty: &SqlType, collation: &str, binary: bool) -> u32 {
     let known = Collation::from_name(collation).unwrap_or_default();
     if !binary && !known.name().contains("_BIN") {
         if !ty.is_ansi() || known.name() != Collation::default().name() {
-            return opaque(known.key(value).as_bytes());
+            return opaque(known.for_type(ty).key(value).as_bytes());
         }
         return text_bytes(value.to_owned(), 1252).into_iter().fold(0, |sum, byte| {
             sum.rotate_left(if DOUBLE.contains(&byte) { 8 } else { 4 }) ^ u32::from(DEFAULT_ORDER[usize::from(byte)])

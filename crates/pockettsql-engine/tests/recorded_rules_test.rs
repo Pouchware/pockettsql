@@ -1143,6 +1143,55 @@ fn a_caught_constraint_error_reports_no_rows() {
     }
 }
 
+/// National text has an order in which some characters equal two letters.
+#[test]
+fn letters_of_national_text_equal_the_characters_for_them() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (i int PRIMARY KEY, n nvarchar(20), v varchar(20));
+        INSERT t VALUES (1, N'straße', 'straße'), (2, N'strasse', 'strasse'), (3, N'æb', 'æb'), (4, N'aeb', 'aeb')");
+    compare(&[
+        ("SELECT IIF(N'ß' = N'ss', 1, 0), IIF(N'æ' = N'AE', 1, 0), IIF('ß' = 'ss', 1, 0)", "1 1 0"),
+        ("SELECT REPLACE(N'straße', N'ss', N'_'), REPLACE(N'strasse', N'ß', N'_'), REPLACE(N'aßssb', N's', N'x')", "stra_e stra_e aßxxb"),
+        ("SELECT CHARINDEX(N'ss', N'straße'), CHARINDEX(N'ae', N'æb'), CHARINDEX(N's', N'ß')", "5 1 0"),
+        ("SELECT IIF(N'ß' LIKE N'ss', 1, 0), IIF(N'ß' LIKE N's%', 1, 0), CHECKSUM(N'ß') - CHECKSUM(N'ss')", "1 0 0"),
+    ]);
+    for (sql, expected) in [
+        ("SELECT i FROM t WHERE n = N'STRASSE' ORDER BY i", "1;2"),
+        ("SELECT i FROM t WHERE v = 'STRASSE' ORDER BY i", "2"),
+        ("SELECT i FROM t WHERE n LIKE N'%ß%' ORDER BY i", "1;2"),
+        ("SELECT COUNT(*) FROM t GROUP BY n", "2;2"),
+        ("SELECT COUNT(*) FROM t GROUP BY v", "1;1;1;1"),
+        ("SELECT COUNT(*) FROM (SELECT DISTINCT n FROM t) x", "2"),
+        ("SELECT COUNT(*) FROM (SELECT v FROM t WHERE i = 1 UNION SELECT n FROM t WHERE i = 2) x", "1"),
+        ("CREATE UNIQUE INDEX u ON t (n)", "E1505"),
+    ] {
+        assert_eq!(trace(&mut s, sql), expected, "{sql}");
+    }
+}
+
+/// Each value of a list meets the date by the types of these two, and text has seven digits.
+#[test]
+fn dates_meet_text_and_mixed_lists_by_pairs() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (i int PRIMARY KEY, sd smalldatetime, d date, d2 datetime2(0), t0 time(0), z datetimeoffset(0));
+        INSERT t VALUES (1, '2024-01-01', '2023-12-31', '2024-01-01T10:00:00', '10:00:00', '2024-01-01T10:00:00+00:00'),
+            (2, '2023-12-31T23:59:00', '2024-01-01', '2024-01-01T10:00:01', '10:00:01', '2024-01-01T10:00:01+00:00')");
+    for (sql, expected) in [
+        ("SELECT i FROM t WHERE sd IN ('20231231 23:59:59', CAST('2024-02-29T13:45:10.123' AS datetime)) ORDER BY i", "1"),
+        ("SELECT i FROM t WHERE d IN ('20231231 23:59:59', CAST('2024-01-01T10:30:00' AS smalldatetime)) ORDER BY i", "1"),
+        ("SELECT CASE d WHEN '20231231 23:59:59' THEN 1 WHEN CAST('2024-01-01' AS datetime) THEN 2 END FROM t ORDER BY i", "1;2"),
+        ("SELECT i FROM t WHERE d2 = '2024-01-01T10:00:00' ORDER BY i", "1"),
+        ("SELECT i FROM t WHERE d2 = '2024-01-01T10:00:00.4' ORDER BY i", ""),
+        ("SELECT i FROM t WHERE d2 < '2024-01-01T10:00:00.4' ORDER BY i", "1"),
+        ("SELECT i FROM t WHERE t0 = '10:00:00' ORDER BY i", "1"),
+        ("SELECT i FROM t WHERE t0 < '10:00:00.4' ORDER BY i", "1"),
+        ("SELECT i FROM t WHERE z IN ('2024-01-01T10:00:00.4', NULL) ORDER BY i", ""),
+        ("SELECT i FROM t WHERE z < '2024-01-01T10:00:00.4' ORDER BY i", "1"),
+    ] {
+        assert_eq!(trace(&mut s, sql), expected, "{sql}");
+    }
+}
+
 /// A join has its own evaluator, and computed text has no collation of a column there.
 #[test]
 fn computed_text_of_a_join_has_the_order_of_its_inputs() {

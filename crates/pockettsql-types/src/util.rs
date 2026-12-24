@@ -184,13 +184,13 @@ fn first_match(
     text: &[char], pat: &[LikeToken], collation: crate::Collation, ignore_blanks: bool, anywhere: bool,
 ) -> Option<usize> {
     const NONE: usize = usize::MAX;
-    let pat: Vec<LikeToken> = pat.iter().map(|token| match token {
-        LikeToken::Literal(c) => LikeToken::Literal(collation.pattern_char(*c)),
-        LikeToken::CharClass { negated, ranges } => LikeToken::CharClass {
+    let pat: Vec<LikeToken> = pat.iter().flat_map(|token| match token {
+        LikeToken::Literal(c) => search_keys(*c, collation).into_iter().map(LikeToken::Literal).collect(),
+        LikeToken::CharClass { negated, ranges } => vec![LikeToken::CharClass {
             negated: *negated,
             ranges: ranges.iter().map(|&(lo, hi)| (collation.pattern_char(lo), collation.pattern_char(hi))).collect(),
-        },
-        other => other.clone(),
+        }],
+        other => vec![other.clone()],
     }).collect();
     let m = pat.len();
     let open_end = matches!(pat.last(), Some(LikeToken::Percent));
@@ -214,12 +214,13 @@ fn first_match(
             found = found.min(states[m]);
         }
         let Some(&c) = text.get(position) else { break };
+        let letters = collation.letters(c);
         let c = collation.pattern_char(c);
         next.fill(NONE);
         for (j, token) in pat.iter().enumerate() {
             let hit = match token {
                 LikeToken::Percent => {
-                    next[j + 1] = states[j + 1];
+                    next[j + 1] = next[j + 1].min(states[j + 1]);
                     continue;
                 }
                 LikeToken::AnyChar => true,
@@ -227,12 +228,26 @@ fn first_match(
                 LikeToken::CharClass { negated, ranges } => ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi) != *negated,
             };
             if hit {
-                next[j + 1] = states[j];
+                next[j + 1] = next[j + 1].min(states[j]);
+            }
+            // The letters of the pattern can together stand for one of the text.
+            if let Some(letters) = letters && let Some(run) = pat.get(j..j + letters.len())
+                && run.iter().zip(letters).all(|(token, letter)| matches!(token, LikeToken::Literal(c) if *c == collation.pattern_char(*letter)))
+            {
+                next[j + letters.len()] = next[j + letters.len()].min(states[j]);
             }
         }
         std::mem::swap(&mut states, &mut next);
     }
     (found != NONE).then_some(found)
+}
+
+/// The characters that a search compares for one character.
+fn search_keys(c: char, collation: crate::Collation) -> Vec<char> {
+    match collation.letters(c) {
+        Some(letters) => letters.iter().map(|letter| collation.pattern_char(*letter)).collect(),
+        None => vec![collation.pattern_char(c)],
+    }
 }
 
 /// Full T-SQL `LIKE` matcher supporting `%`, `_`, `[a-z]`, `[^x]`, optional `ESCAPE`, and CI/CS.
@@ -291,6 +306,34 @@ mod pattern_tests {
         assert_eq!(at("%text %many% nowhere%", &long), 0);
         assert_eq!(at("%text %many% char%", &long), 6);
         assert!(!tsql_like_matches(&long, "%a%b%c%d%e%f%g%", None, false));
+    }
+}
+
+/// Visit the places of a text. Some characters equal several letters, and a
+/// match begins and ends between characters.
+fn visit_text(pattern: &str, text: &str, coll: crate::Collation, width: impl Fn(char) -> usize, skip: usize, mut visit: impl FnMut(usize, usize) -> bool) {
+    if !pattern.chars().chain(text.chars()).any(|c| coll.letters(c).is_some()) {
+        let pattern: Vec<_> = pattern.chars().map(|c| coll.pattern_char(c)).collect();
+        return visit_matches(&pattern, text.chars().map(|c| (coll.pattern_char(c), width(c))), skip, visit);
+    }
+    let pattern: Vec<char> = pattern.chars().flat_map(|c| search_keys(c, coll)).collect();
+    let input: Vec<(Vec<char>, usize)> = text.chars().map(|c| (search_keys(c, coll), width(c))).collect();
+    if pattern.is_empty() { return }
+    let (mut first, mut start) = (0, 0);
+    while first < input.len() {
+        let (mut rest, mut end, mut last) = (&pattern[..], start, first);
+        while !rest.is_empty() && let Some((keys, width)) = input.get(last) && rest.starts_with(keys) {
+            rest = &rest[keys.len()..];
+            end += width;
+            last += 1;
+        }
+        if rest.is_empty() && start >= skip {
+            if !visit(start, end) { return }
+            (first, start) = (last, end);
+        } else {
+            start += input[first].1;
+            first += 1;
+        }
     }
 }
 
@@ -416,10 +459,8 @@ pub fn replace_text(
     text: &str, from: &str, to: &str, coll: crate::Collation, result: &crate::SqlType,
 ) -> String {
     collect_text(text.len(), coll, result, |emit| {
-        let pattern: Vec<_> = from.chars().map(|c| coll.pattern_char(c)).collect();
-        let input = text.chars().map(|c| (coll.pattern_char(c), c.len_utf8()));
         let mut cursor = 0;
-        visit_matches(&pattern, input, 0, |start, end| {
+        visit_text(from, text, coll, char::len_utf8, 0, |start, end| {
             if !emit(&text[cursor..start]) || !emit(to) {
                 cursor = text.len();
                 return false;
@@ -433,18 +474,13 @@ pub fn replace_text(
 
 pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -> usize {
     let sc = coll.supplementary_characters();
-    let mut chars = needle.chars();
-    let Some(first) = chars.next() else { return 0 };
-    if chars.as_str().is_empty() {
-        let key = coll.pattern_char(first);
-        return locate(&[key], text.chars().map(|c| {
-            (coll.pattern_char(c), if sc { 1 } else { c.len_utf16() })
-        }), start);
-    }
-    let pattern: Vec<_> = needle.chars().map(|c| coll.pattern_char(c)).collect();
-    locate(&pattern, text.chars().map(|c| {
-        (coll.pattern_char(c), if sc { 1 } else { c.len_utf16() })
-    }), start)
+    let Ok(skip) = usize::try_from(start.max(1) - 1) else { return 0 };
+    let mut result = 0;
+    visit_text(needle, text, coll, |c| if sc { 1 } else { c.len_utf16() }, skip, |start, _| {
+        result = start + 1;
+        false
+    });
+    result
 }
 
 pub fn binary_len(bytes: &[u8]) -> usize {

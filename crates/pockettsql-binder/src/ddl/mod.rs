@@ -1034,7 +1034,7 @@ fn build_column_sql_with_scope_named(
             crate::expr::projected_collation(comp_expr, &ctx).unwrap_or_else(|| database_collation().name)
         });
         let sqlite_ty = match collation {
-            Some(name) => format!("TEXT COLLATE {name}"),
+            Some(name) => format!("TEXT COLLATE {}", pockettsql_types::collation::comparison_name(name, &be.sql_type)),
             None => sql_type_to_sqlite_affinity(&be.sql_type).to_owned(),
         };
         let storage = if col.persisted { "STORED" } else { "VIRTUAL" };
@@ -1092,7 +1092,7 @@ fn build_column_sql_with_scope_named(
         let canon = canonical_collation_name(col_raw).ok_or_else(|| {
             SqlError::new(448, 16, 2, format!("Invalid collation '{col_raw}'."))
         })?;
-        parts.push(format!("TEXT COLLATE {canon}"));
+        parts.push(format!("TEXT COLLATE {}", pockettsql_types::collation::comparison_name(canon, &eff_ty)));
     } else if is_single_pk && col.identity.is_none() && eff_ty.is_integer() {
         // Avoid SQLite's `INTEGER PRIMARY KEY` rowid alias so inserting NULL raises Msg 515.
         parts.push("INT".into());
@@ -1138,7 +1138,8 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         }
         SqlType::Real | SqlType::Float => "REAL",
         SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney => "TEXT COLLATE TSQL_DECIMAL",
-        SqlType::Text | SqlType::NText | SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) => {
+        SqlType::NChar(_) | SqlType::NVarChar(_) => "TEXT COLLATE TSQL_UNICODE_WORD_CI_AS",
+        SqlType::Text | SqlType::NText | SqlType::Char(_) | SqlType::VarChar(_) => {
             "TEXT COLLATE SQL_Latin1_General_CP1_CI_AS"
         }
         SqlType::Binary(_)

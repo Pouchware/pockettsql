@@ -180,6 +180,12 @@ impl Collation {
         places.get(&c).copied().unwrap_or(c)
     }
 
+    /// The letters that a character stands for and equals, such as `ss` for `ß`.
+    pub(crate) fn letters(self, c: char) -> Option<&'static [char]> {
+        let (order, levels) = self.order.filter(|_| !c.is_ascii())?;
+        order.letters(c, levels)
+    }
+
     pub fn key(self, s: &str) -> String {
         let s = trim_trailing_spaces(s);
         match self.order {
@@ -233,8 +239,7 @@ pub fn map_case(rules: u8, text: &str, upper: bool) -> String {
     }).collect()
 }
 
-/// The name of the order of `nvarchar` text in the default collation. Indexes
-/// of existing databases have it.
+/// The name of the order of `nvarchar` text in the default collation.
 pub const UNICODE_WORD: &str = "TSQL_UNICODE_WORD_CI_AS";
 const UNICODE_PREFIX: &str = "TSQL_UNICODE_";
 
@@ -251,6 +256,12 @@ pub fn comparison_name<'a>(name: &'a str, ty: &crate::SqlType) -> &'a str {
     } else {
         CollationInfo::find(name).map_or(name, |info| info.unicode_name)
     }
+}
+
+/// The collation of a column whose storage has the name of `comparison_name`.
+pub fn declared_name(stored: &str) -> Option<&'static str> {
+    if stored == UNICODE_WORD { return Some(DEFAULT_COLLATION) }
+    canonical_collation_name(stored.strip_prefix(UNICODE_PREFIX).unwrap_or(stored))
 }
 
 pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";

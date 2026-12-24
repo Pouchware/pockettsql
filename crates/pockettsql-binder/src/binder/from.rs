@@ -442,7 +442,7 @@ fn collate_computed(scope: &mut [ScopeColumn], ctx: &BindContext<'_>) {
         let name = ctx.column_semantics(column.qualifier.as_deref(), &column.display_name).collation
             .unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
         if let Some(sql) = &mut column.computed_sql {
-            *sql = format!("({sql} COLLATE {name})");
+            *sql = format!("({sql} COLLATE {})", pockettsql_types::collation::comparison_name(name, &column.sql_type));
         }
     }
 }
@@ -496,7 +496,7 @@ fn bind_values(
             let sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
             if !ty.is_string() { return sql; }
             let name = text.collation.unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
-            format!("({sql}) COLLATE {name}")
+            format!("({sql}) COLLATE {}", pockettsql_types::collation::comparison_name(name, ty))
         }).collect()
     }).collect();
     let names: Vec<String> = columns.iter().map(|(name, ..)| name.clone()).collect();

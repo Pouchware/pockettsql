@@ -624,7 +624,7 @@ pub(super) fn eval_scalar_function(
             let ty = column.sql_type.replace_result(&literal(*pat), &literal(*to));
             let [text, pattern, replacement] = [0, 1, 2].map(|i| sql_as_string(&vals[i]));
             Ok(SqlValue::String(pockettsql_types::util::replace_text(
-                &text, &pattern, &replacement, column.collation, &ty,
+                &text, &pattern, &replacement, column.collation.for_type(&ty), &ty,
             )))
         }
         "CHARINDEX" => {
@@ -641,7 +641,9 @@ pub(super) fn eval_scalar_function(
                 Some(v) => sql_as_i128(v).and_then(|n| i64::try_from(n).ok())
                     .ok_or_else(|| SqlError::conversion_failed(&sql_as_string(v), "bigint"))?,
             };
-            let coll = schema.cols[slot].collation;
+            let national = matches!(args.first(), Some(FunctionArg::Expr(Expr::String { is_unicode: true, .. })));
+            let ty = if national { &SqlType::NVarChar(None) } else { &schema.cols[slot].sql_type };
+            let coll = schema.cols[slot].collation.for_type(ty);
             let pos = match (&vals[0], &vals[1]) {
                 (SqlValue::Binary(a), SqlValue::Binary(b)) => pockettsql_types::util::binary_index(a, b, start),
                 (SqlValue::String(a), SqlValue::String(b)) => pockettsql_types::util::charindex(a, b, start, coll),

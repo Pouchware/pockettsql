@@ -77,6 +77,12 @@ fn text_form(arg: Option<&FunctionArg>, ty: &SqlType, ctx: &BindContext<'_>) -> 
     }
 }
 
+/// The order that a search has when one of its arguments is national text.
+fn search_collation(name: &str, types: &[SqlType]) -> String {
+    let ty = types.iter().find(|ty| super::is_unicode(ty)).unwrap_or(&SqlType::VarChar(None));
+    pockettsql_types::collation::comparison_name(name, ty).to_string()
+}
+
 fn nullif_metadata(args: &[FunctionArg], ty: &SqlType, coll: &str) -> (SqlType, bool) {
     let [FunctionArg::Expr(first), FunctionArg::Expr(second)] = args else {
         return (ty.clone(), true);
@@ -781,6 +787,7 @@ fn lower_call_body(
                 FunctionArg::Star => None,
             });
             let coll = helpers::comparison_collation(operands, "charindex", ctx)?;
+            let coll = search_collation(&coll, &arg_types[..2]);
             let large = matches!(arg_types[1], SqlType::VarChar(None) | SqlType::NVarChar(None));
             let start = match arg_sqls.get(2) {
                 Some(sql) if large => large_position(sql, &arg_types[2]),
@@ -1451,6 +1458,7 @@ fn lower_call_body(
                 FunctionArg::Expr(e) => projected_collation(e, ctx),
                 _ => None,
             }.unwrap_or_else(|| database_collation().name);
+            let coll = search_collation(coll, &arg_types);
             let sql_type = source.replace_result(pattern, replacement);
             BoundExpr {
                 sql: format!("tsql_replace_collated({}, '{coll}', '{sql_type}')", arg_sqls.join(", ")),

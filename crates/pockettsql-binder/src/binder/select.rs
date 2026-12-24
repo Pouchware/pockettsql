@@ -835,8 +835,10 @@ fn normalize_set_operand(
                 && !(src.sql_type.is_integer() && dst.sql_type.is_integer()))
         )
     });
+    let national = |c: &ColumnMeta| c.sql_type.is_string() && !c.sql_type.is_ansi();
     let needs_collation = input_info.iter().zip(output_info)
-        .any(|(src, dst)| dst.collation.is_some() && src.collation != dst.collation);
+        .any(|(src, dst)| dst.collation.is_some() && src.collation != dst.collation)
+        || source.iter().zip(output).any(|(src, dst)| dst.sql_type.is_string() && national(src) != national(dst));
     if !needs_conversion && !needs_collation {
         return sql;
     }
@@ -847,8 +849,9 @@ fn normalize_set_operand(
             sql_type: dst.sql_type.clone(),
             nullable: src.nullable,
         }.with_key_collation();
-        if dst.sql_type.is_string() && let Some(name) = info.collation {
-            format!("{} COLLATE {} AS {}", value.sql, name, sqlite_ident(&dst.name))
+        if dst.sql_type.is_string() {
+            let name = info.collation.unwrap_or_else(|| pockettsql_types::collation::database_collation().name);
+            format!("{} COLLATE {} AS {}", value.sql, pockettsql_types::collation::comparison_name(name, &dst.sql_type), sqlite_ident(&dst.name))
         } else {
             format!("{} AS {}", value.sql, sqlite_ident(&dst.name))
         }
@@ -1824,7 +1827,7 @@ fn lower_group_branch(
                 // Without a declared collation SQLite compares literal projections
                 // bytewise during duplicate elimination and set membership.
                 if matches!(expr, Expr::String { .. }) {
-                    be.sql.push_str(" COLLATE SQL_Latin1_General_CP1_CI_AS");
+                    be.sql = format!("{} COLLATE {}", be.sql, pockettsql_types::collation::comparison_name(pockettsql_types::DEFAULT_COLLATION, &be.sql_type));
                 }
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
                 let info = if be.sql_type.is_string() {

@@ -78,12 +78,7 @@ pub(crate) fn unicode_order_suffix(ty: &SqlType, name: Option<&str>) -> String {
     if compared == name { String::new() } else { format!(" COLLATE {compared}") }
 }
 
-// Deferred weights change ordering but retain literal punctuation for
-// equality. Keep the declared index collation for equality seeks.
-fn comparison_name<'a>(name: &'a str, op: &BinaryOp, left: &SqlType, right: &SqlType) -> &'a str {
-    if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
-        return name;
-    }
+fn comparison_name<'a>(name: &'a str, left: &SqlType, right: &SqlType) -> &'a str {
     use pockettsql_types::collation::comparison_name;
     comparison_name(comparison_name(name, left), right)
 }
@@ -279,10 +274,19 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         return Ok(());
     }
     if values.iter().any(|v| v.sql_type.is_datetime()) {
-        let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
+        let mut ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
+        // Text meets a date or time with all seven digits.
+        if values.iter().any(|v| v.sql_type.is_string())
+            && let SqlType::DateTime2(digits) | SqlType::DateTimeOffset(digits) | SqlType::Time(digits) = &mut ty
+        {
+            *digits = 7;
+        }
         if ty.is_datetime() {
             for v in values.iter_mut() {
-                if v.sql_type == SqlType::DateTime && matches!(ty, SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)) {
+                if !matches!(ty, SqlType::Time(_)) && std::mem::discriminant(&v.sql_type) == std::mem::discriminant(&ty) {
+                    // More digits do not change the stored value, and it keeps its index.
+                    v.sql_type = ty.clone();
+                } else if v.sql_type == SqlType::DateTime && matches!(ty, SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)) {
                     // Compare the exact tick, which seven digits cannot hold.
                     let zone = if matches!(ty, SqlType::DateTimeOffset(_)) { " || ' +00:00'" } else { "" };
                     v.sql = format!("(tsql_datetime_instant({}){zone})", v.sql);
@@ -312,6 +316,19 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         }
     }
     Ok(())
+}
+
+/// Whether a date or time must meet each value of a list by the types of these
+/// two, since the values have several types. The first operand is the one to find.
+fn needs_pairs(operands: &[BoundExpr]) -> bool {
+    let mut types = operands.iter().skip(1).map(|v| &v.sql_type).filter(|ty| **ty != SqlType::Null);
+    let first = types.next();
+    let same = |ty: &SqlType| first.is_some_and(|first| first == ty || first.is_string() && ty.is_string());
+    operands.iter().any(|v| v.sql_type.is_datetime()) && !types.all(same)
+}
+
+fn equal(left: &Expr, right: &Expr) -> Expr {
+    Expr::BinaryOp { op: BinaryOp::Eq, left: Box::new(left.clone()), right: Box::new(right.clone()) }
 }
 
 fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mut BindContext<'_>) -> Result<(), SqlError> {
@@ -659,7 +676,7 @@ fn lower_with_origin(
     let mut value = value?;
     if value.sql_type.is_string() && computes_text(expr) {
         let name = projected_collation(expr, ctx).unwrap_or_else(|| database_collation().name);
-        value.sql = format!("({} COLLATE {name})", value.sql);
+        value.sql = format!("({} COLLATE {})", value.sql, pockettsql_types::collation::comparison_name(name, &value.sql_type));
     }
     Ok(value)
 }
@@ -1184,7 +1201,7 @@ fn lower_value(
                         }
                     } else if has_explicit_collate {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], operator_name(op), ctx)?;
-                        let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
+                        let coll = comparison_name(&coll, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
@@ -1196,7 +1213,7 @@ fn lower_value(
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], operator_name(op), ctx)?;
-                        let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
+                        let coll = comparison_name(&coll, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
@@ -1256,6 +1273,7 @@ fn lower_value(
                 }
             } else if l.sql_type.is_string() || r.sql_type.is_string() {
                 let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], "is not distinct from", ctx)?;
+                let coll = comparison_name(&coll, &l.sql_type, &r.sql_type);
                 let op = if *negated { "IS" } else { "IS NOT" };
                 format!("((({}) COLLATE {coll}) {op} (({}) COLLATE {coll}))", l.sql, r.sql)
             } else {
@@ -1372,11 +1390,20 @@ fn lower_value(
             list,
             negated,
         } => {
+            let first = ctx.params.len();
             let lhs = lower_expr(expr, ctx, scope)?;
             let kw = if *negated { "NOT IN" } else { "IN" };
             let mut keys = vec![lhs];
             for item in list {
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
+            }
+            if needs_pairs(&keys) {
+                ctx.drop_params(first);
+                let any = list.iter().map(|item| equal(expr, item))
+                    .reduce(|left, right| Expr::BinaryOp { op: BinaryOp::Or, left: Box::new(left), right: Box::new(right) })
+                    .ok_or_else(|| SqlError::internal("An IN list has no values."))?;
+                let any = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(any) } } else { any };
+                return lower_expr(&any, ctx, scope);
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
             check_all_compared(operands.clone(), &keys)?;
@@ -1621,9 +1648,18 @@ fn lower_value(
             let mut conditions = Vec::with_capacity(when_clauses.len());
             let mut keys = Vec::with_capacity(when_clauses.len() + 1);
             if let Some(op) = operand {
+                let first = ctx.params.len();
                 keys.push(lower_expr(op, ctx, scope)?);
                 for (w, _) in when_clauses {
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
+                }
+                if needs_pairs(&keys) {
+                    ctx.drop_params(first);
+                    return lower_expr(&Expr::Case {
+                        operand: None,
+                        when_clauses: when_clauses.iter().map(|(when, then)| (equal(op, when), then.clone())).collect(),
+                        else_clause: else_clause.clone(),
+                    }, ctx, scope);
                 }
                 let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
                 check_all_compared(operands.clone(), &keys)?;
@@ -1791,7 +1827,7 @@ fn lower_value(
                 be.sql
             };
             Ok(BoundExpr {
-                sql: format!("({sql} COLLATE {canon})"),
+                sql: format!("({sql} COLLATE {})", pockettsql_types::collation::comparison_name(canon, &be.sql_type)),
                 sql_type: be.sql_type,
                 nullable: be.nullable,
             })

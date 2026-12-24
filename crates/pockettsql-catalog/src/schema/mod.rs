@@ -272,7 +272,7 @@ fn reconcile_text_collations(conn: &Connection) -> Result<(), SqlError> {
         let Some(physical) = physical else { continue };
         let name = physical.to_str().map_err(|e| SqlError::internal(e.to_string()))?;
         if name.eq_ignore_ascii_case("BINARY") { continue; }
-        let canonical = pockettsql_types::canonical_collation_name(name)
+        let canonical = pockettsql_types::collation::declared_name(name)
             .ok_or_else(|| SqlError::internal(format!("Unknown storage collation on {table}.{column}")))?;
         let saved: Option<String> = row.get(4).map_err(storage)?;
         if saved.as_deref() != Some(canonical) {

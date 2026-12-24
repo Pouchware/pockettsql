@@ -1615,7 +1615,7 @@ fn rebuild_sqlite_table(
             // Only nullability changed. Keep the actual collation and affinity.
             storage.to_owned()
         } else if edit.target.is_string() && let Some(collation) = edit.collation {
-            format!("TEXT COLLATE {collation}")
+            format!("TEXT COLLATE {}", pockettsql_types::collation::comparison_name(collation, edit.target))
         } else {
             sql_type_to_sqlite_affinity(edit.target).to_owned()
         };

@@ -5712,7 +5712,8 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
   AND <datetime2>` is true, because the text becomes a date.
 - `ROUND` of a float rounds the exact stored value: 2.675 gives 2.67.
 - A grouping key that other keys hold is computed from them. With
-  `ROLLUP (a, ISNULL(a, 0))` the total shows 0 and not NULL.
+  `ROLLUP (a, ISNULL(a, 0))` the total shows 0 and not NULL. A `CAST` of a column to
+  its own type is the column.
 - `ISNULL` converts an nvarchar replacement to the code page of a varchar value.
 - `NULLIF` and `COALESCE` give a literal the number of its digits as precision in
   decimal arithmetic.

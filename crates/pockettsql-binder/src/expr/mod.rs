@@ -849,7 +849,8 @@ fn lower_value(
                             ty => ty,
                         };
                         Ok(BoundExpr {
-                            sql: checked_integer(format!("(-({}))", inner.sql), &ty),
+                            // The negative of a literal always fits.
+                            sql: if matches!(expr.as_ref(), Expr::Int(_)) { format!("(-({}))", inner.sql) } else { checked_integer(format!("(-({}))", inner.sql), &ty) },
                             sql_type: ty,
                             nullable,
                         })

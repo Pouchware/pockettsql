@@ -113,6 +113,16 @@ fn writes_of_unique_keys_convert_later() {
     ]);
 }
 
+/// An index that the write changes holds both columns.
+#[test]
+fn a_null_for_the_column_of_an_index_converts_later() {
+    let mut s = session();
+    s.execute_batch("CREATE TABLE dbo.p(id int PRIMARY KEY, k tinyint, amt decimal(9, 2), tag varchar(10), UNIQUE (tag, k)); INSERT dbo.p VALUES (1, 1, 10, 'a')").unwrap();
+    for (sql, number) in [("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE tag = ''", 0), ("UPDATE dbo.p SET k = -1, amt = 1 WHERE tag = ''", 0), ("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE id > 77", 8114)] {
+        assert_eq!(error(&mut s, sql), number, "{sql}");
+    }
+}
+
 #[test]
 fn a_bad_uniqueidentifier_has_its_own_error() {
     let mut s = session();

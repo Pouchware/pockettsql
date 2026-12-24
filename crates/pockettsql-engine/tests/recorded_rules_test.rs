@@ -941,6 +941,8 @@ fn a_grouping_key_that_other_keys_hold_is_computed_from_them() {
     for (sql, expected) in [
         ("SELECT ISNULL(a, 0) k, COUNT(*) c FROM o GROUP BY ROLLUP (a, ISNULL(a, 0)) ORDER BY 2, 1", "0 1;0 1;1 1;1 1;0 2"),
         ("SELECT a + 1 k, GROUPING(a) g, COUNT(*) c FROM o GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2", "NULL 0 1;NULL 1 1;NULL 1 1;2 0 1"),
+        // A conversion to the type of the column is the column.
+        ("SELECT a + 1 k, CAST(a AS int) b, COUNT(*) c FROM o GROUP BY GROUPING SETS ((a + 1), (CAST(a AS int))) ORDER BY 1, 2", "NULL NULL 1;NULL NULL 1;NULL NULL 1;2 1 1"),
         // `n` is no key, so the group holds the value of the whole expression.
         ("SELECT city, COALESCE(city, n) k FROM o GROUP BY GROUPING SETS ((city), (COALESCE(city, n))) ORDER BY 1, 2", "NULL NULL;NULL p;NULL y;p NULL"),
     ] {
@@ -1116,11 +1118,12 @@ fn types_of_text_and_binary_branches() {
 }
 
 #[test]
-fn text_of_a_float_rounds_its_first_17_digits() {
+fn numbers_and_bytes_convert_to_text_as_on_the_server() {
     let mut s = session();
     for (value, expected) in [
         ("CAST(100.0025e0 AS varchar(30))", "100.003"), ("CAST(0.1234565e0 AS varchar(30))", "0.123457"), ("CAST(1234565e0 / 10 AS varchar(30))", "123457"),
         ("CAST(CAST(100000.5e0 AS real) AS varchar(30))", "100001"), ("CONVERT(varchar(40), 64.20005e0, 2)", "6.420005000000001e+001"),
+        ("CONVERT(varchar(20), CONVERT(binary(3), '  ', 2), 1)", "0x000000"), ("CONVERT(varchar(20), CONVERT(binary(3), '', 2), 1)", "0x"),
         ("CAST(1e0 / 3 AS varchar(30))", "0.333333"), ("CAST(999999.5e0 AS varchar(30))", "1e+006"),
     ] {
         assert_eq!(run(&mut s, &format!("SELECT {value}")), expected, "{value}");

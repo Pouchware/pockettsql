@@ -255,7 +255,7 @@ fn converts_only(sql: &str) -> bool {
     let bare: String = sql.split('\'').step_by(2).collect();
     bare.split('(').rev().skip(1).all(|before| {
         let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
-        word.is_empty() || ["tsql_convert", "tsql_check_", "tsql_checked_small", "tsql_fit", "tsql_try"].iter().any(|name| word.starts_with(name))
+        word.is_empty() || ["tsql_convert", "tsql_check_", "tsql_checked_small", "tsql_dec_neg", "tsql_fit", "tsql_try"].iter().any(|name| word.starts_with(name))
     })
 }
 
@@ -266,7 +266,7 @@ fn moves_unique_key(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -
     let mut fixed = Vec::new();
     for (column, value) in &update.assignments {
         match value {
-            Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Unary { .. } => fixed.push(column),
+            Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Unary { .. } => fixed.push(column),
             Expr::Ident(name) | Expr::QuotedIdent(name) if name.same_name(column) => fixed.push(column),
             _ if !reads_nothing(&mut value.clone()) && !matches!(value, Expr::Subquery(_)) => computed.push(column),
             _ => {}

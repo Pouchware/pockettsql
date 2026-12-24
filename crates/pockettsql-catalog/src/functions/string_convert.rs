@@ -2167,8 +2167,8 @@ pub(super) fn convert_value_with_style_fmt(
                     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(invalid());
                     }
-                    // The server does not pad an empty text of this style.
-                    if style == 2 && hex.is_empty() {
+                    // The server does not pad an empty text of this style, but it pads blanks.
+                    if style == 2 && t.is_empty() {
                         return Ok(Value::Blob(Vec::new()));
                     }
                     decode_hex_bytes(hex).ok_or_else(invalid)?

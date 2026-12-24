@@ -1076,10 +1076,33 @@ fn expr_has_grouping(e: &Expr) -> bool {
 pub(crate) struct Grouping {
     keys: Vec<(Expr, bool)>,
     computed: Vec<bool>,
+    /// Conversions of a column to its own type, which the server takes for the column.
+    casts: Vec<(Expr, Expr)>,
+}
+
+fn cast_of_own_type<'a>(expr: &'a Expr, scope: &[ScopeColumn]) -> Option<&'a Expr> {
+    let (Expr::Cast { expr, sql_type, is_try: false } | Expr::Convert { expr, sql_type, style: None, is_try: false }) = expr else { return None };
+    let (qualifier, name) = match expr.as_ref() {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => (None, name),
+        Expr::CompoundIdent(names) => match names.as_slice() {
+            [.., qualifier, name] => (Some(qualifier), name),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let column = scope.iter().find(|c| c.display_name.same_name(name)
+        && qualifier.is_none_or(|q| c.qualifier.as_ref().is_some_and(|own| own.same_name(q))))?;
+    (column.sql_type == *sql_type).then_some(expr.as_ref())
 }
 
 impl Grouping {
-    fn new(all: &[Expr], active: &[Expr]) -> Self {
+    fn new(all: &[Expr], active: &[Expr], scope: &[ScopeColumn]) -> Self {
+        let casts: Vec<(Expr, Expr)> = all.iter()
+            .filter_map(|key| cast_of_own_type(key, scope).map(|column| (key.clone(), column.clone()))).collect();
+        let bare = |list: &[Expr]| -> Vec<Expr> {
+            list.iter().map(|key| cast_of_own_type(key, scope).unwrap_or(key).clone()).collect()
+        };
+        let (all, active) = (bare(all), bare(active));
         Self {
             keys: all.iter().map(|key| {
                 let omitted = !active.iter().any(|item| exprs_match_group(item, key));
@@ -1090,17 +1113,24 @@ impl Grouping {
                     .filter(|(other, item)| *other != at && !exprs_match_group(item, key)).map(|(_, item)| item).collect();
                 grouping::computes(&others, &mut key.clone())
             }).collect(),
+            casts,
         }
     }
 
     /// Whether the expression is a key that this branch leaves out, or a key
     /// that it reads from the group as a whole.
     pub(crate) fn replaced(&self, expr: &Expr) -> Option<bool> {
+        let expr = self.bare(expr);
         let at = self.keys.iter().position(|(key, _)| exprs_match_group(key, expr))?;
         (!self.computed[at]).then_some(self.keys[at].1)
     }
 
+    fn bare<'a>(&'a self, expr: &'a Expr) -> &'a Expr {
+        self.casts.iter().find(|(cast, _)| cast == expr).map_or(expr, |(_, column)| column)
+    }
+
     pub(crate) fn omitted(&self, expr: &Expr) -> Option<bool> {
+        let expr = self.bare(expr);
         self.keys.iter().find(|(key, _)| exprs_match_group(key, expr)).map(|(_, omitted)| *omitted)
     }
 }
@@ -1703,7 +1733,7 @@ fn lower_group_branch(
     let mut anon_counter = 0usize;
 
     if expanded || !keys.is_empty() {
-        ctx.grouping = Some(Grouping::new(keys, &q.group_by));
+        ctx.grouping = Some(Grouping::new(keys, &q.group_by, &scope));
     }
     let relations: Vec<String> = q.from.iter().flat_map(TableRef::relations).map(|r| relation_name(r, false)).collect();
     let source_of = |col: &ScopeColumn| col.qualifier.as_deref()

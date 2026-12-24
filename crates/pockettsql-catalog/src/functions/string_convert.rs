@@ -1427,10 +1427,27 @@ pub(super) fn typed_convert(
     };
     // Only text depends on the order of the session.
     let (mut style, mut order) = (style, if source.is_string() { dateformat } else { "ymd" });
+    let out_of_range = || SqlError::new(242, 16, 3, format!(
+        "The conversion of a {} data type to a {} data type resulted in an out-of-range value.",
+        convert::source_name(&source), to.sql_server_name()));
+    let mut read = None;
     if source.is_string() && to.is_datetime() && matches!(val, ValueRef::Text(_)) {
-        order = date_text_order(&value_ref_to_string(val), legacy, style, dateformat).ok_or_else(unreadable)?;
+        let only_time = matches!(to, SqlType::Time(_));
+        let (text, parts) = date_input::canonical(&value_ref_to_string(val), legacy, only_time, style, dateformat)
+            .map_err(|refused| match refused {
+                date_input::Refused::Unreadable => unreadable(),
+                date_input::Refused::OutOfRange => out_of_range(),
+                date_input::Refused::UnknownStyle => SqlError::new(9809, 16, 1, format!(
+                    "The style {style} is not supported for conversions from {} to {}.",
+                    convert::source_name(&source), to.sql_server_name())),
+                date_input::Refused::OtherStyle => SqlError::new(9807, 16, 0, format!(
+                    "The input character string does not follow style {style}, either change the input character string or use a different style.")),
+            })?;
+        read = Some(text);
+        order = parts;
         style = 0;
     }
+    let val = read.as_ref().map_or(val, |text| ValueRef::Text(text.as_bytes()));
     let instant = if source == SqlType::DateTime && !matches!(to, SqlType::DateTime | SqlType::SmallDateTime | SqlType::Date) {
         let (dt, ..) = parse_datetime_val(val).ok_or_else(invalid)?;
         Some(pockettsql_types::temporal::format_timestamp(convert::datetime_instant(dt)))
@@ -1442,8 +1459,7 @@ pub(super) fn typed_convert(
         let Some(mut e) = SqlError::from_storage_function(&text) else { return SqlError::internal(text) };
         if legacy && e.number == 241 && source.is_string() {
             e = if convert::looks_like_date(&value_ref_to_string(val)) {
-                SqlError::new(242, 16, 3, format!(
-                    "The conversion of a varchar data type to a {} data type resulted in an out-of-range value.", to.sql_server_name()))
+                out_of_range()
             } else {
                 unreadable()
             };
@@ -1936,6 +1952,9 @@ pub(super) fn convert_value_with_style_fmt(
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
+            // Digits after the seventh do not carry a time into the next day.
+            let last = dt.date().and_hms_nano_opt(23, 59, 59, 999_999_900).unwrap_or(dt);
+            let dt = if explicit_scale.is_none_or(|s| s == 7) { dt.min(last) } else { dt };
             match explicit_scale {
                 Some(s) => {
                     let (rdt, frac) = crate::tz::format_subsec_fraction(dt, s);

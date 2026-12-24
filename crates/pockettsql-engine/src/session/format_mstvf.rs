@@ -466,11 +466,12 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
         }
         _ => {}
     }
-    if target.is_datetime() && let SqlValue::String(s) = &val {
+    if target.is_datetime() && let SqlValue::String(s) = &mut val {
         let legacy = matches!(target, SqlType::DateTime | SqlType::SmallDateTime);
-        if pockettsql_catalog::functions::date_text_order(s, legacy, 0, "mdy").is_none() {
+        let Some(text) = pockettsql_catalog::functions::date_text(s, legacy, matches!(target, SqlType::Time(_))) else {
             return Err(SqlError::conversion_failed(s, target.sql_server_name()));
-        }
+        };
+        *s = text;
     }
     match target {
         ty if ty.is_numeric() => val.coerce_numeric(ty),

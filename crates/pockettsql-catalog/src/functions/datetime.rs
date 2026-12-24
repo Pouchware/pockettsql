@@ -545,8 +545,8 @@ pub(super) fn register_datetime_udfs(
         }
         let s = value_ref_to_string(ctx.get_raw(0));
         let dfmt = rt_isdate.read().dateformat.clone();
-        let valid = date_text_order(&s, true, 0, &dfmt)
-            .and_then(|order| parse_datetime_with_dateformat(&s, order))
+        let valid = super::date_input::canonical(&s, true, false, 0, &dfmt).ok()
+            .and_then(|(text, order)| parse_datetime_with_dateformat(&text, order))
             .is_some_and(|dt| dt.year() >= 1753);
         Ok(Value::Integer(i64::from(valid)))
     })?;
@@ -562,10 +562,12 @@ pub(super) fn register_datetime_udfs(
                 return Ok(Value::Text("1900-01-01 00:00:00.000".into()));
             }
             let unreadable = || tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.");
-            let order = date_text_order(&text, ctx.get::<bool>(1)?, 0, &dateformat).ok_or_else(unreadable)?;
-            let date = text.split(':').next().unwrap_or_default();
-            let (value, offset, zoned, date_only) = parse_datetime_val_fmt(ctx.get_raw(0), order).ok_or_else(unreadable)?;
-            if order != "mdy" && date.contains(['-', '/', '.']) {
+            let (read, order) = super::date_input::canonical(&text, ctx.get::<bool>(1)?, false, 0, &dateformat)
+                .map_err(|_| unreadable())?;
+            let date = read.split(':').next().unwrap_or_default();
+            let (value, offset, zoned, date_only) =
+                parse_datetime_val_fmt(ValueRef::Text(read.as_bytes()), order).ok_or_else(unreadable)?;
+            if read != text || order != "mdy" && date.contains(['-', '/', '.']) {
                 return Ok(Value::Text(if zoned {
                     crate::tz::format_datetimeoffset(value, offset)
                 } else if date_only {

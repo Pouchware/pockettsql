@@ -279,18 +279,36 @@ enum Time {
     Iso,
 }
 
+pub const HIJRI_MONTHS: [&str; 12] = [
+    "محرم", "صفر", "ربيع الاول", "ربيع الثاني", "جمادى الاولى", "جمادى الثانية",
+    "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة",
+];
+
+/// The days of the tabular Islamic calendar before this year.
+fn days_before_hijri_year(year: i64) -> i64 {
+    (year - 1) * 354 + (11 * (year - 1) + 15).div_euclid(30)
+}
+
+/// The date of a day in the calendar of styles 130 and 131.
+pub fn from_hijri(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+    let year = i64::from(year);
+    let leap = days_before_hijri_year(year + 1) - days_before_hijri_year(year) == 355;
+    let length = if month % 2 == 1 || month == 12 && leap { 30 } else { 29 };
+    if year < 1 || !(1..=12).contains(&month) || !(1..=length).contains(&day) {
+        return None;
+    }
+    let days = days_before_hijri_year(year) + i64::from((month - 1) * 29 + month / 2) + i64::from(day) - 1;
+    NaiveDate::from_num_days_from_ce_opt(i32::try_from(days + 227_014).ok()?)
+}
+
 /// Tabular Islamic calendar used by styles 130 and 131.
 fn hijri(date: NaiveDate, named: bool, unicode: bool) -> Result<String, SqlError> {
-    const MONTHS: [&str; 12] = [
-        "محرم", "صفر", "ربيع الاول", "ربيع الثاني", "جمادى الاولى", "جمادى الثانية",
-        "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة",
-    ];
     // Days since 1 Muharram of year 1, 18 July 622 in the Gregorian calendar.
     let days = i64::from(date.num_days_from_ce()) - 227_014;
     if days < 0 {
         return Err(SqlError::new(9814, 16, 0, "The date provided is before the start of the Hijri calendar which in Microsoft's 'Kuwaiti Algorithm' is July 15th, 622 C.E. (Julian calendar) or July 18th, 622 C.E (proleptic Gregorian calendar)."));
     }
-    let before_year = |year: i64| (year - 1) * 354 + (11 * (year - 1) + 15).div_euclid(30);
+    let before_year = days_before_hijri_year;
     let mut year = days * 30 / 10_631 + 1;
     while before_year(year) > days { year -= 1; }
     while before_year(year + 1) <= days { year += 1; }
@@ -307,9 +325,9 @@ fn hijri(date: NaiveDate, named: bool, unicode: bool) -> Result<String, SqlError
         return Ok(format!("{day:>2}/{:02}/{year}", month + 1));
     }
     let name: String = if unicode {
-        MONTHS[month].into()
+        HIJRI_MONTHS[month].into()
     } else {
-        MONTHS[month].chars().map(|c| if c == ' ' { ' ' } else { '?' }).collect()
+        HIJRI_MONTHS[month].chars().map(|c| if c == ' ' { ' ' } else { '?' }).collect()
     };
     Ok(format!("{day:>2} {name} {year}"))
 }
@@ -376,6 +394,18 @@ mod tests {
         assert_eq!(one(SqlValue::BigInt(12), SqlType::BigInt, SqlType::VarChar(Some(1))), Err((8115, 2)));
         assert_eq!(one(SqlValue::Float(12.34), SqlType::Float, SqlType::VarChar(Some(1))), Err((232, 2)));
         assert_eq!(one(at("2024-02-09T00:00:00"), SqlType::DateTime, SqlType::VarChar(Some(8))), Ok("Feb  9 2".into()));
+    }
+
+    #[test]
+    fn a_hijri_date_converts_both_ways() {
+        let first: NaiveDate = "1900-01-01".parse().unwrap();
+        for date in first.iter_days().step_by(17).take(4000) {
+            let text = hijri(date, false, false).unwrap();
+            let [day, month, year] = text.split('/').collect::<Vec<_>>()[..] else { panic!("{text}") };
+            let back = from_hijri(year.parse().unwrap(), month.parse().unwrap(), day.trim().parse().unwrap());
+            assert_eq!(back, Some(date), "{text}");
+        }
+        assert_eq!(from_hijri(2024, 12, 30), None);
     }
 
     #[test]

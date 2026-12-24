@@ -96,3 +96,39 @@ fn a_function_can_return_an_alias_type() {
     run(&mut s, "CREATE FUNCTION h (@p phone) RETURNS phone AS BEGIN DECLARE @q phone = @p; SET @q = @q + N'0'; RETURN @q END");
     assert_eq!(run(&mut s, "SELECT dbo.h(N'6')"), "60");
 }
+
+#[test]
+fn every_reader_of_date_text_follows_the_same_rules() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE d (a datetime2(3), b time(3))");
+    run(&mut s, "INSERT d VALUES ('Apr24 14:30', '11: 22 :12')");
+    assert_eq!(run(&mut s, "SELECT CONVERT(varchar(30), a, 121) + '|' + CONVERT(varchar(30), b, 121) FROM d"),
+        "2024-04-01 14:30:00.000|11:22:12.000");
+    assert_eq!(run(&mut s, "DECLARE @d datetime2(0) = 'Apr24 14:30'; SELECT CONVERT(varchar(30), @d, 120)"), "2024-04-01 14:30:00");
+    assert_eq!(run(&mut s, "DECLARE @d date = '12, Apr, 2024'; SELECT @d"), "E241.1");
+}
+
+/// Type, style, text and result of conversions that ran on SQL Server 2022.
+#[test]
+fn text_converts_to_dates_as_recorded() {
+    let mut s = session();
+    let mut wrong = Vec::new();
+    for line in include_str!("recorded_dates.tsv").lines() {
+        let [ty, style, text, expected] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let style = if style.is_empty() { String::new() } else { format!(", {style}") };
+        let value = format!("CONVERT({ty}, N'{}'{style})", text.replace('\'', "''"));
+        let found = if expected.starts_with('E') {
+            let found = run(&mut s, &format!("SELECT {value}"));
+            found.split('.').next().unwrap_or_default().to_owned()
+        } else {
+            let end = match ty { "date" => 10, "datetime" => 23, _ => expected.len() };
+            let expected_date = &expected[..end];
+            run(&mut s, &format!("SELECT IIF({value} = CAST('{expected_date}' AS {}), '{expected}', CONVERT(varchar(40), {value}, 121))",
+                if ty == "smalldatetime" { "datetime2" } else { ty }))
+        };
+        if found != expected {
+            wrong.push(format!("{ty} '{text}' {style}: {expected}, not {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}

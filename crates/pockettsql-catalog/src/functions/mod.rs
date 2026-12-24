@@ -30,6 +30,7 @@ mod crypto_agg;
 mod clock;
 pub(crate) mod sequences;
 pub use sequences::SequenceState;
+mod date_input;
 mod datetime;
 mod json_path;
 mod json_vector;
@@ -40,6 +41,7 @@ mod system;
 mod system_objects;
 pub(crate) use system::sql_handle;
 
+pub use date_input::date_text;
 pub use datetime::{date_text_order, parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
 
 /// Statement-local NEW values. Kept outside SQLite so an ABORT cannot erase

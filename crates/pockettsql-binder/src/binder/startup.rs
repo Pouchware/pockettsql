@@ -285,6 +285,14 @@ fn moves_unique_key(conn: &Connection, table: &TableMeta, update: &UpdateStmt) -
         let mut covered = index.columns.clone();
         covered.extend(indexes.iter().filter(|index| index.index_id == 1).flat_map(|index| index.columns.clone()));
         if conditions.iter().any(|condition| !is_plain(condition)) { return Ok(false) }
+        // One value that the server has to compute makes it compute all of them first.
+        if !update.var_assignments.is_empty() || !update.xml_modifies.is_empty()
+            || update.assignments.iter().any(|(_, value)| !is_known(value)) { return Ok(false) }
+        // Without a search by its first column, the index is read only if it has every column.
+        let finds = index.columns.first().is_some_and(|first| read.iter().any(|c| c.same_name(first)));
+        let mut needed = Vec::new();
+        for (_, value) in &update.assignments { columns_of(&mut value.clone(), &mut needed) }
+        if !finds && needed.iter().any(|name| !covered.iter().any(|c| c.same_name(name))) { return Ok(false) }
         if conditions.iter().all(|condition| read_column(condition).is_some_and(|c| covered.iter().any(|k| k.same_name(c)))) {
             return Ok(true);
         }
@@ -309,17 +317,28 @@ fn read_column(condition: &Expr) -> Option<&String> {
     }
 }
 
+/// Whether an expression has only columns and constants that the server knows when it compiles.
+fn is_known(e: &Expr) -> bool {
+    match e {
+        Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_)
+            | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => is_known(expr),
+        Expr::BinaryOp { left, right, .. } => is_known(left) && is_known(right),
+        _ => false,
+    }
+}
+
+fn columns_of(e: &mut Expr, found: &mut Vec<String>) {
+    match e {
+        Expr::Ident(name) | Expr::QuotedIdent(name) => found.push(name.clone()),
+        Expr::CompoundIdent(names) => found.extend(names.last().cloned()),
+        _ => parts(e).into_iter().for_each(|part| columns_of(part, found)),
+    }
+}
+
 /// Whether a condition compares a column with one constant that the server knows when it compiles.
 fn is_plain(condition: &Expr) -> bool {
-    fn known(e: &Expr) -> bool {
-        match e {
-            Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::String { .. } | Expr::Binary(_)
-                | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => true,
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => known(expr),
-            Expr::BinaryOp { left, right, .. } => known(left) && known(right),
-            _ => false,
-        }
-    }
+    let known = is_known;
     match condition {
         Expr::BinaryOp { op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, left, right } => known(left) && known(right),
         Expr::IsNull { negated: false, .. } => true,

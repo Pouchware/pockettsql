@@ -118,7 +118,17 @@ fn writes_of_unique_keys_convert_later() {
 fn a_null_for_the_column_of_an_index_converts_later() {
     let mut s = session();
     s.execute_batch("CREATE TABLE dbo.p(id int PRIMARY KEY, k tinyint, amt decimal(9, 2), tag varchar(10), UNIQUE (tag, k)); INSERT dbo.p VALUES (1, 1, 10, 'a')").unwrap();
-    for (sql, number) in [("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE tag = ''", 0), ("UPDATE dbo.p SET k = -1, amt = 1 WHERE tag = ''", 0), ("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE id > 77", 8114)] {
+    for (sql, number) in [
+        ("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE tag = ''", 0), ("UPDATE dbo.p SET k = -1, amt = 1 WHERE tag = ''", 0),
+        ("UPDATE dbo.p SET k = NULL, amt = 'abc' WHERE id > 77", 8114),
+        // A value to compute, such as one of a variable, makes the server compute all values first.
+        ("DECLARE @d int = 1; UPDATE dbo.p SET k = -1, amt = @d WHERE tag = ''", 220),
+        ("DECLARE @d int = 1; UPDATE dbo.p SET k = -1, @d = 5 WHERE tag = ''", 220),
+        ("DECLARE @d int = 1; UPDATE dbo.p SET k = -1, amt = @d WHERE tag = '' AND k = 5", 0),
+        // The index does not have amt.
+        ("UPDATE dbo.p SET k = -1, amt = amt + 1 WHERE k > 9", 220), ("UPDATE dbo.p SET k = -1, amt = id WHERE k > 9", 0),
+        ("UPDATE dbo.p SET k = -1, amt = amt + 1 WHERE tag = ''", 0),
+    ] {
         assert_eq!(error(&mut s, sql), number, "{sql}");
     }
 }

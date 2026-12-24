@@ -5594,7 +5594,9 @@ The server does not evaluate the constants
 - that an `UPDATE TOP (1)` assigns, and in an `INSERT TOP (1)`;
 - that only convert a value, such as `'x'` for an `int` column, in an UPDATE of a column of a foreign key or of the key
   that it refers to, and in a DELETE from the table that it refers to. The same holds for an UPDATE of one table that
-  gives a column of a unique index a value computed from a column, or a column of the clustered key a number.
+  gives a column of a unique index a value computed from a column, or a column of the clustered key a number, and for one
+  that finds its rows by an index with a column that it writes. If such an UPDATE also computes a value, for example from
+  a variable, a function or `DEFAULT`, or reads a column that the index does not have, the server converts all values first.
 
 The constants of an `OUTPUT` list follow the same rules, and also come first in `INSERT … SELECT`. A `MERGE` evaluates those of ON
 and OUTPUT, and those of SET or VALUES if it has one WHEN clause. It never evaluates the constants of a condition after WHEN.
@@ -5602,7 +5604,8 @@ and OUTPUT, and those of SET or VALUES if it has one WHEN clause. It never evalu
 Known differences: `APPLY (VALUES …)`, a conversion that `UNION` adds, and `INSERT … SELECT … OUTPUT` into a table with a trigger do not evaluate their constants first. The server gives 8152 for some
 constants that are too long, and 2628 here. A query of `sys.objects` by `object_id` counts as a query of many rows. A condition
 on the rows of `VALUES` can still fail for a constant next to it, and never fails before the first row. A cursor
-fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true.
+fails at `OPEN`, and the server at `FETCH`. The server finds more conditions that are never true, such as `k = 9` with
+`CHECK (k <> 9)`. It does not count `tag = N'x'` as a search by a unique key if `tag` is a `varchar`.
 
 ## Two OUTPUT clauses and nested writes
 
@@ -5706,7 +5709,8 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24, with about 6,000 batches:
 
 - `STRING_AGG` with several grouping sets gives 8710, unless the query also has a
   `DISTINCT` aggregate other than `MIN` and `MAX`. Two of them in one query
-  give 8711 unless the order of one starts with the order of the other.
+  give 8711 unless the order of one starts with the order of the other. The server also takes different orders if they
+  start with a column that is unique in the result, and this engine does not.
 - `BETWEEN` compares the value with each bound on its own, with the type and the
   order of that pair: `CAST('2023-12-31' AS date) BETWEEN '2023-12-31T23:59:59'
   AND <datetime2>` is true, because the text becomes a date.

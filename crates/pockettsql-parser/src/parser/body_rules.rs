@@ -49,6 +49,11 @@ impl Parser<'_> {
     /// Only a built-in function has a name without a schema.
     pub(super) fn note_call(&mut self, at: usize, name: &ObjectName) {
         let [name] = name.parts.as_slice() else { return };
+        // The server leaves a statement at its first unknown function.
+        let start = self.marks.statements.range(..=at).next_back().copied().unwrap_or_default();
+        if self.body.noted.range(start..at).any(|(_, error)| error.number == 195) {
+            return;
+        }
         let upper = name.to_ascii_uppercase();
         if BUILT_IN.binary_search(&upper.as_str()).is_err() && !upper.starts_with("TSQL_") && !upper.starts_with("__") {
             self.note(at, SqlError::new(195, 15, 10, format!("'{name}' is not a recognized built-in function name.")));

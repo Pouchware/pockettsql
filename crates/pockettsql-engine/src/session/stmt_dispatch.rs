@@ -265,6 +265,9 @@ impl Session {
                         .iter()
                         .position(|st| matches!(st, Stmt::Label(l) if l.same_name(&target)))
                     {
+                        if self.cancel_flag.load(Ordering::Relaxed) {
+                            return Err(SqlError::cancelled());
+                        }
                         pc = pos + 1;
                     } else {
                         return Ok(FlowSignal::Goto(target));

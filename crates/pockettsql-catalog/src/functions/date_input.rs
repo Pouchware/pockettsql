@@ -103,12 +103,13 @@ fn is_numeric_date(date: &str, order: &str) -> bool {
     let parts = numbers(date);
     let ([a, b], [first, second, third]) = (&separators[..], &parts[..]) else { return true };
     let month = match order {
-        "mdy" => first,
+        "mdy" | "myd" => first,
         "dmy" => second,
         _ => "1",
     };
+    let year_inside = matches!(order, "myd" | "dym");
     let short = first.len() < 4 && third.len() < 4;
-    a == b && second.len() != 4 && (!short || month.parse::<u32>().is_ok_and(|m| m <= 12))
+    a == b && (second.len() != 4 || year_inside) && (!short || month.parse::<u32>().is_ok_and(|m| m <= 12))
 }
 
 /// The text with a date of the usual calendar, and the order of its parts.

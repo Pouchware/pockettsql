@@ -128,6 +128,14 @@ fn a_function_has_no_transaction() {
     assert_eq!(run(&mut s, "CREATE VIEW v AS SELECT nothing_known(1) AS a"), "E195.10");
 }
 
+#[test]
+fn the_date_order_of_the_session_can_have_the_year_inside() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SET DATEFORMAT myd; SELECT DATENAME(month, '06-2025-03')"), "June");
+    assert_eq!(run(&mut s, "SET DATEFORMAT dym; SELECT DATENAME(month, '06-2025-03')"), "March");
+    assert_eq!(run(&mut s, "SET DATEFORMAT mdy; SELECT CAST('06-2025-03' AS date)"), "E241.1");
+}
+
 /// Type, style, text and result of conversions that ran on SQL Server 2022.
 #[test]
 fn text_converts_to_dates_as_recorded() {

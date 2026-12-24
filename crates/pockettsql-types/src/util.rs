@@ -174,53 +174,64 @@ fn compile_tsql_pattern(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
     out
 }
 
-/// Without Unicode operands the blanks after the match are not significant.
-fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collation, ignore_blanks: bool) -> bool {
+/// The first place where the pattern matches the text up to its end. With
+/// `anywhere` it can start at any character, otherwise only at the first one.
+/// Every state of the pattern keeps the earliest start that reaches it, so one
+/// pass over the text is enough. Without Unicode operands the blanks after the
+/// match are not significant.
+fn first_match(
+    text: &[char], pat: &[LikeToken], collation: crate::Collation, ignore_blanks: bool, anywhere: bool,
+) -> Option<usize> {
+    const NONE: usize = usize::MAX;
+    let pat: Vec<LikeToken> = pat.iter().map(|token| match token {
+        LikeToken::Literal(c) => LikeToken::Literal(collation.pattern_char(*c)),
+        LikeToken::CharClass { negated, ranges } => LikeToken::CharClass {
+            negated: *negated,
+            ranges: ranges.iter().map(|&(lo, hi)| (collation.pattern_char(lo), collation.pattern_char(hi))).collect(),
+        },
+        other => other.clone(),
+    }).collect();
     let m = pat.len();
+    let open_end = matches!(pat.last(), Some(LikeToken::Percent));
     let blanks = if ignore_blanks { text.iter().rev().take_while(|c| **c == ' ').count() } else { 0 };
-    let mut dp = vec![false; m + 1];
-    dp[0] = true;
-    for j in 0..m {
-        if matches!(pat[j], LikeToken::Percent) {
-            dp[j + 1] = dp[j];
+    let mut states = vec![NONE; m + 1];
+    let mut next = vec![NONE; m + 1];
+    let mut found = NONE;
+    for position in 0..=text.len() {
+        if position == 0 || anywhere {
+            states[0] = position;
         }
-    }
-    let mut next = vec![false; m + 1];
-    for (position, &tc) in text.iter().enumerate() {
-        if dp[m] && position + blanks >= text.len() {
-            return true;
-        }
-        let tl = collation.pattern_char(tc);
-        next.fill(false);
-        for j in 0..m {
-            match &pat[j] {
-                LikeToken::Percent => {
-                    next[j + 1] = dp[j + 1] || next[j];
-                }
-                LikeToken::AnyChar => {
-                    next[j + 1] = dp[j];
-                }
-                LikeToken::Literal(c) => {
-                    let pc = collation.pattern_char(*c);
-                    if tl == pc {
-                        next[j + 1] = dp[j];
-                    }
-                }
-                LikeToken::CharClass { negated, ranges } => {
-                    let hit = ranges.iter().any(|&(lo, hi)| {
-                        let a = collation.pattern_char(lo);
-                        let b = collation.pattern_char(hi);
-                        tl >= a && tl <= b
-                    });
-                    if (hit && !negated) || (!hit && *negated) {
-                        next[j + 1] = dp[j];
-                    }
-                }
+        for (j, token) in pat.iter().enumerate() {
+            if matches!(token, LikeToken::Percent) {
+                states[j + 1] = states[j + 1].min(states[j]);
             }
         }
-        std::mem::swap(&mut dp, &mut next);
+        if open_end && states[m] != NONE {
+            return Some(states[m]);
+        }
+        if position + blanks >= text.len() {
+            found = found.min(states[m]);
+        }
+        let Some(&c) = text.get(position) else { break };
+        let c = collation.pattern_char(c);
+        next.fill(NONE);
+        for (j, token) in pat.iter().enumerate() {
+            let hit = match token {
+                LikeToken::Percent => {
+                    next[j + 1] = states[j + 1];
+                    continue;
+                }
+                LikeToken::AnyChar => true,
+                LikeToken::Literal(expected) => c == *expected,
+                LikeToken::CharClass { negated, ranges } => ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi) != *negated,
+            };
+            if hit {
+                next[j + 1] = states[j];
+            }
+        }
+        std::mem::swap(&mut states, &mut next);
     }
-    dp[m]
+    (found != NONE).then_some(found)
 }
 
 /// Full T-SQL `LIKE` matcher supporting `%`, `_`, `[a-z]`, `[^x]`, optional `ESCAPE`, and CI/CS.
@@ -234,43 +245,45 @@ pub fn like_collated(
 ) -> bool {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, escape);
-    match_like_tokens(&t, &tokens, collation, ignore_blanks)
+    first_match(&t, &tokens, collation, ignore_blanks, false).is_some()
 }
 
 /// Full T-SQL `PATINDEX(pattern, text)` returning 1-based start position or 0 if not found.
 pub fn tsql_patindex_pos(pat: &str, text: &str, collation: crate::Collation, ignore_blanks: bool) -> i64 {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, None);
-    let mut end_start = tokens.len();
-    let has_trail_pct = matches!(tokens.last(), Some(LikeToken::Percent));
-    if has_trail_pct && end_start > 0 {
-        end_start -= 1;
-    }
     let has_lead_pct = matches!(tokens.first(), Some(LikeToken::Percent));
-    let core_start = if has_lead_pct { 1 } else { 0 };
-    if core_start > end_start {
+    let core = &tokens[usize::from(has_lead_pct)..];
+    if core.is_empty() && has_lead_pct {
         return i64::from(!t.is_empty());
     }
-    let core = &tokens[core_start..end_start];
     // An empty pattern matches a value of blanks, but not an empty value.
     if core.is_empty() && ignore_blanks && !t.is_empty() && t.iter().all(|c| *c == ' ') {
         return 1;
     }
-    let max_start = if has_lead_pct { t.len() } else { 0 };
-    for start in 0..=max_start {
-        if !has_trail_pct {
-            if match_like_tokens(&t[start..], core, collation, ignore_blanks) {
-                return (start + 1) as i64;
-            }
-        } else {
-            for end in start..=t.len() {
-                if match_like_tokens(&t[start..end], core, collation, false) {
-                    return (start + 1) as i64;
-                }
-            }
-        }
+    let ignore_blanks = ignore_blanks && !matches!(core.last(), Some(LikeToken::Percent));
+    first_match(&t, core, collation, ignore_blanks, has_lead_pct).map_or(0, |start| start as i64 + 1)
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_takes_one_pass() {
+        let at = |pat: &str, text: &str| tsql_patindex_pos(pat, text, crate::Collation::default(), false);
+        assert_eq!(at("%b%", "abab"), 2);
+        assert_eq!(at("%a_c%", "abbabc"), 4);
+        assert_eq!(at("%ab", "abcab"), 4);
+        assert_eq!(at("ab%", "cab"), 0);
+        assert_eq!(at("%[^a]%", "aaab"), 4);
+        assert_eq!(at("%", ""), 0);
+        assert_eq!(tsql_patindex_pos("%b", "ab  ", crate::Collation::default(), true), 2);
+        let long = "long text with many characters ".repeat(2000);
+        assert_eq!(at("%text %many% nowhere%", &long), 0);
+        assert_eq!(at("%text %many% char%", &long), 6);
+        assert!(!tsql_like_matches(&long, "%a%b%c%d%e%f%g%", None, false));
     }
-    0
 }
 
 /// Linear search with memory proportional to the pattern. Count source

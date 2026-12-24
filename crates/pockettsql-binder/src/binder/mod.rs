@@ -38,6 +38,7 @@ pub use natural_order::ScanIndex;
 pub use module_names::{Home, module_query, module_statement, moved_statement, statement_home};
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
+pub(crate) use grouping::{has_aggregate, is_aggregate, written_columns};
 mod row_limit;
 pub use row_limit::RowLimit;
 mod row_writes;
@@ -380,6 +381,10 @@ pub struct BindContext<'a> {
     pub(crate) view_time: Option<pockettsql_parser::SystemTimeClause>,
     pub outer_scope: Vec<ScopeColumn>,
     pub(crate) outer_widths: Vec<usize>,
+    /// The clause that has the subquery of each level, and none for an APPLY.
+    pub(crate) outer_clauses: Vec<Option<Clause>>,
+    /// The next subquery is the right side of an APPLY.
+    pub(crate) applies: bool,
     pub(crate) limit_levels: Vec<usize>,
     /// Columns that a subquery of the select list or HAVING cannot read.
     pub(crate) ungrouped: Vec<grouping::Ungrouped>,
@@ -470,6 +475,8 @@ impl<'a> BindContext<'a> {
             view_time: None,
             outer_scope: Vec::new(),
             outer_widths: Vec::new(),
+            outer_clauses: Vec::new(),
+            applies: false,
             limit_levels: Vec::new(),
             ungrouped: Vec::new(),
             table_aliases: Vec::new(),

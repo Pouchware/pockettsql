@@ -222,6 +222,7 @@ fn lower_apply_derived(
     }
     let single = matches!(query.body, SetExpr::Query(_));
     ctx.startup.unread = single;
+    ctx.applies = true;
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
     let names = relation_names(alias, columns, &sub.columns)?;
     ctx.record_projection(alias, &names, &sub.projection_semantics);
@@ -586,10 +587,7 @@ fn inline_arguments(
     let mut arguments = Arguments::new(&args, |column| crate::expr::table_of_column(column, scope, ctx));
     for (param, arg) in params.iter().zip(&args) {
         let (sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, &param.sql_type)?;
-        arguments.insert_argument(&param.name, arg, |value| match value {
-            Expr::Null => value,
-            _ => Expr::Cast { expr: Box::new(value), sql_type, is_try: false },
-        });
+        arguments.insert_argument(&param.name, arg, |value| Expr::Cast { expr: Box::new(value), sql_type, is_try: false });
     }
     Ok(arguments.for_body())
 }

@@ -160,6 +160,14 @@ pub(super) fn lower_function_call(
     if let ([part], [FunctionArg::Expr(left), FunctionArg::Expr(right)]) = (&name.parts[..], args) && part == ODBC_CONCAT {
         return odbc_concat(left, right, ctx, scope);
     }
+    if let Some((value, alone)) = crate::subst::parameter_value(name, args) {
+        let mut bound = lower_expr(value, ctx, scope)?;
+        // SQLite gives an aggregate to the query whose columns it names.
+        if alone && !value.columns().is_empty() && let Some(own) = helpers::own_columns(scope, ctx).first() {
+            bound.sql = format!("CASE WHEN 1 THEN {} ELSE {} END", bound.sql, own.sql_ref());
+        }
+        return Ok(bound);
+    }
     let fn_upper = name.table_name().to_ascii_uppercase();
     if name.parts.len() == 1 {
         super::arity::check(&fn_upper, args.len(), ctx.vars.compat_level())?;
@@ -212,6 +220,10 @@ pub(super) fn lower_function_call(
         }
     } else if row_aggregate && let Some(error) = misplaced_aggregate(ctx) {
         return Err(error);
+    }
+    if row_aggregate && over.is_none() && !ctx.outer_widths.is_empty() {
+        // The separator of STRING_AGG has its own check.
+        check_outer_aggregate(if fn_upper == "STRING_AGG" { &args[..1] } else { args }, ctx, scope)?;
     }
 
     if name.parts.len() == 1 && let Some(state) = window_function_state(&fn_upper) && over.is_none() {
@@ -289,10 +301,48 @@ pub(crate) fn nested_aggregate_error() -> SqlError {
         "Cannot perform an aggregate function on an expression containing an aggregate or a subquery.")
 }
 
+/// An aggregate belongs to the query whose columns it names.
+fn check_outer_aggregate(args: &[FunctionArg], ctx: &BindContext<'_>, scope: &[ScopeColumn]) -> Result<(), SqlError> {
+    let mut owner = None;
+    for column in plain_arguments(args).flat_map(crate::binder::written_columns) {
+        let parts: Vec<&str> = column.iter().map(String::as_str).collect();
+        // Another check reports a name that does not exist.
+        let Some(level) = helpers::level_of_column(&parts, scope, ctx) else { return Ok(()) };
+        if *owner.get_or_insert(level) != level {
+            return Err(SqlError::new(8124, 16, 1, "Multiple columns are specified in an aggregated expression containing an outer reference. If an expression being aggregated contains an outer reference, then that outer reference must be the only column referenced in the expression."));
+        }
+    }
+    let Some(level) = owner.filter(|level| *level > 0) else { return Ok(()) };
+    let crossed = &ctx.outer_clauses[ctx.outer_clauses.len().saturating_sub(level)..];
+    if crossed.contains(&None) {
+        return Err(SqlError::new(4101, 15, 1, "Aggregates on the right side of an APPLY cannot reference columns from the left side."));
+    }
+    crossed.first().copied().flatten().and_then(misplaced_in).map_or(Ok(()), Err)
+}
+
+/// The separator is a literal, what the server computes from literals, or a variable.
+fn is_separator(e: &Expr) -> bool {
+    fn literal(e: &Expr) -> bool {
+        match e {
+            Expr::Cast { .. } | Expr::Convert { .. } | Expr::Var(_) => false,
+            Expr::BinaryOp { left, right, .. } => literal(left) && literal(right),
+            Expr::Collate { expr, .. } => literal(expr),
+            Expr::FunctionCall { args, .. } => plain_arguments(args).all(literal),
+            _ => e.columns().is_empty(),
+        }
+    }
+    matches!(e, Expr::Var(_)) || literal(e)
+        || matches!(e, Expr::FunctionCall { name, args, .. } if crate::subst::parameter_value(name, args).is_some())
+}
+
 fn misplaced_aggregate(ctx: &BindContext<'_>) -> Option<SqlError> {
-    let (number, message) = match ctx.clause {
+    if ctx.clause == Clause::Where && ctx.in_projection { return None }
+    misplaced_in(ctx.clause)
+}
+
+fn misplaced_in(clause: Clause) -> Option<SqlError> {
+    let (number, message) = match clause {
         Clause::Select | Clause::Having | Clause::Window => return None,
-        Clause::Where if ctx.in_projection => return None,
         Clause::Where => (147, "An aggregate may not appear in the WHERE clause unless it is in a subquery contained in a HAVING clause or a select list, and the column being aggregated is an outer reference."),
         Clause::On => (1015, "An aggregate cannot appear in an ON clause unless it is in a subquery contained in a HAVING clause or select list, and the column being aggregated is an outer reference."),
         Clause::GroupBy => return Some(group_by_expression_error()),
@@ -1981,6 +2031,9 @@ fn lower_call_body(
             } else {
                 String::new()
             };
+            if plain_arguments(args).nth(1).is_some_and(|e| !is_separator(e)) {
+                return Err(SqlError::new(8733, 16, 1, "Separator parameter for STRING_AGG must be a string literal or variable."));
+            }
             let separator = arg_types.get(1);
             let sql_type = match first_type {
                 SqlType::VarChar(None) => SqlType::VarChar(None),

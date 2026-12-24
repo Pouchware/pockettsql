@@ -125,7 +125,7 @@ pub(super) fn is_aggregate_name(name: &str) -> bool {
         .iter().any(|a| name.same_name(a))
 }
 
-fn is_aggregate(e: &Expr) -> bool {
+pub(crate) fn is_aggregate(e: &Expr) -> bool {
     match e {
         Expr::FunctionCall { name, over: None, .. } => name.parts.len() == 1 && is_aggregate_name(name.table_name()),
         Expr::JsonObjectAgg { .. } | Expr::JsonArrayAgg { .. } => true,
@@ -160,8 +160,22 @@ fn takes_datepart(name: &str) -> bool {
         .iter().any(|f| name.same_name(f))
 }
 
-pub(super) fn has_aggregate(e: &mut Expr) -> bool {
+pub(crate) fn has_aggregate(e: &mut Expr) -> bool {
     is_aggregate(e) || parts(e).into_iter().any(has_aggregate)
+}
+
+/// The columns that an aggregate names itself, without those of the values
+/// that stand for the parameters of a function.
+pub(crate) fn written_columns(e: &Expr) -> Vec<Vec<String>> {
+    fn hide(e: &mut Expr) {
+        if matches!(e, Expr::FunctionCall { name, args, .. } if crate::subst::parameter_value(name, args).is_some()) {
+            *e = Expr::Null;
+        }
+        parts(e).into_iter().for_each(hide);
+    }
+    let mut e = e.clone();
+    hide(&mut e);
+    e.columns().into_iter().map(|parts| parts.into_iter().map(str::to_owned).collect()).collect()
 }
 
 /// STRING_AGG cannot merge the groups of ROLLUP, CUBE or GROUPING SETS. A

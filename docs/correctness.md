@@ -6005,3 +6005,27 @@ function reads the cancel flag of the session, because SQLite forgets an
 interrupt that comes between two statements. An error that a search of the
 catalog gives because of the attention is not sent
 (`cancel_function_test.rs`).
+
+## Aggregates over parameters and outer columns
+
+Measured on SQL Server 2022 (sets q123 and q124).
+
+- An aggregate over a parameter of an inline function belongs to the body of
+  the function. With `APPLY f(t.a)` SQLite gave it to the calling query. That
+  was an error, and `(SELECT m FROM f(t.a))` lost rows without one.
+- An aggregate names columns of one query only (8124). On the right side of
+  APPLY it cannot name those of the left side alone (4101). An aggregate that
+  belongs to an outer query must stand where that query allows one: 147 in
+  WHERE, 1015 in ON, 157 in SET. Aggregates with OVER have none of these rules.
+- The separator of STRING_AGG is a literal, an expression of literals without
+  CAST, or a variable (8733).
+
+Known differences:
+
+- An aggregate that belongs to an outer query without GROUP BY makes that query
+  an aggregate query. The server then refuses its other columns (8120). Here it
+  gives one row.
+- `HAVING EXISTS(SELECT 1 FROM b WHERE b.x = MAX(q.x))` is an error here.
+- A failed `INSERT ... SELECT` can use more identity values on the server, when
+  its plan stores or sorts the source rows before it numbers them. This happens
+  with functions that read the written table. Later identity values then differ.

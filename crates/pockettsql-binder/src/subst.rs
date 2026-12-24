@@ -9,6 +9,21 @@ use pockettsql_parser::{
 /// Ends the name that a table of a function body gets. No user writes it.
 const RENAMED: char = '\u{e000}';
 
+/// The parser cannot make these functions. They hold what stands for a
+/// parameter in an aggregate, whose columns do not count as columns of the
+/// aggregate. With the second one, the aggregate has no column of its own.
+pub const PARAMETER: &str = "{parameter}";
+pub const ONLY_PARAMETER: &str = "{only parameter}";
+
+/// The value that stands for a parameter in an aggregate.
+pub fn parameter_value<'a>(name: &ObjectName, args: &'a [FunctionArg]) -> Option<(&'a Expr, bool)> {
+    match (&name.parts[..], args) {
+        ([name], [FunctionArg::Expr(value)]) if name == PARAMETER => Some((value, false)),
+        ([name], [FunctionArg::Expr(value)]) if name == ONLY_PARAMETER => Some((value, true)),
+        _ => None,
+    }
+}
+
 /// The name of a table without the mark of a renamed one.
 pub fn written_name(name: &str) -> &str {
     name.split(RENAMED).next().unwrap_or(name)
@@ -23,6 +38,8 @@ pub struct Arguments {
     renamed: Vec<(String, String)>,
     /// The table of each column that an argument names without one.
     tables: HashMap<String, String>,
+    /// The function around the values, inside an aggregate.
+    around: Option<&'static str>,
 }
 
 impl Arguments {
@@ -103,7 +120,13 @@ pub fn subst_expr(expr: &Expr, map: &Arguments) -> Expr {
             .values
             .get(&v.name_key())
             .cloned()
-            .unwrap_or_else(|| expr.clone()),
+            .map_or_else(|| expr.clone(), |value| match map.around {
+                Some(function) => Expr::FunctionCall {
+                    name: ObjectName::single(function), distinct: false, args: vec![FunctionArg::Expr(value)],
+                    within_group: None, over: None, ignore_nulls: false,
+                },
+                None => value,
+            }),
         Expr::Ident(name) | Expr::QuotedIdent(name) => match map.tables.get(&name.name_key()) {
             Some(table) => Expr::CompoundIdent(vec![table.clone(), name.clone()]),
             None => expr.clone(),
@@ -259,13 +282,20 @@ pub fn subst_expr(expr: &Expr, map: &Arguments) -> Expr {
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
-            args: args
-                .iter()
-                .map(|a| match a {
-                    FunctionArg::Star => FunctionArg::Star,
-                    FunctionArg::Expr(e) => FunctionArg::Expr(subst_expr(e, map)),
-                })
-                .collect(),
+            args: {
+                let aggregate = !map.values.is_empty() && crate::binder::is_aggregate(expr);
+                let inside = aggregate.then(|| {
+                    let named = args.iter().any(|a| matches!(a, FunctionArg::Expr(e) if !e.columns().is_empty()));
+                    Arguments { around: Some(if named { PARAMETER } else { ONLY_PARAMETER }), ..map.clone() }
+                });
+                let map = inside.as_ref().unwrap_or(map);
+                args.iter()
+                    .map(|a| match a {
+                        FunctionArg::Star => FunctionArg::Star,
+                        FunctionArg::Expr(e) => FunctionArg::Expr(subst_expr(e, map)),
+                    })
+                    .collect()
+            },
             within_group: within_group.as_ref().map(|obs| {
                 obs.iter()
                     .map(|o| OrderByExpr {
@@ -396,7 +426,17 @@ fn subst_set_expr(se: &SetExpr, map: &Arguments) -> SetExpr {
                 })
                 .collect(),
             into: q.into.clone(),
-            from: q.from.iter().map(|tr| subst_table_ref(tr, map)).collect(),
+            from: if q.from.is_empty() && !map.values.is_empty() && q.projection.iter()
+                .any(|item| matches!(item, SelectItem::Expr { expr, .. } if crate::binder::has_aggregate(&mut expr.clone())))
+            {
+                // An aggregate of a parameter needs a row that it belongs to.
+                let factor = TableFactor::Values {
+                    rows: vec![vec![Expr::Int("0".into())]], alias: "{row}".into(), columns: vec!["n".into()],
+                };
+                vec![TableRef { factor, joins: Vec::new() }]
+            } else {
+                q.from.iter().map(|tr| subst_table_ref(tr, map)).collect()
+            },
             where_clause: q.where_clause.as_ref().map(|w| subst_expr(w, map)),
             group_by: q.group_by.iter().map(|g| subst_expr(g, map)).collect(),
             group_all: q.group_all,

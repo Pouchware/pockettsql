@@ -712,6 +712,26 @@ pub(crate) fn table_of_column(column: &str, scope: &[ScopeColumn], ctx: &BindCon
     resolve_scope_col(None, column, scope, ctx).ok()?.qualifier
 }
 
+/// The columns of the query itself. The columns of the queries around it follow.
+pub(super) fn own_columns<'a>(scope: &'a [ScopeColumn], ctx: &BindContext<'_>) -> &'a [ScopeColumn] {
+    scope.strip_suffix(ctx.outer_scope.as_slice()).unwrap_or(scope)
+}
+
+/// How many queries lie between this one and the one with the column.
+pub(super) fn level_of_column(parts: &[&str], scope: &[ScopeColumn], ctx: &BindContext<'_>) -> Option<usize> {
+    let (name, tables) = parts.split_last()?;
+    let own = own_columns(scope, ctx).len();
+    let mut rest = scope;
+    std::iter::once(own).chain(ctx.outer_widths.iter().rev().copied()).position(|width| {
+        let (level, others) = rest.split_at(width.min(rest.len()));
+        rest = others;
+        level.iter().any(|c| match tables.last() {
+            Some(table) => c.qualifier.as_deref().is_some_and(|own| own.same_name(table)),
+            None => c.answers_to(name),
+        })
+    })
+}
+
 pub(super) fn resolve_scope_col(
     qual: Option<&str>,
     name: &str,
@@ -1027,6 +1047,8 @@ pub fn lower_correlated_subquery(
     // append it again at each nesting level.
     let local = scope.strip_suffix(prev.as_slice()).unwrap_or(scope);
     ctx.outer_widths.push(local.len());
+    let clause = (!std::mem::take(&mut ctx.applies)).then_some(ctx.clause);
+    ctx.outer_clauses.push(clause);
     let mut combined = local.to_vec();
     combined.extend(prev.iter().cloned());
     ctx.outer_scope = combined;
@@ -1035,6 +1057,7 @@ pub fn lower_correlated_subquery(
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
     ctx.outer_semantics.pop();
     ctx.outer_widths.pop();
+    ctx.outer_clauses.pop();
     ctx.outer_scope = prev;
     res
 }

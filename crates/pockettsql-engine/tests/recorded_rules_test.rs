@@ -1668,3 +1668,54 @@ fn hashbytes_has_md4() {
     }
     assert_eq!(run(&mut s, "SELECT HASHBYTES('md2', 'abc')"), "NULL");
 }
+
+#[test]
+fn an_aggregate_of_a_parameter_belongs_to_the_function() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE b(id int, aid int, x int) INSERT b VALUES(1,1,3),(2,1,1),(3,3,2)",
+        "CREATE TABLE c(id int, x int, s varchar(5)) INSERT c VALUES(1,1,'x'),(2,3,'Y'),(3,NULL,NULL)",
+        "CREATE FUNCTION h1(@p int) RETURNS TABLE AS RETURN SELECT MAX(@p) m, COUNT(@p) n, SUM(@p*2) s FROM b",
+        "CREATE FUNCTION h2(@p int) RETURNS TABLE AS RETURN SELECT MAX(@p) m, COUNT(@p) n",
+        "CREATE FUNCTION h3(@p varchar(5)) RETURNS TABLE AS RETURN SELECT STRING_AGG(@p,',') m, COUNT(DISTINCT @p) d FROM b",
+        "CREATE FUNCTION h4(@p int) RETURNS TABLE AS RETURN SELECT aid, SUM(x+@p) m FROM b GROUP BY aid HAVING MAX(@p)>0",
+    ] {
+        run(&mut s, sql);
+    }
+    for (sql, expected) in [
+        ("SELECT q.id, z.* FROM c q CROSS APPLY h1(q.x) z ORDER BY 1", "1 1 3 6;2 3 3 18;3 NULL 0 NULL"),
+        ("SELECT q.id, z.* FROM c q CROSS APPLY h2(q.x) z ORDER BY 1", "1 1 1;2 3 1;3 NULL 0"),
+        ("SELECT q.id, z.* FROM c q CROSS APPLY h3(q.s) z ORDER BY 1", "1 x,x,x 1;2 Y,Y,Y 1;3 NULL 0"),
+        ("SELECT q.id, z.* FROM c q OUTER APPLY h4(q.x) z ORDER BY 1, 2", "1 1 6;1 3 3;2 1 10;2 3 5;3 NULL NULL"),
+        // Every row of the caller stays.
+        ("SELECT q.id, (SELECT m FROM h2(q.x)) FROM c q ORDER BY 1", "1 1;2 3;3 NULL"),
+        ("SELECT * FROM h2(NULL)", "NULL 0"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_aggregate_of_outer_columns_is_checked() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE b(id int, x int, s varchar(5)) INSERT b VALUES(1,3,'a'),(2,1,'B')");
+    run(&mut s, "CREATE TABLE c(id int, x int) INSERT c VALUES(1,1),(2,3)");
+    for (sql, expected) in [
+        ("SELECT (SELECT MAX(q.x+b.x) FROM b) FROM c q", "E8124.1"),
+        ("SELECT id FROM c q WHERE x<(SELECT SUM(CASE WHEN b.id=q.id THEN 1 ELSE 0 END) FROM b)", "E8124.1"),
+        ("UPDATE c SET x=(SELECT SUM(b.x+c.x) FROM b)", "E8124.1"),
+        ("SELECT z.m FROM c q CROSS APPLY (SELECT MAX(q.x) m FROM b) z", "E4101.1"),
+        ("SELECT z.m FROM c q CROSS APPLY (SELECT (SELECT MAX(q.x)) m FROM b) z", "E4101.1"),
+        ("SELECT id FROM c q WHERE x<(SELECT SUM(q.x) FROM b)", "E147.1"),
+        ("SELECT q.id FROM c q JOIN b ON b.id=(SELECT MAX(q.x) FROM b b2)", "E1015.1"),
+        ("UPDATE c SET x=(SELECT SUM(c.x) FROM b)", "E157.1"),
+        ("SELECT q.id, (SELECT MAX(q.x+q.id) FROM b WHERE b.id=1) FROM c q GROUP BY q.id ORDER BY 1", "1 2;2 5"),
+        ("SELECT q.id, (SELECT SUM(b.x+q.id) OVER() FROM b WHERE id=1) FROM c q ORDER BY 1", "1 4;2 5"),
+        ("SELECT STRING_AGG(s, s) FROM b", "E8733.1"),
+        ("SELECT STRING_AGG(s, CAST(',' AS varchar(3))) FROM b", "E8733.1"),
+        ("SELECT STRING_AGG(s, '+'+';') FROM b", "a+;B"),
+        ("DECLARE @v varchar(3)=';' SELECT STRING_AGG(s, @v) FROM b", "a;B"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

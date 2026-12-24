@@ -10,7 +10,7 @@ use pockettsql_types::collation::Name;
 /// other error can come from the state of the session, which the batch can
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
-    108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
+    107, 108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
     264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 425, 426, 529, 1013, 1015, 1033, 4104, 4108, 4109, 4187, 8101, 8102, 8116, 8117, 8120,
     8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 1060, 6506, 10743, 10760, 16948,
 ];
@@ -113,8 +113,10 @@ impl Session {
             _ => None,
         };
         let types = parameters.iter().enumerate().map(|(i, p)| (i + 1, &p.sql_type, p.table_type.as_ref()));
-        let unknown = result.into_iter().chain(types).filter_map(|(at, ty, table)| self.check_type_name(at, ty, table));
-        if let Some(error) = unknown.reduce(SqlError::followed_by) {
+        let unknown = types.filter_map(|(at, ty, table)| self.check_type_name(at, ty, table));
+        // Nothing after an unknown type of the result is read.
+        let result = result.and_then(|(at, ty, table)| self.check_type_name(at, ty, table));
+        if let Some(error) = result.or_else(|| unknown.reduce(SqlError::followed_by)) {
             return Err(error.in_module(Some(name.table_name().into())));
         }
         if let Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::MultiStatementTable { return_var, columns, .. }, .. }) = stmt {

@@ -404,6 +404,13 @@ fn lower_call_body(
         && let Stmt::CreateFunction(cf) = &module.definition
         && let FunctionKind::Scalar { return_type, body } = &cf.kind
     {
+        if ctx.output_object.is_some() && !(cf.raw_sql.to_ascii_uppercase().contains("SCHEMABINDING")
+            && module.definition.module_reads().iter().flat_map(|reads| &reads.scopes).all(|scope| scope.tables.is_empty()))
+        {
+            return Err(SqlError::new(345, 16, 1, format!(
+                "Function '{}' is not allowed in the OUTPUT clause, because it performs user or system data access, or is assumed to perform this access. A function is assumed by default to perform data access if it is not schemabound.",
+                name.display())));
+        }
         let given: Vec<Expr> = args.iter().map(|arg| match arg {
             FunctionArg::Expr(e) => e.clone(),
             FunctionArg::Star => Expr::Null,
@@ -425,14 +432,17 @@ fn lower_call_body(
         if skipped.is_empty() && values.iter().all(helpers::is_repeatable) {
             let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
             let mut types = HashMap::with_capacity(cf.params.len());
-            let mut subst = HashMap::with_capacity(cf.params.len());
+            let mut subst = Arguments::new(&values, |column| table_of_column(column, scope, ctx));
             for (p, value) in cf.params.iter().zip(&values) {
                 let sql_type = system_type(&p.sql_type)?;
                 types.insert(p.name.name_key(), sql_type.clone());
-                subst.insert(p.name.name_key(), Expr::Cast { expr: Box::new(value.clone()), sql_type, is_try: false });
+                subst.insert_argument(&p.name, value, |value| Expr::Cast { expr: Box::new(value), sql_type, is_try: false });
             }
             let returned = system_type(return_type)?;
-            if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types) {
+            let mut subst = subst.for_body();
+            // A query cannot stand in these places, but the call of a function can.
+            let single = ctx.declares || ctx.grouping.is_some() || matches!(ctx.clause, Clause::GroupBy | Clause::Aggregate);
+            if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types).filter(|value| !(single && value.has_query())) {
                 ctx.drop_params(first);
                 let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
                 return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
@@ -2730,27 +2740,6 @@ fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
     }
 }
 
-pub(crate) fn canonical_datepart(part: &str) -> Option<&'static str> {
-    Some(match part.trim().to_ascii_lowercase().as_str() {
-        "year" | "yy" | "yyyy" => "year",
-        "quarter" | "qq" | "q" => "quarter",
-        "month" | "mm" | "m" => "month",
-        "dayofyear" | "dy" | "y" => "dayofyear",
-        "day" | "dd" | "d" => "day",
-        "week" | "wk" | "ww" => "week",
-        "weekday" | "dw" | "w" => "weekday",
-        "iso_week" | "isowk" | "isoww" => "iso_week",
-        "tzoffset" | "tz" => "tzoffset",
-        "hour" | "hh" => "hour",
-        "minute" | "mi" | "n" => "minute",
-        "second" | "ss" | "s" => "second",
-        "millisecond" | "ms" => "millisecond",
-        "microsecond" | "mcs" => "microsecond",
-        "nanosecond" | "ns" => "nanosecond",
-        _ => return None,
-    })
-}
-
 /// The error of a part that the function does not take for this type. The
 /// server reports it for each row whose arguments are not NULL.
 fn unsupported_datepart(function: &str, part: &str, ty: &SqlType) -> Option<(i32, u8, String)> {
@@ -2820,8 +2809,8 @@ fn lower_datepart_fn(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
-    let part_str = super::arity::date_part(&fn_upper.to_ascii_lowercase(), &args[0], ctx.vars.quoted_identifier())?.to_owned();
-    let part = canonical_datepart(&part_str);
+    let part_str = pockettsql_parser::date_parts::date_part(&fn_upper.to_ascii_lowercase(), &args[0], ctx.vars.quoted_identifier())?;
+    let part = pockettsql_parser::date_parts::canonical_datepart(&part_str);
     let part_idx = ctx.push_param(SqlValue::String(part_str));
     let mut lowered_args = vec![format!("?{part_idx}")];
     let mut arg_types = Vec::new();

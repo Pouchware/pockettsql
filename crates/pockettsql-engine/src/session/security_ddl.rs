@@ -540,6 +540,7 @@ impl Session {
         if name.starts_with('#') {
             let stored = columns.iter().filter(|c| c.computed_expr.is_none() && !c.is_sparse).map(|c| &c.sql_type);
             pockettsql_binder::ddl::check_row_size(name, stored)?;
+            pockettsql_binder::ddl::check_own_columns(name, columns)?;
         }
         self.create_temp_storage(name, columns, constraints, InitialRows::Copied(&[]))
     }

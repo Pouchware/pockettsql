@@ -73,12 +73,20 @@ pub fn check_statement(stmt: &Stmt, exists: Exists<'_>) -> Result<(), SqlError> 
     match stmt {
         Stmt::CreateTable(table) => check_table(table),
         Stmt::DeclareTable { name, columns, constraints } => {
-            check_columns_size(&format!("@{}", name.trim_start_matches('@')), columns)?;
+            let table = format!("@{}", name.trim_start_matches('@'));
+            check_columns_size(&table, columns)?;
+            check_own_columns(&table, columns)?;
             check_indexes(&ObjectName::single(name.as_str()), columns, constraints)
         }
-        Stmt::CreateTypeTable { name, columns, .. } => check_columns_size(name.table_name(), columns),
-        Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::MultiStatementTable { return_var, columns, .. }, .. }) =>
-            check_columns_size(&format!("@{}", return_var.trim_start_matches('@')), columns),
+        Stmt::CreateTypeTable { name, columns, .. } => {
+            check_columns_size(name.table_name(), columns)?;
+            check_own_columns(name.table_name(), columns)
+        }
+        Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::MultiStatementTable { return_var, columns, .. }, .. }) => {
+            let table = format!("@{}", return_var.trim_start_matches('@'));
+            check_columns_size(&table, columns)?;
+            check_own_columns(&table, columns)
+        }
         Stmt::Declare(variables) if variables.iter().any(|v| matches!(v.sql_type, SqlType::Text | SqlType::NText | SqlType::Image)) =>
             Err(SqlError::new(2739, 16, 1, "The text, ntext, and image data types are invalid for local variables.")),
         Stmt::CreateIndex(index) => check_index(index),
@@ -219,6 +227,18 @@ pub fn check_indexes(
                 "Column name '{name}' does not exist in the target table or view.")));
         }
         check_index(index)?;
+    }
+    Ok(())
+}
+
+/// The CHECK of a column reads no other column.
+pub fn check_own_columns(table: &str, columns: &[ColumnDef]) -> Result<(), SqlError> {
+    for column in columns {
+        let names = column.check_expr.as_ref().map(Expr::columns).unwrap_or_default();
+        if names.iter().filter_map(|parts| parts.last()).any(|name| !column.name.same_name(name) && columns.iter().any(|other| other.name.same_name(name))) {
+            return Err(SqlError::constraint_creation(8141, 0, format!(
+                "Column CHECK constraint for column '{}' references another column, table '{table}'.", column.name)));
+        }
     }
     Ok(())
 }

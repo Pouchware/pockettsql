@@ -188,14 +188,24 @@ fn recursive_parts(cte: &Cte) -> Result<(&SetExpr, Vec<&SetExpr>), SqlError> {
         anchor = left;
     }
     let name = &cte.name;
-    if steps.is_empty() && !matches!(anchor, SetExpr::SetOp { op: SetOp::Union, .. }) {
+    let united = matches!(&cte.query.body, SetExpr::SetOp { op: SetOp::Union, all: true, .. });
+    let recursive = steps.is_empty() && !united
+        && cte.query.table_references().iter().any(|read| read.parts.len() == 1 && read.table_name().same_name(name));
+    if !recursive && steps.is_empty() && !matches!(anchor, SetExpr::SetOp { op: SetOp::Union, .. }) {
         return Ok((anchor, steps));
     }
-    if distinct {
+    if distinct || recursive {
         return Err(SqlError::new(252, 16, 1, format!(
             "Recursive common table expression '{name}' does not contain a top-level UNION ALL operator.")));
     }
     if set_expr_references_name(anchor, name) {
+        let mut first = anchor;
+        while let SetExpr::SetOp { left, .. } = first {
+            first = left;
+        }
+        if set_expr_references_name(first, name) {
+            return Err(SqlError::new(246, 16, 1, format!("No anchor member was specified for recursive query \"{name}\".")));
+        }
         return Err(SqlError::new(247, 16, 1, format!(
             "An anchor member was found in the recursive part of recursive query \"{name}\".")));
     }
@@ -1189,12 +1199,52 @@ fn with_rows(having: Option<&Expr>) -> Expr {
     }
 }
 
+/// `SELECT x.*` in a subquery can name a table of a query around it.
+fn with_outer_stars(q: &QuerySpec, outer: &[ScopeColumn]) -> Option<QuerySpec> {
+    if outer.is_empty() || !q.projection.iter().any(|item| matches!(item, SelectItem::QualifiedWildcard(_))) {
+        return None;
+    }
+    let own = |name: &str| q.from.iter().flat_map(TableRef::relations).any(|relation| match relation {
+        TableFactor::TableFunction { name: function, alias: None, .. } => function.table_name().same_name(name),
+        other => relation_name(other, false).same_name(name),
+    });
+    let mut found = false;
+    let projection = q.projection.iter().flat_map(|item| {
+        let columns = match item {
+            SelectItem::QualifiedWildcard(name) if !own(name.table_name()) => outer_columns(name.table_name(), outer),
+            _ => Vec::new(),
+        };
+        if columns.is_empty() {
+            return vec![item.clone()];
+        }
+        found = true;
+        columns
+    }).collect();
+    found.then(|| QuerySpec { projection, ..q.clone() })
+}
+
+/// The columns of the nearest table with this name.
+fn outer_columns(table: &str, outer: &[ScopeColumn]) -> Vec<SelectItem> {
+    let named = |column: &ScopeColumn| column.qualifier.as_deref().is_some_and(|own| own.same_name(table));
+    let mut seen = std::collections::HashSet::new();
+    outer.iter().skip_while(|column| !named(column))
+        .take_while(|column| named(column) && seen.insert(column.display_name.name_key()))
+        .filter(|column| !column.hidden)
+        .map(|column| SelectItem::Expr {
+            expr: Expr::CompoundIdent(vec![table.to_owned(), column.display_name.clone()]),
+            alias: None,
+        }).collect()
+}
+
 fn lower_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
+    if let Some(query) = with_outer_stars(q, &ctx.outer_scope) {
+        return lower_query_spec(&query, ctx, outer_order_by, rank_page);
+    }
     if q.group_all && let Some((query, order)) = grouping::with_empty_groups(q, outer_order_by, ctx)? {
         return lower_query_spec(&query, ctx, &order, rank_page);
     }
@@ -1485,21 +1535,21 @@ pub fn collect_rls_predicates(
                     && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                     && let FunctionKind::InlineTable { query } = &cf.kind
                 {
-                    let mut subst = HashMap::new();
+                    let mut subst = Arguments::default();
                     if let Some(first_param) = cf.params.first() {
                         let arg_expr = if let Some(q) = qual_opt {
                             Expr::CompoundIdent(vec![q.clone(), pol.predicate_arg_col.clone()])
                         } else {
                             Expr::Ident(pol.predicate_arg_col.clone())
                         };
-                        let cast_arg = Expr::Cast {
-                            expr: Box::new(arg_expr),
+                        subst = Arguments::new([&arg_expr], |column| crate::expr::table_of_column(column, scope, ctx));
+                        subst.insert_argument(&first_param.name, &arg_expr, |value| Expr::Cast {
+                            expr: Box::new(value),
                             sql_type: first_param.sql_type.clone(),
                             is_try: false,
-                        };
-                        subst.insert(first_param.name.name_key(), cast_arg);
+                        });
                     }
-                    let rewritten = subst_select(query, &subst);
+                    let rewritten = subst_select(query, &subst.for_body());
                     let sub = lower_correlated_subquery(&rewritten, ctx, scope)?;
                     conds.push(format!("EXISTS ({})", sub.sql));
                 } else {
@@ -1788,7 +1838,7 @@ fn lower_group_branch(
                     })
                     .collect();
                 if matching.is_empty() {
-                    return Err(SqlError::invalid_object(&obj.display()));
+                    return Err(SqlError::unknown_prefix(&obj.display()));
                 }
                 for col in matching.into_iter().filter(|c| !c.hidden) {
                     ctx.check_nodes_column(col)?;
@@ -2151,7 +2201,7 @@ pub fn auto_tables(sel: &SelectStmt, columns: &[ProjectionSemantics], shown: &[C
         SetExpr::Query(q) => (q.from.iter().flat_map(TableRef::relations).collect(), &q.projection),
         _ => Default::default(),
     };
-    let names: Vec<String> = relations.iter().map(|r| relation_name(r, true)).collect();
+    let names: Vec<String> = relations.iter().map(|r| crate::subst::written_name(&relation_name(r, true)).to_owned()).collect();
     let ctes: Vec<&Cte> = sel.ctes.iter().chain(outer.iter().rev()).collect();
     let tables: Vec<Option<(String, Vec<usize>)>> = columns.iter().enumerate().map(|(i, column)| {
         let at = column.source.checked_sub(1)?;

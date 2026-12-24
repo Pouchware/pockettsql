@@ -739,6 +739,7 @@ impl<'a> Parser<'a> {
                 };
                 return Ok(Stmt::ToggleTrigger {
                     enable: true,
+                    altered: true,
                     triggers,
                     scope: TriggerScope::Table(name),
                 });
@@ -772,6 +773,7 @@ impl<'a> Parser<'a> {
                 };
                 return Ok(Stmt::ToggleTrigger {
                     enable: false,
+                    altered: true,
                     triggers,
                     scope: TriggerScope::Table(name),
                 });

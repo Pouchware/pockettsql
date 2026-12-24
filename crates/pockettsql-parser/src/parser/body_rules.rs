@@ -44,6 +44,11 @@ pub(super) struct Body {
     pub(super) variables: usize,
 }
 
+/// The server reads nothing else of a statement after these errors.
+pub(super) fn leaves_statement(number: i32) -> bool {
+    matches!(number, 137 | 155 | 195 | 1023 | 1087)
+}
+
 impl Parser<'_> {
     pub(super) fn note(&mut self, at: usize, error: SqlError) {
         let line = self.tokens.get(at).map_or_else(|| self.current_line(), |token| token.span.line);
@@ -255,7 +260,12 @@ impl Parser<'_> {
     pub(super) fn note_empty_name(&mut self, at: usize, name: &str) {
         let quoted = matches!(self.tokens.get(at), Some(Token { kind: TokenKind::QuotedIdent(_), .. }));
         if name.is_empty() && !(quoted && self.module.is_some()) {
-            self.note(at, SqlError::empty_name(4));
+            let start = self.marks.statements.range(..=at).next_back().copied().unwrap_or_default();
+            let text = |at: usize| matches!(self.tokens.get(at), Some(Token { kind: TokenKind::StringLit { .. }, .. }));
+            // Of the aliases that are texts only the first is reported.
+            if !(text(at) && self.body.noted.range(start..at).any(|(at, error)| error.number == 1038 && text(*at))) {
+                self.note(at, SqlError::empty_name(4));
+            }
         }
     }
 
@@ -267,16 +277,22 @@ impl Parser<'_> {
     }
 
     /// Only a built-in function has a name without a schema.
-    pub(super) fn note_call(&mut self, at: usize, name: &ObjectName) {
+    pub(super) fn note_call(&mut self, at: usize, name: &ObjectName, args: &[FunctionArg]) {
         let [name] = name.parts.as_slice() else { return };
+        // The parser reduces a call at its last token.
+        let end = self.pos - 1;
+        let line = self.tokens[at].span.line;
         // The server leaves a statement at its first unknown function.
         let start = self.marks.statements.range(..=at).next_back().copied().unwrap_or_default();
-        if self.body.noted.range(start..at).any(|(_, error)| error.number == 195) {
+        if self.body.noted.range(start..=end).any(|(_, error)| leaves_statement(error.number)) {
             return;
         }
         let upper = name.to_ascii_uppercase();
         if BUILT_IN.binary_search(&upper.as_str()).is_err() && !upper.starts_with("TSQL_") && !upper.starts_with("__") {
-            self.note(at, SqlError::new(195, 15, 10, format!("'{name}' is not a recognized built-in function name.")));
+            let error = SqlError::new(195, 15, 10, format!("'{name}' is not a recognized built-in function name."));
+            self.body.noted.insert(end, error.with_line(line));
+        } else if let Err(error) = crate::date_parts::check_call(name, args) {
+            self.body.noted.insert(end, error.with_line(line));
         }
     }
 

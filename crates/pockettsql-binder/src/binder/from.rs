@@ -576,23 +576,22 @@ pub fn function_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr]
 /// The arguments of an inline function in place of its parameters.
 fn inline_arguments(
     name: &ObjectName, params: &[ProcParam], args: &[Expr], ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
-) -> Result<HashMap<String, Expr>, SqlError> {
+) -> Result<Arguments, SqlError> {
     let args = function_arguments(name, params, args, 3)?;
     let first = ctx.params.len();
     for (param, arg) in params.iter().zip(&args) {
         lower_expr(arg, ctx, scope)?.sql_type.validate_assignment_pair(&param.sql_type)?;
     }
     ctx.drop_params(first);
-    params.iter().zip(args).map(|(param, arg)| {
-        let value = match arg {
-            Expr::Null => arg,
-            _ => {
-                let (sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, &param.sql_type)?;
-                Expr::Cast { expr: Box::new(arg), sql_type, is_try: false }
-            }
-        };
-        Ok((param.name.name_key(), value))
-    }).collect()
+    let mut arguments = Arguments::new(&args, |column| crate::expr::table_of_column(column, scope, ctx));
+    for (param, arg) in params.iter().zip(&args) {
+        let (sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, &param.sql_type)?;
+        arguments.insert_argument(&param.name, arg, |value| match value {
+            Expr::Null => value,
+            _ => Expr::Cast { expr: Box::new(value), sql_type, is_try: false },
+        });
+    }
+    Ok(arguments.for_body())
 }
 
 fn lower_mstvf_table_factor(

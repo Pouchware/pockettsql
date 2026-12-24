@@ -1060,6 +1060,7 @@ impl<'a> Parser<'a> {
             let scope = self.parse_trigger_scope()?;
             return Ok(Stmt::ToggleTrigger {
                 enable,
+                altered: false,
                 triggers,
                 scope,
             });

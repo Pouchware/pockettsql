@@ -613,7 +613,7 @@ pub(super) fn lower_fulltext_predicate(
 
 /// Every value takes the declared type of its variable.
 pub(super) fn extract_scalar_udf_return(
-    stmts: &[Stmt], subst: &mut HashMap<String, Expr>, types: &mut HashMap<String, SqlType>,
+    stmts: &[Stmt], subst: &mut Arguments, types: &mut HashMap<String, SqlType>,
 ) -> Option<Expr> {
     let typed = |value: Expr, ty: &SqlType| Expr::Cast { expr: Box::new(value), sql_type: ty.clone(), is_try: false };
     for s in stmts {
@@ -634,7 +634,7 @@ pub(super) fn extract_scalar_udf_return(
                         .map(|ie| subst_expr(ie, subst))
                         .unwrap_or(Expr::Null);
                     types.insert(d.name.name_key(), d.sql_type.clone());
-                    subst.insert(d.name.name_key(), typed(e, &d.sql_type));
+                    subst.insert(&d.name, typed(e, &d.sql_type));
                 }
             }
             Stmt::SetVar {
@@ -642,7 +642,7 @@ pub(super) fn extract_scalar_udf_return(
                 value,
             } => {
                 let e = typed(subst_expr(value, subst), types.get(&name.name_key())?);
-                subst.insert(name.name_key(), e);
+                subst.insert(name, e);
             }
             Stmt::Return(Some(e)) => {
                 let s = subst_expr(e, subst);
@@ -705,6 +705,11 @@ pub(super) fn expr_contains_procid(expr: &Expr) -> bool {
         } => expr_contains_procid(expr) || expr_contains_procid(low) || expr_contains_procid(high),
         _ => false,
     }
+}
+
+/// The table of a column that is written without one.
+pub(crate) fn table_of_column(column: &str, scope: &[ScopeColumn], ctx: &BindContext<'_>) -> Option<String> {
+    resolve_scope_col(None, column, scope, ctx).ok()?.qualifier
 }
 
 pub(super) fn resolve_scope_col(

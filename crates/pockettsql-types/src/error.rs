@@ -343,6 +343,12 @@ impl SqlError {
         Self::new(number, severity, state, message)
     }
 
+    /// `x.*` where no table has the name `x`.
+    pub fn unknown_prefix(prefix: &str) -> Self {
+        Self::new(107, 15, 1, format!(
+            "The column prefix '{prefix}' does not match with a table name or alias name used in the query."))
+    }
+
     /// An object, a column or an alias without a name.
     pub fn empty_name(state: u8) -> Self {
         Self::new(1038, 15, state, concat!(

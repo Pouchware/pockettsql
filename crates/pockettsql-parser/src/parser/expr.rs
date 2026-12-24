@@ -916,7 +916,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.note_call(called_at, &obj);
+                    self.note_call(called_at, &obj, &args);
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,
@@ -1197,7 +1197,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.note_call(called_at, &obj);
+                    self.note_call(called_at, &obj, &args);
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,

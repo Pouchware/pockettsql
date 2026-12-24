@@ -12,7 +12,7 @@ use pockettsql_types::{SqlError, SqlType, SqlValue, parse_guid_str};
 
 use crate::binder::{BindContext, ScopeColumn};
 use crate::lower::{sql_value_to_sqlite_param, sqlite_ident};
-use crate::subst::subst_expr;
+use crate::subst::{Arguments, subst_expr};
 
 mod argument_types;
 mod arity;
@@ -21,13 +21,13 @@ mod helpers;
 mod object_names;
 
 use functions::*;
-pub(crate) use functions::{canonical_datepart, known_int, group_by_expression_error, nested_aggregate_error};
+pub(crate) use functions::{known_int, group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
 pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation, text_semantics, projected_collation};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
-pub(crate) use helpers::{lower_method_target, lower_xquery};
+pub(crate) use helpers::{lower_method_target, lower_xquery, table_of_column};
 pub(crate) use helpers::{fit_integer_literals, widen_branch_type, widen_set_type};
 use helpers::*;
 

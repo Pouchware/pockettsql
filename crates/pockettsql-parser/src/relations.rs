@@ -67,6 +67,22 @@ pub struct ReadTable<'a> {
     pub written: bool,
 }
 
+impl Expr {
+    /// Whether the expression contains a query.
+    pub fn has_query(&self) -> bool {
+        let mut r = Relations::default();
+        r.enter(|r| r.expr(self));
+        r.reads.scopes.len() > 1
+    }
+
+    /// The parts of each column name in the expression.
+    pub fn columns(&self) -> Vec<Vec<&str>> {
+        let mut r = Relations::default();
+        r.enter(|r| r.expr(self));
+        r.reads.scopes.iter().flat_map(|scope| &scope.columns).cloned().collect()
+    }
+}
+
 impl SelectStmt {
     pub fn table_references(&self) -> Vec<&ObjectName> {
         let mut r = Relations::default();

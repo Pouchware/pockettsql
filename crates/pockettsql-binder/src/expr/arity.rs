@@ -64,19 +64,6 @@ pub(super) fn check(name: &str, count: usize, compat: i32) -> Result<(), SqlErro
     })
 }
 
-/// The name of a date part, which must be written as a word.
-pub(super) fn date_part<'a>(function: &str, arg: &'a FunctionArg, quoted_identifier: bool) -> Result<&'a str, SqlError> {
-    let part = match arg {
-        FunctionArg::Expr(Expr::Ident(part)) => part,
-        FunctionArg::Expr(Expr::QuotedIdent(part)) if quoted_identifier => part,
-        _ => return Err(SqlError::new(1023, 15, 1, format!("Invalid parameter 1 specified for {function}."))),
-    };
-    if super::functions::canonical_datepart(part).is_none() {
-        return Err(SqlError::new(155, 15, 1, format!("'{part}' is not a recognized {function} option.")));
-    }
-    Ok(part)
-}
-
 /// The bound argument, whose type is NULL for the literal.
 fn argument(arg: &FunctionArg, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<BoundExpr, SqlError> {
     let FunctionArg::Expr(expr) = arg else {
@@ -94,8 +81,8 @@ pub(super) fn lower_date_bucket(args: &[FunctionArg], ctx: &mut BindContext<'_>,
     if !(3..=4).contains(&args.len()) {
         return Err(SqlError::new(189, 15, 1, "The Date_Bucket function requires 3 to 4 arguments."));
     }
-    let written = date_part(NAME, &args[0], ctx.vars.quoted_identifier())?;
-    let part = super::functions::canonical_datepart(written).unwrap_or_default();
+    let written = pockettsql_parser::date_parts::date_part(NAME, &args[0], ctx.vars.quoted_identifier())?;
+    let part = pockettsql_parser::date_parts::canonical_datepart(&written).unwrap_or_default();
     let width = argument(&args[1], ctx, scope)?;
     if !width.sql_type.is_numeric() {
         return Err(invalid_argument(&width.sql_type, 1, NAME));

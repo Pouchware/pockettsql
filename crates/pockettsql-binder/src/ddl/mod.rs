@@ -24,7 +24,7 @@ mod constraint_names;
 mod constraint_state;
 pub use constraint_state::{disable_key, disable_references, duplicate_index_key, enable_key, stored_while_disabled};
 mod declaration;
-pub use declaration::{check_indexes, check_batch, check_statement, refused_substitution};
+pub use declaration::{check_indexes, check_batch, check_own_columns, check_statement, refused_substitution};
 mod dependents;
 mod determinism;
 mod foreign_keys;
@@ -1229,6 +1229,7 @@ impl DdlScope {
 
     fn context<'a>(&self, conn: &'a Connection) -> BindContext<'a> {
         let mut ctx = BindContext::new(conn, &EmptySessionVars);
+        ctx.declares = true;
         ctx.relation_semantics.insert(String::new(), self.semantics.clone());
         ctx
     }
@@ -1322,6 +1323,7 @@ fn bind_default_expr(expr: &Expr, conn: &Connection) -> Result<crate::expr::Boun
         return Ok(crate::expr::BoundExpr { sql: sql.into(), sql_type, nullable: false });
     }
     let mut ctx = BindContext::new(conn, &EmptySessionVars);
+    ctx.declares = true;
     let mut bound = lower_expr(expr, &mut ctx, &[])?;
     bound.sql = inline_ddl_params(&bound.sql, &ctx.params);
     Ok(bound)

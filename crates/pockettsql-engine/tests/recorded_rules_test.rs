@@ -1329,3 +1329,115 @@ fn words_that_only_some_places_take() {
         assert_eq!(run(&mut s, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn a_date_part_is_checked_where_it_is_written() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, b int)");
+    for (sql, expected) in [
+        ("IF 1 = 0 SELECT DATEPART(foo, 1)", "E155.1"),
+        ("CREATE PROCEDURE p AS SELECT DATEPART(foo, 1)", "E155.1"),
+        ("BEGIN TRY SELECT DATEPART(foo, 1) END TRY BEGIN CATCH SELECT 1 END CATCH", "E155.1"),
+        ("SELECT DATEPART(t.a, 1) FROM t", "E155.1"),
+        ("SELECT DATEPART(foo, 1) FROM nope", "E155.1"),
+        ("SELECT DATEPART(foo, @u)", "E137.2"),
+        ("SELECT DATEPART('day', 1)", "E1023.1"),
+        ("SELECT DATEPART(foo)", "E174.1"),
+        ("SELECT DATEPART([day], '20240203')", "3"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_star_needs_a_table_of_the_query() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, b int); INSERT t VALUES (1, 2)");
+    for (sql, expected) in [
+        ("SELECT x.* FROM t", "E107.1"),
+        ("SELECT 1 a SELECT x.* FROM t", "E107.1"),
+        ("DELETE t OUTPUT t.* FROM t", "E107.1"),
+        ("DELETE x OUTPUT x.* FROM t x", "E107.1"),
+        ("INSERT t OUTPUT deleted.* VALUES (1, 1)", "E107.1"),
+        ("DELETE nope OUTPUT x.*", "E208.1"),
+        ("SELECT y.* FROM t x CROSS APPLY (SELECT x.*) y", "1 2"),
+        ("SELECT y.* FROM t x CROSS APPLY (SELECT * FROM (SELECT x.*, 5 AS z) k) y", "1 2 5"),
+        ("SELECT (SELECT x.* FOR JSON PATH) FROM t x", "[{\"a\":1,\"b\":2}]"),
+        ("SELECT 7 FROM t x WHERE EXISTS (SELECT x.* FROM t y WHERE y.a = x.a)", "7"),
+        ("SELECT (SELECT x.*) FROM t x", "E116.1"),
+        ("UPDATE t SET a = 3 OUTPUT inserted.*", "3 2"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_check_of_a_column_and_the_names_of_xml() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (a int, b int)");
+    for (sql, expected) in [
+        ("DECLARE @t TABLE (a int, b int CHECK (a > 0))", "E8141.0"),
+        ("CREATE TABLE #z (a int, b int CHECK (a > 0))", "E8141.0"),
+        ("CREATE TYPE ty AS TABLE (a int, b int CHECK (a > 0))", "E8141.0"),
+        ("DECLARE @t TABLE (a int, b int, CHECK (a > 0)) SELECT 1", "1"),
+        ("SELECT 1 a FOR XML RAW('e n')", "E6850.1"),
+        ("SELECT 1 a FOR XML RAW('a:b')", "E6846.4"),
+        ("SELECT 1 a FOR XML PATH('a'), ROOT('b c')", "E6850.1"),
+        ("SELECT 1 a FOR XML RAW, ROOT('')", "E6861.1"),
+        ("WITH XMLNAMESPACES ('u' AS p) SELECT 1 a FOR XML RAW('p:b')", "<p:b xmlns:p=\"u\" a=\"1\"/>"),
+        ("ALTER TABLE nope DISABLE TRIGGER x", "E4902.1"),
+        ("ALTER TABLE t DISABLE TRIGGER x", "E4920.0"),
+        ("DISABLE TRIGGER x ON nope", "E1088.21"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_function_body_does_not_capture_the_tables_of_its_caller() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE c (id int PRIMARY KEY, name varchar(20)); INSERT c VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    for sql in [
+        "CREATE FUNCTION f1 (@p int) RETURNS TABLE AS RETURN SELECT * FROM c WHERE id = @p",
+        "CREATE FUNCTION f2 (@p int) RETURNS TABLE AS RETURN SELECT x.* FROM c CROSS APPLY (SELECT c.name, c.id) x WHERE x.id = @p",
+        "CREATE FUNCTION f3 (@p int) RETURNS TABLE AS RETURN SELECT c.id FROM c CROSS APPLY f1(@p) g WHERE g.id = c.id",
+        "CREATE FUNCTION f4 (@p int) RETURNS TABLE AS RETURN WITH q AS (SELECT * FROM c WHERE c.id >= @p) SELECT COUNT(*) n FROM q",
+        "CREATE FUNCTION f5 (@p int) RETURNS TABLE AS RETURN SELECT TOP (@p) c.id FROM c ORDER BY c.id",
+        "CREATE FUNCTION f6 (@p int) RETURNS TABLE AS RETURN SELECT (SELECT c.id FROM c WHERE c.id = @p FOR JSON AUTO) j",
+        "CREATE FUNCTION s1 (@p int) RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM c WHERE c.id <= @p) END",
+    ] {
+        assert_eq!(run(&mut s, sql), "", "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT c.id, f.* FROM c CROSS APPLY f1(c.id) f ORDER BY 1", "1 1 a;2 2 b;3 3 c"),
+        ("SELECT id, (SELECT COUNT(*) FROM f1(id)) FROM c ORDER BY 1", "1 1;2 1;3 1"),
+        ("SELECT x.id, f.name FROM c x CROSS APPLY f2(x.id) f ORDER BY 1", "1 a;2 b;3 c"),
+        ("SELECT c.id, f.id FROM c CROSS APPLY f3(c.id) f ORDER BY 1", "1 1;2 2;3 3"),
+        ("SELECT c.id, f.n FROM c CROSS APPLY f4(c.id) f ORDER BY 1", "1 3;2 2;3 1"),
+        ("SELECT c.id, f.id FROM c CROSS APPLY f5(c.id) f WHERE c.id < 3 ORDER BY 1, 2", "1 1;2 1;2 2"),
+        ("SELECT f.j FROM c CROSS APPLY f6(c.id) f WHERE c.id = 2", "[{\"id\":2}]"),
+        ("SELECT id, dbo.s1(id), dbo.s1(c.id) FROM c ORDER BY 1", "1 1 1;2 2 2;3 3 3"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_function_with_a_query_can_stand_where_a_query_cannot() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t (id int PRIMARY KEY); INSERT t VALUES (1), (2), (3)");
+    run(&mut s, "CREATE FUNCTION h (@id int) RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM t WHERE id <= @id) % 2 END");
+    for (sql, expected) in [
+        ("SELECT dbo.h(id), COUNT(*) FROM t GROUP BY dbo.h(id) ORDER BY 1", "0 1;1 2"),
+        ("SELECT dbo.h(id), COUNT(*) FROM t GROUP BY ROLLUP (dbo.h(id)) ORDER BY 1", "NULL 3;0 1;1 2"),
+        ("SELECT SUM(dbo.h(id)), COUNT(DISTINCT dbo.h(t.id)) FROM t", "2 2"),
+        ("CREATE TABLE d (id int, a int DEFAULT dbo.h(3), b AS dbo.h(id), CHECK (dbo.h(id) >= 0))", ""),
+        ("INSERT d (id) VALUES (1), (2) SELECT * FROM d ORDER BY id", "1 1 1;2 1 0"),
+        ("INSERT d (id) OUTPUT dbo.h(inserted.id) VALUES (1)", "E345.1"),
+        ("WITH t AS (SELECT id FROM t) SELECT * FROM t", "E252.1"),
+        ("WITH t AS (SELECT id FROM t UNION ALL SELECT 1) SELECT * FROM t", "E246.1"),
+        ("WITH t AS (SELECT id FROM dbo.t) SELECT COUNT(*) FROM t", "3"),
+    ] {
+        assert_eq!(run(&mut s, sql), expected, "{sql}");
+    }
+}

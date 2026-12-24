@@ -623,8 +623,7 @@ impl SetList {
                 let ty = list.variables[slot].1.clone();
                 let value = if let Some(name) = &v.column {
                     if let Some(prefix) = &v.prefix {
-                        return Err(SqlError::new(107, 15, 1, format!(
-                            "The column prefix '{prefix}' does not match with a table name or alias name used in the query.")));
+                        return Err(SqlError::unknown_prefix(prefix));
                     }
                     let meta = resolve(name)?;
                     check_shared_type(&ty, &meta)?;
@@ -1044,9 +1043,10 @@ fn lower_output_clause(
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 if let SelectItem::QualifiedWildcard(q) = item
-                    && !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.same_name(q.table_name())))
+                    && (target_qual.is_some_and(|target| target.same_name(q.table_name()))
+                        || !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.same_name(q.table_name()))))
                 {
-                    return Err(SqlError::new(4104, 16, 1, format!("Cannot bind '{}.*'.", q.display())));
+                    return Err(SqlError::unknown_prefix(&q.display()));
                 }
                 ctx.vars.check_output_read(target_oid)?;
                 for c in table_cols.iter().filter(|c| !c.hidden) {

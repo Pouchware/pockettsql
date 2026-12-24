@@ -4925,6 +4925,32 @@ parsed, so its error 155 does not come beside syntax errors; `EXEC p @a 1` with 
 undeclared `@a` gives 137 and not 102; an unknown table hint gives 208 and not 321;
 `CATCH` is not a name; `BREAK` after an error in a WHILE without a block gives 135.
 
+## Functions inside queries, and stars of outer tables
+
+Measured on SQL Server 2022.
+
+- The body of an inline table function, a scalar function or a security predicate can
+  read a table with the same name or alias as a table of its caller. Each argument
+  still belongs to the caller: `FROM t CROSS APPLY f(t.a)`.
+- `x.*` in a subquery can name a table of a query around it, as in
+  `CROSS APPLY (SELECT x.*)` and `(SELECT x.* FOR JSON PATH)`. A name that no table
+  has gives 107, after 208 for a table that does not exist.
+- A scalar function whose body has a query can stand in an aggregate, in GROUP BY and
+  in a default, a CHECK or a computed column, where a query itself cannot.
+- OUTPUT takes only functions WITH SCHEMABINDING that read no table (345).
+- A CTE that reads its own name needs a top-level UNION ALL (252) and a first member
+  that does not read it (246).
+- A date part that does not exist (155) or is no word (1023) is an error of the text,
+  also in a branch that does not run and in the body of a new module.
+- The CHECK of one column reads no other column (8141), also in a table variable, a
+  temporary table and a table type.
+- The names of a row and of ROOT in FOR XML have to be XML names (6850, 6846, 6861).
+
+Known differences: several names that do not resolve in nested queries of one statement
+give one error instead of one for each; an unqualified column inside a subquery that is
+itself the argument of an inline function can bind to a table of the body; `deleted.rn`
+of a CTE with ROW_NUMBER shows the number before the DELETE.
+
 ## Table hints, row size and names of functions
 
 Measured on SQL Server 2022.

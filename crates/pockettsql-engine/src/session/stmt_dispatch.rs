@@ -2113,13 +2113,19 @@ impl Session {
         match stmt {
             Stmt::ToggleTrigger {
                 enable,
+                altered,
                 triggers,
                 scope,
             } => {
                 let disabled = !*enable;
                 match scope {
                     TriggerScope::Table(tbl) => {
-                        let tm = self.resolve_user_table(tbl)?;
+                        let tm = self.resolve_user_table(tbl).map_err(|error| if error.number == 208 {
+                            SqlError::new(if *altered { 4902 } else { 1088 }, 16, if *altered { 1 } else { 21 }, format!(
+                                "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", tbl.display()))
+                        } else {
+                            error
+                        })?;
                         if let Some(list) = triggers {
                             for t in list {
                                 let sch = t.schema_name().unwrap_or(&tm.schema_name);
@@ -2131,6 +2137,10 @@ impl Session {
                                     1,
                                     disabled,
                                 )?;
+                                if cnt == 0 && *altered {
+                                    return Err(SqlError::new(4920, 16, 0, format!(
+                                        "ALTER TABLE failed because trigger '{}' on table '{}' does not exist.", t.display(), tbl.display())));
+                                }
                                 if cnt == 0 {
                                     return Err(SqlError::new(1088, 16, 119, format!(
                                         "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", t.display())));

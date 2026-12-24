@@ -2,16 +2,113 @@ use pockettsql_types::collation::Name;
 use std::collections::HashMap;
 
 use pockettsql_parser::{
-    Cte, Expr, FunctionArg, Join, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr,
+    Cte, Expr, FunctionArg, Join, ObjectName, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr,
     TableFactor, TableRef, TopClause, WindowSpec,
 };
 
-pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
+/// Ends the name that a table of a function body gets. No user writes it.
+const RENAMED: char = '\u{e000}';
+
+/// The name of a table without the mark of a renamed one.
+pub fn written_name(name: &str) -> &str {
+    name.split(RENAMED).next().unwrap_or(name)
+}
+
+/// What stands in a function body for its parameters. An argument can name a
+/// table of the caller, and a table of the body with this name gets another one:
+/// `FROM t CROSS APPLY f(t.a)`, where `f` reads `t` as well.
+#[derive(Clone, Default)]
+pub struct Arguments {
+    values: HashMap<String, Expr>,
+    renamed: Vec<(String, String)>,
+    /// The table of each column that an argument names without one.
+    tables: HashMap<String, String>,
+}
+
+impl Arguments {
+    /// `table_of` finds the table of a column that has no other name part.
+    pub fn new<'a>(
+        given: impl IntoIterator<Item = &'a Expr>, table_of: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let mut found = Self::default();
+        let mut used: Vec<String> = Vec::new();
+        for parts in given.into_iter().flat_map(Expr::columns) {
+            match parts.as_slice() {
+                [name] => if let Some(table) = table_of(name).filter(|table| !table.is_empty()) {
+                    found.tables.insert(name.name_key(), table.clone());
+                    used.push(table);
+                },
+                [tables @ .., _] => used.extend(tables.iter().map(|table| (*table).to_owned())),
+                [] => {}
+            }
+        }
+        for table in &used {
+            if found.renamed(table).is_some() {
+                continue;
+            }
+            let base = written_name(table);
+            let new = (1..).map(|n| format!("{base}{RENAMED}{n}"))
+                .find(|new| !used.iter().any(|other| other.same_name(new))).unwrap_or_default();
+            found.renamed.push((table.clone(), new));
+        }
+        found
+    }
+
+    /// Adds an argument, whose columns belong to the caller.
+    pub fn insert_argument(&mut self, name: &str, value: &Expr, typed: impl FnOnce(Expr) -> Expr) {
+        let caller = Self { tables: self.tables.clone(), ..Self::default() };
+        self.values.insert(name.name_key(), typed(subst_expr(value, &caller)));
+    }
+
+    /// Every argument is there, so the names in the body are its own.
+    pub fn for_body(mut self) -> Self {
+        self.tables.clear();
+        self
+    }
+
+    /// Adds a value that already has its final names.
+    pub fn insert(&mut self, name: &str, value: Expr) {
+        self.values.insert(name.name_key(), value);
+    }
+
+    fn renamed(&self, table: &str) -> Option<&str> {
+        self.renamed.iter().find(|(old, _)| old.same_name(table)).map(|(_, new)| new.as_str())
+    }
+
+    fn alias(&self, alias: &str) -> String {
+        self.renamed(alias).unwrap_or(alias).to_owned()
+    }
+
+    fn source(&self, name: &ObjectName, alias: Option<&str>) -> Option<String> {
+        self.renamed(alias.unwrap_or(name.table_name())).or(alias).map(str::to_owned)
+    }
+
+    fn column(&self, parts: &[String]) -> Vec<String> {
+        if let [.., table, column] = parts
+            && let Some(new) = self.renamed(table)
+        {
+            return vec![new.to_owned(), column.clone()];
+        }
+        match parts {
+            // The property of a column.
+            [table, rest @ ..] if rest.len() > 1 => std::iter::once(self.alias(table)).chain(rest.iter().cloned()).collect(),
+            _ => parts.to_vec(),
+        }
+    }
+}
+
+pub fn subst_expr(expr: &Expr, map: &Arguments) -> Expr {
     match expr {
         Expr::Var(v) => map
+            .values
             .get(&v.name_key())
             .cloned()
             .unwrap_or_else(|| expr.clone()),
+        Expr::Ident(name) | Expr::QuotedIdent(name) => match map.tables.get(&name.name_key()) {
+            Some(table) => Expr::CompoundIdent(vec![table.clone(), name.clone()]),
+            None => expr.clone(),
+        },
+        Expr::CompoundIdent(parts) => Expr::CompoundIdent(map.column(parts)),
         Expr::Unary { op, expr: inner } => Expr::Unary {
             op: *op,
             expr: Box::new(subst_expr(inner, map)),
@@ -236,7 +333,15 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
     }
 }
 
-pub fn subst_select(stmt: &SelectStmt, map: &HashMap<String, Expr>) -> SelectStmt {
+pub fn subst_select(stmt: &SelectStmt, map: &Arguments) -> SelectStmt {
+    // A name without a table can belong to the tables of this query.
+    let inner;
+    let map = if map.tables.is_empty() {
+        map
+    } else {
+        inner = Arguments { tables: HashMap::new(), ..map.clone() };
+        &inner
+    };
     SelectStmt {
         ctes: stmt
             .ctes
@@ -266,7 +371,7 @@ pub fn subst_select(stmt: &SelectStmt, map: &HashMap<String, Expr>) -> SelectStm
     }
 }
 
-fn subst_set_expr(se: &SetExpr, map: &HashMap<String, Expr>) -> SetExpr {
+fn subst_set_expr(se: &SetExpr, map: &Arguments) -> SetExpr {
     match se {
         SetExpr::Query(q) => SetExpr::Query(QuerySpec {
             distinct: q.distinct,
@@ -283,7 +388,11 @@ fn subst_set_expr(se: &SetExpr, map: &HashMap<String, Expr>) -> SetExpr {
                         expr: subst_expr(expr, map),
                         alias: alias.clone(),
                     },
-                    other => other.clone(),
+                    SelectItem::QualifiedWildcard(name) => SelectItem::QualifiedWildcard(match map.renamed(name.table_name()) {
+                        Some(new) => ObjectName::single(new),
+                        None => name.clone(),
+                    }),
+                    SelectItem::Wildcard => SelectItem::Wildcard,
                 })
                 .collect(),
             into: q.into.clone(),
@@ -334,7 +443,7 @@ fn subst_set_expr(se: &SetExpr, map: &HashMap<String, Expr>) -> SetExpr {
     }
 }
 
-fn subst_table_ref(tr: &TableRef, map: &HashMap<String, Expr>) -> TableRef {
+fn subst_table_ref(tr: &TableRef, map: &Arguments) -> TableRef {
     TableRef {
         factor: subst_factor(&tr.factor, map),
         joins: tr
@@ -350,7 +459,7 @@ fn subst_table_ref(tr: &TableRef, map: &HashMap<String, Expr>) -> TableRef {
     }
 }
 
-fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
+fn subst_factor(tf: &TableFactor, map: &Arguments) -> TableFactor {
     match tf {
         TableFactor::Nested(inner) => TableFactor::Nested(Box::new(subst_table_ref(inner, map))),
         TableFactor::Derived {
@@ -359,7 +468,7 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             columns,
         } => TableFactor::Derived {
             query: Box::new(subst_select(query, map)),
-            alias: alias.clone(),
+            alias: map.alias(alias),
             columns: columns.clone(),
         },
         TableFactor::TableFunction {
@@ -371,7 +480,7 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             name: name.clone(),
             args: args.iter().map(|a| subst_expr(a, map)).collect(),
             with_schema: with_schema.clone(),
-            alias: alias.clone(),
+            alias: map.source(name, alias.as_deref()),
         },
         TableFactor::Pivot {
             source,
@@ -384,9 +493,9 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             source: Box::new(subst_factor(source, map)),
             agg_func: agg_func.clone(),
             agg_col: subst_expr(agg_col, map),
-            for_col: for_col.clone(),
+            for_col: subst_expr(for_col, map),
             in_values: in_values.clone(),
-            alias: alias.clone(),
+            alias: alias.as_deref().map(|alias| map.alias(alias)),
         },
         TableFactor::Unpivot {
             source,
@@ -399,7 +508,7 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             val_col: val_col.clone(),
             for_col: for_col.clone(),
             in_cols: in_cols.clone(),
-            alias: alias.clone(),
+            alias: alias.as_deref().map(|alias| map.alias(alias)),
         },
         TableFactor::XmlNodes {
             source,
@@ -409,14 +518,20 @@ fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
         } => TableFactor::XmlNodes {
             source: subst_expr(source, map),
             xpath: subst_expr(xpath, map),
-            alias: alias.clone(),
+            alias: map.alias(alias),
             col_alias: col_alias.clone(),
         },
         TableFactor::Values { rows, alias, columns } => TableFactor::Values {
             rows: rows.iter().map(|row| row.iter().map(|value| subst_expr(value, map)).collect()).collect(),
-            alias: alias.clone(),
+            alias: map.alias(alias),
             columns: columns.clone(),
         },
-        TableFactor::Table { .. } => tf.clone(),
+        TableFactor::Table { name, alias, system_time, tablesample, hints } => TableFactor::Table {
+            name: name.clone(),
+            alias: map.source(name, alias.as_deref()),
+            system_time: system_time.clone(),
+            tablesample: tablesample.clone(),
+            hints: hints.clone(),
+        },
     }
 }

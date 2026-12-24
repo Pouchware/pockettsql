@@ -501,6 +501,8 @@ pub enum Stmt {
     },
     ToggleTrigger {
         enable: bool,
+        /// `ALTER TABLE t DISABLE TRIGGER x`.
+        altered: bool,
         triggers: Option<Vec<ObjectName>>,
         scope: TriggerScope,
     },

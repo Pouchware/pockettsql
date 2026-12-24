@@ -122,7 +122,7 @@ impl Parser<'_> {
 
     pub(super) fn add_noted(&mut self, at: usize, error: SqlError) {
         // The server leaves a statement at its first unknown function.
-        let leaves = error.number == 195;
+        let leaves = super::body_rules::leaves_statement(error.number);
         self.found.noted.push((at, error, leaves));
     }
 
@@ -138,12 +138,12 @@ impl Parser<'_> {
         if let Some((end, error)) = &self.found.lexer {
             events.push((*end, Event::Always(error, None)));
         }
+        // The server sees the token after a variable first.
+        events.extend(undeclared.iter().map(|(at, error)| (at + 1, Event::Always(error, Some(next(*at))))));
         for (at, error, leaves) in &self.found.noted {
             let resume = leaves.then(|| next(*at));
             events.push((*at, if error.number == 111 { Event::Syntax(error, *at) } else { Event::Always(error, resume) }));
         }
-        // The server sees the token after a variable first.
-        events.extend(undeclared.iter().map(|(at, error)| (at + 1, Event::Always(error, Some(next(*at))))));
         events.extend(self.found.failures.iter().map(|failure| (failure.at, if matches!(failure.error.number, 102 | 156) {
             Event::Syntax(&failure.error, failure.resume)
         } else {
@@ -151,10 +151,17 @@ impl Parser<'_> {
         })));
         events.sort_by_key(|(at, _)| *at);
         let mut accepted_from = None;
+        let mut left_until = 0;
         let mut shown = Vec::new();
         for (at, event) in events {
             match event {
                 Event::Always(error, resume) => {
+                    if super::body_rules::leaves_statement(error.number) {
+                        if at < left_until {
+                            continue;
+                        }
+                        left_until = resume.unwrap_or(left_until);
+                    }
                     shown.push(error.clone());
                     accepted_from = resume.or(accepted_from);
                 }

@@ -140,12 +140,7 @@ impl TransitionOutput {
                         ).with_collation(ctx.column_collation(alias, &c.display_name)));
                     }
                     if before == columns.len() {
-                        return Err(SqlError::new(
-                            4104,
-                            16,
-                            1,
-                            format!("Cannot bind '{alias}.*'."),
-                        ));
+                        return Err(SqlError::unknown_prefix(alias));
                     }
                 }
             }

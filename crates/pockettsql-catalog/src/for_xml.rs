@@ -182,8 +182,20 @@ pub fn validate(spec: &Spec) -> Result<(), SqlError> {
     if matches!(&spec.mode, Mode::Raw(tag) if tag.is_empty()) && !spec.elements {
         return Err(SqlError::new(6864, 16, 1, "Row tag omission (empty row tag name) cannot be used with attribute-centric FOR XML serialization."));
     }
-    if let Mode::Path(tag) = &spec.mode {
+    if let Mode::Path(tag) | Mode::Raw(tag) = &spec.mode {
         check_identifier("Row name", tag, tag)?;
+        if let Some((prefix, _)) = tag.split_once(':')
+            && prefix != "xml" && !spec.namespaces.iter().any(|(name, _)| name.as_deref() == Some(prefix))
+        {
+            return Err(SqlError::new(6846, 16, 4, format!(
+                "XML name space prefix '{prefix}' declaration is missing for FOR XML row name '{tag}'.")));
+        }
+    }
+    if let Some(root) = &spec.root {
+        if root.is_empty() {
+            return Err(SqlError::new(6861, 16, 1, "Empty root tag name can't be specified with FOR XML."));
+        }
+        check_identifier("ROOT name", root, root)?;
     }
     let mut open: Vec<&str> = Vec::new();
     // Paths whose element already has content other than attributes.

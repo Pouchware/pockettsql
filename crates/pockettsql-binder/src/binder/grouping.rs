@@ -429,7 +429,7 @@ impl Block<'_> {
         if let Expr::FunctionCall { name, args, .. } = e {
             if let [FunctionArg::Expr(Expr::Ident(part)), ..] = args.as_mut_slice()
                 && takes_datepart(name.table_name())
-                && let Some(known) = crate::expr::canonical_datepart(part)
+                && let Some(known) = pockettsql_parser::date_parts::canonical_datepart(part)
             {
                 known.clone_into(part);
             }

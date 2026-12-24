@@ -18,7 +18,7 @@ use rusqlite::Connection;
 
 use crate::expr::{lower_correlated_subquery, lower_expr, normalize_literal_for_column};
 use crate::lower::sqlite_ident;
-use crate::subst::subst_select;
+use crate::subst::{Arguments, subst_select};
 
 
 mod batch_shape;
@@ -357,6 +357,8 @@ pub struct BindContext<'a> {
     reads_relation: bool,
     /// The expression is the target of a method of the xml type.
     pub(crate) takes_nodes: bool,
+    /// The expression belongs to a table: a default, a CHECK or a computed column.
+    pub(crate) declares: bool,
     pending_xact_state: Vec<usize>,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
@@ -447,6 +449,7 @@ impl<'a> BindContext<'a> {
             stores_rows: false,
             reads_relation: false,
             takes_nodes: false,
+            declares: false,
             pending_xact_state: Vec::new(),
             default_schema: "dbo",
             output_object: None,

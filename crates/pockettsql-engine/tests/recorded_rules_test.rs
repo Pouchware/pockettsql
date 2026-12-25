@@ -1860,6 +1860,58 @@ fn a_function_that_reads_a_random_number_runs_for_each_row() {
 }
 
 #[test]
+fn triggers_call_each_other_up_to_the_nesting_limit() {
+    // As a thread of the server.
+    pockettsql_types::stack::with_room(|| {
+        let mut s = session();
+        let log = |w: &str| format!("SET NOCOUNT ON INSERT lg VALUES('{w}', TRIGGER_NESTLEVEL())");
+        run(&mut s, "CREATE TABLE a(id int PRIMARY KEY, x int, s varchar(9)) INSERT a VALUES(1,0,'a') CREATE TABLE b(id int, x int) INSERT b VALUES(1,0)");
+        run(&mut s, "CREATE TABLE lg(n int IDENTITY, w varchar(9), t int)");
+        let again = "IF (SELECT MAX(x) FROM a)<4 UPDATE a SET x=x+1";
+        run(&mut s, &format!("CREATE TRIGGER t0 ON a AFTER UPDATE AS {} {again}", log("t0")));
+        run(&mut s, "UPDATE a SET x=1");
+        assert_eq!(run(&mut s, "SELECT x FROM a SELECT w, t FROM lg ORDER BY n"), "2;t0 1", "a trigger does not call itself");
+        run(&mut s, &format!("CREATE TRIGGER t1 ON a AFTER UPDATE AS {} {again}", log("t1")));
+        run(&mut s, "DELETE lg UPDATE a SET x=1");
+        assert_eq!(run(&mut s, "SELECT x FROM a SELECT w, t FROM lg ORDER BY n"), "4;t0 1;t1 2;t0 3;t1 4;t1 1");
+        run(&mut s, "ALTER TRIGGER t0 ON a AFTER UPDATE AS UPDATE a SET s='t0'");
+        run(&mut s, "ALTER TRIGGER t1 ON a AFTER UPDATE AS UPDATE a SET s='t1'");
+        assert!(run(&mut s, "UPDATE a SET x=9").contains("E217.1"));
+        assert_eq!(run(&mut s, "SELECT x, s, @@TRANCOUNT FROM a"), "4 a 0");
+        // INSTEAD OF: an AFTER trigger of the same table writes the table itself.
+        run(&mut s, "DROP TRIGGER t0, t1 DELETE lg");
+        run(&mut s, &format!("CREATE TRIGGER t0 ON a INSTEAD OF UPDATE AS {} UPDATE a SET x=1 UPDATE b SET x=x+1", log("i")));
+        run(&mut s, &format!("CREATE TRIGGER t1 ON a AFTER UPDATE AS {} {again}", log("f")));
+        run(&mut s, "UPDATE a SET x=7");
+        assert_eq!(run(&mut s, "SELECT x FROM a SELECT w, t FROM lg ORDER BY n"), "2;i 1;f 2");
+        run(&mut s, "CREATE TRIGGER t2 ON b AFTER UPDATE AS UPDATE a SET x=x+10");
+        assert!(run(&mut s, "UPDATE a SET x=7").contains("E570.1"));
+    });
+}
+
+#[test]
+fn an_apply_does_not_compute_a_column_that_nothing_reads() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t(id int PRIMARY KEY, x int, s varchar(9)) INSERT t VALUES(1,1,'7'),(2,0,'b'),(3,2,NULL)");
+    run(&mut s, "CREATE TABLE d(id int, n int) INSERT d VALUES(1,0),(2,0)");
+    run(&mut s, "CREATE FUNCTION f(@p int) RETURNS TABLE AS RETURN SELECT id, 10/x v, CAST(s AS int) c FROM t WHERE id>=@p");
+    for from in ["f(t.id)", "(SELECT t.id, 10/t.x v)", "(SELECT TOP 5 u.id, 10/u.x v FROM t u WHERE u.id=t.id ORDER BY u.id)",
+        "(SELECT u.id, SUM(10/u.x) v FROM t u WHERE u.id=t.id GROUP BY u.id)", "(SELECT id, 10/x v FROM t u UNION ALL SELECT t.id, 1/t.x)"] {
+        assert_eq!(run(&mut s, &format!("SELECT COUNT(q.id) FROM t CROSS APPLY {from} q WHERE q.id=1")), "1".replace('1', if from.contains("UNION") { "4" } else { "1" }), "{from}");
+        assert!(run(&mut s, &format!("SELECT q.v FROM t CROSS APPLY {from} q")).contains("E8134"), "{from}");
+    }
+    assert_eq!(run(&mut s, "SELECT q.id FROM t CROSS APPLY (VALUES(t.id, 1/t.x)) q(id, v) ORDER BY 1"), "1;2;3");
+    // A column that orders the rows is read, and an aggregate gives one row.
+    assert_eq!(run(&mut s, "SELECT DISTINCT q.id FROM t CROSS APPLY (SELECT TOP 1 u.id, -u.x v FROM t u ORDER BY v) q"), "3");
+    assert_eq!(run(&mut s, "SELECT t.id FROM t CROSS APPLY (SELECT MAX(u.x) m, 1 o FROM t u WHERE u.id>t.id) q ORDER BY 1"), "1;2;3");
+    run(&mut s, "UPDATE d SET n=q.id FROM d CROSS APPLY f(d.id) q WHERE q.id=d.id");
+    assert_eq!(run(&mut s, "SELECT * FROM d ORDER BY 1"), "1 1;2 2");
+    // The star of EXISTS is not a list of columns.
+    assert_eq!(run(&mut s, "SELECT 1 WHERE EXISTS(SELECT *)"), "1");
+    assert_eq!(run(&mut s, "SELECT 1 WHERE EXISTS(SELECT * FROM t CROSS APPLY f(t.id) q)"), "1");
+}
+
+#[test]
 fn a_missing_object_in_a_function_matters_only_when_the_function_runs() {
     let mut s = session();
     for sql in [

@@ -502,9 +502,6 @@ impl Session {
     }
 
     pub(super) fn has_active_triggers(&self, obj: &ObjectName, ev: TriggerEvent) -> Result<Option<TableMeta>, SqlError> {
-        if self.trigger_depth >= 32 || self.nestlevel >= 32 {
-            return Ok(None);
-        }
         let tbl = obj.table_name();
         if self.is_foreign(obj) || tbl.starts_with('#') || tbl.starts_with('@') {
             return Ok(None);
@@ -519,10 +516,29 @@ impl Session {
     }
 
     pub(super) fn table_has_triggers(&self, meta: &TableMeta, ev: TriggerEvent) -> Result<bool, SqlError> {
-        if self.finds_bad_row || self.trigger_depth >= 32 || self.nestlevel >= 32 || meta.object_id <= 0 {
+        if self.finds_bad_row || meta.object_id <= 0 {
             return Ok(false);
         }
-        Ok(self.triggers_for_table_cached(meta.object_id)?.iter().any(|t| !t.is_instead_of && handles_event(t, ev)))
+        Ok(self.triggers_for_table_cached(meta.object_id)?.iter()
+            .any(|t| !t.is_instead_of && !self.calls_itself(t.object_id) && handles_event(t, ev)))
+    }
+
+    /// A trigger does not run for its own writes, also not for those of a
+    /// procedure that it calls. It runs again if another trigger comes between.
+    fn calls_itself(&self, trigger: i64) -> bool {
+        self.active_trigger_stack.last().is_some_and(|(active, _)| *active == trigger)
+    }
+
+    /// An INSTEAD OF trigger does not run for the write that it makes itself, and
+    /// for those of the AFTER triggers of the same table. It cannot run again
+    /// for a trigger of another table.
+    fn runs_instead(&self, trigger: i64, table: i64) -> Result<bool, SqlError> {
+        let Some(at) = self.active_trigger_stack.iter().rposition(|(active, _)| *active == trigger) else { return Ok(true) };
+        let own = self.triggers_for_table_cached(table)?;
+        if self.active_trigger_stack[at + 1..].iter().all(|(active, _)| own.iter().any(|t| t.object_id == *active)) {
+            return Ok(false);
+        }
+        Err(SqlError::new(570, 16, 1, "INSTEAD OF triggers do not support direct recursion. The trigger execution failed."))
     }
 
     /// The object belongs to another database.
@@ -535,9 +551,6 @@ impl Session {
         obj: &ObjectName,
         ev: TriggerEvent,
     ) -> Result<Option<(TableMeta, Vec<pockettsql_catalog::TriggerMeta>)>, SqlError> {
-        if self.trigger_depth >= 32 || self.nestlevel >= 32 {
-            return Ok(None);
-        }
         let syn_storage;
         let eff = match self.resolve_synonym_obj(obj)? {
             Some(s) => {
@@ -613,14 +626,12 @@ impl Session {
         let Some(meta) = meta_opt else {
             return Ok(None);
         };
-        let trigs: Vec<_> = find_triggers_for_table(&self.conn, meta.object_id)?
-            .into_iter()
-            .filter(|t| {
-                t.is_instead_of
-                    && !self.active_instead_of.contains(&t.object_id)
-                    && handles_event(t, ev)
-            })
-            .collect();
+        let mut trigs = Vec::new();
+        for t in find_triggers_for_table(&self.conn, meta.object_id)? {
+            if t.is_instead_of && handles_event(&t, ev) && self.runs_instead(t.object_id, meta.object_id)? {
+                trigs.push(t);
+            }
+        }
         if trigs.is_empty() {
             Ok(None)
         } else {
@@ -1083,7 +1094,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let trigs = self.triggers_for_table_cached(meta.object_id)?;
         let matching: Vec<_> = trigs.into_iter()
-            .filter(|t| !t.is_instead_of && handles_event(t, ev)).collect();
+            .filter(|t| !t.is_instead_of && !self.calls_itself(t.object_id) && handles_event(t, ev)).collect();
         if matching.is_empty() {
             return Ok(());
         }
@@ -1174,19 +1185,12 @@ impl Session {
         let mut trig_res = Ok(());
         self.last_error = 0;
         for t in matching {
-            if self
-                .active_trigger_stack
-                .iter()
-                .any(|(oid, _)| *oid == t.object_id)
-            {
+            if !is_instead_of && self.calls_itself(t.object_id) {
                 continue;
             }
             self.rowcount = entry_count;
             self.vars.clear();
             self.scope_identity = None;
-            if is_instead_of {
-                self.active_instead_of.push(t.object_id);
-            }
             self.active_trigger_stack.push((t.object_id, is_instead_of));
             self.proc_stack.push(t.name.clone());
             self.proc_id_stack.push(t.object_id);
@@ -1251,9 +1255,6 @@ impl Session {
                 let mut rt = self.runtime.write();
                 rt.trigger_stack = self.active_trigger_stack.clone();
                 rt.proc_id = *self.proc_id_stack.last().unwrap_or(&0);
-            }
-            if is_instead_of {
-                self.active_instead_of.pop();
             }
             if trig_res.is_err() {
                 break;

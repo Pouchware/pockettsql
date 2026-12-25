@@ -1578,10 +1578,9 @@ fn lower_value(
             })
         }
         Expr::Exists { subquery, negated } => {
-            // The star of EXISTS (SELECT * ...) reads no column.
+            // The star of EXISTS (SELECT * ...) reads no column. It needs no table either.
             let mut subquery = std::borrow::Cow::Borrowed(subquery.as_ref());
             if let pockettsql_parser::SetExpr::Query(q) = &subquery.body
-                && (!q.group_by.is_empty() || q.having.is_some())
                 && q.projection.contains(&pockettsql_parser::SelectItem::Wildcard)
             {
                 let mut q = q.clone();

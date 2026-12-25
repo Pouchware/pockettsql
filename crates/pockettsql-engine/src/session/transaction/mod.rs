@@ -160,7 +160,6 @@ impl Session {
         self.runtime.write().session_context.clear();
         self.pending_bulk = None;
         self.nestlevel = 0;
-        self.active_instead_of.clear();
         self.xml_docs.clear();
         self.fmtonly = false;
         self.noexec = false;

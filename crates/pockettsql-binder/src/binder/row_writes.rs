@@ -912,8 +912,9 @@ pub fn plan_delete(stmt: &DeleteStmt, conn: &Connection, vars: &dyn SessionVarsV
     let evaluates_output = ctx.startup.counts() && !takes_one_row(stmt.top.as_ref());
     rows.access.base.table.accepts(HistoryWrite::Delete, || vars.current_database())?;
     let list = std::iter::once(rows.key.clone()).chain(rows.source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>();
+    let sql = format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter);
     Ok(RowPlan {
-        sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        sql: super::unread::leave_out_of_write(sql, &mut ctx),
         order: rows.order,
         evaluates_output,
         startup: ctx.finish_write(&rows.access.base.table, None)?,
@@ -951,8 +952,9 @@ pub fn plan_merge(
     }).collect();
     let list: Vec<String> = std::iter::once(rows.key)
         .chain(columns.iter().filter(|(_, base)| base.is_none()).map(|(c, _)| c.sql_ref())).collect();
+    let sql = format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter);
     Ok(MergeTarget {
-        sql: format!("{}SELECT {} FROM {}{}", rows.prefix, list.join(", "), rows.from, rows.filter),
+        sql: super::unread::leave_out_of_write(sql, &mut ctx),
         base: rows.access.base, columns, params: ctx.params,
     })
 }

@@ -23,7 +23,7 @@ pub struct CopiedIdentity {
 
 /// The highest parameter in a statement. A column that nothing reads can have
 /// taken a slot after it.
-fn last_slot(sql: &str) -> usize {
+pub(super) fn last_slot(sql: &str) -> usize {
     let mut quote = None;
     let mut last = 0;
     let mut bytes = sql.bytes().peekable();
@@ -65,6 +65,7 @@ pub fn bind_select_into(
     let stmt = without_outer_parentheses(stmt);
     let mut ctx = BindContext::new(conn, vars);
     let mut bound = lower_select(stmt, &mut ctx, vars.rowcount_limit())?;
+    bound.sql = super::unread::leave_out(bound.sql);
     ctx.drop_params(last_slot(&bound.sql));
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
@@ -422,6 +423,7 @@ fn lower_select(
     rc: i64,
 ) -> Result<BoundQuery, SqlError> {
     pockettsql_types::stack::check()?;
+    let applied = ctx.applied.take();
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
@@ -470,6 +472,7 @@ fn lower_select(
     ctx.order_by_consumed = false;
     let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
         && matches!(stmt.body, SetExpr::Query(_));
+    ctx.applied = applied;
     let (body_sql, mut columns, top_spec_opt, mut scope_for_order, projection_semantics) =
         match &stmt.body {
             SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
@@ -894,8 +897,10 @@ fn lower_set_expr(
     outer_order_by: &[OrderByExpr],
 ) -> Result<LowerSetResult, SqlError> {
     pockettsql_types::stack::check()?;
+    let applied = ctx.applied.take();
     match set_expr {
         SetExpr::Query(q) => {
+            ctx.applied = applied;
             // Bare operands of a set operation do not pass through lower_select.
             if outer_order_by.is_empty() && let Some((outer, _)) = group_windows::split(q, &[]) {
                 lower_query_spec(&outer, ctx, &[], false)
@@ -904,6 +909,7 @@ fn lower_set_expr(
             }
         }
         SetExpr::Parenthesized(inner) => {
+            ctx.applied = applied.filter(|_| outer_order_by.is_empty());
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;
             let sub_res = lower_select_with_ctx(inner, ctx);
@@ -938,7 +944,11 @@ fn lower_set_expr(
             left,
             right,
         } => {
+            // The other operators compare the columns.
+            let applied = applied.filter(|_| *op == SetOp::Union && *all && outer_order_by.is_empty());
+            ctx.applied.clone_from(&applied);
             let (lsql, left_cols, _, lscope, left_info) = lower_set_operand(left, ctx)?;
+            ctx.applied = applied;
             let (rsql, rcols, _, _, right_info) = lower_set_operand(right, ctx)?;
             if left_cols.len() != rcols.len() {
                 return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
@@ -1267,6 +1277,8 @@ fn lower_query_spec(
             .then(|| std::slice::from_ref(&q.group_by))
     });
     if let Some(sets) = sets.filter(|sets| !sets.is_empty()) {
+        // ORDER BY reads the columns of all branches by place.
+        ctx.applied = None;
         // Output aliases and ordinals refer to the projected relation.
         // All remaining sort expressions must be bound against source rows
         // inside each grouping branch (including non-projected aggregates).
@@ -1704,6 +1716,36 @@ fn lower_top(
     Ok(top_spec)
 }
 
+/// Whether only an aggregate in the select list gives the query its one row.
+fn totals(q: &QuerySpec) -> bool {
+    q.group_by.is_empty() && (q.having.is_some() || q.projection.iter().any(|item|
+        matches!(item, SelectItem::Expr { expr, .. } if grouping::has_aggregate(&mut expr.clone()))))
+}
+
+/// The select list of an APPLY, with marks around the columns that do not
+/// order the rows. See [`super::unread`].
+fn unread_columns(
+    source: &str, q: &QuerySpec, order_by: &[OrderByExpr], list: &[String], columns: &[ColumnMeta],
+) -> Vec<String> {
+    let orders = |at: usize, column: &ColumnMeta| order_by.iter().any(|o| match &o.expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => column.name.same_name(name),
+        Expr::CompoundIdent(parts) => parts.last().is_some_and(|name| column.name.same_name(name)),
+        Expr::Int(_) => true,
+        // Which item stands at this place is not known after a star.
+        e => q.projection.len() != columns.len()
+            || matches!(q.projection.get(at), Some(SelectItem::Expr { expr, .. }) if exprs_match_group(expr, e)),
+    } || matches!(q.projection.get(at), Some(SelectItem::Expr { expr, .. }) if exprs_match_group(expr, &o.expr)));
+    list.iter().enumerate().map(|(at, item)| {
+        let Some(column) = columns.get(at).filter(|column| !orders(at, column)) else { return item.clone() };
+        let name = if column.name.is_empty() { format!("column_{}", at + 1) } else { column.name.clone() };
+        let named = format!(" AS {}", sqlite_ident(&name));
+        match item.strip_suffix(&named) {
+            Some(value) => format!("{}{named}", super::unread::value(source, at, value)),
+            None => item.clone(),
+        }
+    }).collect()
+}
+
 fn lower_single_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
@@ -1729,6 +1771,7 @@ fn lower_group_branch(
     rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
     let unique_rows = std::mem::take(&mut ctx.unique_rows);
+    let applied = ctx.applied.take().filter(|_| !q.distinct && !unique_rows && !expanded);
     let mark = ctx.startup.enter();
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -2043,7 +2086,10 @@ fn lower_group_branch(
     if q.distinct {
         sql.push_str("DISTINCT ");
     }
-    sql.push_str(&proj_sqls.join(", "));
+    match applied.filter(|_| !totals(q)) {
+        Some(source) => sql.push_str(&unread_columns(&source, q, outer_order_by, &proj_sqls, &out_cols).join(", ")),
+        None => sql.push_str(&proj_sqls.join(", ")),
+    }
 
     if !from_parts.is_empty() {
         sql.push_str(" FROM ");

@@ -45,6 +45,7 @@ mod row_writes;
 pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowPlan, give_ctes, plan_merge, WrittenTable, from_with_target, named_target, plan_delete, plan_update, sole_target, updated_columns, written_table};
 mod select;
 pub(crate) mod startup;
+mod unread;
 pub use startup::{depends_on_variables, may_move_rows, may_have_constants, output_constants};
 mod temp_catalog;
 
@@ -386,6 +387,9 @@ pub struct BindContext<'a> {
     pub(crate) outer_clauses: Vec<Option<Clause>>,
     /// The next subquery is the right side of an APPLY.
     pub(crate) applies: bool,
+    /// The source that gets the select list of the next query. A column that
+    /// nothing reads from it is not computed.
+    pub(crate) applied: Option<String>,
     pub(crate) limit_levels: Vec<usize>,
     /// Columns that a subquery of the select list or HAVING cannot read.
     pub(crate) ungrouped: Vec<grouping::Ungrouped>,
@@ -478,6 +482,7 @@ impl<'a> BindContext<'a> {
             outer_widths: Vec::new(),
             outer_clauses: Vec::new(),
             applies: false,
+            applied: None,
             limit_levels: Vec::new(),
             ungrouped: Vec::new(),
             table_aliases: Vec::new(),

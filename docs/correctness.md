@@ -448,8 +448,8 @@ key. The compiled write path gives a failed insert to the general path, which ke
 
 Differences that remain:
 
-- `INSERT ... SELECT` whose select list fails, and a failed multi-row insert into a table without a
-  unique index, use one value and not one for every row up to the failure.
+- An insert of several rows uses the values of all rows up to the one that fails. Beyond 4,096 rows,
+  with `TOP`, a trigger or a sequence, it uses one value if a value of the row is at fault.
 - A failed insert in `MERGE` uses no value.
 - An explicit value of a failed insert with `IDENTITY_INSERT` does not move the counter.
 
@@ -5439,7 +5439,7 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
 - A row is checked for NULL first (515), then for a repeated key (2627, 2601), for `CHECK` (547) and for
   references (547). NULL and the conversion of values follow the order of the column list.
 - The rows are checked one after another, so the first row that fails gives the error, and it is the last one that
-  uses an identity value. References to the written table come after all rows.
+  uses an identity value. References of the written table to itself come after all rows.
 - `MERGE` refuses the same action twice for one kind of `WHEN` (10714), a clause after one without a
   condition (5324), and an action that does not belong to the clause (10710, 10711).
 - `MERGE … WHEN MATCHED THEN DELETE` accepts a target row that several source rows match.
@@ -6087,3 +6087,33 @@ arguments and keeps up to 8 MB of results until it ends. The results are the
 same, because all rows read the same data. A function that reads the time,
 NEWID, RAND or CRYPT_GEN_RANDOM, also through a view, runs for each row.
 Writes keep nothing.
+
+## Columns that nothing reads
+
+SQL Server does not compute a column of a derived table, function or APPLY that
+the statement does not read, so `10/x` gives no error there. The rows of an
+APPLY pass through JSON here. The binder leaves out the columns that the
+finished statement does not read, also in a query with TOP, GROUP BY or UNION
+ALL inside the APPLY, and in the source of a write. The star of
+`EXISTS (SELECT * ...)` reads no column, and needs no table.
+
+These differences are left, and need an expression that fails for some row:
+
+- A filter on a column of the APPLY does not come before the other columns that
+  the statement reads: `SELECT q.v ... CROSS APPLY (SELECT id, 10/x v ...) q
+  WHERE q.id<>2` divides by zero here if row 2 has `x` 0.
+- `COUNT(*)` of a CTE, a derived table with DISTINCT, and an inline function
+  with TOP that takes a column of an outer query compute all their columns.
+
+## Triggers that call each other
+
+A trigger does not run for its own writes, also not for those of a procedure
+or a text that it runs. If another trigger comes between, it runs again, until
+the 32nd level gives error 217. Earlier versions never ran a trigger again
+that was still active, so two triggers that call each other ended too early.
+An INSTEAD OF trigger that a trigger of another table would run again gives
+error 570. `ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON` is accepted without
+an effect: a trigger still does not call itself.
+
+The warning 8153 can be missing for an aggregate in an APPLY that nothing
+reads. SQL Server computes such an aggregate in some plans.

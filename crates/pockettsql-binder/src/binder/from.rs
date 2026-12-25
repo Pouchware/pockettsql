@@ -223,6 +223,7 @@ fn lower_apply_derived(
     let single = matches!(query.body, SetExpr::Query(_));
     ctx.startup.unread = single;
     ctx.applies = true;
+    ctx.applied = Some(rowset_ident(alias, ctx));
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
     let names = relation_names(alias, columns, &sub.columns)?;
     ctx.record_projection(alias, &names, &sub.projection_semantics);
@@ -258,7 +259,7 @@ fn wrap_inner_subquery_apply(
     let q_ident = rowset_ident(alias, ctx);
     let mut pairs = Vec::with_capacity(cols.len());
     for (i, (name, _, _)) in cols.iter().enumerate() {
-        pairs.push(format!("'c{i}', tsql_apply_pack(__ap_row.{})", sqlite_ident(name)));
+        pairs.push(super::unread::pair(&q_ident, i, &format!("__ap_row.{}", sqlite_ident(name))));
     }
     let scope = apply_scope(cols, alias, ctx);
     let sql = format!(
@@ -539,7 +540,8 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &BindContext<'_>) -> 
             hidden: false,
             rowguid: false,
             computed_sql: Some(format!(
-                "tsql_convert({spec}, tsql_apply_unpack(json_extract({q_ident}.\"value\", '$.c{i}')), 0, 0)"
+                "tsql_convert({spec}, tsql_apply_unpack(json_extract({}), 0, 0)",
+                super::unread::reading(&q_ident, i)
             )),
         });
     }
@@ -555,14 +557,12 @@ fn lower_apply_values(
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, outer_scope)?;
+    let q_ident = rowset_ident(alias, ctx);
     let mut row_objs = Vec::with_capacity(rows.len());
     for row in rows {
-        let pairs = row.iter().enumerate().map(|(i, sql)|
-            format!("'c{i}', tsql_apply_pack({sql})")
-        ).collect::<Vec<_>>();
+        let pairs = row.iter().enumerate().map(|(i, sql)| super::unread::pair(&q_ident, i, sql)).collect::<Vec<_>>();
         row_objs.push(format!("json_object({})", pairs.join(", ")));
     }
-    let q_ident = rowset_ident(alias, ctx);
     let scope = apply_scope(&col_types, alias, ctx);
     let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
     Ok((sql, scope))

@@ -385,7 +385,6 @@ pub struct Session {
     trancount_shown: TranCount,
     /// INSERT ... EXECUTE has begun the open transaction itself.
     own_execute: bool,
-    active_instead_of: Vec<i64>,
     xml_docs: HashMap<i32, (String, String)>,
     next_xml_doc: i32,
     pending_bulk: Option<PendingBulkInsert>,
@@ -959,7 +958,6 @@ impl Session {
             nestlevel: 0,
             trancount_shown: TranCount::Depth,
             own_execute: false,
-            active_instead_of: Vec::new(),
             xml_docs: HashMap::new(),
             next_xml_doc: 1,
             pending_bulk: None,

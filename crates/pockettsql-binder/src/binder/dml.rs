@@ -121,6 +121,7 @@ pub fn bind_insert_with_identity(
     ctx.startup.returns = stmt.output.is_some();
     let (source, target_cols) = lower_insert_source(stmt, &cols, meta, &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
+    let source = source.map(|sql| super::unread::leave_out_of_write(sql, &mut ctx));
     // Only primitive operands are safe to project again on a failed write.
     // Assignment casts belong to this projection, not to the error formatter.
     let single_input = if let InsertSource::Values(rows) = &stmt.source
@@ -686,11 +687,12 @@ impl SetList {
         // SQLite evaluates result columns from left to right.
         let list = std::iter::once((*key).to_owned()).chain(self.steps.iter().cloned()).chain(self.values.iter().cloned())
             .chain(source.iter().map(ScopeColumn::sql_ref)).collect::<Vec<_>>().join(", ");
+        let sql = super::unread::leave_out_of_write(format!("{prefix}SELECT {list} FROM {from}{filter}"), &mut ctx);
         Ok(RowPlan {
             evaluates_output: false,
             order: String::new(),
             startup: ctx.finish_write(&target, Some(stmt))?,
-            sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
+            sql,
             params: ctx.params,
             key: target.storage_rowid()?,
             target,

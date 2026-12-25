@@ -5674,7 +5674,8 @@ depends on the order of the additions (1); an error that the server reports twic
   removes it.
 - `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
 
-Known differences: an invalid `hierarchyid` gives 50000 and not 6522. `ROUND` of a decimal that overflows has state 8
+Known differences: `CAST` and `INSERT` accept a text that is not a valid `hierarchyid`, `geometry` or `geography`, where
+SQL Server gives 6522. The methods of `hierarchyid` give 50000 for it. JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
 and not 2.
 
 ## Constants of a statement
@@ -6114,7 +6115,8 @@ the 32nd level gives error 217. Earlier versions never ran a trigger again
 that was still active, so two triggers that call each other ended too early.
 An INSTEAD OF trigger that a trigger of another table would run again gives
 error 570. `ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON` is accepted without
-an effect: a trigger still does not call itself.
+an effect: a trigger still does not call itself. When `CATCH` handles error 217
+of triggers, SQL Server also sends a row count of 0 for the failed statement.
 
 The warning 8153 can be missing for an aggregate in an APPLY that nothing
 reads. SQL Server computes such an aggregate in some plans.

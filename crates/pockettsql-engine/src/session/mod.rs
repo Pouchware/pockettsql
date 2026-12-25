@@ -1590,6 +1590,11 @@ impl Session {
             && (skip_tran || self.current_db_cached.same_name(&self.initial_db))
     }
 
+    #[inline]
+    pub fn is_reset_clean(&self) -> bool {
+        self.reset_clean
+    }
+
     pub(super) fn lock_wait(&self) -> pockettsql_catalog::locks::LockWait<'_> {
         pockettsql_catalog::locks::LockWait::interruptible(self.lock_timeout_ms, &self.cancel_flag)
     }

@@ -805,10 +805,15 @@ pub async fn handle_connection_with_limits(
             && session.can_execute_without_transaction()
             && !session.has_replication_hook()
             && can_reset;
+        // Speculative inline fast paths may fall through on Ok(None). Only run
+        // RESETCONNECTION inline when the session is already reset-clean (the
+        // steady state of every pooled driver), so fallthrough is 100% idempotent
+        // and dirty sessions still run full reset_connection once on the general path.
+        let can_fast_reset = (pkt_status & 0x18) == 0 || session.is_reset_clean();
 
         // Fast zero-copy single-packet dispatch for SqlBatch & Rpc before falling back to payload_scratch.
         if let Some(pkt_len) = inline_pkt_len {
-            if can_base_inline && pkt_type == PacketType::SqlBatch {
+            if can_base_inline && can_fast_reset && pkt_type == PacketType::SqlBatch {
                 let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
                 decode_utf16le_into(body, &mut sql_scratch);
                 resp_buf.clear();
@@ -956,18 +961,32 @@ pub async fn handle_connection_with_limits(
                         continue;
                     }
                 }
-            } else if can_base_inline && pkt_type == PacketType::Rpc && (pkt_status & 0x18) == 0 {
-                // Fast parsing resolves sp_execute against session state. A reset
-                // packet must invalidate that state before any handle lookup.
+            } else if can_base_inline && can_fast_reset && pkt_type == PacketType::Rpc {
+                // Fast parsing resolves sp_execute against session state. On a reset
+                // packet, prepared handles are invalid, so refuse sp_execute lookup
+                // while still allowing pooled sp_executesql RPCs on the fast path.
                 let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
                 if let Some(fast_exec) = try_parse_sp_executesql_or_execute_fast(
                     body,
                     &mut rpc_scratch,
-                    |h, s, p| session.lookup_prepared_into(h, s, p),
+                    |h, s, p| {
+                        if (pkt_status & 0x18) != 0 {
+                            false
+                        } else {
+                            session.lookup_prepared_into(h, s, p)
+                        }
+                    },
                 ) {
                     let mut stack_args = [("", FastRpcVal::Null); 32];
                     let n_args = fast_exec.fill_args(&mut stack_args);
                     resp_buf.clear();
+                    let reset_prefix_len = if (pkt_status & 0x18) != 0 {
+                        reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        resp_buf.len()
+                    } else {
+                        0
+                    };
                     let mut sink = TdsDirectRowSink {
                         row_start: None,
                         buf: &mut resp_buf,
@@ -1003,7 +1022,7 @@ pub async fn handle_connection_with_limits(
                             continue;
                         }
                         Ok(None) => {
-                            resp_buf.clear();
+                            resp_buf.truncate(reset_prefix_len);
                             match session.execute_compiled_dml_fast(
                                 fast_exec.stmt_sql,
                                 fast_exec.pdef_sql,
@@ -1070,7 +1089,7 @@ pub async fn handle_connection_with_limits(
                                 Ok(None) => {}
                                 Err(err) => {
                                     read_buf.advance(pkt_len);
-                                    resp_buf.clear();
+                                    resp_buf.truncate(reset_prefix_len);
                                     encode_error(&mut resp_buf, &err);
                                     encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
                                     write_tabular_fast(
@@ -1236,16 +1255,26 @@ pub async fn handle_connection_with_limits(
             PacketType::Rpc => {
                 if can_base_inline {
                     let body = skip_all_headers(&payload_scratch);
-                    if (pkt_status & 0x18) == 0
+                    if can_fast_reset
                         && let Some(fast_exec) = try_parse_sp_executesql_or_execute_fast(
                             body,
                             &mut rpc_scratch,
-                            |h, s, p| session.lookup_prepared_into(h, s, p),
+                            |h, s, p| {
+                                if (pkt_status & 0x18) != 0 {
+                                    false
+                                } else {
+                                    session.lookup_prepared_into(h, s, p)
+                                }
+                            },
                         )
                     {
                         let mut stack_args = [("", FastRpcVal::Null); 32];
                         let n_args = fast_exec.fill_args(&mut stack_args);
                         resp_buf.clear();
+                        if (pkt_status & 0x18) != 0 {
+                            reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        }
                         let mut sink = TdsDirectRowSink {
                             row_start: None,
                             buf: &mut resp_buf,

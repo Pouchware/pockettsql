@@ -43,7 +43,7 @@ dependencies = [
  "aead",
  "aes 0.9.4",
  "cipher 0.5.2",
- "ctr 0.10.1",
+ "ctr",
  "ctutils",
  "ghash",
 ]
@@ -390,15 +390,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hybrid-array",
  "rand_core",
-]
-
-[[package]]
-name = "ctr"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
-dependencies = [
- "cipher 0.4.4",
 ]
 
 [[package]]
@@ -1008,7 +999,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "chrono",
- "ctr 0.9.2",
+ "ctr",
  "getrandom 0.4.4",
  "parking_lot 0.13.0",
  "pockettsql-parser",

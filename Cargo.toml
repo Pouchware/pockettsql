@@ -30,7 +30,7 @@ argon2 = "0.6"
 bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-ctr = "0.9"
+ctr = "0.10"
 jsonwebtoken = "9"
 logos = "0.16"
 mimalloc = { version = "0.1", default-features = false }

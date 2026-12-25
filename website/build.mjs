@@ -256,10 +256,10 @@ write(
     '">Quick start</a>',
 );
 const stats = [
-  ["package", "24", "MiB", "Server binary"],
-  ["timer", "104", "ms", "Cold start"],
-  ["zap", "148k", "QPS", "Point reads"],
-  ["memory-stick", "27.2", "MiB", "Idle RSS"],
+  ["package", "28.8", "MiB", "Server binary"],
+  ["timer", "174", "ms", "Cold start"],
+  ["zap", "140k", "QPS", "Point reads"],
+  ["memory-stick", "69.4", "MiB", "Idle RSS"],
 ];
 const released = (preview && process.env.PREVIEW_PACKAGES === "1") || readme.includes("<!-- packages: live -->");
 const commands = (heading) => {
@@ -315,7 +315,7 @@ if (preview)
 <div class="context">Linux x86_64 · WAL full · 1M rows · 64 clients for point reads <a href="${bench}">View benchmarks ${icon("arrow-up-right")}</a></div>
 <section class="demo"><div><div class="eyebrow">${icon("terminal")} Quick start</div><h2>Your first query.</h2><p>From the repository root, start the server in memory. Connect from a second terminal with Go sqlcmd, then run the query.</p><a class="link" href="${docs}">Read the setup guide ${icon("arrow-right")}</a></div><div class="terminal"><div class="tabs">${examples.map(([name], i) => `<button aria-pressed="${!i}">${i + 1}. ${name}</button>`).join("")}</div>${examples.map(([, lang, val], i) => `<div class="sample" ${i ? "hidden" : ""}>${code(val, lang)}</div>`).join("")}</div></section>
 <section class="use"><h2>Where PocketTSQL fits</h2><div class="cards">${cards.map(([ic, title, body, slug]) => `<a href="/docs/${slug}/">${icon(ic)}<h3>${title} ${icon("arrow-up-right")}</h3><p>${body}</p></a>`).join("")}</div></section>
-<section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>148,104 point reads per second on a 1,000,000-row dataset with 64 connections. The comparison covers SQL Server 2022 in Docker only. SQL Server 2025 and managed services were outside this test.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
+<section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>139,502 point reads per second on a 1,000,000-row dataset with 64 connections, compared sequentially against SQL Server 2022 and SQL Server 2025 in Docker on the same Linux VM.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
 </div></main>`,
     null,
     "v1",

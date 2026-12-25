@@ -122,25 +122,25 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
   pockettsql --host 0.0.0.0 --port 1433 --memory --health-port 8080
 ```
 
-## Performance vs. SQL Server 2022 in Docker
+## Performance vs. SQL Server 2022 & 2025 in Docker
 
-This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. The 2025 compatibility profile controls SQL behavior. We have no SQL Server 2025 performance measurement for this run. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+This test compares native PocketTSQL with SQL Server 2022 and SQL Server 2025 in Docker sequentially on the same homogeneous Linux x86_64 VM (`--min-cpu-platform="Intel Ice Lake"`, `0` CPU steal ticks across all three runs). We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
 
-With 64 clients, PocketTSQL served **148,104 point reads per second** versus **37,644** for SQL Server 2022 in Docker. The gap varied by workload. For concurrent updates the same setup measured **18,432** versus **13,686** operations per second.
+With 64 clients, PocketTSQL served **139,502 point reads per second** versus **31,950** for SQL Server 2022 and **34,898** for SQL Server 2025 in Docker. The gap varied by workload. For concurrent updates the same setup measured **19,351** versus **14,111** (2022) and **16,796** (2025) operations per second.
 
-Both engines ran on the same Linux x86_64 VM (GCP `n2-standard-8`, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS). The client used `go-mssqldb v1.8.0` with one million rows and a secondary index. Throughput tests used a 10-second warmup and three 60-second runs. PocketTSQL used WAL with `--synchronous full`. SQL Server used `mcr.microsoft.com/mssql/server:2022-latest` with host networking.
+All three engines ran sequentially on the same Linux x86_64 VM (GCP `n2-standard-8`, 8 homogeneous Intel Xeon Ice Lake vCPUs @ 2.60 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04 LTS). The client used `go-mssqldb v1.12.0` with one million rows and a secondary index. Throughput tests used a 10-second warmup and three 60-second runs. PocketTSQL (`64f0d524`) used WAL with `--synchronous full`. SQL Server 2022 and 2025 used their official container images with host networking.
 
-| Metric / Workload (1M rows, median of 3 × 60s runs) | PocketTSQL (`WAL full`, strict fsync) | SQL Server 2022 (`--network=host`) | Comparison |
-| --- | ---: | ---: | ---: |
-| **Artifact size** | **24.0 MiB** native binary | **2.2 GB** Docker image | **92x smaller** |
-| **Cold start to first `SELECT 1`** | **104 ms** | **4,402 ms** (4.4 s) | **42x faster** |
-| **Idle / under load (64 clients)** | **13.0 MiB** idle (`27.2 MiB` `VmRSS`) / **72–203 MiB** `RssAnon` | **845.9 MiB** / **4.77 GiB** container RAM | Different memory metrics |
-| **1M-row + secondary index seed** | **20.00 s** | **83.16 s** | **4.2x faster** |
-| **64-conn 80/20 Mixed OLTP** *(~11.6M ops)* | **64,164 QPS** (p50 `226 µs`, p99 `4.99 ms`, p99.9 `6.22 ms`) | **30,570 QPS** (p50 `1.44 ms`, p99 `8.05 ms`, p99.9 `20.25 ms`) | **2.1x QPS, 3.3x lower p99.9** |
-| **64-conn Point `SELECT`** *(~26.6M ops)* | **148,104 QPS** (p50 `199 µs`, p99 `3.38 ms`, p99.9 `5.13 ms`) | **37,644 QPS** (p50 `1.63 ms`, p99 `3.41 ms`, p99.9 `6.40 ms`) | **3.9x QPS, 8.2x lower p50** |
-| **16-conn Index Range `SELECT` (10 rows)** *(~17.9M ops)* | **99,309 QPS** (p50 `111 µs`, p99 `892 µs`, p99.9 `2.33 ms`) | **24,098 QPS** (p50 `628 µs`, p99 `1.36 ms`, p99.9 `2.45 ms`) | **4.1x QPS, 5.7x lower p50** |
-| **64-conn Concurrent `UPDATE` (100% writes)** *(~3.25M ops)* | **18,432 QPS** (p50 `3.42 ms`, p99 `4.24 ms`, p99.9 `21.44 ms`) | **13,686 QPS** (p50 `3.38 ms`, p99 `33.53 ms`, p99.9 `83.57 ms`) | **1.35x QPS, 7.9x lower p99** |
-| **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **26.68 ms** (`min 24.81 ms`, `max 39.70 ms`) | **28.14 ms** (`min 27.37 ms`, `max 229.87 ms`) | **1.05x median speedup** |
+| Metric / Workload (1M rows, median of 3 × 60s runs) | PocketTSQL (`WAL full`, strict fsync) | SQL Server 2022 (`--network=host`) | SQL Server 2025 (`--network=host`) | Comparison vs. 2022 / 2025 |
+| --- | ---: | ---: | ---: | --- |
+| **Artifact size** | **28.8 MiB** stripped binary | **2.2 GB** Docker image | **2.2 GB** Docker image | **78x smaller** |
+| **Cold start to first `SELECT 1`** | **174 ms** | **4,663 ms** (4.7 s) | **5,026 ms** (5.0 s) | **26.8x / 28.9x faster** |
+| **Idle / under load (64 clients)** | **49.1 MiB** idle (`69.4 MiB` `VmRSS`) / **410.2 MiB** `RssAnon` | **847.8 MiB** / **4.77 GiB** container RAM | **599.8 MiB** / **4.48 GiB** container RAM | Different memory metrics |
+| **1M-row + secondary index seed** | **43.21 s** | **90.82 s** | **127.98 s** | **2.1x / 3.0x faster** |
+| **64-conn 80/20 Mixed OLTP** *(~11.4M ops)* | **63,446 QPS** (p50 `292 µs`, p99 `4.87 ms`, p99.9 `6.58 ms`) | **26,051 QPS** (p50 `1.68 ms`, p99 `9.84 ms`, p99.9 `24.72 ms`) | **29,053 QPS** (p50 `1.66 ms`, p99 `7.45 ms`, p99.9 `24.01 ms`) | **2.44x / 2.18x QPS** |
+| **64-conn Point `SELECT`** *(~25.1M ops)* | **139,502 QPS** (p50 `211 µs`, p99 `3.39 ms`, p99.9 `5.21 ms`) | **31,950 QPS** (p50 `1.92 ms`, p99 `4.02 ms`, p99.9 `6.51 ms`) | **34,898 QPS** (p50 `1.79 ms`, p99 `3.34 ms`, p99.9 `4.36 ms`) | **4.37x / 4.00x QPS** |
+| **16-conn Index Range `SELECT` (10 rows)** *(~16.4M ops)* | **91,160 QPS** (p50 `125 µs`, p99 `851 µs`, p99.9 `1.60 ms`) | **21,865 QPS** (p50 `689 µs`, p99 `1.57 ms`, p99.9 `2.61 ms`) | **22,392 QPS** (p50 `691 µs`, p99 `1.36 ms`, p99.9 `1.95 ms`) | **4.17x / 4.07x QPS** |
+| **64-conn Concurrent `UPDATE` (100% writes)** *(~3.47M ops)* | **19,351 QPS** (p50 `3.20 ms`, p99 `4.55 ms`, p99.9 `21.61 ms`) | **14,111 QPS** (p50 `3.75 ms`, p99 `23.90 ms`, p99.9 `58.48 ms`) | **16,796 QPS** (p50 `2.85 ms`, p99 `25.75 ms`, p99.9 `72.22 ms`) | **1.37x / 1.15x QPS, 5.3–5.7x lower p99** |
+| **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **31.13 ms** (`min 26.70 ms`, `max 40.97 ms`) | **28.93 ms** (`min 27.81 ms`, `max 73.80 ms`) | **22.98 ms** (`min 22.73 ms`, `max 237.88 ms`) | SQL Server faster median; lower max on PocketTSQL |
 
 The memory figures compare process and container metrics, which account for memory differently. The [performance guide](docs/performance.md) includes run-to-run variation, latency percentiles and reproduction commands for the [Go benchmark](tests/go-compat/cmd/bench/main.go).
 

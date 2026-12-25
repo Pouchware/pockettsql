@@ -292,7 +292,7 @@ pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
     if matches!(err.origin, ErrorOrigin::Attention { statement_terminated: true })
         || (err.origin == ErrorOrigin::ColumnRewrite && matches!(err.number, 241 | 245 | 1505 | 8114))
         || (matches!(err.origin, ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite)
-            && matches!(err.number, 214 | 220 | 232 | 242 | 244 | 248 | 512 | 515 | 517 | 535..=537 | 547 | 550 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152 | 9809 | 9810 | 9812 | 9818..=9820 | 9828
+            && matches!(err.number, 214 | 220 | 232 | 6522 | 242 | 244 | 248 | 512 | 515 | 517 | 535..=537 | 547 | 550 | 1222 | 2601 | 2627 | 2628 | 8115 | 8134 | 8152 | 9809 | 9810 | 9812 | 9818..=9820 | 9828
                 | 16917 | 16929 | 16931..=16933 | 16947)
             && err.is_raised_by_a_row())
     {
@@ -537,8 +537,15 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x62); // SSVARIANT
             buf.extend_from_slice(&8009_u32.to_le_bytes());
         }
-        SqlType::HierarchyId
-        | SqlType::Geometry
+        SqlType::HierarchyId => {
+            buf.push(0xF0); // UDTTYPE
+            buf.extend_from_slice(&892_u16.to_le_bytes());
+            pockettsql_types::hierarchy::with_database(|name| write_b_varchar(buf, name));
+            write_b_varchar(buf, "sys");
+            write_b_varchar(buf, "hierarchyid");
+            write_us_varchar(buf, "Microsoft.SqlServer.Types.SqlHierarchyId, Microsoft.SqlServer.Types, Version=11.0.0.0, Culture=neutral, PublicKeyToken=89845dcd8080cc91");
+        }
+        SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
         | SqlType::Vector(_)
@@ -793,7 +800,6 @@ fn write_cell(
         SqlType::VarChar(None)
         | SqlType::NVarChar(None)
         | SqlType::Xml
-        | SqlType::HierarchyId
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
@@ -811,6 +817,12 @@ fn write_cell(
                 return Err(SqlError::internal("Expected binary value."));
             };
             write_binary(buf, ty, raw, max_body)?;
+        }
+        SqlType::HierarchyId => {
+            let SqlValue::Binary(raw) = val else {
+                return Err(SqlError::internal("Expected a hierarchyid value."));
+            };
+            write_plp_bytes_aligned(buf, raw, max_body);
         }
         SqlType::Date => {
             let d = match val {
@@ -1041,7 +1053,7 @@ fn encode_fast_cell(
         FastCellRef::Time(_) => return Err(SqlError::internal("Unexpected TIME cell.")),
         FastCellRef::Str(s) => match ty {
             SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
-            | SqlType::Xml | SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography
+            | SqlType::Xml | SqlType::Geometry | SqlType::Geography
             | SqlType::Json | SqlType::Vector(_) | SqlType::UserDefined(_) => {
                 write_text(buf, ty, s, max_body, page);
                 return Ok(());
@@ -1051,6 +1063,7 @@ fn encode_fast_cell(
                 None => SqlValue::String(s.to_owned()),
             },
             SqlType::UniqueIdentifier => SqlValue::Guid(pockettsql_types::parse_guid_str(s)?),
+            SqlType::HierarchyId => SqlValue::Binary(pockettsql_types::hierarchy::parse(s)?),
             _ => SqlValue::String(s.to_owned()),
         },
         FastCellRef::Bin(b) => match ty {

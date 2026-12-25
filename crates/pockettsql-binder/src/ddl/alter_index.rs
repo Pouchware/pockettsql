@@ -829,6 +829,11 @@ fn execute_add_constraint(
         TableConstraint::Check { name, expr } => {
             let col_scope = DdlScope::catalog(meta);
             let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
+            for column in meta.columns.iter().filter(|c| c.is_computed) {
+                if dependents::uses(&ck_sql, &column.name)? && !determinism::is_persisted(conn, meta, &column.name)? {
+                    return Err(not_persisted(&column.name, &meta.table_name, "CHECK CONSTRAINT"));
+                }
+            }
             let ck_name = constraint_name(name)?;
             let check_column_id = if check_column_id == 0 {
                 let used = constraint_names::single_column(expr, conn, &col_scope, meta.columns.iter().map(|c| c.name.as_str()))?;
@@ -1128,7 +1133,9 @@ fn create_index_inner(
                 "The operation failed because an index or statistics with name '{}' already exists on table '{}'.",
                 stmt.name, stmt.table.display()))
         } else {
-            storage_error(e)
+            // The expression of a computed column fails on a row.
+            SqlError::from_storage_function(&e.to_string())
+                .map_or_else(|| storage_error(e), |error| error.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))
         }
     })?;
 

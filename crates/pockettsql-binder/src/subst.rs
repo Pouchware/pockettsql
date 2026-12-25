@@ -328,7 +328,9 @@ pub fn subst_expr(expr: &Expr, map: &Arguments) -> Expr {
             target,
             method,
             args,
+            call,
         } => Expr::MethodCall {
+            call: *call,
             target: Box::new(subst_expr(target, map)),
             method: method.clone(),
             args: args.iter().map(|a| subst_expr(a, map)).collect(),

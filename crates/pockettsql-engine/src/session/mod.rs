@@ -71,6 +71,7 @@ mod rename;
 mod table_scope;
 mod temp_alter;
 mod row_locks;
+mod row_images;
 mod row_writes;
 mod schema_binding;
 mod replay;
@@ -358,6 +359,8 @@ pub struct Session {
     pub(crate) nested_write: bool,
     /// The rows of OUTPUT before the row that fails, for the client.
     sent_rows: Option<ResultSet>,
+    /// What MERGE reads from the rows of its target.
+    pub(crate) merge_images: Vec<String>,
     /// A failed write runs again to find its first bad row.
     finds_bad_row: bool,
     /// The error of the statement comes from one of its triggers.
@@ -944,6 +947,7 @@ impl Session {
             entering: None,
             nested_write: false,
             sent_rows: None,
+            merge_images: Vec::new(),
             finds_bad_row: false,
             failed_in_trigger: false,
             failed_at_start: std::cell::Cell::new(false),
@@ -1412,6 +1416,7 @@ impl Session {
         self.db_write_epoch = self.instance.db_write_epoch_handle(db_name);
         self.transaction.catalog_refreshed();
         self.current_db_cached = db_name.to_string();
+        pockettsql_types::hierarchy::enter_database(db_name);
         self.current_db_lower = db_name.to_ascii_lowercase();
         self.catalog_cache = self.instance.db_catalog_cache(db_name);
         self.catalog_cache.sync_ver(ver);
@@ -1451,6 +1456,7 @@ impl Session {
     pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
         let outer = pockettsql_types::collation::DatabaseCollation::enter(self.database_collation());
         pockettsql_types::language::Language::change(&self.language);
+        pockettsql_types::hierarchy::enter_database(&self.current_db_cached);
         inline_budget::watch(&self.cancel_flag);
         outer
     }

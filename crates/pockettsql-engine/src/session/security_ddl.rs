@@ -31,7 +31,7 @@ impl DuplicateKey {
         let value = values.and_then(|values| {
             values.iter().map(|(value, ty)| {
                 let value = sqlite_value_to_sql_value(value.into(), ty).ok()?;
-                Some(if value.is_null() { "<NULL>".into() } else { value.to_display_string() })
+                Some(value.key_text())
             }).collect::<Option<Vec<String>>>()
         });
         let object = format!("{}.{}", key.schema, key.table);

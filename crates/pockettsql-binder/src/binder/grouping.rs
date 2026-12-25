@@ -440,6 +440,9 @@ impl Block<'_> {
             *e = marker(at);
             return;
         }
+        if let Some(method) = self.node_method(e) {
+            *e = method;
+        }
         if let Expr::FunctionCall { name, args, .. } = e {
             if let [FunctionArg::Expr(Expr::Ident(part)), ..] = args.as_mut_slice()
                 && takes_datepart(name.table_name())
@@ -454,6 +457,23 @@ impl Block<'_> {
         for part in parts(e) {
             self.mark(part);
         }
+    }
+
+    /// The parser reads the method of a column as a function with a schema.
+    fn node_method(&self, e: &Expr) -> Option<Expr> {
+        let (parts, args, call) = match e {
+            Expr::FunctionCall { name, args, .. } => (&name.parts, args.as_slice(), true),
+            Expr::CompoundIdent(parts) => (parts, [].as_slice(), false),
+            _ => return None,
+        };
+        let (method, column) = parts.split_last()?;
+        let at = self.local(&column.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.scope[at].sql_type.is_clr().then(|| Expr::MethodCall {
+            target: Box::new(marker(at)),
+            method: method.clone(),
+            args: args.iter().filter_map(|arg| if let FunctionArg::Expr(e) = arg { Some(e.clone()) } else { None }).collect(),
+            call,
+        })
     }
 
     fn has_column(&self, e: &mut Expr) -> bool {

@@ -29,7 +29,7 @@ pub(super) fn convert_parameter(value: SqlValue, source: &SqlType, target: &SqlT
         return Ok(SqlValue::Variant { base_type: Box::new(source.clone()), value: Box::new(value) });
     }
     coerce_value(value, target).map_err(|err| {
-        if matches!(err.number, 220 | 241 | 242 | 244 | 245 | 248 | 8114 | 8115) {
+        if matches!(err.number, 220 | 241 | 242 | 244 | 245 | 248 | 6522 | 8114 | 8115) {
             SqlError::new(8114, 16, state, format!("Error converting data type {} to {}.",
                 source.sql_server_name(), target.sql_server_name()))
                 .with_origin(pockettsql_types::error::ErrorOrigin::ParameterBinding)

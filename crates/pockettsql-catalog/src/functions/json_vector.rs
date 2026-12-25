@@ -777,11 +777,11 @@ pub(super) fn register_json_format_udfs(
                 let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
                     rs
                 } else {
-                    value_ref_to_serde_json(raw_val).to_string()
+                    json_text(raw_val)
                 };
                 entries.push((key, val_json));
             } else {
-                entries.push((key, value_ref_to_serde_json(raw_val).to_string()));
+                entries.push((key, json_text(raw_val)));
             }
             i += 3;
         }
@@ -790,7 +790,7 @@ pub(super) fn register_json_format_udfs(
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+            out.push_str(&super::for_json::quoted(k));
             out.push(':');
             out.push_str(v);
         }
@@ -1062,11 +1062,11 @@ pub(super) fn register_json_format_udfs(
                 let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
                     rs
                 } else {
-                    value_ref_to_serde_json(raw_val).to_string()
+                    json_text(raw_val)
                 };
                 items.push(val_json);
             } else {
-                items.push(value_ref_to_serde_json(raw_val).to_string());
+                items.push(json_text(raw_val));
             }
             i += 2;
         }
@@ -1133,76 +1133,6 @@ pub(super) fn register_json_format_udfs(
             }
         }
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
-    })?;
-
-    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut i = 1;
-        while i + 2 < ctx.len() {
-            if matches!(ctx.get_raw(i), ValueRef::Null) {
-                return Err(rusqlite::Error::UserFunctionError(
-                    "TSQL_ERR_13641_16_1:The key name in JSON_OBJECT cannot be NULL.".into(),
-                ));
-            }
-            let key = value_ref_to_string(ctx.get_raw(i));
-            let raw_val = ctx.get_raw(i + 1);
-            let is_raw = ctx.get::<i64>(i + 2).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    entries.push((key, "null".into()));
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    value_ref_to_serde_json(raw_val).to_string()
-                };
-                entries.push((key, val_json));
-            } else {
-                entries.push((key, value_ref_to_serde_json(raw_val).to_string()));
-            }
-            i += 3;
-        }
-        let mut out = String::from("{");
-        for (idx, (k, v)) in entries.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
-            out.push(':');
-            out.push_str(v);
-        }
-        out.push('}');
-        Ok(Value::Text(out))
-    })?;
-
-    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
-        let mut items: Vec<String> = Vec::new();
-        let mut i = 1;
-        while i + 1 < ctx.len() {
-            let raw_val = ctx.get_raw(i);
-            let is_raw = ctx.get::<i64>(i + 1).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    items.push("null".into());
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    value_ref_to_serde_json(raw_val).to_string()
-                };
-                items.push(val_json);
-            } else {
-                items.push(value_ref_to_serde_json(raw_val).to_string());
-            }
-            i += 2;
-        }
-        Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
 
@@ -1444,76 +1374,6 @@ pub(super) fn register_sql2025_udfs(
             return Ok(Value::Null);
         }
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
-    })?;
-
-    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut i = 1;
-        while i + 2 < ctx.len() {
-            if matches!(ctx.get_raw(i), ValueRef::Null) {
-                return Err(rusqlite::Error::UserFunctionError(
-                    "TSQL_ERR_13641_16_1:The key name in JSON_OBJECT cannot be NULL.".into(),
-                ));
-            }
-            let key = value_ref_to_string(ctx.get_raw(i));
-            let raw_val = ctx.get_raw(i + 1);
-            let is_raw = ctx.get::<i64>(i + 2).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    entries.push((key, "null".into()));
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    value_ref_to_serde_json(raw_val).to_string()
-                };
-                entries.push((key, val_json));
-            } else {
-                entries.push((key, value_ref_to_serde_json(raw_val).to_string()));
-            }
-            i += 3;
-        }
-        let mut out = String::from("{");
-        for (idx, (k, v)) in entries.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
-            out.push(':');
-            out.push_str(v);
-        }
-        out.push('}');
-        Ok(Value::Text(out))
-    })?;
-
-    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
-        let mut items: Vec<String> = Vec::new();
-        let mut i = 1;
-        while i + 1 < ctx.len() {
-            let raw_val = ctx.get_raw(i);
-            let is_raw = ctx.get::<i64>(i + 1).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    items.push("null".into());
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    value_ref_to_serde_json(raw_val).to_string()
-                };
-                items.push(val_json);
-            } else {
-                items.push(value_ref_to_serde_json(raw_val).to_string());
-            }
-            i += 2;
-        }
-        Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
     reg_det(conn, "tsql_json_objectagg_finalize", 2, |ctx| {
@@ -1759,6 +1619,14 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         return Ok(Value::Text(row_strs.join(",")));
     }
     Ok(Value::Text(format!("[{}]", row_strs.join(","))))
+}
+
+/// A value of SQL as JSON, which also escapes the slash.
+fn json_text(value: ValueRef<'_>) -> String {
+    match value_ref_to_serde_json(value) {
+        serde_json::Value::String(text) => super::for_json::quoted(&text),
+        other => other.to_string(),
+    }
 }
 
 pub fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {

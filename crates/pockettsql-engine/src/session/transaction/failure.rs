@@ -35,7 +35,7 @@ impl StatementFailure {
 
     pub(in crate::session) fn diagnostic(self, error: SqlError) -> SqlError {
         if self.report_statement_end && matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::StorageLock) {
-            error.with_origin(ErrorOrigin::Dml)
+            pockettsql_types::hierarchy::in_write(error.with_origin(ErrorOrigin::Dml))
         } else if self.inside_trigger && self.report_statement_end
             && error.origin == ErrorOrigin::Projection && error.trailing_info.is_none()
         {
@@ -197,7 +197,7 @@ pub(in crate::session) fn is_statement_terminating_error(num: i32, is_dml: bool)
             | 517 | 535 | 537 | 544 | 545 | 550 | 574 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
             | 2740 | 2812 | 3701 | 3705 | 3902 | 3903 | 3914 | 6106 | 6401 | 6602 | 6603 | 6607 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
             | 8146 | 8152 | 8164 | 8169 | 8179 | 9809 | 9810 | 9812 | 9818 | 9819 | 9820 | 9828 | 13600 | 13605 | 15003 | 15151 | 15247 | 16905 | 16911 | 16915..=16917 | 16924 | 16925
-            | 16929 | 16931..=16933 | 16947 | 16950
+            | 16929 | 16931..=16933 | 16947 | 16950 | 6522
     )
 }
 

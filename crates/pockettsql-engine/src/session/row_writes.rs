@@ -401,7 +401,7 @@ impl Session {
         self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
         self.output_constants(output.as_ref(), rows, || bind_update(&UpdateStmt { output: listed(&upd.output), ..upd.clone() }, &self.conn, self))?;
-        let images = match self.update_images(table, &bound) {
+        let images = match self.update_images(table, &bound, upd) {
             Err(error) => self.update_again(upd, rows, &bound, error, cascades.is_empty())?,
             images => images?,
         };
@@ -593,13 +593,13 @@ impl Session {
     }
 
     fn update_images(
-        &self, meta: &TableMeta, bound: &pockettsql_binder::BoundWrite,
+        &self, meta: &TableMeta, bound: &pockettsql_binder::BoundWrite, update: &UpdateStmt,
     ) -> Result<Images, SqlError> {
         let key = meta.storage_rowid()?;
         let table = sqlite_table_ref(&meta.physical_name);
         let capture = format!("__pql_old_{}", uuid::Uuid::new_v4().simple());
         let columns = (0..meta.columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
-        let before = meta.columns.iter().map(|c| format!("OLD.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+        let before = self.image_columns(meta, &update.output, "OLD.")?.join(", ");
         // Internal writes (notably rowversion maintenance) can touch the same
         // row again. Retain the first before-image and select only direct keys.
         self.conn.execute_batch(&format!(
@@ -634,7 +634,7 @@ impl Session {
         if !direct.is_empty() {
             // Read the stored post-image after internal storage triggers,
             // before SQL Server AFTER triggers. Drive lookups from the delta.
-            let after = meta.columns.iter().map(|c| format!("t.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+            let after = self.image_columns(meta, &update.output, "t.")?.join(", ");
             let sql = format!("SELECT d.*, {after} FROM temp.{capture} d CROSS JOIN {table} t WHERE t.{key}=d.rid");
             let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
             let mut rows = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
@@ -718,7 +718,7 @@ impl Session {
         let bound = bind(self, None)?;
         self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         self.output_constants(output.as_ref(), rows, || bind(self, listed(&del.output)))?;
-        let (keys, deleted) = self.deleted_images(table, &bound)?;
+        let (keys, deleted) = self.deleted_images(table, &bound, del)?;
         let cascaded = self.cascaded_rows(cascades)?;
         self.rowcount = deleted.len() as i32;
         if let Some(out) = output {
@@ -758,9 +758,9 @@ impl Session {
         Ok(())
     }
 
-    fn deleted_images(&self, table: &TableMeta, bound: &BoundWrite) -> Result<(Vec<i64>, Vec<Vec<SqlValue>>), SqlError> {
-        let columns: String = table.columns.iter().map(|c| format!(", {}", sqlite_ident(&c.name))).collect();
-        let mut stmt = self.conn.prepare(&format!("{} RETURNING {}{columns}", bound.sql, table.storage_rowid()?))
+    fn deleted_images(&self, table: &TableMeta, bound: &BoundWrite, delete: &DeleteStmt) -> Result<(Vec<i64>, Vec<Vec<SqlValue>>), SqlError> {
+        let columns = self.image_columns(table, &delete.output, "")?.join(", ");
+        let mut stmt = self.conn.prepare(&format!("{} RETURNING {}, {columns}", bound.sql, table.storage_rowid()?))
             .map_err(|e| self.map_sqlite_err(e))?;
         let args = bound.params.iter().map(sql_value_to_sqlite_param);
         let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;

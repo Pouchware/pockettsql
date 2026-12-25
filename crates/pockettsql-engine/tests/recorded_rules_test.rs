@@ -1950,3 +1950,60 @@ fn a_missing_object_in_a_function_matters_only_when_the_function_runs() {
     assert_eq!(run(&mut s, "SELECT dbo.s(1)"), "0");
     assert_eq!(run(&mut s, "SELECT a FROM v"), "0;0");
 }
+
+#[test]
+fn a_node_has_the_bytes_and_the_errors_of_the_server() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SELECT CAST('/1/2.5/' AS hierarchyid), CAST(CAST('/-1/' AS hierarchyid) AS varbinary(9)), CAST(0x5AC0 AS hierarchyid).ToString()"),
+        "0x5BA3 0x3F80 /1/1/");
+    for text in ["", "1", "/1", "//", "/a/", "/01/", "/-0/", "/+1/", "/1./"] {
+        assert_eq!(run(&mut s, &format!("SELECT CAST('{text}' AS hierarchyid) SELECT 1")), "E6522.2;1", "{text}");
+    }
+    run(&mut s, "CREATE TABLE t(h hierarchyid PRIMARY KEY, l AS h.GetLevel(), n int) INSERT t VALUES('/1/',1),('/',0),('/1/1/',2),('/2/',3)");
+    assert_eq!(run(&mut s, "BEGIN TRAN INSERT t VALUES('/x/',9) SELECT @@TRANCOUNT, COUNT(*) FROM t ROLLBACK"), "E6522.1;1 4");
+    assert_eq!(run(&mut s, "SELECT n, l FROM t ORDER BY h"), "0 0;1 1;2 2;3 1");
+    assert_eq!(run(&mut s, "SELECT h.GetLevel(), COUNT(*) FROM t GROUP BY h.GetLevel() ORDER BY 1"), "0 1;1 2;2 1");
+    assert_eq!(run(&mut s, "SELECT n FROM t WHERE h = '/1/' AND h > 0x"), "1");
+    // Only a last byte of zero is refused at once.
+    assert_eq!(run(&mut s, "SELECT CAST(0x5800 AS hierarchyid)"), "E6522.2");
+    assert_eq!(run(&mut s, "INSERT t VALUES(0xFFFF, 4) SELECT MAX(h) FROM t"), "0xFFFF");
+    assert_eq!(run(&mut s, "SELECT MAX(h).ToString() FROM t"), "E6522.2");
+    for (sql, error) in [
+        ("SELECT h.getlevel() FROM t", "E6506.10"), ("SELECT h.GetLevel FROM t", "E6592.3"), ("SELECT h.GetAncestor() FROM t", "E174.1"),
+        ("SELECT dbo.t.h.GetLevel() FROM t", "E344.1"), ("SELECT n.GetLevel() FROM t", "E4121.1"), ("SELECT LEN(h) FROM t", "E8116.1"),
+        ("SELECT CONCAT(h, 'a') FROM t", "E257.3"), ("SELECT hierarchyid::Null", "E156.1"), ("SELECT CAST(1 AS hierarchyid)", "E529.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+    run(&mut s, "DELETE t WHERE n=4");
+    assert_eq!(run(&mut s, "SELECT h FROM t WHERE n=1 FOR JSON PATH SELECT h FROM t WHERE n=1 FOR XML PATH"), r#"[{"h":"\/1\/"}];<row><h>/1/</h></row>"#);
+}
+
+#[test]
+fn a_write_does_not_compute_a_column_that_nothing_reads() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE q(i int, d AS 10/i)");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0),(5) UPDATE q SET i=0 WHERE i=0 SELECT i FROM q ORDER BY i"), "0;5");
+    assert!(run(&mut s, "SELECT d FROM q").contains("E8134"));
+    assert_eq!(run(&mut s, "INSERT q(i) OUTPUT inserted.i VALUES(0)"), "0");
+    assert!(run(&mut s, "INSERT q(i) OUTPUT inserted.d VALUES(0)").contains("E8134"));
+    assert_eq!(run(&mut s, "MERGE q USING(SELECT 7 z)s ON q.i=s.z WHEN NOT MATCHED THEN INSERT(i) VALUES(0) OUTPUT inserted.i;"), "0");
+    run(&mut s, "CREATE TRIGGER tq ON q AFTER INSERT, UPDATE, DELETE AS SELECT COUNT(*) FROM inserted");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0) UPDATE q SET i=0 WHERE i=0 DELETE q WHERE i=0 SELECT COUNT(*) FROM q"), "1;4;0;1");
+    run(&mut s, "DROP TRIGGER tq");
+    // An index, a stored column and a check need the value.
+    run(&mut s, "CREATE INDEX qd ON q(d)");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0)"), "E8134.1");
+    assert_eq!(run(&mut s, "INSERT q VALUES(2) SELECT i FROM q WHERE d=5"), "2");
+    run(&mut s, "DROP INDEX qd ON q");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0) SELECT COUNT(*) FROM q"), "3");
+    assert_eq!(run(&mut s, "CREATE INDEX qd ON q(d)"), "E8134.1");
+    assert_eq!(run(&mut s, "ALTER TABLE q ADD CHECK(d>0)"), "E1764.1");
+    assert_eq!(run(&mut s, "ALTER TABLE q ADD e AS 1/i PERSISTED"), "E8134.1");
+}
+
+#[test]
+fn json_constructors_escape_the_slash() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SELECT JSON_OBJECT('a/b':'x/y'), JSON_ARRAY('x/y')"), r#"{"a\/b":"x\/y"} ["x\/y"]"#);
+}

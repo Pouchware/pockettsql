@@ -992,6 +992,10 @@ impl Session {
         let tm = self.resolve_user_table(table)?;
         let resolved_path = self.instance.resolve_bulk_path(path)?;
         let raw_bytes = std::fs::read(&resolved_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return SqlError::new(4860, 16, 1, format!(
+                    "Cannot bulk load. The file \"{path}\" does not exist or you don't have file access rights. See https://go.microsoft.com/fwlink/?LinkId=2374938 for more information."));
+            }
             SqlError::new(
                 4861,
                 16,

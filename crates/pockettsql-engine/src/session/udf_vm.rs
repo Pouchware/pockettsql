@@ -1660,7 +1660,9 @@ pub(super) fn rewrite_expr_for_tv(
             target,
             method,
             args,
+            call,
         } => Expr::MethodCall {
+            call: *call,
             target: Box::new(rewrite_expr_for_tv(target, tvs)),
             method: method.clone(),
             args: args.iter().map(|a| rewrite_expr_for_tv(a, tvs)).collect(),

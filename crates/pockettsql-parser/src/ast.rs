@@ -1737,6 +1737,8 @@ pub enum Expr {
         ignore_nulls: bool,
     },
     MethodCall {
+        /// False for a property, which has no parentheses.
+        call: bool,
         target: Box<Expr>,
         method: String,
         args: Vec<Expr>,

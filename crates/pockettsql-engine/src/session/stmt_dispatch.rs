@@ -259,6 +259,9 @@ impl Session {
                 Ok(s) => s,
                 Err(e) => {
                     let mut e = self.place_unknown_type(cur_stmt, self.every_unknown_type(cur_stmt, e));
+                    if matches!(cur_stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)) {
+                        e = pockettsql_types::hierarchy::in_write(e);
+                    }
                     e.xact_abort.get_or_insert(self.xact_abort);
                     self.locate_error(&mut e, cur_stmt, stmts.line(pc));
                     self.metrics.record_error(e.number);
@@ -1630,8 +1633,24 @@ impl Session {
             self.return_committed_reader(committed);
         }
         // The raw rows are internal for serialized projections.
-        if (sel.for_json.is_some() || sel.for_xml.is_some()) && let Some(err) = &read_error {
-            return Err(err.clone());
+        let document = match (&sel.for_json, &sel.for_xml) {
+            (Some(_), _) => Some(("JSON_F52E2B61-18A1-11d1-B105-00805F49916B", SqlType::NVarChar(None))),
+            (_, Some(fx)) if fx.type_directive => Some(("", SqlType::Xml)),
+            (_, Some(_)) => Some(("XML_F52E2B61-18A1-11d1-B105-00805F49916B", SqlType::NText)),
+            _ => None,
+        }.map(|(name, ty)| vec![ColumnMeta::new(name, ty, true, false)]);
+        // The client knows the column of the document before a row fails.
+        let mut fail = |err: SqlError| {
+            if let Some(columns) = document.as_ref().filter(|_| !self.feeds_insert && failed_at_run_time(&err)) {
+                outputs.push(ExecOutput::ResultSet(ResultSet { columns: columns.clone(), rows: Vec::new() }));
+                if self.try_depth == 0 {
+                    return err.with_origin(pockettsql_types::error::ErrorOrigin::Projection);
+                }
+            }
+            err
+        };
+        if let Some(err) = read_error.as_ref().filter(|_| document.is_some()) {
+            return Err(fail(err.clone()));
         }
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {
@@ -1640,15 +1659,10 @@ impl Session {
             }
             let mut rows = Vec::new();
             if count > 0 {
-                rows.push(vec![SqlValue::String(format_resultset_as_json(sel, &rs, fj, &semantics)?)]);
+                rows.push(vec![SqlValue::String(format_resultset_as_json(sel, &rs, fj, &semantics).map_err(&mut fail)?)]);
             }
             rs = ResultSet {
-                columns: vec![ColumnMeta::new(
-                    "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
-                    SqlType::NVarChar(None),
-                    true,
-                    false,
-                )],
+                columns: document.unwrap_or_default(),
                 rows,
             };
             // The completion counts source rows, not the single document.
@@ -1657,12 +1671,7 @@ impl Session {
             if self.feeds_insert && !fx.type_directive {
                 return Err(SqlError::new(6819, 16, 5, "The FOR XML clause is not allowed in a INSERT statement."));
             }
-            let xml = format_resultset_as_xml(sel, &rs, fx, &semantics)?;
-            let (name, sql_type) = if fx.type_directive {
-                ("", SqlType::Xml)
-            } else {
-                ("XML_F52E2B61-18A1-11d1-B105-00805F49916B", SqlType::NText)
-            };
+            let xml = format_resultset_as_xml(sel, &rs, fx, &semantics).map_err(&mut fail)?;
             // With TYPE the document is an ordinary value, NULL without rows.
             self.rowcount = if fx.type_directive { 1 } else { count as i32 };
             let rows = match xml {
@@ -1670,7 +1679,7 @@ impl Session {
                 None if fx.type_directive => vec![vec![SqlValue::Null]],
                 _ => Vec::new(),
             };
-            rs = ResultSet { columns: vec![ColumnMeta::new(name, sql_type, true, false)], rows };
+            rs = ResultSet { columns: document.unwrap_or_default(), rows };
         } else {
             if self.textsize < 2_147_483_647 {
                 let limit = self.textsize.max(0) as usize;
@@ -2493,7 +2502,7 @@ pub(super) fn failed_at_run_time(error: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
     matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
         || matches!(error.number, 220 | 229 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 281 | 289 | 295 | 296 | 512 | 515 | 517 | 535 | 537
-            | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169
+            | 544 | 545 | 550 | 2601 | 2627 | 2628 | 6522 | 8114 | 8115 | 8134 | 8152 | 8169
             | 3623 | 4199 | 8672 | 9400..=9499 | 9809 | 9810 | 9812 | 9818..=9820 | 9828 | 13607..=13609 | 13611 | 13622..=13624)
         || (matches!(error.number, 214 | 536) && error.is_raised_by_a_row())
         || (error.origin == ErrorOrigin::Dml && matches!(error.number, 547 | 16917 | 16929 | 16931..=16933 | 16947))

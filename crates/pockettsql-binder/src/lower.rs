@@ -111,6 +111,11 @@ pub fn sqlite_value_to_sql_value(
             ValueRef::Integer(i) => Ok(SqlValue::Binary(i.to_be_bytes().to_vec())),
             _ => Ok(SqlValue::Binary(Vec::new())),
         },
+        SqlType::HierarchyId => match val {
+            ValueRef::Blob(b) => Ok(SqlValue::Binary(b.to_vec())),
+            ValueRef::Text(t) => pockettsql_types::hierarchy::parse(storage_text(t, expected)?).map(SqlValue::Binary),
+            _ => Err(SqlError::conversion_failed("value", "hierarchyid")),
+        },
         SqlType::Date => {
             let s = match val {
                 ValueRef::Text(t) => storage_text(t, expected)?.to_string(),
@@ -202,7 +207,6 @@ pub fn sqlite_value_to_sql_value(
         | SqlType::Text | SqlType::NText
         | SqlType::Time(_)
         | SqlType::Xml
-        | SqlType::HierarchyId
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json

@@ -336,6 +336,15 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             }
             Ok(TdsWireType { page: None, type_id, max_len: 0xFFFF, precision: 0, scale: 0, is_plp: true, sql_type: SqlType::Xml })
         }
+        0xF0 => {
+            let _database = read_b_varchar(buf, pos)?;
+            let _schema = read_b_varchar(buf, pos)?;
+            let name = read_b_varchar(buf, pos)?;
+            let sql_type = [SqlType::HierarchyId, SqlType::Geometry, SqlType::Geography].into_iter()
+                .find(|ty| ty.sql_server_name().eq_ignore_ascii_case(&name))
+                .ok_or_else(|| SqlError::new(2715, 16, 3, format!("Column, parameter, or variable #1: Cannot find data type {name}.")))?;
+            Ok(TdsWireType { page: None, type_id, max_len: 0xFFFF, precision: 0, scale: 0, is_plp: true, sql_type })
+        }
         0x62 => {
             let max_len = read_u32(buf, pos)?;
             Ok(TdsWireType { page: None, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SqlVariant })
@@ -472,6 +481,10 @@ pub fn read_tds_type_value(
         0xF1 => match read_plp(buf, pos)? {
             None => Ok(SqlValue::Null),
             Some(b) => Ok(SqlValue::String(decode_utf16le(&b))),
+        },
+        0xF0 => match read_plp(buf, pos)? {
+            None => Ok(SqlValue::Null),
+            Some(bytes) => pockettsql_types::hierarchy::from_bytes(&bytes).map(SqlValue::Binary),
         },
         0x62 => {
             let total_len = read_u32(buf, pos)? as usize;

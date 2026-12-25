@@ -11,7 +11,7 @@ pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), Sql
     for col in columns {
         if matches!(
             col.sql_type,
-            SqlType::Geography | SqlType::Geometry | SqlType::HierarchyId
+            SqlType::Geography | SqlType::Geometry
         ) {
             return Err(SqlError::new(
                 13604,
@@ -119,6 +119,7 @@ impl Cell {
             | SqlValue::Int(_)
             | SqlValue::BigInt(_)
             | SqlValue::Decimal(_) => Self(value.to_display_string()),
+            SqlValue::Binary(bytes) if *ty == SqlType::HierarchyId => Self(quoted(&pockettsql_types::hierarchy::to_text(bytes)?)),
             SqlValue::Binary(bytes) => {
                 Self(serde_json::Value::String(base64_encode_bytes(bytes, false)).to_string())
             }

@@ -1141,7 +1141,12 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Print(expr) => {
-                let val = self.eval_expr_typed(expr, Some(&SqlType::NVarChar(None)))?;
+                let val = self.eval_expr_typed(expr, Some(&SqlType::NVarChar(None))).map_err(|mut e| {
+                    if e.number == 257 {
+                        e.message = e.message.replace("to nvarchar(max) is", "to nvarchar is");
+                    }
+                    e
+                })?;
                 let text = if val.is_null() { String::new() } else { val.to_display_string() };
                 outputs.push(ExecOutput::message(if text.is_empty() { " ".into() } else { text }));
                 Ok(FlowSignal::None)
@@ -1748,6 +1753,9 @@ impl Session {
             && *target != SqlType::SqlVariant
         {
             return Err(SqlError::implicit_variant(target.sql_server_name()));
+        }
+        if source.is_clr() && let Some(target) = expected && target.is_string() {
+            return Err(SqlError::implicit_conversion(source.sql_server_name(), "nvarchar"));
         }
         if let Some(target) = expected
             && target.is_string()

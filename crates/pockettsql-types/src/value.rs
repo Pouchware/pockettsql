@@ -168,6 +168,15 @@ impl SqlValue {
         }
     }
 
+    /// The value in the error of a duplicate key.
+    pub fn key_text(&self) -> String {
+        match self {
+            SqlValue::Null => "<NULL>".into(),
+            SqlValue::Binary(bytes) => format!("0x{}", hex_encode(bytes).to_ascii_lowercase()),
+            value => value.to_display_string(),
+        }
+    }
+
     pub fn to_display_string(&self) -> String {
         match self {
             SqlValue::Null => "NULL".into(),

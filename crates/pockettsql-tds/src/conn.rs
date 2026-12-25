@@ -1739,6 +1739,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
             ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => {
+                tx.enter_database();
                 encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
@@ -2022,6 +2023,7 @@ fn encode_traced(
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
             ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs) => {
+                tx.enter_database();
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
                     let start = buf.len();

@@ -396,6 +396,11 @@ impl SqlType {
         )
     }
 
+    /// A CLR type, whose values are stored in their binary form.
+    pub fn is_clr(&self) -> bool {
+        matches!(self, SqlType::HierarchyId)
+    }
+
     pub fn is_binary(&self) -> bool {
         matches!(
             self,

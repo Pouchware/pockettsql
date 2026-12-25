@@ -535,6 +535,7 @@ impl Session {
         } else {
             &plan.colmeta_wire
         };
+        pockettsql_types::hierarchy::enter_database(&self.current_db_cached);
         sink.on_columns_cached(&plan.columns, colmeta_slot);
         let cols = &plan.columns;
         let kinds = &plan.col_kinds;
@@ -3736,6 +3737,7 @@ impl Session {
         } else {
             &plan.colmeta_wire
         };
+        pockettsql_types::hierarchy::enter_database(&self.current_db_cached);
         sink.on_columns_cached(&plan.columns, wire_cache);
         let mut emitted = 0u64;
         for row in final_rows.drain(..) {

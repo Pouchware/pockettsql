@@ -47,12 +47,12 @@ struct InsertImages {
 }
 
 impl InsertImages {
-    fn new(meta: &TableMeta) -> Result<Self, SqlError> {
-        Self::for_target(meta, &sqlite_table_ref(&meta.physical_name))
+    fn new(session: &Session, meta: &TableMeta, insert: &InsertStmt) -> Result<Self, SqlError> {
+        Self::for_target(session, meta, &sqlite_table_ref(&meta.physical_name), insert)
     }
 
-    fn for_target(meta: &TableMeta, table: &str) -> Result<Self, SqlError> {
-        let fields = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ");
+    fn for_target(session: &Session, meta: &TableMeta, table: &str, insert: &InsertStmt) -> Result<Self, SqlError> {
+        let fields = session.image_columns(meta, &insert.output, "")?.join(", ");
         if meta.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
             let key = meta.storage_rowid()?;
             Ok(Self { returning: key.into(), lookup: Some(format!("SELECT {fields} FROM {table} WHERE {key}=?1")) })
@@ -877,7 +877,7 @@ impl Session {
             let mut full_rows = Vec::new();
             let mut written = 0i64;
             let mut skipped = 0i32;
-            let capture = meta_opt.as_ref().map(InsertImages::new).transpose()?;
+            let capture = meta_opt.as_ref().map(|meta| InsertImages::new(self, meta, ins)).transpose()?;
             let returning = if let Some(images) = &capture {
                 images.returning.clone()
             } else if let Some(pos) = identity {
@@ -978,7 +978,7 @@ impl Session {
             }
             return Ok(());
         };
-        let capture = InsertImages::for_target(&meta, &target_sql)?;
+        let capture = InsertImages::for_target(self, &meta, &target_sql, ins)?;
         let sql_with_ret = format!("{} RETURNING {}", bound.sql, capture.returning);
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params

@@ -550,14 +550,23 @@ fn lower_call_body(
     }
 
     // Fallback: `col.method(args)` or `t.col.method(args)` parsed as FunctionCall
-    if name.parts.len() >= 2 && is_known_type_method(&fn_upper) {
+    if name.parts.len() == 4 {
+        return Err(SqlError::new(344, 16, 1, format!(
+            "Remote function reference '{}' is not allowed, and the column name '{}' could not be found or is ambiguous.",
+            name.parts.join("."), name.parts[0])));
+    }
+    let on_node = || matches!(name.parts.as_slice(), [prefix @ .., column, _] if prefix.len() < 2
+        && resolve_scope_col(prefix.last().map(String::as_str), column, scope, ctx).is_ok_and(|c| c.sql_type == SqlType::HierarchyId));
+    if name.parts.len() >= 2 && (is_known_type_method(&fn_upper) || on_node()) {
         let mut col_parts = name.parts[..name.parts.len() - 1].to_vec();
         let target_expr = if col_parts.len() == 1 {
             Expr::Ident(col_parts.remove(0))
         } else {
             Expr::CompoundIdent(col_parts)
         };
-        if let Ok(target_be) = lower_method_target(&target_expr, ctx, scope) {
+        if let Ok(target_be) = lower_method_target(&target_expr, ctx, scope)
+            && (target_be.sql_type.is_clr() || matches!(target_be.sql_type, SqlType::Xml | SqlType::Geometry | SqlType::Geography | SqlType::Null | SqlType::UserDefined(_)))
+        {
             let arg_exprs: Vec<Expr> = args
                 .iter()
                 .filter_map(|a| match a {
@@ -608,6 +617,7 @@ fn lower_call_body(
     let mut first_type = SqlType::Null;
     let mut arg_is_raw = Vec::with_capacity(args.len());
     let mut nullable_argument = false;
+    let mut clr_in_concat = None;
     let mut nullable_iif_branch = false;
     let mut first_nullable = true;
     // Whether one of the values can be NULL, and the type of a leading constant.
@@ -692,6 +702,12 @@ fn lower_call_body(
                         "TRIM" => super::invalid_variant_argument(position, "Trim"),
                         _ => super::invalid_variant_argument(position, &fn_upper.to_ascii_lowercase()),
                     });
+                }
+                if be.sql_type.is_clr() && text {
+                    if !concat {
+                        return Err(super::invalid_argument(&be.sql_type, position, &fn_upper.to_ascii_lowercase()));
+                    }
+                    clr_in_concat.get_or_insert_with(|| be.sql_type.sql_server_name());
                 }
                 if !be.sql_type.is_comparable() {
                     check_large_argument(&fn_upper, position, &be.sql_type, text, distinct)?;
@@ -1387,6 +1403,9 @@ fn lower_call_body(
             });
             let coll = comparison_collation(operands, "concat", ctx)?;
             let unicode = arg_types.iter().any(super::is_unicode);
+            if let Some(name) = clr_in_concat {
+                return Err(SqlError::implicit_conversion(name, if unicode { "nvarchar" } else { "varchar" }));
+            }
             if arg_types.contains(&SqlType::SqlVariant) {
                 return Err(SqlError::implicit_variant(if unicode { "nvarchar" } else { "varchar" }));
             }

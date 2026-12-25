@@ -27,6 +27,7 @@ mod declaration;
 pub use declaration::{check_indexes, check_batch, check_own_columns, check_statement, refused_substitution};
 mod dependents;
 mod determinism;
+pub use determinism::is_persisted;
 mod foreign_keys;
 mod ignored_keys;
 mod keys;
@@ -1031,7 +1032,11 @@ fn build_column_sql_with_scope_named(
             Some(name) => format!("TEXT COLLATE {}", pockettsql_types::collation::comparison_name(name, &be.sql_type)),
             None => sql_type_to_sqlite_affinity(&be.sql_type).to_owned(),
         };
-        let storage = if col.persisted { "STORED" } else { "VIRTUAL" };
+        let (storage, expr_sql) = match col.persisted {
+            true => ("STORED", expr_sql),
+            false if is_pk => ("VIRTUAL", expr_sql),
+            false => ("VIRTUAL", pockettsql_catalog::functions::computed::unstored_expression(&col.name, &expr_sql)),
+        };
         let mut col_sql = format!(
             "{} {sqlite_ty} GENERATED ALWAYS AS ({expr_sql}) {storage}",
             sqlite_ident(&col.name)

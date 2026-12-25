@@ -139,7 +139,7 @@ pub(super) fn check_indexed<'a>(
     Ok(())
 }
 
-fn is_persisted(conn: &Connection, meta: &TableMeta, column: &str) -> Result<bool, SqlError> {
+pub fn is_persisted(conn: &Connection, meta: &TableMeta, column: &str) -> Result<bool, SqlError> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE AND hidden=3)",
         params![meta.physical_name, column], |r| r.get(0)).map_err(|e| SqlError::internal(e.to_string()))
 }

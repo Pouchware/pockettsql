@@ -260,6 +260,11 @@ impl SqlError {
         Self::new(208, 16, state, format!("Invalid object name '{name}'."))
     }
 
+    pub fn implicit_conversion(source: &str, target: &str) -> Self {
+        Self::new(257, 16, 3, format!(
+            "Implicit conversion from data type {source} to {target} is not allowed. Use the CONVERT function to run this query."))
+    }
+
     /// A sql_variant converts to another type only through CAST or CONVERT.
     pub fn implicit_variant(target: &str) -> Self {
         Self::new(257, 16, 3, format!("Implicit conversion from data type sql_variant to {target} is not allowed. Use the CONVERT function to run this query."))

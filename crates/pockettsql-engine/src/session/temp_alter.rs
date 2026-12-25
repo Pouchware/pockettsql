@@ -926,7 +926,7 @@ impl Session {
                     let mut parts = Vec::with_capacity(types.len());
                     for (i, ty) in types.iter().enumerate() {
                         let value = sqlite_value_to_sql_value(row.get_ref(i)?, ty).unwrap_or(SqlValue::Null);
-                        parts.push(if value.is_null() { "<NULL>".to_owned() } else { value.to_display_string() });
+                        parts.push(value.key_text());
                     }
                     Ok(parts.join(", "))
                 },

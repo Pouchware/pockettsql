@@ -5592,8 +5592,8 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24:
 - `sp_executesql` with an empty text ignores its arguments.
 - `geometry`, `geography` and `hierarchyid` are in the table of type pairs too (207 more pairs for each operation). They
   have no operators: 403, also with NULL. `hierarchyid` compares with character and binary values. A conversion to or
-  from another type is 529 if it is explicit, and 206 or 257 if it is not. The server sends these values with their CLR
-  type; here a client gets text (known difference).
+  from another type is 529 if it is explicit, and 206 or 257 if it is not. A client gets a `hierarchyid` with its CLR
+  type, and `geometry` and `geography` as text (known difference).
 - `CREATE TYPE … FROM` refuses `sysname`, `rowversion`, the CLR types and other alias types with 222, and `xml` with
   15226. The name of a type has at most a schema: 117. 218 and 222 roll back the transaction.
 - The options of `CREATE TABLE` are after `ON`, `TEXTIMAGE_ON` and `FILESTREAM_ON`. `WITH (…) ON …` is 156, and an
@@ -5674,8 +5674,8 @@ depends on the order of the additions (1); an error that the server reports twic
   removes it.
 - `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
 
-Known differences: `CAST` and `INSERT` accept a text that is not a valid `hierarchyid`, `geometry` or `geography`, where
-SQL Server gives 6522. The methods of `hierarchyid` give 50000 for it. JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
+Known differences: `CAST` and `INSERT` accept a text that is not a valid `geometry` or `geography`, where
+SQL Server gives 6522. JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
 and not 2.
 
 ## Constants of a statement
@@ -6106,6 +6106,34 @@ These differences are left, and need an expression that fails for some row:
   WHERE q.id<>2` divides by zero here if row 2 has `x` 0.
 - `COUNT(*)` of a CTE, a derived table with DISTINCT, and an inline function
   with TOP that takes a column of an outer query compute all their columns.
+
+A write does not compute a computed column that is not `PERSISTED`, unless an
+index, `OUTPUT` or a trigger reads it. `INSERT q VALUES(0)` is valid for
+`d AS 10/i`, and only a query that reads `d` gives 8134. SQLite computes such a
+column for each row that it writes, so its expression first asks
+`tsql_is_read` whether a running statement names the column. A trigger that
+reads the column fails before it runs; on the server it fails at the query
+that reads it, after the column names. An index that only has the column in
+`INCLUDE` does not check its values here. `CHECK` on such a column gives 1764.
+
+## hierarchyid
+
+A value is stored and sent as the bytes of SQL Server, and is compared byte by
+byte. `crates/pockettsql-types/src/hierarchy.rs` describes the code of a node.
+More than 1,800 recorded answers cover the conversions, methods and errors:
+
+- An invalid text gives 6522 with the .NET message. The batch and the
+  transaction go on. The state is 2, and 1 for a text that a write converts.
+- A binary value is refused at once only if its last byte is zero. Other
+  damaged values can be stored and compared, and fail in the methods.
+- The names of methods are case-sensitive (6506), a missing argument is 174,
+  and a method without parentheses is 6592.
+- FOR JSON and FOR XML show the text, and `JSON_OBJECT` an empty XML element.
+- A value that an earlier version stored as text is still read.
+
+Known differences, only for damaged binary values: the list of .NET methods in
+the message can be shorter or longer (`0x50.ToString()`), and
+`GetAncestor` can return a node where the server finds the damage.
 
 ## Triggers that call each other
 

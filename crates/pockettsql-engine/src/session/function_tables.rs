@@ -249,10 +249,7 @@ impl FunctionTable {
 
     fn duplicate(&self, key: &Key, row: &[SqlValue]) -> SqlError {
         let kind = if key.primary { "PRIMARY" } else { "UNIQUE" };
-        let values: Vec<String> = key.columns.iter().map(|&c| match &row[c] {
-            SqlValue::Null => "<NULL>".to_owned(),
-            value => value.to_display_string(),
-        }).collect();
+        let values: Vec<String> = key.columns.iter().map(|&c| row[c].key_text()).collect();
         SqlError::unique_violation(format!(
             "Violation of {kind} KEY constraint '{}'. Cannot insert duplicate key in object 'dbo.{}'. The duplicate key value is ({}).",
             key.name, self.name, values.join(", ")))

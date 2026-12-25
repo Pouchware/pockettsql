@@ -912,7 +912,9 @@ pub(super) fn extract_col_exprs_for_select_assign(
             target,
             method,
             args,
+            call,
         } => Expr::MethodCall {
+            call: *call,
             target: Box::new(extract_col_exprs_for_select_assign(target, assigned, col_proj)),
             method: method.clone(),
             args: args

@@ -405,6 +405,7 @@ impl<'a> Parser<'a> {
                 if self.check_tok(&TokenKind::LParen) {
                     let args = self.parse_paren_expr_list()?;
                     expr = Expr::MethodCall {
+                        call: true,
                         target: Box::new(expr),
                         method,
                         args,
@@ -417,6 +418,7 @@ impl<'a> Parser<'a> {
                             Expr::CompoundIdent(parts)
                         }
                         other => Expr::MethodCall {
+                            call: false,
                             target: Box::new(other),
                             method,
                             args: Vec::new(),

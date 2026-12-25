@@ -109,6 +109,7 @@ use pockettsql_engine::session::transaction_events::{Change, Trace};
 pub(crate) struct Notifications {
     active: bool,
     collation: Option<&'static pockettsql_types::CollationInfo>,
+    database: String,
     events: std::iter::Peekable<std::vec::IntoIter<(usize, Change, [u8; 8])>>,
 }
 
@@ -123,12 +124,17 @@ impl From<Trace> for Notifications {
         Self {
             active: trace.initially_active,
             collation: trace.collation,
+            database: trace.database,
             events: trace.events.into_iter().peekable(),
         }
     }
 }
 
 impl Notifications {
+    pub fn enter_database(&self) {
+        pockettsql_types::hierarchy::enter_database(&self.database);
+    }
+
     /// Output parameters and variants have the collation of the database.
     pub fn enter_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
         pockettsql_types::collation::DatabaseCollation::enter(

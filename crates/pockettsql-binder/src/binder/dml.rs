@@ -1152,7 +1152,7 @@ pub(crate) fn assignment_sql(
         return Err(SqlError::implicit_variant(col_type.sql_server_name()));
     }
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
-        || (matches!(col_type, SqlType::UniqueIdentifier | SqlType::Xml) && source != col_type)
+        || ((matches!(col_type, SqlType::UniqueIdentifier | SqlType::Xml) || col_type.is_clr()) && source != col_type)
         || (col_type.is_string() && source.renders_as_text())
         || (matches!(col_type, SqlType::Binary(_) | SqlType::VarBinary(_))
             && pockettsql_types::convert::applies(source, col_type))

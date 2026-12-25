@@ -36,6 +36,7 @@ mod json_path;
 mod json_vector;
 pub use json_vector::base64_encode_bytes;
 mod series;
+pub mod computed;
 mod string_convert;
 mod system;
 mod system_objects;
@@ -293,6 +294,7 @@ pub fn register_sqlite_extensions(
     datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
     string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;
     system::register_system_udfs(conn, Arc::clone(&runtime))?;
+    computed::register(conn)?;
     checksum::register(conn)?;
     bits::register(conn)?;
     json_vector::register_json_format_udfs(conn, Arc::clone(&runtime))?;

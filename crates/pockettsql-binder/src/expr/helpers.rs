@@ -169,6 +169,9 @@ pub(super) fn lower_method_call(
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);
     }
+    if target_be.sql_type == SqlType::HierarchyId {
+        node_arguments(method, &mut arg_be)?;
+    }
 
     match m_up.as_str() {
         "TOSTRING" => {
@@ -417,6 +420,39 @@ pub(super) fn lower_method_call(
     }
 }
 
+/// Check a method of `hierarchyid` and give its arguments their types.
+/// A node has methods only.
+pub(super) fn check_property(ty: &SqlType, name: &str) -> Result<(), SqlError> {
+    if *ty != SqlType::HierarchyId {
+        return Ok(());
+    }
+    Err(SqlError::new(6592, 16, 3, format!(
+        "Could not find property or field '{name}' for type 'Microsoft.SqlServer.Types.SqlHierarchyId' in assembly 'Microsoft.SqlServer.Types'.")))
+}
+
+fn node_arguments(method: &str, args: &mut [BoundExpr]) -> Result<(), SqlError> {
+    // The names of methods are case-sensitive.
+    let types: &[SqlType] = match method {
+        "ToString" | "GetLevel" => &[],
+        "GetAncestor" => &[SqlType::Int],
+        "IsDescendantOf" => &[SqlType::HierarchyId],
+        "GetDescendant" | "GetReparentedValue" => &[SqlType::HierarchyId, SqlType::HierarchyId],
+        _ => return Err(SqlError::new(6506, 16, 10, format!(
+            "Could not find method '{method}' for type 'Microsoft.SqlServer.Types.SqlHierarchyId' in assembly 'Microsoft.SqlServer.Types'"))),
+    };
+    if args.len() != types.len() {
+        return Err(SqlError::new(174, 15, 1, format!("The {method} function requires {} argument(s).", types.len())));
+    }
+    for (arg, ty) in args.iter_mut().zip(types) {
+        if arg.sql_type != *ty && arg.sql_type != SqlType::Null {
+            arg.sql_type.validate_assignment_pair(ty)?;
+            arg.sql = convert_sql(std::mem::take(&mut arg.sql), &arg.sql_type, ty);
+            arg.sql_type = ty.clone();
+        }
+    }
+    Ok(())
+}
+
 const SPATIAL_METHODS: &[&str] = &[
     "STGeomFromText", "STPointFromText", "STLineFromText", "STPolyFromText", "STMPointFromText", "STMLineFromText",
     "STMPolyFromText", "STGeomCollFromText", "STGeomFromWKB", "STPointFromWKB", "STLineFromWKB", "STPolyFromWKB",
@@ -454,6 +490,12 @@ pub(super) fn lower_static_method_call(
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);
     }
+    if t_up == "HIERARCHYID" {
+        let count = usize::from(method == "Parse");
+        if arg_be.len() != count {
+            return Err(SqlError::new(174, 15, 1, format!("The {method} function requires {count} argument(s).")));
+        }
+    }
 
     match (t_up.as_str(), m_up.as_str()) {
         ("HIERARCHYID", "GETROOT") => Ok(BoundExpr {
@@ -462,7 +504,7 @@ pub(super) fn lower_static_method_call(
             nullable: false,
         }),
         ("HIERARCHYID", "PARSE") if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_hid_parse({})", arg_be[0].sql),
+            sql: convert_sql(arg_be[0].sql.clone(), &arg_be[0].sql_type.implicit_text_input(), &SqlType::HierarchyId),
             sql_type: SqlType::HierarchyId,
             nullable: arg_be[0].nullable,
         }),
@@ -834,6 +876,9 @@ fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlTy
     }
     if (cur == SqlType::UniqueIdentifier && next.is_string()) || (cur.is_string() && *next == SqlType::UniqueIdentifier) {
         return SqlType::UniqueIdentifier;
+    }
+    if let Some(ty) = [&cur, next].into_iter().find(|ty| ty.is_clr()) {
+        return ty.clone();
     }
     // A bit takes the precision of a decimal, even when 1 does not fit.
     match (&cur, next) {

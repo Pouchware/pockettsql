@@ -172,10 +172,10 @@ impl<'a> Target<'a> {
     }
 
     /// The key and the values of a row.
-    fn projection(&self) -> Result<String, SqlError> {
+    fn projection(&self, sess: &Session) -> Result<String, SqlError> {
         let alias = sqlite_ident(self.alias);
         let mut list = vec![format!("{alias}.{}", self.table.storage_rowid()?)];
-        list.extend(self.table.columns.iter().map(|c| format!("{alias}.{}", sqlite_ident(&c.name))));
+        list.extend(sess.merge_images.iter().map(|c| if c == "NULL" { c.clone() } else { format!("{alias}.{c}") }));
         if let Some(capture) = &self.capture {
             list.extend((0..self.computed.len()).map(|i| format!("{capture}.c{i}")));
         }
@@ -217,7 +217,7 @@ impl<'a> Target<'a> {
     }
 
     fn rows(&self, sess: &Session, filter: &str, params: &[SqlValue]) -> Result<Vec<(i64, Vec<SqlValue>)>, SqlError> {
-        let sql = format!("SELECT {} FROM {}{filter}", self.projection()?, self.from()?);
+        let sql = format!("SELECT {} FROM {}{filter}", self.projection(sess)?, self.from()?);
         query_rows(sess, &sql, params, &self.types())
     }
 }
@@ -288,7 +288,11 @@ pub fn execute_merge(
     // The dispatcher establishes the statement savepoint before source reads.
     let source = read_source(sess, m)?;
     let target = Target::new(sess, tgt_meta, &tgt_alias, planned)?;
-    execute_merge_inner(sess, m, &target, &source, outputs)?;
+    let images = sess.image_columns(tgt_meta, m, "")?;
+    let outer = std::mem::replace(&mut sess.merge_images, images);
+    let result = execute_merge_inner(sess, m, &target, &source, outputs);
+    sess.merge_images = outer;
+    result?;
     target.drop_capture(sess)
 }
 
@@ -392,7 +396,7 @@ fn execute_merge_inner(
         let mut predicates = pockettsql_binder::binder::collect_rls_predicates(&policies, &target_scope, &mut ctx)?;
         predicates.push(format!("({})", b_on.sql));
         let match_sql = format!("WITH {source_cte} SELECT {} FROM {} INNER JOIN {SOURCE_ROW} ON ({})",
-            target.projection()?, target.from()?, predicates.join(" AND "));
+            target.projection(sess)?, target.from()?, predicates.join(" AND "));
         let matched = query_rows(sess, &match_sql, &ctx.params, &target.types())?;
 
         if !matched.is_empty() {
@@ -1005,14 +1009,9 @@ fn apply_merge_update(
         })?;
 
     // Read back updated row (captures ROWVERSION / triggers too)
-    let tgt_col_list: Vec<String> = tgt_meta
-        .columns
-        .iter()
-        .map(|c| sqlite_ident(&c.name))
-        .collect();
     let read_sql = format!(
         "SELECT {key}, {} FROM {} WHERE {key} = ?1",
-        tgt_col_list.join(", "),
+        sess.merge_images.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;
@@ -1127,14 +1126,9 @@ fn apply_merge_insert(
         })?;
     let rowid = sess.conn().last_insert_rowid();
 
-    let tgt_col_list: Vec<String> = tgt_meta
-        .columns
-        .iter()
-        .map(|c| sqlite_ident(&c.name))
-        .collect();
     let read_sql = format!(
         "SELECT {key}, {} FROM {} WHERE {key} = ?1",
-        tgt_col_list.join(", "),
+        sess.merge_images.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;

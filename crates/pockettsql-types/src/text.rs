@@ -12,7 +12,7 @@ pub const NO_STYLE: i64 = i64::MIN;
 impl SqlType {
     /// Types whose character form is not their canonical storage string.
     pub fn renders_as_text(&self) -> bool {
-        self.is_numeric() || self.is_datetime() || *self == Self::UniqueIdentifier
+        self.is_numeric() || self.is_datetime() || self.is_clr() || *self == Self::UniqueIdentifier
     }
 }
 
@@ -25,6 +25,9 @@ pub fn serialized(value: &SqlValue, source: &SqlType) -> Result<String, SqlError
 /// Convert `value` of type `source` to the character type `target`.
 pub fn convert(value: &SqlValue, source: &SqlType, style: i64, target: &SqlType) -> Result<String, SqlError> {
     let unicode = matches!(target, SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NText);
+    if source.is_clr() {
+        return crate::hierarchy::convert(value, source, target).map(|text| text.to_display_string());
+    }
     let mut text = render(value, source, style, unicode)?;
     let (width, fixed) = match target {
         SqlType::Char(n) | SqlType::NChar(n) => (usize::from(*n), true),

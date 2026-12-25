@@ -240,6 +240,7 @@ fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, 
             SqlType::SqlVariant => *source != SqlType::Null,
             SqlType::UniqueIdentifier | SqlType::Char(_) | SqlType::NChar(_) => source.is_string(),
             SqlType::Money | SqlType::SmallMoney => source.is_integer() || source.is_string(),
+            ty if ty.is_clr() => source.is_string(),
             ty if ty.is_datetime() => source.is_string() || source.is_numeric() || *source == SqlType::DateTime,
             ty => *source == SqlType::Bit && bits && exact(ty),
         };
@@ -316,6 +317,14 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
         for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
             v.sql = convert_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
             v.sql_type = ty.clone();
+        }
+    }
+
+    if let Some(ty) = values.iter().map(|v| &v.sql_type).find(|ty| ty.is_clr()).cloned() {
+        for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
+            v.sql = convert_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
+            v.sql_type = ty.clone();
+            v.nullable = true;
         }
     }
 
@@ -491,7 +500,7 @@ impl BoundExpr {
     }
 
     pub(crate) fn implicit_text(self) -> Self {
-        if !self.sql_type.renders_as_text() {
+        if !self.sql_type.renders_as_text() || self.sql_type.is_clr() {
             return self;
         }
         let ty = self.sql_type.implicit_text_input();
@@ -515,7 +524,7 @@ pub(crate) fn convert_sql(sql: String, source: &SqlType, target: &SqlType) -> St
 
 pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
     // Integers of any width share one storage form.
-    let plain = source == target || (source.is_integer() && target.is_integer());
+    let plain = source == target && !source.is_clr() || (source.is_integer() && target.is_integer());
     if (target.is_string() && (source.renders_as_text() || *source == SqlType::SqlVariant))
         || (!plain && pockettsql_types::convert::applies(source, target))
         || (!plain && target.is_datetime() && !(*source == SqlType::Date && matches!(target, SqlType::DateTime2(_))) && (source.is_datetime() || source.is_string()))
@@ -524,6 +533,14 @@ pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
         return format!(", '~{}'", source.serialize_spec());
     }
     conversion_hint(source, target).to_owned()
+}
+
+/// JSON_OBJECT and JSON_ARRAY write a node as an empty XML element.
+fn json_value(value: BoundExpr) -> String {
+    if value.sql_type == SqlType::HierarchyId {
+        return format!("CASE WHEN ({}) IS NOT NULL THEN '{}' END", value.sql, pockettsql_types::hierarchy::JSON_ELEMENT);
+    }
+    value.sql
 }
 
 fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
@@ -580,6 +597,9 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
     }
     if *target == SqlType::UniqueIdentifier && source.is_string() {
         return format!("tsql_convert('UNIQUEIDENTIFIER', {sql}, 0, 0{})", conversion_source(source, target));
+    }
+    if target.is_clr() && source.is_string() {
+        return convert_sql(sql, source, target);
     }
     if *target == SqlType::Xml && source.is_string() {
         return format!("tsql_convert('XML', {sql}, 0, 0{})", conversion_source(source, target));
@@ -827,6 +847,10 @@ fn lower_value(
                     *identity = col.is_identity;
                     Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
                 },
+                Err(e) if parts.len() >= 2 && matches!(e.number, 207 | 4104)
+                    && let [prefix @ .., column, _] = parts.as_slice()
+                    && let Ok(target) = resolve_scope_col(prefix.last().map(String::as_str), column, scope, ctx)
+                    && target.sql_type == SqlType::HierarchyId => Err(check_property(&target.sql_type, col_name).err().unwrap_or(e)),
                 Err(_orig_err)
                     if parts.len() >= 2
                         && matches!(
@@ -1182,13 +1206,6 @@ fn lower_value(
                             "(({}) {} ({}) COLLATE DateTimeOffset_UTC)",
                             l.sql, eff_sym, r.sql
                         )
-                    } else if matches!(l.sql_type, SqlType::HierarchyId)
-                        || matches!(r.sql_type, SqlType::HierarchyId)
-                    {
-                        format!(
-                            "(({}) {} ({}) COLLATE TSQL_HIERARCHYID)",
-                            l.sql, eff_sym, r.sql
-                        )
                     } else if matches!(
                         l.sql_type,
                         SqlType::Binary(_) | SqlType::VarBinary(_)
@@ -1307,7 +1324,7 @@ fn lower_value(
                 let is_raw = matches!(v_be.sql_type, SqlType::Json)
                     || matches!(v, Expr::JsonObject { .. } | Expr::JsonArray { .. })
                     || matches!(v, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
-                fn_args.push(v_be.sql);
+                fn_args.push(json_value(v_be));
                 fn_args.push(if is_raw { "1" } else { "0" }.to_string());
             }
             Ok(BoundExpr {
@@ -1326,7 +1343,7 @@ fn lower_value(
                 let is_raw = matches!(b.sql_type, SqlType::Json)
                     || matches!(item, Expr::JsonObject { .. } | Expr::JsonArray { .. })
                     || matches!(item, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
-                fn_args.push(b.sql);
+                fn_args.push(json_value(b));
                 fn_args.push(if is_raw { "1" } else { "0" }.to_string());
             }
             Ok(BoundExpr {
@@ -1505,7 +1522,7 @@ fn lower_value(
             let lhs = lower_expr(expr, ctx, scope)?.text_argument();
             let pat = lower_expr(pattern, ctx, scope)?.text_argument();
             for (position, side) in [&lhs, &pat].into_iter().enumerate() {
-                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml | SqlType::Geometry | SqlType::Geography) {
+                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml | SqlType::Geometry | SqlType::Geography) || side.sql_type.is_clr() {
                     return Err(invalid_argument(&side.sql_type, position, "like"));
                 }
             }
@@ -1797,8 +1814,12 @@ fn lower_value(
             target,
             method,
             args,
+            call,
         } => {
             let target_be = lower_method_target(target, ctx, scope)?;
+            if !call {
+                check_property(&target_be.sql_type, method)?;
+            }
             lower_method_call(target, target_be, method, args, ctx, scope)
         }
         Expr::StaticMethodCall {

@@ -11,8 +11,11 @@ const TICKS_PER_DAY: i64 = 25_920_000;
 pub fn applies(source: &SqlType, target: &SqlType) -> bool {
     let legacy = |ty: &SqlType| matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
     let binary = |ty: &SqlType| matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_));
+    if target.is_clr() {
+        return is_text(source) || binary(source) || source == target;
+    }
     if binary(target) {
-        return source.is_numeric() || source.is_datetime() || *source == SqlType::UniqueIdentifier;
+        return source.is_clr() || source.is_numeric() || source.is_datetime() || *source == SqlType::UniqueIdentifier;
     }
     if binary(source) && (target.is_datetime() || *target == SqlType::UniqueIdentifier) {
         return true;
@@ -83,6 +86,9 @@ enum Number {
 pub fn convert(value: &SqlValue, source: &SqlType, target: &SqlType, round_abort: bool) -> Result<SqlValue, SqlError> {
     if value.is_null() {
         return Ok(SqlValue::Null);
+    }
+    if target.is_clr() || source.is_clr() {
+        return crate::hierarchy::convert(value, source, target);
     }
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return crate::binary::to_binary(value, source, target);

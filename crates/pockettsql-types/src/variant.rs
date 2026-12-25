@@ -78,9 +78,7 @@ pub fn validate_source(ty: &SqlType, explicit: bool) -> Result<(), crate::SqlErr
         SqlType::NVarChar(None) => "nvarchar(max)",
         SqlType::VarBinary(None) => "varbinary(max)",
         SqlType::Xml => "xml",
-        SqlType::HierarchyId => "master.sys.hierarchyid",
-        SqlType::Geography => "master.sys.geography",
-        SqlType::Geometry => "master.sys.geometry",
+        SqlType::HierarchyId | SqlType::Geography | SqlType::Geometry => &crate::hierarchy::full_name(ty),
         _ => return Ok(()),
     };
     Err(if explicit {

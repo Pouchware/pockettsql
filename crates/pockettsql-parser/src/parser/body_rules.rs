@@ -207,6 +207,9 @@ impl Parser<'_> {
             parts.remove(0);
         }
         let type_name = parts.join(".");
+        if self.check_kw("NULL") {
+            return Err(self.unexpected());
+        }
         let method = self.parse_identifier()?;
         let class = match type_name.to_ascii_uppercase().as_str() {
             "GEOMETRY" => "SqlGeometry",

@@ -675,8 +675,6 @@ fn lower_select(
             let word = crate::expr::unicode_order_suffix(&be.sql_type, order_collation);
             let coll = if !word.is_empty() {
                 word.as_str()
-            } else if matches!(be.sql_type, SqlType::HierarchyId) {
-                " COLLATE TSQL_HIERARCHYID"
             } else if be.sql_type.is_string() && !crate::expr::computes_text(order_expr) && !matches!(o.expr,
                 Expr::Collate { .. } | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
             ) {
@@ -843,7 +841,7 @@ fn normalize_set_operand(
     // Computed values of these types have no declared collation to compare by.
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
         matches!(dst.sql_type, SqlType::SqlVariant | SqlType::DateTimeOffset(_)) || src.sql_type != dst.sql_type && (
-            matches!(dst.sql_type, SqlType::Xml | SqlType::UniqueIdentifier)
+            matches!(dst.sql_type, SqlType::Xml | SqlType::UniqueIdentifier) || dst.sql_type.is_clr()
                 || (matches!(dst.sql_type, SqlType::Char(_) | SqlType::NChar(_)) && src.sql_type.is_string())
                 || dst.sql_type.common_temporal(&src.sql_type).is_some()
                 || (dst.sql_type.is_datetime() && src.sql_type.is_numeric())
@@ -2378,7 +2376,9 @@ pub(crate) fn lower_for_xml_scalar(
 
 // FOR XML and FOR JSON render dates, floats and money in their own style.
 fn serialized_cell(ty: &SqlType, cell: &str) -> String {
-    if ty.is_datetime() || matches!(ty, SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) {
+    if *ty == SqlType::HierarchyId {
+        format!("tsql_hid_to_string({cell})")
+    } else if ty.is_datetime() || matches!(ty, SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) {
         format!("tsql_convert('NVARCHAR(MAX)', {cell}, 0, 0, '^{}')", ty.serialize_spec())
     } else {
         format!("tsql_display_cell({cell})")

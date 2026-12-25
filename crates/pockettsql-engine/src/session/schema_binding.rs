@@ -250,7 +250,7 @@ impl Session {
         for (i, column) in bound.columns.iter().enumerate().take(keys.len()) {
             let value = row.get_ref(i).map_err(|e| self.map_sqlite_err(e))
                 .and_then(|value| sqlite_value_to_sql_value(value, &column.sql_type))?;
-            values.push(if value.is_null() { "<NULL>".to_owned() } else { value.to_display_string() });
+            values.push(value.key_text());
         }
         let (object, value) = (format!("{}.{}", view.schema_name, view.name), values.join(", "));
         Err(if number == 1505 {

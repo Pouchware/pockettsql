@@ -51,7 +51,7 @@ pub fn shown(ty: &SqlType) -> &'static str {
 /// The name in the error of an explicit conversion.
 fn full(ty: &SqlType) -> String {
     match ty {
-        SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => format!("master.sys.{}", shown(ty)),
+        SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => crate::hierarchy::full_name(ty),
         _ => shown(ty).to_owned(),
     }
 }

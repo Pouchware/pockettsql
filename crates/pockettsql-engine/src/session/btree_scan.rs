@@ -7,6 +7,7 @@
 //! overflow into needed columns, concurrent `-shm` header transition) cleanly returns `None`
 //! so the caller falls back to the VDBE `__pql_raw_agg` path.
 
+#[cfg(unix)]
 use pockettsql_types::collation::Name;
 use std::path::Path;
 

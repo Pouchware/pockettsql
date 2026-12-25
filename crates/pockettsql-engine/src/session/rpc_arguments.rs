@@ -126,7 +126,7 @@ pub(super) fn bind<'d, 'a, D, A>(
                     .trim_start_matches('@')
                     .same_name(clean)
             };
-            if declarations.get(index).is_some_and(&matches) {
+            if declarations.get(index).is_some_and(matches) {
                 index
             } else {
                 let Some(position) = declarations.iter().position(matches) else {

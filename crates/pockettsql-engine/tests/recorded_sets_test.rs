@@ -333,3 +333,68 @@ fn sql_server_2022_pass2_parity_rules() {
 fn sequences_metadata_and_ddl() {
     replay(include_str!("recorded/sequences_metadata_ddl.jsonl"));
 }
+
+#[test]
+fn froid_inlining_and_structural_unread_columns() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    engine.open_session("master", "sa").unwrap().execute_batch("CREATE DATABASE froid_u").unwrap();
+    let mut s = engine.open_session("froid_u", "sa").unwrap();
+
+    // Setup tables and functions
+    s.execute_batch(
+        "CREATE TABLE a(id int, x int); INSERT a VALUES(1,2),(2,0),(3,NULL);
+         CREATE TABLE b(id int, x int); INSERT b VALUES(1,1),(2,3);",
+    ).unwrap();
+    s.execute_batch("CREATE FUNCTION f_top(@p int) RETURNS TABLE AS RETURN SELECT TOP 1 id, 10/x z FROM a WHERE id=@p ORDER BY id").unwrap();
+    s.execute_batch("CREATE FUNCTION f_top_outer(@p int) RETURNS TABLE AS RETURN SELECT TOP 1 id, 10/@p z FROM a ORDER BY id").unwrap();
+    s.execute_batch("CREATE FUNCTION f_bad(@n int) RETURNS int AS BEGIN DECLARE @r int SELECT @r=a FROM nosuch RETURN @r END").unwrap();
+    s.execute_batch("CREATE FUNCTION f_ea(@n int) RETURNS int WITH EXECUTE AS OWNER AS BEGIN DECLARE @r int SELECT @r=a FROM nosuch RETURN @r END").unwrap();
+
+    // 1. Unread column pruning: CTE COUNT(*), same-name alias, derived table, DISTINCT preservation, inline TVF with TOP
+    assert_eq!(answer(&mut s, "WITH c AS (SELECT id, 10/x z FROM a) SELECT COUNT(*) FROM c"), vec!["ROW 3", "DONE 1"]);
+    assert_eq!(answer(&mut s, "WITH c AS (SELECT id, 10/x x FROM a) SELECT COUNT(*) FROM c"), vec!["ROW 3", "DONE 1"]);
+    assert_eq!(answer(&mut s, "WITH c AS (SELECT id, 10/x z FROM a) SELECT id FROM c ORDER BY id"), vec!["ROW 1", "ROW 2", "ROW 3", "DONE 3"]);
+    assert_eq!(answer(&mut s, "WITH c AS (SELECT DISTINCT id, 10/x z FROM a) SELECT COUNT(*) FROM c"), vec!["ERR 8134/16/1 Divide by zero error encountered."]);
+    assert_eq!(answer(&mut s, "SELECT COUNT(*) FROM (SELECT DISTINCT id FROM (SELECT id, 10/x z FROM a) d) q"), vec!["ROW 3", "DONE 1"]);
+    assert_eq!(answer(&mut s, "SELECT COUNT(*) FROM (SELECT DISTINCT id, 10/x z FROM a) q"), vec!["ERR 8134/16/1 Divide by zero error encountered."]);
+    assert_eq!(answer(&mut s, "SELECT COUNT(*) FROM (SELECT id, 10/x z FROM a) q"), vec!["ROW 3", "DONE 1"]);
+    assert_eq!(answer(&mut s, "SELECT b.id FROM b CROSS APPLY f_top(b.id) q ORDER BY b.id"), vec!["ROW 1", "ROW 2", "DONE 2"]);
+    assert_eq!(answer(&mut s, "SELECT b.id FROM b OUTER APPLY f_top(b.id) q ORDER BY b.id"), vec!["ROW 1", "ROW 2", "DONE 2"]);
+    assert_eq!(answer(&mut s, "SELECT a.id FROM a CROSS APPLY f_top_outer(a.x) q ORDER BY a.id"), vec!["ROW 1", "ROW 2", "ROW 3", "DONE 3"]);
+
+    // 2. Froid scalar UDF inlining pre-pass respects TSQL_SCALAR_UDF_INLINING and compat level
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_ea(1)"),
+        vec!["ERR 208/16/1 Invalid object name 'nosuch'."]
+    );
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_bad(1)"),
+        vec![
+            "ERR 208/16/1 Invalid object name 'nosuch'.",
+            "ERR 208/16/1 Invalid object name 'nosuch'.",
+        ]
+    );
+    s.execute_batch("ALTER DATABASE SCOPED CONFIGURATION SET TSQL_SCALAR_UDF_INLINING = OFF").unwrap();
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_bad(1)"),
+        vec!["ERR 208/16/1 Invalid object name 'nosuch'."]
+    );
+    s.execute_batch("ALTER DATABASE SCOPED CONFIGURATION SET TSQL_SCALAR_UDF_INLINING = ON").unwrap();
+    s.execute_batch("ALTER DATABASE froid_u SET COMPATIBILITY_LEVEL = 140").unwrap();
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_bad(1)"),
+        vec!["ERR 208/16/1 Invalid object name 'nosuch'."]
+    );
+    s.execute_batch("ALTER DATABASE froid_u SET COMPATIBILITY_LEVEL = 160").unwrap();
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_ea(1)"),
+        vec!["ERR 208/16/1 Invalid object name 'nosuch'."]
+    );
+    assert_eq!(
+        answer(&mut s, "SELECT dbo.f_bad(1)"),
+        vec![
+            "ERR 208/16/1 Invalid object name 'nosuch'.",
+            "ERR 208/16/1 Invalid object name 'nosuch'.",
+        ]
+    );
+}

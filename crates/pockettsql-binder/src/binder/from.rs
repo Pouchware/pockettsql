@@ -237,6 +237,19 @@ fn lower_apply_derived(
             ctx,
         ));
     }
+    if ctx.late.is_some()
+        && columns.is_empty()
+        && let Some(branches) = union_all_one_row(query)
+        && let Some(deferred) = lower_apply_union_all_late(&branches, alias, ctx, outer_scope)?
+    {
+        return Ok(deferred);
+    }
+    if ctx.late.is_some()
+        && columns.is_empty()
+        && is_scalar_agg_apply(query, alias, outer_scope)
+    {
+        return lower_apply_scalar_agg_late(query, alias, ctx, outer_scope);
+    }
     let single = matches!(query.body, SetExpr::Query(_));
     ctx.startup.unread = single;
     ctx.applies = true;
@@ -300,6 +313,256 @@ fn one_row(query: &SelectStmt) -> Option<Vec<&Expr>> {
         SelectItem::Expr { expr, .. } if plain && crate::expr::is_repeatable(expr) && !super::grouping::has_aggregate(&mut expr.clone()) => Some(expr),
         _ => None,
     }).collect()
+}
+
+/// Flatten a `UNION ALL` of single-row no-`FROM` `SELECT` branches whose
+/// expressions can be deferred past outer `ORDER BY`/`TOP`.
+fn union_all_one_row(query: &SelectStmt) -> Option<Vec<&QuerySpec>> {
+    if !query.ctes.is_empty()
+        || !query.order_by.is_empty()
+        || query.offset.is_some()
+        || query.for_json.is_some()
+        || query.for_xml.is_some()
+    {
+        return None;
+    }
+    fn collect<'a>(expr: &'a SetExpr, out: &mut Vec<&'a QuerySpec>) -> bool {
+        match expr {
+            SetExpr::Query(q) => {
+                let plain = q.from.is_empty()
+                    && q.where_clause.is_none()
+                    && q.top.is_none()
+                    && !q.distinct
+                    && q.group_by.is_empty()
+                    && q.group_by_sets.is_none()
+                    && q.having.is_none();
+                if !plain {
+                    return false;
+                }
+                let ok = q.projection.iter().all(|item| matches!(
+                    item,
+                    SelectItem::Expr { expr, .. }
+                        if crate::expr::is_repeatable(expr)
+                            && !expr.has_query()
+                            && !super::grouping::has_aggregate(&mut expr.clone())
+                ));
+                if !ok {
+                    return false;
+                }
+                out.push(q);
+                true
+            }
+            SetExpr::SetOp { op: SetOp::Union, all: true, left, right } => {
+                collect(left, out) && collect(right, out)
+            }
+            _ => false,
+        }
+    }
+    let mut branches = Vec::new();
+    if !collect(&query.body, &mut branches) || branches.len() < 2 {
+        return None;
+    }
+    let width = branches[0].projection.len();
+    if width == 0 || branches.iter().any(|q| q.projection.len() != width) {
+        return None;
+    }
+    Some(branches)
+}
+
+fn lower_apply_union_all_late(
+    branches: &[&QuerySpec],
+    alias: &str,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<Option<(String, Vec<ScopeColumn>)>, SqlError> {
+    let param_mark = ctx.params.len();
+    let width = branches[0].projection.len();
+    let mut lowered_rows: Vec<Vec<(String, SqlType, bool)>> = Vec::with_capacity(branches.len());
+    let mut col_names: Vec<String> = Vec::with_capacity(width);
+    for (b_idx, q) in branches.iter().enumerate() {
+        let mut row = Vec::with_capacity(width);
+        for (c_idx, item) in q.projection.iter().enumerate() {
+            let SelectItem::Expr { expr, alias: col_alias } = item else {
+                ctx.drop_params(param_mark);
+                return Ok(None);
+            };
+            if b_idx == 0 {
+                let name = col_alias
+                    .clone()
+                    .unwrap_or_else(|| format!("column_{}", c_idx + 1));
+                col_names.push(name);
+            }
+            let be = lower_expr(expr, ctx, outer_scope)?;
+            if be.sql.contains("SELECT") {
+                ctx.drop_params(param_mark);
+                return Ok(None);
+            }
+            row.push((be.sql, be.sql_type, be.nullable));
+        }
+        lowered_rows.push(row);
+    }
+    let mut col_types: Vec<(SqlType, bool)> = Vec::with_capacity(width);
+    for c_idx in 0..width {
+        let mut ty = lowered_rows[0][c_idx].1.clone();
+        let mut nullable = lowered_rows[0][c_idx].2;
+        for row in &lowered_rows[1..] {
+            type_pair::check(type_pair::Operation::Branch, &ty, &row[c_idx].1)?;
+            ty = crate::expr::widen_set_type(ty, &row[c_idx].1);
+            nullable |= row[c_idx].2;
+        }
+        if ty.is_string() {
+            // Preserve exact collation/conversion handling via normal lowering.
+            ctx.drop_params(param_mark);
+            return Ok(None);
+        }
+        col_types.push((ty, nullable));
+    }
+    let q_ident = rowset_ident(alias, ctx);
+    let rows_json: Vec<String> = (0..branches.len())
+        .map(|b| format!("json_object('c0', tsql_apply_pack({b}))"))
+        .collect();
+    let sql = format!("json_each(json_array({})) AS {q_ident}", rows_json.join(", "));
+    let branch_read = format!(
+        "tsql_apply_unpack(json_extract({})",
+        super::unread::reading(&q_ident, 0),
+    );
+    note_inputs(std::iter::once((branch_read.clone(), true)), ctx);
+    let late_subs = ctx.late.clone().unwrap_or_default();
+    let mut scope = Vec::with_capacity(width);
+    for c_idx in 0..width {
+        let (ty, nullable) = &col_types[c_idx];
+        let mut whens = Vec::with_capacity(branches.len());
+        for (b_idx, row) in lowered_rows.iter().enumerate() {
+            let mut val = row[c_idx].0.clone();
+            for (read, earlier) in &late_subs {
+                val = val.replace(read, earlier);
+            }
+            let val = if row[c_idx].1 != *ty {
+                format!("tsql_convert({}, ({val}), 0, 0)", sql_text(&ty.serialize_spec()))
+            } else {
+                format!("({val})")
+            };
+            whens.push(format!("WHEN {b_idx} THEN {val}"));
+        }
+        let expr_sql = format!(
+            "(CASE WHEN {branch_read} IS NOT NULL THEN (CASE {branch_read} {} END) END)",
+            whens.join(" "),
+        );
+        let name = col_names[c_idx].clone();
+        scope.push(ScopeColumn {
+            qualifier: Some(alias.to_string()),
+            display_name: name.clone(),
+            physical_name: name,
+            sql_type: ty.clone(),
+            nullable: *nullable,
+            is_identity: false,
+            hidden: false,
+            rowguid: false,
+            computed_sql: Some(expr_sql),
+        });
+    }
+    ctx.record_projection(alias, &col_names, &vec![ProjectionSemantics::default(); width]);
+    Ok(Some((sql, scope)))
+}
+
+/// Whether `query` is a single-column aggregate-only correlated APPLY subquery
+/// (always producing exactly one row per outer row) whose table names do not
+/// shadow any outer qualifier.
+fn is_scalar_agg_apply(query: &SelectStmt, alias: &str, outer_scope: &[ScopeColumn]) -> bool {
+    if !query.ctes.is_empty()
+        || !query.order_by.is_empty()
+        || query.offset.is_some()
+        || query.for_json.is_some()
+        || query.for_xml.is_some()
+    {
+        return false;
+    }
+    let SetExpr::Query(q) = &query.body else { return false };
+    if q.from.is_empty()
+        || q.top.is_some()
+        || q.distinct
+        || !q.group_by.is_empty()
+        || q.group_by_sets.is_some()
+        || q.having.is_some()
+        || q.projection.len() != 1
+        || !super::select::totals(q)
+    {
+        return false;
+    }
+    let inner_names = collect_from_qualifiers(&q.from);
+    !inner_names.iter().any(|n| {
+        n.same_name(alias)
+            || outer_scope
+                .iter()
+                .filter_map(|c| c.qualifier.as_deref())
+                .any(|oq| n.same_name(oq))
+    })
+}
+
+fn collect_from_qualifiers(from: &[TableRef]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tr in from {
+        for factor in tr.relations() {
+            match factor {
+                TableFactor::Table { name, alias, .. } => {
+                    out.push(alias.clone().unwrap_or_else(|| name.table_name().to_owned()));
+                }
+                TableFactor::Derived { alias, .. }
+                | TableFactor::Values { alias, .. }
+                | TableFactor::XmlNodes { alias, .. } => out.push(alias.clone()),
+                TableFactor::TableFunction { name, alias, .. } => {
+                    out.push(alias.clone().unwrap_or_else(|| name.table_name().to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn lower_apply_scalar_agg_late(
+    query: &SelectStmt,
+    alias: &str,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    ctx.startup.unread = true;
+    ctx.applies = true;
+    ctx.applied = None;
+    ctx.gives_inputs = false;
+    let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
+    let _ = ctx.inputs.take();
+    let names = relation_names(alias, &[], &sub.columns)?;
+    ctx.record_projection(alias, &names, &sub.projection_semantics);
+    let q_ident = rowset_ident(alias, ctx);
+    if sub.columns.len() == 1 && !sub.sql.contains("/*") {
+        let col = &sub.columns[0];
+        let name = names[0].clone();
+        let sql = format!("(SELECT 1 AS \"__k\") AS {q_ident}");
+        let mut scope = vec![ScopeColumn {
+            qualifier: Some(alias.to_string()),
+            display_name: name.clone(),
+            physical_name: name,
+            sql_type: col.sql_type.clone(),
+            nullable: col.nullable,
+            is_identity: false,
+            hidden: false,
+            rowguid: false,
+            computed_sql: Some(format!("({}({}))", super::late::LATE_SUB, sub.sql)),
+        }];
+        collate_computed(&mut scope, ctx);
+        ctx.startup.name_columns(&scope);
+        return Ok((sql, scope));
+    }
+    let cols = sub
+        .columns
+        .iter()
+        .zip(names)
+        .map(|(c, name)| (name, c.sql_type.clone(), c.nullable))
+        .collect::<Vec<_>>();
+    let (sql, scope) = wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx);
+    ctx.startup.name_columns(&scope);
+    Ok((sql, scope))
 }
 
 fn record_late(alias: &str, types: &[SqlType], values: Vec<String>, ctx: &mut BindContext<'_>) {
@@ -1168,6 +1431,9 @@ fn lower_derived_table(
     let single = matches!(query.body, SetExpr::Query(_));
     ctx.startup.unread = single;
     ctx.gives_inputs = ctx.late.is_some() && columns.is_empty();
+    if matches!(&query.body, SetExpr::Query(q) if !q.distinct) {
+        ctx.unread_cols = Some((sqlite_ident(alias), columns.to_vec()));
+    }
     let sub = lower_select_with_ctx(query, ctx)?;
     let inputs = ctx.inputs.take();
     let (sql, mut scope) = expose_query(sub, alias, columns, ctx)?;
@@ -1726,6 +1992,9 @@ fn lower_table_function(
                 let subst = inline_arguments(name, &cf.params, args, ctx, outer_scope)?;
                 let rewritten = subst_select(query, &subst);
                 ctx.gives_inputs = ctx.late.is_some();
+                if matches!(&rewritten.body, SetExpr::Query(q) if !q.distinct) {
+                    ctx.unread_cols = Some((sqlite_ident(&qual), Vec::new()));
+                }
                 let sub = lower_select_with_ctx(&rewritten, ctx).map_err(|error| m.broken(error, name))?;
                 let inputs = ctx.inputs.take();
                 let names: Vec<String> = sub.columns.iter().map(|c| c.name.clone()).collect();

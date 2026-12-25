@@ -353,6 +353,9 @@ pub(super) fn lower_ctes_into_prefix(
         } else {
             ctx.natural_order = reader.is_some_and(|stmt| super::natural_order::passes_order(stmt, Some(&cte.name)));
             ctx.startup.unread = matches!(cte.query.body, SetExpr::Query(_));
+            if matches!(&cte.query.body, SetExpr::Query(q) if !q.distinct) {
+                ctx.unread_cols = Some((String::new(), cte.columns.clone()));
+            }
             let sub = lower_select_with_ctx(&cte.query, ctx)?;
             let names = relation_names(&cte.name, &cte.columns, &sub.columns)?;
             let cols: Vec<ScopeColumn> = sub
@@ -424,6 +427,7 @@ fn lower_select(
 ) -> Result<BoundQuery, SqlError> {
     pockettsql_types::stack::check()?;
     let applied = ctx.applied.take();
+    let unread_cols = ctx.unread_cols.take();
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 2, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
@@ -467,9 +471,11 @@ fn lower_select(
     ctx.natural_order = matters && super::natural_order::passes_order(stmt, None);
     let is_distinct = |stmt: &SelectStmt| matches!(&stmt.body, SetExpr::Query(q) if q.distinct);
     ctx.unique_rows = is_distinct(unscanned) && !is_distinct(stmt);
-    let gives_inputs = std::mem::take(&mut ctx.gives_inputs) && rc == 0 && stmt.order_by.is_empty() && stmt.offset.is_none()
+    let gives_inputs = std::mem::take(&mut ctx.gives_inputs) && rc == 0 && stmt.offset.is_none()
         && stmt.for_json.is_none() && stmt.for_xml.is_none()
-        && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_none() && !q.distinct && q.group_by.is_empty() && q.group_by_sets.is_none() && !totals(q));
+        && matches!(&stmt.body, SetExpr::Query(q)
+            if q.top.as_ref().is_none_or(|t| !t.percent && !t.with_ties)
+                && !q.distinct && q.group_by.is_empty() && q.group_by_sets.is_none() && !totals(q));
     ctx.takes_sorted = !unscanned.order_by.is_empty()
         && matches!(&stmt.body, SetExpr::Query(q) if !q.distinct && q.group_by.is_empty() && q.group_by_sets.is_none() && !totals(q));
 
@@ -478,6 +484,7 @@ fn lower_select(
     let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
         && matches!(stmt.body, SetExpr::Query(_));
     ctx.applied = applied;
+    ctx.unread_cols = unread_cols;
     ctx.gives_inputs = gives_inputs;
     let (body_sql, mut columns, top_spec_opt, mut scope_for_order, mut projection_semantics) =
         match &stmt.body {
@@ -959,9 +966,11 @@ fn lower_set_expr(
 ) -> Result<LowerSetResult, SqlError> {
     pockettsql_types::stack::check()?;
     let applied = ctx.applied.take();
+    let unread_cols = ctx.unread_cols.take();
     match set_expr {
         SetExpr::Query(q) => {
             ctx.applied = applied;
+            ctx.unread_cols = unread_cols;
             // Bare operands of a set operation do not pass through lower_select.
             if outer_order_by.is_empty() && let Some((outer, _)) = group_windows::split(q, &[]) {
                 lower_query_spec(&outer, ctx, &[], false)
@@ -971,6 +980,7 @@ fn lower_set_expr(
         }
         SetExpr::Parenthesized(inner) => {
             ctx.applied = applied.filter(|_| outer_order_by.is_empty());
+            ctx.unread_cols = unread_cols.filter(|_| outer_order_by.is_empty());
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;
             let sub_res = lower_select_with_ctx(inner, ctx);
@@ -1919,7 +1929,7 @@ fn collect_query_207s(
 }
 
 /// Whether only an aggregate in the select list gives the query its one row.
-fn totals(q: &QuerySpec) -> bool {
+pub(super) fn totals(q: &QuerySpec) -> bool {
     q.group_by.is_empty() && (q.having.is_some() || q.projection.iter().any(|item|
         matches!(item, SelectItem::Expr { expr, .. } if grouping::has_aggregate(&mut expr.clone()))))
 }
@@ -1955,6 +1965,38 @@ fn unread_columns(
     }).collect()
 }
 
+/// Like [`unread_columns`], for a named CTE, derived table, or inline TVF.
+fn unread_named_columns(
+    prefix: &str,
+    exposed: &[String],
+    q: &QuerySpec,
+    order_by: &[OrderByExpr],
+    list: &[String],
+    columns: &[ColumnMeta],
+    aggregate: bool,
+) -> Vec<String> {
+    let orders = |at: usize, column: &ColumnMeta| order_by.iter().any(|o| match &o.expr {
+        Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => column.name.same_name(name),
+        Expr::CompoundIdent(parts) => parts.last().is_some_and(|name| column.name.same_name(name)),
+        Expr::Int(_) => true,
+        e => q.projection.len() != columns.len()
+            || matches!(q.projection.get(at), Some(SelectItem::Expr { expr, .. }) if exprs_match_group(expr, e)),
+    } || matches!(q.projection.get(at), Some(SelectItem::Expr { expr, .. }) if exprs_match_group(expr, &o.expr)));
+    list.iter().enumerate().map(|(at, item)| {
+        let Some(column) = columns.get(at).filter(|column| !orders(at, column)) else { return item.clone() };
+        let name = if column.name.is_empty() { format!("column_{}", at + 1) } else { column.name.clone() };
+        let named = format!(" AS {}", sqlite_ident(&name));
+        match item.strip_suffix(&named) {
+            Some(value) => {
+                let target = exposed.get(at).map(String::as_str).unwrap_or(&name);
+                let needle = format!("{prefix}.{}", sqlite_ident(target));
+                format!("{}{named}", super::unread::column_value(&needle, value, aggregate))
+            }
+            None => item.clone(),
+        }
+    }).collect()
+}
+
 fn lower_single_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
@@ -1981,6 +2023,7 @@ fn lower_group_branch(
 ) -> Result<LowerSetResult, SqlError> {
     let unique_rows = std::mem::take(&mut ctx.unique_rows);
     let applied = ctx.applied.take().filter(|_| !q.distinct && !unique_rows && !expanded);
+    let unread_cols = ctx.unread_cols.take().filter(|_| !q.distinct && !unique_rows && !expanded);
     let mark = ctx.startup.enter();
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -1991,7 +2034,8 @@ fn lower_group_branch(
     // A relation of FROM still needs its own names.
     let sorts = std::mem::take(&mut ctx.takes_sorted) && !expanded && !unique_rows;
     let gives_inputs = std::mem::take(&mut ctx.gives_inputs) && !expanded && !unique_rows;
-    let late = (sorts || gives_inputs).then(Vec::new);
+    let full_unfiltered = q.from.iter().any(super::late::joins_fully) && q.where_clause.is_none();
+    let late = ((sorts || gives_inputs) && !full_unfiltered).then(Vec::new);
     let outer_late = std::mem::replace(&mut ctx.late, late);
     let force = std::mem::take(&mut ctx.force_column_aliases);
     for tref in &q.from {
@@ -2316,6 +2360,8 @@ fn lower_group_branch(
             }
             if let Some(source) = applied.as_ref().filter(|_| !gives_inputs) {
                 found.mark(source, &out_cols);
+            } else if let Some((prefix, exposed)) = unread_cols.as_ref().filter(|_| !gives_inputs) {
+                found.mark_named(prefix, exposed, &out_cols);
             }
             found
         })
@@ -2333,9 +2379,10 @@ fn lower_group_branch(
     if q.distinct && same_bytes {
         sql.push_str("DISTINCT ");
     }
-    match applied {
-        Some(source) => sql.push_str(&unread_columns(&source, q, outer_order_by, &proj_sqls, &out_cols, totals(q)).join(", ")),
-        None => sql.push_str(&proj_sqls.join(", ")),
+    match (applied, unread_cols.filter(|_| !gives_inputs)) {
+        (Some(source), _) => sql.push_str(&unread_columns(&source, q, outer_order_by, &proj_sqls, &out_cols, totals(q)).join(", ")),
+        (None, Some((prefix, exposed))) => sql.push_str(&unread_named_columns(&prefix, &exposed, q, outer_order_by, &proj_sqls, &out_cols, totals(q)).join(", ")),
+        (None, None) => sql.push_str(&proj_sqls.join(", ")),
     }
 
     if !from_parts.is_empty() {

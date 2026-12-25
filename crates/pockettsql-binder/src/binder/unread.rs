@@ -23,19 +23,23 @@ pub(super) fn pair(source: &str, at: usize, value: &str) -> String {
 
 /// The value that column `at` of `source` takes from a query.
 pub(super) fn value(source: &str, at: usize, value: &str) -> String {
-    if source.contains("*/") || source.contains(['\u{e001}', '\u{e002}', '\u{e003}']) {
-        return value.to_owned();
-    }
-    format!("{OPEN}{source}.\"value\", '$.c{at}'*/{value}{CLOSE}")
+    column_value(&reading(source, at), value, false)
 }
 
 /// Like [`value`], for an aggregate-only query where dropping the aggregate
 /// would change row cardinality on empty inputs.
 pub(super) fn aggregate_value(source: &str, at: usize, value: &str) -> String {
-    if source.contains("*/") || source.contains(['\u{e001}', '\u{e002}', '\u{e003}']) {
+    column_value(&reading(source, at), value, true)
+}
+
+/// Wrap a projection expression so [`leave_out`] drops it when `needle` does
+/// not appear anywhere outside the wrapped expression in the finished SQL.
+pub(super) fn column_value(needle: &str, value: &str, aggregate: bool) -> String {
+    if needle.contains("*/") || needle.contains(['\u{e001}', '\u{e002}', '\u{e003}']) {
         return value.to_owned();
     }
-    format!("{OPEN_AGG}{source}.\"value\", '$.c{at}'*/{value}{CLOSE}")
+    let open = if aggregate { OPEN_AGG } else { OPEN };
+    format!("{open}{needle}*/{value}{CLOSE}")
 }
 
 struct Column {
@@ -55,7 +59,7 @@ fn columns(sql: &str) -> Option<Vec<Column>> {
             let marker_len = if aggregate { OPEN_AGG.len() } else { OPEN.len() };
             let name = next + marker_len;
             let end = name + sql[name..].find("*/")?;
-            open.push((next, end + 2, format!("{})", &sql[name..end]), aggregate));
+            open.push((next, end + 2, sql[name..end].to_owned(), aggregate));
             at = end + 2;
         } else if sql[next..].starts_with(CLOSE) {
             let (start, value, reading, aggregate) = open.pop()?;
@@ -70,11 +74,23 @@ fn columns(sql: &str) -> Option<Vec<Column>> {
 
 /// Leave out the columns that the finished statement does not read.
 pub(super) fn leave_out(mut sql: String) -> String {
+    if sql.contains(super::late::LATE_SUB) {
+        sql = sql.replace(super::late::LATE_SUB, "");
+    }
     // A column can be read only by one that goes.
     while sql.contains(OPEN) || sql.contains(OPEN_AGG) {
         let Some(columns) = columns(&sql) else { return sql };
+        // Blank out marker headers in-place (preserving byte offsets) so neither
+        // marker headers nor a column's own expression can falsely match its needle.
+        let mut visible = sql.as_bytes().to_vec();
+        for c in &columns {
+            visible[c.whole.start..c.value.start].fill(b' ');
+            visible[c.value.end..c.whole.end].fill(b' ');
+        }
+        let visible = std::str::from_utf8(&visible).unwrap_or(&sql);
         let mut unread: Vec<(Range<usize>, bool)> = columns.iter()
-            .filter(|c| !sql.contains(&c.reading)).map(|c| (c.whole.clone(), c.aggregate)).collect();
+            .filter(|c| !visible[..c.whole.start].contains(&c.reading) && !visible[c.whole.end..].contains(&c.reading))
+            .map(|c| (c.whole.clone(), c.aggregate)).collect();
         if unread.is_empty() {
             let mut marks: Vec<Range<usize>> = columns.iter()
                 .flat_map(|c| [c.whole.start..c.value.start, c.value.end..c.whole.end]).collect();
@@ -100,7 +116,7 @@ pub(super) fn leave_out(mut sql: String) -> String {
 
 /// As `leave_out`, before anything else of the statement takes a parameter.
 pub(super) fn leave_out_of_write(sql: String, ctx: &mut super::BindContext<'_>) -> String {
-    if !sql.contains(OPEN) && !sql.contains(OPEN_AGG) {
+    if !sql.contains(OPEN) && !sql.contains(OPEN_AGG) && !sql.contains(super::late::LATE_SUB) {
         return sql;
     }
     let sql = leave_out(sql);
@@ -123,5 +139,22 @@ mod tests {
         let all = leave_out(format!("SELECT {}, {} FROM {outer}", read("\"b\"", 0), read("\"b\"", 1)));
         assert!(all.contains("1/y") && !all.contains("'!'") && !all.contains("/*"), "{all}");
         assert!(!pair("\"a*/\"", 0, "x").contains("/*"));
+    }
+
+    #[test]
+    fn named_columns_prune_even_when_aliased_to_input_name() {
+        let cte = format!(
+            "WITH \"c\" AS (SELECT \"a\".\"id\" AS \"id\", {} AS \"x\" FROM \"a\") SELECT COUNT(*) FROM \"c\"",
+            column_value(".\"x\"", "tsql_div(10, \"a\".\"x\")", false),
+        );
+        let pruned = leave_out(cte);
+        assert!(pruned.contains("NULL AS \"x\"") && !pruned.contains("tsql_div") && !pruned.contains("/*"), "{pruned}");
+
+        let read = format!(
+            "WITH \"c\" AS (SELECT \"a\".\"id\" AS \"id\", {} AS \"x\" FROM \"a\") SELECT \"c\".\"x\" FROM \"c\"",
+            column_value(".\"x\"", "tsql_div(10, \"a\".\"x\")", false),
+        );
+        let kept = leave_out(read);
+        assert!(kept.contains("tsql_div(10, \"a\".\"x\") AS \"x\"") && !kept.contains("/*"), "{kept}");
     }
 }

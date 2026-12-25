@@ -495,9 +495,12 @@ pub fn bind_insert_transition(
         columns.push(ColumnMeta::new(c.name.clone(), c.sql_type.clone(), true, false));
     }
     let name = private_cte_name("__transition", &source);
+    let sql = super::unread::leave_out_of_write(
+        format!("WITH {name}({}) AS ({source}) SELECT {} FROM {name}", names.join(", "), projection.join(", ")),
+        &mut ctx,
+    );
     Ok(BoundQuery {
-        sql: format!("WITH {name}({}) AS ({source}) SELECT {} FROM {name}",
-            names.join(", "), projection.join(", ")),
+        sql,
         params: ctx.params, param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar, projection_semantics: vec![ProjectionSemantics::default(); columns.len()], columns, startup: None,
     })

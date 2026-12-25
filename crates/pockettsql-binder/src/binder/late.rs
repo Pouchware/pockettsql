@@ -13,6 +13,9 @@ use super::{ScopeColumn, grouping};
 /// Around the number of a column of the sorted query.
 const SLOT: char = '\u{e003}';
 pub(super) const INPUT: &str = "__k";
+/// Marks a deferred single-row scalar-aggregate APPLY subquery that can move
+/// past outer ORDER BY / TOP.
+pub(super) const LATE_SUB: &str = "/*\u{e004}*/";
 
 /// The select list of a query around the sorted one.
 #[derive(Clone)]
@@ -86,6 +89,19 @@ impl Late {
         }
     }
 
+    /// Like [`mark`], for a CTE or derived table read by column name.
+    pub fn mark_named(&mut self, prefix: &str, exposed: &[String], names: &[ColumnMeta]) {
+        for (at, (item, _)) in self.items.iter_mut().enumerate() {
+            let col = shown(names, at);
+            let suffix = format!(" AS {}", sqlite_ident(&col));
+            if let Some(value) = item.strip_suffix(&suffix) {
+                let target = exposed.get(at).map(String::as_str).unwrap_or(&col);
+                let needle = format!("{prefix}.{}", sqlite_ident(target));
+                *item = format!("{}{suffix}", super::unread::column_value(&needle, value, false));
+            }
+        }
+    }
+
     pub fn around(&self, sorted: &str) -> String {
         // SQLite keeps two queries apart only if both have a limit.
         format!("SELECT {} FROM ({sorted}) AS __late LIMIT -1", self.list(|at| format!("__late.\"{INPUT}{at}\"")))
@@ -132,7 +148,10 @@ fn references(sql: &str, sources: Option<&BTreeSet<String>>) -> Option<Vec<std::
             b'"' => {
                 let end = quoted(at, b'"')?;
                 if bytes.get(end) != Some(&b'.') {
-                    if !sql[..at].ends_with(" AS ") {
+                    if !sql[..at].ends_with(" AS ")
+                        && !sql[..at].ends_with(" FROM ")
+                        && !sql[..at].ends_with(" JOIN ")
+                    {
                         // A column without its table can be one of any source.
                         return None;
                     }
@@ -155,7 +174,10 @@ fn references(sql: &str, sources: Option<&BTreeSet<String>>) -> Option<Vec<std::
 const VOLATILE: [&str; 3] = ["tsql_newid", "tsql_rand", "tsql_crypt_gen"];
 
 /// Whether the expression can stop the statement and can move.
-fn movable(sql: &str) -> bool {
+fn movable(sql: &str, as_inputs: bool) -> bool {
+    if !as_inputs && sql.contains(LATE_SUB) {
+        return !sql.contains("tsql_next_seq") && !sql.replace(LATE_SUB, "").replace("/*udf*/", "").contains("/*");
+    }
     sql.contains('(') && !sql.contains(" FROM ") && !sql.contains(" OVER ") && !sql.replace("/*udf*/", "").contains("/*") && !sql.contains("tsql_next_seq")
 }
 
@@ -172,7 +194,7 @@ fn columns_of(expr: &Expr) -> BTreeSet<String> {
     found
 }
 
-fn joins_fully(source: &TableRef) -> bool {
+pub(super) fn joins_fully(source: &TableRef) -> bool {
     let nested = |factor: &TableFactor| matches!(factor, TableFactor::Nested(inner) if joins_fully(inner));
     nested(&source.factor) || source.joins.iter().any(|j| matches!(j.join_type, JoinType::Full) || nested(&j.right))
 }
@@ -221,7 +243,7 @@ pub(super) fn split(
     let sources = (!as_inputs).then_some(&sources);
     // The server computes such a column when it reads the row.
     let (applied, stored): (Vec<&str>, Vec<&str>) = scope.iter().filter_map(|c| c.computed_sql.as_deref())
-        .filter(|sql| !sql.contains(&format!(".\"{INPUT}")))
+        .filter(|sql| !sql.contains(&format!(".\"{INPUT}")) && !sql.contains(LATE_SUB))
         .partition(|sql| sql.contains("tsql_apply_unpack"));
     // A text has its collation around it.
     let applied: Vec<&str> = applied.into_iter().flat_map(|sql| {
@@ -244,9 +266,15 @@ pub(super) fn split(
     for at in 0..columns.len() {
         let suffix = format!(" AS {}", sqlite_ident(&shown(columns, at)));
         let value = list[at].strip_suffix(&suffix)?;
-        if sorts(at) || !movable(value) || as_inputs && VOLATILE.iter().any(|f| value.contains(f)) || stored.iter().any(|sql| value.contains(sql)) {
+        if sorts(at) || !movable(value, as_inputs) || as_inputs && VOLATILE.iter().any(|f| value.contains(f)) || stored.iter().any(|sql| value.contains(sql)) {
             continue;
         }
+        let clean_value = if value.contains(LATE_SUB) {
+            std::borrow::Cow::Owned(value.replace(LATE_SUB, ""))
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        };
+        let value = clean_value.as_ref();
         let mut moved = value.to_owned();
         let read: Vec<&str> = applied.iter().copied().filter(|sql| value.contains(sql)).collect();
         for sql in &read {

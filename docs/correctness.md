@@ -6074,13 +6074,18 @@ Measured on SQL Server 2022 (set q128).
   PocketTSQL reports 515. In both cases nothing is stored.
 - A scalar function whose body names an object or column that does not exist: the
   function can be created, and error 208, 207 or 4121 comes when it runs. `TRY` in
-  the calling batch catches it, `XACT_STATE()` is 1 and the batch continues. If the
-  server can inline the body, it also sends the error once before the columns, and
-  `TRY` does not catch that copy. `CREATE FUNCTION f(@n int) RETURNS int AS BEGIN
-  DECLARE @r int SELECT @r=a FROM nosuch RETURN @r END` and then `SELECT dbo.f(1)`
-  gives 208, the columns and 208 again. With `WHILE`, a table variable or a cursor
-  in the body the copy does not come. PocketTSQL sends only the error of the call.
-  This is the difference in 78 of 560 recorded answers. Six others differ.
+  the calling batch catches it, `XACT_STATE()` is 1 and the batch continues. At
+  compatibility level 150+ with `TSQL_SCALAR_UDF_INLINING` enabled, PocketTSQL
+  now runs the SQL Server 2019+ Froid scalar UDF inlining pre-pass
+  (`session/froid.rs`) before `COLS` for inlineable scalar UDFs (single final
+  top-level `RETURN`, no `WHILE`, table variable, cursor, `EXEC`, `TRY`/`CATCH`,
+  `WITH EXECUTE AS`, or non-inlineable intrinsics), emitting the uncatchable
+  pre-pass `208`/`207`/`4121`/`4413` error(s) before falling back to scalar
+  execution and caching nested-UDF inlining failures per catalog epoch. All 83
+  Froid cases in `function_errors.jsonl` (and all 3 in `broken_views.jsonl`)
+  now match SQL Server 2022; only 1 non-Froid case remains in
+  `function_errors.jsonl` (constant-argument recursive `UPDATE ... WHERE a=77`
+  hitting error 217 before filtering).
 - A group of texts that differ only in case shows one of them. Which one can
   change from run to run in PocketTSQL, and SQL Server does not define it.
 
@@ -6109,36 +6114,37 @@ SQL Server also computes the select list after `ORDER BY`, `TOP`, `OFFSET` and
 `SET ROWCOUNT` if the keys of the order are plain columns. `SELECT TOP 2 i, 1/n
 FROM a ORDER BY n DESC` gives two rows although a later row has `n` 0, and
 without `TOP` the rows before that one come before the error. The binder
-(`binder/late.rs`) puts such expressions in a query around the sorted one. This
-holds for `WITH TIES`, `PERCENT`, views, derived tables, inline functions,
-`INSERT ... SELECT` and cursors. A key that is computed, `DISTINCT` and `GROUP
-BY` compute the expression for every row, and so does `FULL JOIN`. Another outer
-join computes it only for rows with a match. Unread aggregate columns in an APPLY
-(such as `SELECT b.id FROM b OUTER APPLY (SELECT MAX(10/x) z FROM a WHERE
-a.id=b.id) q`) keep aggregate row cardinality without evaluating the unread
-expression. About 750 recorded answers cover
-these rules (`late_columns.jsonl`).
+(`binder/late.rs`, `binder/from.rs`, `binder/unread.rs`) puts such expressions
+in a query around the sorted one. This holds for `WITH TIES`, `PERCENT`, views,
+derived tables, inline functions, `INSERT ... SELECT`, cursors, single-row
+`UNION ALL` in `APPLY`, `TOP`+`ORDER BY` in `APPLY`, and single-column
+aggregate-only `APPLY` (`MAX(10/x)`). A key that is computed, `DISTINCT` and
+`GROUP BY` compute the expression for every row, and so does an unfiltered
+`FULL JOIN`. Another outer join computes it only for rows with a match. Unread
+columns of non-recursive CTEs, derived tables, inline functions (including
+`TOP` with outer references), and `APPLY` (including aggregate-only queries)
+are pruned without evaluating unread expressions, while `DISTINCT` keeps its
+deduplication columns. Over 700 recorded answers cover these rules
+(`late_columns.jsonl`).
 
-These differences are left, and need an expression that fails for some row:
+These plan-heuristic / unordered differences are left, and need an expression
+that fails for some row:
 
 - With a `WHERE` clause the server decides by the number of rows that it
-  expects. For a table with 5 rows and one zero, `SELECT TOP 2 i, 1/n FROM a
-  WHERE k<99 ORDER BY n DESC` gives rows, and the same query with `k<9`, `i>0`
-  or without `TOP` gives 8134. Here the expression always waits.
-- An APPLY with `UNION ALL`, `TOP`, `DISTINCT` or an aggregate computes its columns
-  before the order here.
-- `OUTER APPLY (SELECT TOP 1 10/x z FROM a WHERE a.id=b.id ORDER BY a.id)`, and also
-  `MAX(10/x)`, give the error for a row that the outer `TOP` leaves out. The server
-  gives none, but with `DISTINCT` in the APPLY it gives the error also for a row that
-  `WHERE` leaves out.
-- `TOP 2 ... LEFT JOIN (SELECT id, dbo.s(x) z FROM a)` gives the error of a row that
-  is not returned on the server, and with `10/x` in place of the function it does
-  not. PocketTSQL returns the rows in both cases.
-- `CROSS APPLY` with `WHERE b.id<>2 ORDER BY b.id DESC` gives the error of the row
-  that `WHERE` leaves out. With `OUTER APPLY` the server does not.
-- An error can come before or after the rows that precede it.
-- `COUNT(*)` of a CTE, a derived table with DISTINCT, and an inline function
-  with TOP that takes a column of an outer query compute all their columns.
+  expects (CBO histogram estimate). For a table with 5 rows and one zero,
+  `SELECT TOP 2 i, 1/n FROM a WHERE k<99 ORDER BY n DESC` gives rows, and the
+  same query with `k<9`, `i>0` or without `TOP` gives 8134. Here the expression
+  always waits.
+- `APPLY` with `DISTINCT` evaluates its deduplication expression on the server
+  even for rows filtered by an outer `WHERE`.
+- `TOP 2 ... LEFT JOIN (SELECT id, dbo.s(x) z FROM a)` gives the error of a row
+  that is not returned on the server for a non-inlineable UDF, while `TOP 1 ...
+  ORDER BY b.x` or `10/x` does not. PocketTSQL returns the rows in both cases.
+- `CROSS APPLY` with `WHERE b.id<>2 ORDER BY b.id DESC` gives the error of the
+  row that `WHERE` leaves out on the server (plan join order). With `OUTER APPLY`
+  the server does not.
+- An error can come before or after the rows that precede it when no outer sort
+  boundary enforces streaming order.
 
 A write does not compute a computed column that is not `PERSISTED`, unless an
 index, `OUTPUT` or a trigger reads it. `INSERT q VALUES(0)` is valid for
@@ -6265,8 +6271,11 @@ writes to a read-only database. The recorded answers are in
 `crates/pockettsql-engine/tests/recorded/database_options.jsonl`. A line with
 `null` has one of these differences:
 
-- `ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT`: the server first
-  reports error 319 for `WITH`. PocketTSQL reports only the next error, 156.
+- `ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT` and `... OFF WITH
+  ROLLBACK IMMEDIATE` (and `ACCELERATED_DATABASE_RECOVERY`): parser recovery
+  now synchronizes at `WITH` (emitting error 319) and rejects bare identifiers
+  after `ROLLBACK`/`COMMIT` without `TRAN`/`TRANSACTION` (emitting error 102),
+  matching SQL Server 2022's full multi-error sequence (`k8.flag`).
 - `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR` now requires a semicolon or batch
   boundary after the transferred object name and reports 102 (only multi-error
   recovery inside `TRY`/`CATCH` differs).
@@ -6396,8 +6405,8 @@ After `DROP COLUMN` the view gives error 4502 if the table has fewer columns, an
 `sp_refreshview` or `sp_refreshsqlmodule` reads the columns again. Differences in
 495 recorded answers:
 
-- Scalar UDF inlining pre-pass errors before `COLS` (same as `function_errors`).
-- Object ids have other values.
+- Object ids have other values (2 recorded queries in `broken_views.jsonl`; all
+  3 Froid scalar UDF pre-pass cases now match SQL Server 2022).
 
 ## Conditions that are known before a statement runs
 

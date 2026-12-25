@@ -415,6 +415,9 @@ pub struct BindContext<'a> {
     /// The source that gets the select list of the next query. A column that
     /// nothing reads from it is not computed.
     pub(crate) applied: Option<String>,
+    /// Named relation (CTE, derived table, inline TVF) whose unread columns
+    /// can be pruned: `(prefix, explicit_column_names)`.
+    pub(crate) unread_cols: Option<(String, Vec<String>)>,
     /// The next query sorts its rows.
     pub(crate) takes_sorted: bool,
     /// In such a query, how to read the columns of an APPLY with one row, and
@@ -524,6 +527,7 @@ impl<'a> BindContext<'a> {
             outer_clauses: Vec::new(),
             applies: false,
             applied: None,
+            unread_cols: None,
             takes_sorted: false,
             late: None,
             computed_late: None,

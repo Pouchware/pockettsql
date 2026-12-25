@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 use crate::broker_agent::run_msdb_job_by_id;
 use crate::session::Session;
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug, Default)]
 pub struct QueryMetricsShard {
     pub total_queries: AtomicU64,
@@ -422,6 +422,8 @@ pub enum CompiledParamSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastColKind {
+    Int32,
+    Int64,
     Int,
     Bit,
     Float,
@@ -434,9 +436,9 @@ impl FastColKind {
     #[inline]
     pub fn from_sql_type(ty: &SqlType) -> Self {
         match ty {
-            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
-                Self::Int
-            }
+            SqlType::Int => Self::Int32,
+            SqlType::BigInt => Self::Int64,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Null => Self::Int,
             SqlType::Bit => Self::Bit,
             SqlType::Real | SqlType::Float => Self::Float,
             SqlType::Char(_)
@@ -492,6 +494,12 @@ pub struct CompiledSelectPlan {
     pub colmeta_wire: std::sync::OnceLock<Box<[u8]>>,
     pub colmeta_ce_wire: std::sync::OnceLock<Box<[u8]>>,
     pub parallel_agg: Option<Box<ParallelGroupByPlan>>,
+    /// True when the lowered SQL invokes any clock, sequence, culture-parse, or scalar UDF.
+    pub uses_clock: bool,
+    /// True when the lowered SQL or parallel plan can trigger `null_eliminated` (Msg 8153).
+    pub uses_null_notice: bool,
+    /// True when any result column is a CLR / sql_variant type whose metadata needs `hierarchy::enter_database`.
+    pub has_clr_columns: bool,
     /// It took too long for the thread of a connection.
     pub(crate) slow: std::sync::atomic::AtomicBool,
 }
@@ -646,6 +654,8 @@ pub struct CompiledWritePlan {
     pub allow_write_coordinator: bool,
     pub tds_cur_cmd: u16,
     pub qs_entry: Option<Arc<QueryStoreEntry>>,
+    /// True when the lowered SQL invokes any clock, sequence, culture-parse, or scalar UDF.
+    pub uses_clock: bool,
     /// It took too long for the thread of a connection.
     pub(crate) slow: std::sync::atomic::AtomicBool,
 }

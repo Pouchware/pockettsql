@@ -479,7 +479,9 @@ fn open_writer_conn(
         crate::aes_vfs::ensure_aes_vfs_registered();
         Connection::open_with_flags_and_vfs(
             db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             crate::aes_vfs::AES_VFS_NAME,
         )?
     } else {

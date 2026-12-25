@@ -819,6 +819,11 @@ pub async fn handle_connection_with_limits(
                 } else {
                     0
                 };
+                let first_sql_byte = sql_scratch
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .find(|b| !b.is_ascii_whitespace());
                 let mut sink = TdsDirectRowSink {
                     row_start: None,
                     buf: &mut resp_buf,
@@ -828,17 +833,25 @@ pub async fn handle_connection_with_limits(
                     aborted: false,
                     error: None,
                 };
-                match session.execute_compiled_select_streaming(
-                    &sql_scratch,
-                    "",
-                    &[],
-                    client_ce,
-                    &mut sink,
-                ) {
+                let select_res = if matches!(first_sql_byte, Some(b'I' | b'i' | b'U' | b'u' | b'D' | b'd')) {
+                    Ok(None)
+                } else {
+                    session.execute_compiled_select_streaming(
+                        &sql_scratch,
+                        "",
+                        &[],
+                        client_ce,
+                        &mut sink,
+                    )
+                };
+                match select_res {
                     Ok(Some(row_count)) => {
                         read_buf.advance(pkt_len);
                         let (status, count) = if session.is_nocount() { (0, 0) } else { (0x0010, row_count) };
                         encode_done(&mut resp_buf, 0xFD, status, 0x00C1, count);
+                        if is_io_shard {
+                            session.detach_shard_conn_if_clean();
+                        }
                         write_tabular_fast(
                             &mut stream,
                             spid,
@@ -863,6 +876,9 @@ pub async fn handle_connection_with_limits(
                                     (0x0010, row_count)
                                 };
                                 encode_done(&mut resp_buf, 0xFD, st, cur_cmd, cnt);
+                                if is_io_shard {
+                                    session.detach_shard_conn_if_clean();
+                                }
                                 write_tabular_fast(
                                     &mut stream,
                                     spid,
@@ -973,6 +989,9 @@ pub async fn handle_connection_with_limits(
                             let (status, count) = if session.is_nocount() { (0x0001, 0) } else { (0x0011, row_count) };
                             encode_done(&mut resp_buf, 0xFF, status, 0x00C1, count);
                             encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                            if is_io_shard {
+                                session.detach_shard_conn_if_clean();
+                            }
                             write_tabular_fast(
                                 &mut stream,
                                 spid,
@@ -999,6 +1018,9 @@ pub async fn handle_connection_with_limits(
                                         encode_done(&mut resp_buf, 0xFF, 0x0011, cur_cmd, row_count);
                                     }
                                     encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                                    if is_io_shard {
+                                        session.detach_shard_conn_if_clean();
+                                    }
                                     write_tabular_fast(
                                         &mut stream,
                                         spid,
@@ -1113,6 +1135,9 @@ pub async fn handle_connection_with_limits(
                             Ok(Some(row_count)) => {
                                 let (status, count) = if session.is_nocount() { (0, 0) } else { (0x0010, row_count) };
                                 encode_done(&mut resp_buf, 0xFD, status, 0x00C1, count);
+                                if is_io_shard {
+                                    session.detach_shard_conn_if_clean();
+                                }
                                 write_tds_message_buf(
                                     &mut stream,
                                     PacketType::TabularResult,

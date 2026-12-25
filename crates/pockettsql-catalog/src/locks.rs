@@ -1,10 +1,63 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_types::SqlError;
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex};
+
+/// Lightweight single-reader gate for compiled fast-path SELECTs.
+///
+/// The owning session publishes `reading = true` with `SeqCst` before checking
+/// `LockManager::has_holders_seqcst()`, while DDL (`begin_schema_change`) publishes
+/// `occupied = true` with `SeqCst` before draining each registered gate.
+/// Aligned to 128 bytes so per-session gates never false-share cache lines on
+/// multi-core Apple Silicon or x86_64 systems.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct ReaderGate {
+    reading: AtomicBool,
+    draining: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+pub struct ReaderGateGuard<'a> {
+    gate: &'a ReaderGate,
+}
+
+impl ReaderGate {
+    #[inline]
+    pub fn read(&self) -> ReaderGateGuard<'_> {
+        self.reading.store(true, Ordering::SeqCst);
+        ReaderGateGuard { gate: self }
+    }
+
+    #[inline(always)]
+    pub fn try_read(&self) -> Option<ReaderGateGuard<'_>> {
+        if self.draining.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        self.reading.store(true, Ordering::SeqCst);
+        Some(ReaderGateGuard { gate: self })
+    }
+    #[cold]
+    #[inline(never)]
+    fn notify_drain(&self) {
+        let _mu = self.mu.lock();
+        self.cv.notify_all();
+    }
+}
+
+impl Drop for ReaderGateGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.gate.reading.store(false, Ordering::Release);
+        if self.gate.draining.load(Ordering::Relaxed) != 0 {
+            self.gate.notify_drain();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsolationLevel {
@@ -198,7 +251,7 @@ struct LockState {
     // Only active schema changes need a name-to-object mapping. Ordinary
     // row requests never scan the full set of held row locks.
     schema_objects: HashMap<LockKey, i64>,
-    read_gates: HashMap<LockKey, Vec<std::sync::Weak<RwLock<()>>>>,
+    read_gates: HashMap<LockKey, Vec<std::sync::Weak<ReaderGate>>>,
     wait_for: HashMap<u64, Waiter>,
     priorities: HashMap<u64, i8>,
     victims: HashSet<u64>,
@@ -384,15 +437,41 @@ impl<'a> LockWait<'a> {
         }
     }
 
-    fn drain(self, gate: &RwLock<()>) -> Result<(), SqlError> {
+    fn drain(self, gate: &ReaderGate) -> Result<(), SqlError> {
+        struct DrainGuard<'a>(&'a ReaderGate);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                self.0.draining.fetch_sub(1, Ordering::Release);
+            }
+        }
+        gate.draining.fetch_add(1, Ordering::SeqCst);
+        let _dg = DrainGuard(gate);
+        if !gate.reading.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut mu = gate.mu.lock();
         loop {
-            if self.cancelled() { return Err(SqlError::cancelled()); }
-            if let Some(delay) = self.next_wait() {
-                if gate.try_write_for(delay).is_some() { return Ok(()); }
-                if self.expired() { return Err(SqlError::lock_timeout(true).with_origin(pockettsql_types::error::ErrorOrigin::SchemaChangeTimeout)); }
-            } else {
-                drop(gate.write());
+            if !gate.reading.load(Ordering::SeqCst) {
                 return Ok(());
+            }
+            if self.cancelled() {
+                return Err(SqlError::cancelled());
+            }
+            if let Some(delay) = self.next_wait() {
+                if delay.is_zero() || self.expired() {
+                    return Err(SqlError::lock_timeout(true)
+                        .with_origin(pockettsql_types::error::ErrorOrigin::SchemaChangeTimeout));
+                }
+                gate.cv.wait_for(&mut mu, delay.min(Duration::from_micros(50)));
+                if !gate.reading.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if self.expired() {
+                    return Err(SqlError::lock_timeout(true)
+                        .with_origin(pockettsql_types::error::ErrorOrigin::SchemaChangeTimeout));
+                }
+            } else {
+                gate.cv.wait_for(&mut mu, Duration::from_micros(50));
             }
         }
     }
@@ -421,8 +500,14 @@ impl LockManager {
         }
     }
 
+    #[inline]
     pub fn has_holders(&self) -> bool {
         self.occupied.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_holders_seqcst(&self) -> bool {
+        self.occupied.load(Ordering::SeqCst)
     }
 
     /// Changes when a session gives its locks back. Rows that were read before
@@ -507,11 +592,11 @@ impl LockManager {
 
     /// A session-local cached statement owns one gate across all its
     /// dependencies. Readers never compete on a shared table cache line.
-    pub fn register_reader(&self, keys: &[LockKey]) -> Option<Arc<RwLock<()>>> {
+    pub fn register_reader(&self, keys: &[LockKey]) -> Option<Arc<ReaderGate>> {
         if keys.is_empty() {
             return None;
         }
-        let gate = Arc::new(RwLock::new(()));
+        let gate = Arc::new(ReaderGate::default());
         let mut state = self.state.lock();
         let map = &mut state.read_gates;
         if map.len() >= 1024 && map.len() == map.capacity() {
@@ -617,7 +702,7 @@ impl LockManager {
                     .map(|&cur| LockMode::strengthen(cur, mode))
                     .unwrap_or(mode);
                 let new = bucket.insert(tx_id, new_mode).is_none();
-                self.occupied.store(true, Ordering::Release);
+                self.occupied.store(true, Ordering::SeqCst);
                 return Ok((new, waited));
             }
 

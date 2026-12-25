@@ -107,7 +107,7 @@ pub trait LinkedServerClient: Send + Sync {
     fn execute_query(&self, cfg: &LinkedServerConfig, sql: &str) -> Result<ResultSet, SqlError>;
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug, Default)]
 struct QueryStoreShard {
     count_executions: AtomicU64,
@@ -1101,7 +1101,8 @@ impl Instance {
                         &uri,
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                             | OpenFlags::SQLITE_OPEN_CREATE
-                            | OpenFlags::SQLITE_OPEN_URI,
+                            | OpenFlags::SQLITE_OPEN_URI
+                            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
                     .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
                     let anchor_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
@@ -1116,7 +1117,8 @@ impl Instance {
                     &uri,
                     OpenFlags::SQLITE_OPEN_READ_WRITE
                         | OpenFlags::SQLITE_OPEN_CREATE
-                        | OpenFlags::SQLITE_OPEN_URI,
+                        | OpenFlags::SQLITE_OPEN_URI
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
                 .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
                 conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
@@ -1125,7 +1127,9 @@ impl Instance {
             }
             StorageMode::Directory(dir) => {
                 let safe = key;
-                let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+                // Connections are `!Sync` and exclusively owned by one session/worker at a time;
+                // `sqlite3_interrupt` uses an atomic store and does not rely on `db->mutex`.
+                let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
                 if create { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
                 let path = dir.join(format!("{safe}.db"));
                 let mut use_aes = crate::aes_vfs::is_registered_encrypted_path(&path);

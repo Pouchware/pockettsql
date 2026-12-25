@@ -80,12 +80,22 @@ impl Session {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(in crate::session) fn prepare_read_snapshot(&mut self) -> Result<(), SqlError> {
         if !self.read_snap_allowed {
             return Ok(());
         }
         let epoch = self.db_write_epoch.load(Ordering::Acquire);
+        if self.read_snap_active && self.read_snap_epoch == epoch && self.read_snap_ops < 4096 {
+            self.read_snap_ops += 1;
+            return Ok(());
+        }
+        self.prepare_read_snapshot_slow(epoch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_read_snapshot_slow(&mut self, epoch: u64) -> Result<(), SqlError> {
         if self.read_snap_active && (self.read_snap_epoch != epoch || self.read_snap_ops >= 4096) {
             self.release_read_snapshot();
             if self.read_snap_active {

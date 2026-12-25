@@ -171,7 +171,7 @@ pub(super) struct LocalPlanL1Entry {
     pub sql: Arc<str>,
     pub pdef: Arc<str>,
     pub plan: Arc<CompiledSelectPlan>,
-    pub read_gate: Option<Arc<RwLock<()>>>,
+    pub read_gate: Option<Arc<pockettsql_catalog::ReaderGate>>,
     pub stmt_gen: u64,
     pub raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
 }
@@ -213,17 +213,18 @@ use transaction::cleanup;
 pub(crate) struct SessionConn {
     cleanup: Option<cleanup::Cleanup>,
     raw: Option<Connection>,
+    pub(super) budget: Option<inline_budget::BudgetHandle>,
 }
 
 impl SessionConn {
     #[inline]
     pub(crate) fn new(conn: Connection) -> Self {
-        Self { cleanup: None, raw: Some(conn) }
+        Self { cleanup: None, raw: Some(conn), budget: None }
     }
 
     #[inline]
     pub(crate) fn detached() -> Self {
-        Self { cleanup: None, raw: None }
+        Self { cleanup: None, raw: None, budget: None }
     }
 
     #[inline]
@@ -232,15 +233,27 @@ impl SessionConn {
     }
 
     #[inline]
-    pub(crate) fn take(&mut self) -> Option<Connection> {
-        self.cleanup = None;
-        self.raw.take()
-    }
-
-    #[inline]
     pub(crate) fn replace(&mut self, conn: Connection) {
+        self.detach_budget();
         self.cleanup = None;
         self.raw = Some(conn);
+    }
+
+    fn detach_budget(&mut self) {
+        if let Some(handle) = self.budget.take() {
+            if let Some(conn) = self.raw.as_ref() {
+                inline_budget::uninstall(conn);
+            }
+            // SAFETY: `uninstall(conn)` has detached the progress handler above
+            // (or `raw` was already detached).
+            unsafe { handle.free() };
+        }
+    }
+}
+
+impl Drop for SessionConn {
+    fn drop(&mut self) {
+        self.detach_budget();
     }
 }
 
@@ -265,7 +278,7 @@ struct ShardPooledConn {
     canonical_db: Arc<str>,
     db_lower: Arc<str>,
     login_lower: Arc<str>,
-    conn: Connection,
+    conn: SessionConn,
     fast_stmts: FastStmtCache,
     read_snapshot_active: bool,
     read_snapshot_epoch: u64,
@@ -316,12 +329,17 @@ pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
     pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    pub(crate) db_collation: &'static pockettsql_types::CollationInfo,
+    pub(crate) default_collation: bool,
+    pub(crate) null_eliminated: Arc<AtomicBool>,
+    pub(crate) clock: Arc<pockettsql_catalog::SessionClock>,
     pub(crate) activity: Arc<pockettsql_catalog::activity::SessionActivity>,
     fast_stmts: FastStmtCache,
     pub(crate) conn: SessionConn,
     db_pin: Option<Arc<()>>,
     login_lower: Arc<str>,
     pooled_db_keys: Option<(Arc<str>, Arc<str>)>,
+    pooled_owner: Option<std::sync::Weak<Instance>>,
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
     pub(crate) rowcount: i32,
     transaction: transaction::State,
@@ -696,7 +714,7 @@ impl Drop for FastStmtCache {
 pub(super) struct FastStmtGuard(pub(super) *mut rusqlite::ffi::sqlite3_stmt, pub(super) bool);
 
 impl Drop for FastStmtGuard {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
@@ -910,11 +928,21 @@ impl Session {
         let db_compat = instance
             .get_database_compat_level(&canonical)
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
-        runtime.write().compat_level = db_compat;
+        let (db_collation, null_eliminated, clock) = {
+            let mut rt = runtime.write();
+            rt.compat_level = db_compat;
+            (rt.collation, Arc::clone(&rt.null_eliminated), Arc::clone(&rt.clock))
+        };
         let db_schema_ver = instance.db_schema_version_handle(&canonical);
         let db_write_epoch = instance.db_write_epoch_handle(&canonical);
         let read_snap_allowed = instance.is_directory_mode();
-        let slow_threshold_enabled = metrics.slow_query_threshold_ms.load(Ordering::Relaxed) > 0;
+        // InlineBudget aborts any fast-path query at 50 ms and routes it to the
+        // general path (which always times and records slow queries), so per-query
+        // timing on the fast path is only needed when the threshold is <= 50 ms.
+        let slow_threshold_enabled = {
+            let t = metrics.slow_query_threshold_ms.load(Ordering::Relaxed);
+            t > 0 && t <= 50
+        };
         let catalog_cache = instance.db_catalog_cache(&canonical);
         let query_store = instance.query_store_handle(&canonical);
         let current_db_cached = canonical.clone();
@@ -926,11 +954,16 @@ impl Session {
             instance,
             activity,
             runtime,
+            db_collation,
+            default_collation: db_collation.name == pockettsql_types::DEFAULT_COLLATION,
+            null_eliminated,
+            clock,
             fast_stmts,
             conn,
             db_pin,
             login_lower,
             pooled_db_keys,
+            pooled_owner: None,
             vars: HashMap::new(),
             rowcount: 0,
             transaction: transaction::State::default(),
@@ -1107,19 +1140,32 @@ impl Session {
         if let Some(p) = pooled
             && p.synced_db_catalog_ver == self.instance.db_catalog_version()
         {
-            self.conn.replace(p.conn);
+            self.conn = p.conn;
             self.fast_stmts = p.fast_stmts;
             self.read_snap_active = p.read_snapshot_active;
             self.read_snap_epoch = p.read_snapshot_epoch;
-            self.runtime = p.runtime;
-            self.activity.set_runtime(&self.runtime);
+            if !Arc::ptr_eq(&self.runtime, &p.runtime) {
+                let (collation, null_eliminated, clock) = {
+                    let rt = p.runtime.read();
+                    (rt.collation, Arc::clone(&rt.null_eliminated), Arc::clone(&rt.clock))
+                };
+                self.db_collation = collation;
+                self.default_collation = collation.name == pockettsql_types::DEFAULT_COLLATION;
+                self.null_eliminated = null_eliminated;
+                self.clock = clock;
+                self.runtime = p.runtime;
+                self.activity.set_runtime(&self.runtime);
+            }
             self.synced_db_catalog_ver = p.synced_db_catalog_ver;
             self.pooled_db_keys = Some((p.canonical_db, p.db_lower));
+            self.pooled_owner = Some(p.owner);
             return Ok(());
         }
         let (_canon, raw_conn) = self
             .instance
             .open_database_connection(&self.current_db_cached, Arc::clone(&self.runtime))?;
+        self.db_collation = self.runtime.read().collation;
+        self.default_collation = self.db_collation.name == pockettsql_types::DEFAULT_COLLATION;
         self.conn.replace(raw_conn);
         self.fast_stmts = FastStmtCache::new();
         self.read_snap_active = false;
@@ -1155,9 +1201,8 @@ impl Session {
         if !self.read_snap_active && !self.conn.is_autocommit() {
             return;
         }
-        let Some(raw_conn) = self.conn.take() else {
-            return;
-        };
+        self.conn.cleanup = None;
+        let conn = std::mem::replace(&mut self.conn, SessionConn::detached());
         let fast_stmts = std::mem::replace(&mut self.fast_stmts, FastStmtCache::new_empty());
         let read_snapshot_active = self.read_snap_active;
         let read_snapshot_epoch = self.read_snap_epoch;
@@ -1170,12 +1215,18 @@ impl Session {
                 Arc::from(self.current_db_lower.as_str()),
             ),
         };
+        let inst_ptr = Arc::as_ptr(&self.instance);
+        let owner = self
+            .pooled_owner
+            .take()
+            .filter(|w| w.as_ptr() == inst_ptr)
+            .unwrap_or_else(|| Arc::downgrade(&self.instance));
         let entry = ShardPooledConn {
-            owner: Arc::downgrade(&self.instance),
+            owner,
             canonical_db,
             db_lower,
             login_lower: Arc::clone(&self.login_lower),
-            conn: raw_conn,
+            conn,
             fast_stmts,
             read_snapshot_active,
             read_snapshot_epoch,
@@ -1458,9 +1509,18 @@ impl Session {
         }
     }
 
+    #[inline(always)]
     pub(super) fn maybe_sync_db_cache(&mut self) {
-        let cur = self.instance.db_catalog_version();
-        if self.synced_db_catalog_ver != cur && self.transaction.depth() == 0 && !self.transaction.storage_active() {
+        let cur = self.instance.db_catalog_version_relaxed();
+        if self.synced_db_catalog_ver != cur {
+            self.sync_db_cache_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_db_cache_slow(&mut self) {
+        if self.transaction.depth() == 0 && !self.transaction.storage_active() {
             let db = self.current_db_cached.clone();
             if let Ok(ver) = self.instance.sync_db_cache_if_stale(&db, &self.conn) {
                 self.synced_db_catalog_ver = ver;
@@ -1470,8 +1530,9 @@ impl Session {
 
     /// The fast paths do not install the collation of the database or the
     /// language of the session, so they serve only the defaults.
+    #[inline]
     pub(super) fn has_own_text_rules(&self) -> bool {
-        self.database_collation().name != pockettsql_types::DEFAULT_COLLATION || self.language != "us_english"
+        !self.default_collation || self.language != "us_english"
     }
 
     /// The default collation of literals, variables and new columns while
@@ -1484,8 +1545,9 @@ impl Session {
         (outer, pockettsql_types::version::ServerTypes::enter(self.instance.sql_version()))
     }
 
+    #[inline]
     pub fn database_collation(&self) -> &'static pockettsql_types::CollationInfo {
-        self.runtime.read().collation
+        self.db_collation
     }
 
     #[inline]

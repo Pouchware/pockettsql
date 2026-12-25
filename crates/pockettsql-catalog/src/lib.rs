@@ -26,15 +26,17 @@ pub use change_capture::{encode_lsn, prune_expired_retention};
 pub use change_tracking::set_database_change_tracking_options;
 pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{
-    ClockScope, ContextEntry, SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, parse_datetime_any,
-    register_sqlite_extensions,
+    ClockScope, ContextEntry, SequenceState, ServerPrincipalsSnapshot, SessionClock,
+    SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
 pub use instance::{
     DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,
     QueryStoreEntry,
     StorageConfig, StorageMode, SyncMode,
 };
-pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
+pub use locks::{
+    IsolationLevel, LockKey, LockManager, LockMode, ReaderGate, ReaderGateGuard, SnapshotManager,
+};
 pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};
 pub use writer::{PendingWriteOp, ShardWriterHandle, WriteCoordinator, WriteParams};
 pub use schema::{

@@ -521,12 +521,12 @@ impl Session {
     }
 
     /// Every reading of the clock in a statement returns the same time.
+    #[inline]
     pub(super) fn hold_clock(&self, hold: bool) -> pockettsql_catalog::ClockScope {
-        let runtime = self.runtime.read();
         if self.transaction.depth() == 0 && self.trigger_depth == 0 {
-            runtime.clock.end_transaction();
+            self.clock.end_transaction();
         }
-        runtime.clock.enter(hold)
+        self.clock.enter(hold)
     }
 
     /// SQL Server sessions working on different objects do not conflict, but
@@ -879,6 +879,8 @@ impl Session {
             let mut rt = self.runtime.write();
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
+            self.db_collation = rt.collation;
+            self.default_collation = rt.collation.name == pockettsql_types::DEFAULT_COLLATION;
             pockettsql_types::collation::DatabaseCollation::change(rt.collation);
         }
         self.refresh_db_schema_handle(&canonical);
@@ -2188,6 +2190,8 @@ impl Session {
                     self.instance.set_database_collation(&target_db, info)?;
                     if target_db.same_name(&self.current_db()) {
                         self.runtime.write().collation = info;
+                        self.db_collation = info;
+                        self.default_collation = info.name == pockettsql_types::DEFAULT_COLLATION;
                         pockettsql_types::collation::DatabaseCollation::change(info);
                         self.fast_stmts.clear();
                     }

@@ -233,6 +233,8 @@ impl Session {
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
             self.fast_stmts.clear();
             self.conn.replace(conn);
+            self.db_collation = self.runtime.read().collation;
+            self.default_collation = self.db_collation.name == pockettsql_types::DEFAULT_COLLATION;
             self.db_pin = Some(pin);
             self.attach_scalar_udf_hook();
             self.transaction.finish();

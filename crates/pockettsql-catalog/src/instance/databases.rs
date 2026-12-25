@@ -404,8 +404,14 @@ impl Instance {
         Ok(())
     }
 
+    #[inline]
     pub fn db_catalog_version(&self) -> u64 {
         self.db_catalog_version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn db_catalog_version_relaxed(&self) -> u64 {
+        self.db_catalog_version.load(Ordering::Relaxed)
     }
 
     pub fn sync_db_cache_if_stale(&self, canonical: &str, conn: &Connection) -> Result<u64, SqlError> {

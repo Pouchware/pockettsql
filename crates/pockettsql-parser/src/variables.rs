@@ -250,4 +250,27 @@ mod tests {
             assert_eq!(errors(sql, &["p"]), [], "{sql}");
         }
     }
+
+    #[test]
+    fn multi_error_recovery_around_with_and_bare_rollback() {
+        assert_eq!(
+            errors("ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT", &[]),
+            [(156, 1, "ON".into()), (319, 1, "with".into())]
+        );
+        assert_eq!(
+            errors("ALTER DATABASE CURRENT SET QUERY_STORE OFF WITH ROLLBACK IMMEDIATE", &[]),
+            [(156, 1, "OFF".into()), (319, 1, "with".into()), (102, 1, "IMMEDIATE".into())]
+        );
+        assert_eq!(
+            errors("ALTER DATABASE CURRENT SET ACCELERATED_DATABASE_RECOVERY OFF WITH ROLLBACK IMMEDIATE", &[]),
+            [(156, 1, "OFF".into()), (319, 1, "with".into()), (102, 1, "IMMEDIATE".into())]
+        );
+        assert_eq!(errors("ROLLBACK mytran", &[]), [(102, 1, "mytran".into())]);
+        assert_eq!(errors("COMMIT mytran", &[]), [(102, 1, "mytran".into())]);
+        assert_eq!(errors("SELECT 1) ROLLBACK 1", &[]), [(102, 1, ")".into())]);
+        assert_eq!(
+            errors("SELECT 1) ROLLBACK IMMEDIATE SELECT 2", &[]),
+            [(102, 1, ")".into()), (102, 1, "IMMEDIATE".into())]
+        );
+    }
 }

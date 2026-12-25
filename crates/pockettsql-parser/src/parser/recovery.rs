@@ -84,8 +84,6 @@ impl Parser<'_> {
                 || word.eq_ignore_ascii_case("GO")
                 || in_block && word.eq_ignore_ascii_case("END")
                 || word.eq_ignore_ascii_case("WITH")
-                    && matches!(next, Some(Token { kind: TokenKind::Ident(_), .. }))
-                    && self.tokens.get(at + 2).is_some_and(|token| token.lexeme == "(" || token.lexeme.eq_ignore_ascii_case("AS"))
                 || !is_reserved_word(word) && next.is_some_and(|token| token.kind == TokenKind::Colon),
             _ => false,
         }

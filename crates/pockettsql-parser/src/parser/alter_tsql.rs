@@ -1501,9 +1501,25 @@ impl<'a> Parser<'a> {
         if !had_tran && self.eat_kw("WORK") {
             return Ok(Stmt::CommitTran { name: None });
         }
-        let name = if had_tran && self.at_trigger_switch() || !self.is_stmt_end() && !self.check_kw("WITH") {
+        let name = if had_tran && (self.at_trigger_switch() || !self.is_stmt_end() && !self.check_kw("WITH")) {
             Some(self.parse_transaction_name()?)
         } else {
+            if !had_tran
+                && !self.is_stmt_end()
+                && !self.check_kw("WITH")
+                && matches!(
+                    self.peek(),
+                    Some(Token {
+                        kind: TokenKind::Ident(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
+                        ..
+                    })
+                )
+            {
+                let at = self.pos;
+                let err = self.unexpected();
+                self.note(at, err);
+                self.advance();
+            }
             None
         };
         if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
@@ -1527,9 +1543,24 @@ impl<'a> Parser<'a> {
         if !had_tran && self.eat_kw("WORK") {
             return Ok(Stmt::RollbackTran { name: None });
         }
-        let name = if !self.is_stmt_end() {
+        let name = if had_tran && !self.is_stmt_end() {
             Some(self.parse_transaction_name()?)
         } else {
+            if !had_tran
+                && !self.is_stmt_end()
+                && matches!(
+                    self.peek(),
+                    Some(Token {
+                        kind: TokenKind::Ident(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
+                        ..
+                    })
+                )
+            {
+                let at = self.pos;
+                let err = self.unexpected();
+                self.note(at, err);
+                self.advance();
+            }
             None
         };
         Ok(Stmt::RollbackTran { name })

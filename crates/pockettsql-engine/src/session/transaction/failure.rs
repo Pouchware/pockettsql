@@ -66,7 +66,8 @@ impl Policy {
         // THROW without arguments keeps the number, and always ends the batch.
         let thrown = error.origin == ErrorOrigin::Throw;
         let is_dml = is_dml || thrown;
-        let conversion = (runtime || thrown || error.origin == ErrorOrigin::ColumnRewrite) && matches!(error.number, 241 | 245 | 8114 | 8169);
+        let conversion = (runtime || thrown || error.origin == ErrorOrigin::ColumnRewrite) && matches!(error.number, 241 | 245 | 8114 | 8169)
+            || runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 9400..=9499 | 13607..=13609 | 13611 | 13622..=13624);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
         // A constraint whose keys do not exist ends the transaction. One that is
@@ -102,7 +103,6 @@ impl Policy {
             // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
             doom_if_caught: abort || (error.number != 3726 && ends_transaction)
                 || (self.xact_abort && error.severity == 15)
-                || (runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 13607 | 13608 | 13609 | 13611 | 13622))
                 || matches!(error.number, 218 | 3727 | 9400)
                 || (error.origin == ErrorOrigin::ExecutedRow && error.number == 213)
                 || error.number == 266

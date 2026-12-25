@@ -1860,6 +1860,25 @@ fn a_function_that_reads_a_random_number_runs_for_each_row() {
 }
 
 #[test]
+fn an_error_of_a_value_rolls_back_the_transaction_like_a_conversion() {
+    for (sql, number) in [
+        ("MERGE p t USING (VALUES(1,5),(1,6)) s(id,q) ON t.id=s.id WHEN MATCHED THEN UPDATE SET x=s.q;", "E8672"),
+        ("SELECT CAST(v AS money) FROM (VALUES('x')) t(v)", "E235"),
+        ("SELECT JSON_VALUE(v,'strict $.b') FROM (VALUES('{\"a\":1}')) t(v)", "E13608"),
+        ("SELECT STRING_ESCAPE('a',v) FROM (VALUES('x')) t(v)", "E13622"),
+        ("SELECT CAST(v AS xml) FROM (VALUES('<a>')) t(v)", "E9400"),
+    ] {
+        let mut s = session();
+        run(&mut s, "CREATE TABLE p(id int PRIMARY KEY, x int) INSERT p VALUES(1,1) CREATE TABLE lg(w varchar(9))");
+        run(&mut s, &format!("CREATE PROC sp AS {sql}"));
+        assert!(run(&mut s, &format!("BEGIN TRAN INSERT lg VALUES('a') {sql} INSERT lg VALUES('b')")).contains(number), "{sql}");
+        assert_eq!(run(&mut s, "SELECT @@TRANCOUNT, COUNT(*) FROM lg"), "0 0", "{sql}");
+        assert!(run(&mut s, "EXEC sp INSERT lg VALUES('c')").contains(number), "{sql}");
+        assert_eq!(run(&mut s, "SELECT COUNT(*) FROM lg"), "0", "{sql}");
+    }
+}
+
+#[test]
 fn triggers_call_each_other_up_to_the_nesting_limit() {
     // As a thread of the server.
     pockettsql_types::stack::with_room(|| {

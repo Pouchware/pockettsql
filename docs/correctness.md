@@ -5667,7 +5667,8 @@ depends on the order of the additions (1); an error that the server reports twic
 
 - 214 (separator of `STRING_SPLIT`), 536, 537, 9812, 9818, 9819, 9820 and 9828 end only the statement. The batch ended
   before. An error that the compiler finds, such as 536 for `LEFT('abc', -1)`, still ends the batch.
-- 235, 281, 4199, 8672, 13607, 13608, 13609 and 13622 make the transaction uncommittable when `CATCH` handles them.
+- 235, 281, 8672, 13607, 13608, 13609, 13622, 13623, 13624 and the errors of XML texts (94xx) end the batch, also from a procedure or
+  a dynamic text, and roll back the transaction. They make it uncommittable when `CATCH` handles them.
 - Message 3621 follows also 242, 512, 517, 535, 537, 9809 and the errors of the first group in a write.
 - A `SELECT INTO` that fails while it reads rows leaves the empty table. Only the rollback of a transaction
   removes it.

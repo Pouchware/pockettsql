@@ -124,6 +124,7 @@ pub struct PendingBulkInsert {
     pub keep_identity: bool,
     pub check_constraints: bool,
     pub keep_nulls: bool,
+    pub fire_triggers: bool,
     pub is_temp: bool,
 }
 
@@ -1800,6 +1801,46 @@ impl Session {
                 .map_err(|e| self.map_sqlite_err(e))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn insert_rows_into_physical_capturing(
+        &self,
+        meta: &TableMeta,
+        into_cols: &[String],
+        rows: &[Vec<SqlValue>],
+    ) -> Result<Vec<Vec<SqlValue>>, SqlError> {
+        if rows.is_empty() || into_cols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let images = dml_triggers::InsertImages::for_table(self, meta)?;
+        let target_sql = if meta.physical_name.starts_with('"') {
+            meta.physical_name.clone()
+        } else {
+            sqlite_ident(&meta.physical_name)
+        };
+        let cols_sql: Vec<String> = into_cols.iter().map(|c| sqlite_ident(c)).collect();
+        let placeholders: Vec<String> = (1..=into_cols.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({}) RETURNING {}",
+            target_sql,
+            cols_sql.join(", "),
+            placeholders.join(", "),
+            images.returning
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+        let mut captured = Vec::with_capacity(rows.len());
+        for row in rows {
+            self.check_attention()?;
+            let params: Vec<rusqlite::types::Value> =
+                row.iter().take(into_cols.len()).map(sql_value_to_sqlite_param).collect();
+            let mut res = stmt
+                .query(rusqlite::params_from_iter(params.iter()))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            if let Some(returned) = res.next().map_err(|e| self.map_sqlite_err(e))? {
+                captured.push(images.read(self, meta, returned)?);
+            }
+        }
+        Ok(captured)
     }
 
     pub(crate) fn resolve_synonym_obj(&self, obj: &ObjectName) -> Result<Option<ObjectName>, SqlError> {

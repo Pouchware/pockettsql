@@ -883,6 +883,7 @@ impl Session {
                 first_row,
                 last_row,
                 keep_nulls,
+                fire_triggers,
             } => {
                 self.exec_bulk_insert_file(
                     table,
@@ -892,6 +893,7 @@ impl Session {
                     *first_row,
                     *last_row,
                     *keep_nulls,
+                    *fire_triggers,
                     outputs,
                 )?;
                 Ok(FlowSignal::None)

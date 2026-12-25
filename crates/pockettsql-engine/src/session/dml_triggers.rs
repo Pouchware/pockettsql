@@ -41,14 +41,25 @@ pub(super) fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
 // SQLite RETURNING precedes storage AFTER triggers. For tables whose
 // stamp is maintained by such a trigger, return the physical key instead
 // and read the completed image before running logical T-SQL triggers.
-struct InsertImages {
-    returning: String,
+pub(super) struct InsertImages {
+    pub(super) returning: String,
     lookup: Option<String>,
 }
 
 impl InsertImages {
     fn new(session: &Session, meta: &TableMeta, insert: &InsertStmt) -> Result<Self, SqlError> {
         Self::for_target(session, meta, &sqlite_table_ref(&meta.physical_name), insert)
+    }
+
+    pub(super) fn for_table(session: &Session, meta: &TableMeta) -> Result<Self, SqlError> {
+        let table = sqlite_table_ref(&meta.physical_name);
+        let fields = session.image_columns(meta, &None::<()>, "")?.join(", ");
+        if meta.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
+            let key = meta.storage_rowid()?;
+            Ok(Self { returning: key.into(), lookup: Some(format!("SELECT {fields} FROM {table} WHERE {key}=?1")) })
+        } else {
+            Ok(Self { returning: fields, lookup: None })
+        }
     }
 
     fn for_target(session: &Session, meta: &TableMeta, table: &str, insert: &InsertStmt) -> Result<Self, SqlError> {
@@ -61,7 +72,7 @@ impl InsertImages {
         }
     }
 
-    fn read(&self, session: &Session, meta: &TableMeta, row: &rusqlite::Row<'_>) -> Result<Vec<SqlValue>, SqlError> {
+    pub(super) fn read(&self, session: &Session, meta: &TableMeta, row: &rusqlite::Row<'_>) -> Result<Vec<SqlValue>, SqlError> {
         let decode = |image: &rusqlite::Row<'_>| {
             meta.columns.iter().enumerate().map(|(i, col)| {
                 let raw = image.get_ref(i).map_err(|e| session.map_sqlite_err(e))?;
@@ -1031,7 +1042,59 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn fire_triggers_for_event(
+    pub(super) fn run_bulk_instead_of_insert(
+        &mut self,
+        meta: &TableMeta,
+        target_cols: &[String],
+        rows: &[Vec<SqlValue>],
+        triggers: Vec<TriggerMeta>,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let col_positions: Vec<Option<usize>> = meta
+            .columns
+            .iter()
+            .map(|c| target_cols.iter().position(|name| name.same_name(&c.name)))
+            .collect();
+        let full_rows: Vec<Vec<SqlValue>> = rows
+            .iter()
+            .map(|row| {
+                meta.columns
+                    .iter()
+                    .zip(&col_positions)
+                    .map(|(col, pos)| match pos.and_then(|i| row.get(i)) {
+                        Some(val) if !matches!(val, SqlValue::Null) => {
+                            coerce_value(val.clone(), &col.sql_type)
+                        }
+                        _ => Ok(SqlValue::Null),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.rowcount = i32::try_from(full_rows.len())
+            .map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
+        self.run_trigger_list(meta, triggers, &full_rows, &[], true, outputs)
+    }
+
+    pub(crate) fn bulk_insert_rows_with_triggers(
+        &mut self,
+        tm: &TableMeta,
+        col_names: &[String],
+        rows: &[Vec<SqlValue>],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let count = i32::try_from(rows.len())
+            .map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
+        let prev_oid = self.current_dml_target_oid.replace(tm.object_id);
+        let res = self.with_write_scope(true, outputs, |session, out| {
+            let inserted_rows = session.insert_rows_into_physical_capturing(tm, col_names, rows)?;
+            session.rowcount = count;
+            session.fire_triggers_for_event(tm, TriggerEvent::Insert, &inserted_rows, &[], out)
+        });
+        self.current_dml_target_oid = prev_oid;
+        res
+    }
+
+    pub(crate) fn fire_triggers_for_event(
         &mut self,
         meta: &TableMeta,
         ev: TriggerEvent,

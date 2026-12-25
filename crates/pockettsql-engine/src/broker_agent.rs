@@ -992,6 +992,7 @@ impl Session {
         first_row: usize,
         last_row: Option<usize>,
         keep_nulls: bool,
+        fire_triggers: bool,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let tm = self.resolve_user_table(table)?;
@@ -1058,10 +1059,14 @@ impl Session {
         }
 
         let count = rows_to_insert.len() as u64;
-        if !rows_to_insert.is_empty() {
-            self.insert_rows_into_physical(&tm.physical_name, &col_names, &rows_to_insert)?;
+        if fire_triggers && !rows_to_insert.is_empty() && tm.object_id > 0 {
+            self.bulk_insert_rows_with_triggers(&tm, &col_names, &rows_to_insert, outputs)?;
+        } else {
+            if !rows_to_insert.is_empty() {
+                self.insert_rows_into_physical(&tm.physical_name, &col_names, &rows_to_insert)?;
+            }
+            self.rowcount = count as i32;
         }
-        self.rowcount = count as i32;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
                 count,

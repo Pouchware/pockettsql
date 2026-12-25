@@ -112,6 +112,95 @@ impl<'a> RowWriter<'a> {
 }
 
 impl Session {
+    pub(super) fn insert_bound_rows_capturing(
+        &self,
+        meta: &TableMeta,
+        target: &BoundOutputInto,
+        rows: &[Vec<SqlValue>],
+        explicit_id: Option<&ColumnCatalogMeta>,
+        attempts: &mut i64,
+    ) -> Result<(Option<i64>, Vec<Vec<SqlValue>>), SqlError> {
+        if rows.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        let images = dml_triggers::InsertImages::for_table(self, meta)?;
+        let sql = format!("{} RETURNING {}", target.sql, images.returning);
+        let mut statement = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let explicit_pos = explicit_id
+            .and_then(|id| meta.columns.iter().position(|c| c.name.same_name(&id.name)));
+        let mut range = None;
+        let mut offset = 0i64;
+        let mut last = None;
+        let mut captured = Vec::with_capacity(rows.len());
+        let step = if target
+            .insert_flow
+            .as_ref()
+            .is_some_and(|flow| flow.shared_identity)
+        {
+            2
+        } else {
+            1
+        };
+        for (index, row) in rows.iter().enumerate() {
+            self.check_attention()?;
+            *attempts = i64::try_from(index + 1)
+                .map_err(|_| SqlError::arithmetic_overflow("Bulk identity allocation count"))?;
+            if offset == 0
+                && let Some((oid, id)) = target.generated_identity.as_deref()
+            {
+                range = Some(self.identity_range(*oid, id)?);
+            }
+            if row.len() != target.width {
+                return Err(SqlError::internal("Unexpected OUTPUT row width."));
+            }
+            let mut row_id = range.as_ref().map(|r| r.at(offset)).transpose()?;
+            let generated = row_id.map(SqlValue::BigInt);
+            let values = row
+                .iter()
+                .chain(&target.diagnostics)
+                .chain(&generated)
+                .map(sql_value_to_sqlite_param);
+            let diagnose = |error: rusqlite::Error| {
+                if foreign_key_errors::is_foreign_key_failure(&error)
+                    && let Some(error) =
+                        self.foreign_key_conflict(&target.sql, &values.clone().collect::<Vec<_>>())
+                {
+                    return error;
+                }
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    && let Some(input) = target.diagnostic_input.as_deref()
+                {
+                    let params = values.clone().collect::<Vec<_>>();
+                    return self.map_sqlite_err_inner(error, Some((input, &params)));
+                }
+                self.map_sqlite_err(error)
+            };
+            let mut result = statement
+                .query(rusqlite::params_from_iter(values.clone()))
+                .map_err(diagnose)?;
+            if let Some(returned) = result.next().map_err(diagnose)? {
+                let full_row = images.read(self, meta, returned)?;
+                if let Some(pos) = explicit_pos.filter(|_| index + 1 == rows.len()) {
+                    row_id = full_row[pos].as_i64()?;
+                }
+                captured.push(full_row);
+            }
+            if result.next().map_err(diagnose)?.is_some() {
+                return Err(SqlError::internal(
+                    "Unexpected additional bulk trigger row.",
+                ));
+            }
+            last = row_id;
+            offset = offset
+                .checked_add(step)
+                .ok_or_else(|| SqlError::arithmetic_overflow("Row offset exceeds BIGINT."))?;
+        }
+        Ok((last, captured))
+    }
+
     pub(super) fn execute_insert_flow(
         &mut self,
         bound: &pockettsql_binder::BoundWrite,

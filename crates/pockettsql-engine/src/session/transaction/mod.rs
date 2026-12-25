@@ -493,7 +493,12 @@ impl Session {
         let mut generated = None;
         let mut conflict = None;
         let mut rejected = None;
-        self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
+        let prev_dml_oid = if pending.fire_triggers && !pending.is_temp {
+            self.current_dml_target_oid.replace(tm.object_id)
+        } else {
+            self.current_dml_target_oid
+        };
+        let scope_result = self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
             // Read the live catalog inside the statement transaction. The
             // caller may have spent minutes sending rows after INSERT BULK.
             let current = if pending.is_temp {
@@ -510,6 +515,13 @@ impl Session {
                     "INSERT", session.ownership_chain_schema.as_deref(),
                 )?;
             }
+            if pending.fire_triggers && !pending.is_temp && !rows.is_empty()
+                && let Some((_, instead_triggers)) = session.resolve_instead_of_target(&obj, TriggerEvent::Insert)?
+            {
+                return session.run_bulk_instead_of_insert(tm, &target_cols, &rows, instead_triggers, outputs);
+            }
+            let fire_after = pending.fire_triggers && !pending.is_temp && !rows.is_empty()
+                && session.table_has_triggers(tm, TriggerEvent::Insert)?;
             let target = pockettsql_binder::binder::bind_bulk_rows(
                 &obj, &target_cols, &source, tm, &session.conn, session, pending.keep_nulls,
             )?;
@@ -528,16 +540,31 @@ impl Session {
             };
             let unchecked = bypass != (false, false);
             let mut attempts = 0;
-            let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
+            let mut write = |s: &mut Self, out: &mut Vec<ExecOutput>| {
+                let mut captured_for_triggers = None;
                 let mut insert = |writer: &mut Self| {
-                    generated = writer.insert_bound_rows(&target, &rows, explicit_id, &mut attempts)?;
+                    if fire_after {
+                        let (gen_id, inserted_rows) = writer.insert_bound_rows_capturing(
+                            tm, &target, &rows, explicit_id, &mut attempts,
+                        )?;
+                        generated = gen_id;
+                        captured_for_triggers = Some(inserted_rows);
+                    } else {
+                        generated = writer.insert_bound_rows(&target, &rows, explicit_id, &mut attempts)?;
+                    }
                     Ok(())
                 };
                 if unchecked {
-                    s.unchecked_bulk_write(bypass, insert)
+                    s.unchecked_bulk_write(bypass, insert)?;
                 } else {
-                    insert(s)
+                    insert(s)?;
                 }
+                if let Some(inserted_rows) = captured_for_triggers {
+                    s.rowcount = i32::try_from(inserted_rows.len())
+                        .map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
+                    s.fire_triggers_for_event(tm, TriggerEvent::Insert, &inserted_rows, &[], out)?;
+                }
+                Ok(())
             };
             // A failure can still commit trust or identity effects. Never
             // rely on an optional candidate trigger to provide row atomicity.
@@ -574,7 +601,9 @@ impl Session {
                 }
                 other => other,
             }
-        })?;
+        });
+        self.current_dml_target_oid = prev_dml_oid;
+        scope_result?;
         if let Some(error) = rejected {
             return Ok(BulkOutcome::Conflict(error));
         }

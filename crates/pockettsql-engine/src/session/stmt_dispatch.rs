@@ -1046,6 +1046,7 @@ impl Session {
                 keep_identity,
                 check_constraints,
                 keep_nulls,
+                fire_triggers,
             } => {
                 let schema = table.schema_name().unwrap_or("dbo").to_string();
                 let tname = table.table_name().to_string();
@@ -1067,6 +1068,7 @@ impl Session {
                     keep_identity: *keep_identity,
                     check_constraints: *check_constraints,
                     keep_nulls: *keep_nulls,
+                    fire_triggers: *fire_triggers,
                     is_temp,
                 });
                 Ok(FlowSignal::None)

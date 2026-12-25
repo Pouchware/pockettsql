@@ -126,6 +126,7 @@ impl<'a> Parser<'a> {
         let mut keep_identity = false;
         let mut check_constraints = false;
         let mut keep_nulls = false;
+        let mut fire_triggers = false;
         if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
             while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
                 if self.check_kw("KEEP_IDENTITY") {
@@ -134,6 +135,8 @@ impl<'a> Parser<'a> {
                     check_constraints = true;
                 } else if self.check_kw("KEEP_NULLS") {
                     keep_nulls = true;
+                } else if self.check_kw("FIRE_TRIGGERS") {
+                    fire_triggers = true;
                 }
                 if self.eat_tok(&TokenKind::Comma) {
                     continue;
@@ -151,6 +154,7 @@ impl<'a> Parser<'a> {
             keep_identity,
             check_constraints,
             keep_nulls,
+            fire_triggers,
         })
     }
 
@@ -600,6 +604,7 @@ impl<'a> Parser<'a> {
         let mut first_row = 1usize;
         let mut last_row = None;
         let mut keep_nulls = false;
+        let mut fire_triggers = false;
         if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
             while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
                 let opt = self.parse_identifier()?.to_ascii_uppercase();
@@ -638,6 +643,9 @@ impl<'a> Parser<'a> {
                     "KEEPNULLS" => {
                         keep_nulls = true;
                     }
+                    "FIRE_TRIGGERS" => {
+                        fire_triggers = true;
+                    }
                     _ => {
                         if self.eat_tok(&TokenKind::Eq) {
                             let _ = self.advance();
@@ -656,6 +664,7 @@ impl<'a> Parser<'a> {
             first_row,
             last_row,
             keep_nulls,
+            fire_triggers,
         })
     }
 

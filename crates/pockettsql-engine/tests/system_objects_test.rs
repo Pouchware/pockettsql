@@ -67,6 +67,41 @@ fn a_window_without_an_order_reads_an_index() {
     assert_eq!(text(&mut s, &format!("SELECT k, w, ROW_NUMBER() {none} FROM h")), "1 1 1;4 1 2;7 1 3;9 1 4");
     assert_eq!(text(&mut s, &format!("SELECT k, LAG(k) {none}, LAST_VALUE(k) {none}, SUM(k) {none}, RANK() {none} FROM h ORDER BY k")),
         "1 NULL 9 21 1;4 7 9 21 1;7 1 9 21 1;9 4 9 21 1");
-    assert_eq!(text(&mut s, &format!("SELECT TOP 2 k, n FROM (SELECT k, ROW_NUMBER() {none} n FROM h) x ORDER BY n DESC")), "9 4;4 3");
-    assert_eq!(text(&mut s, &format!("SELECT -n AS n, k FROM (SELECT k, ROW_NUMBER() {none} n FROM h) x ORDER BY n")), "-4 9;-3 4;-2 7;-1 1");
+    assert_eq!(text(&mut s, "SELECT TOP 2 k, n FROM (SELECT k, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) n FROM h) x ORDER BY n DESC"), "9 4;4 3");
+    assert_eq!(text(&mut s, "SELECT -n AS n, k FROM (SELECT k, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) n FROM h) x ORDER BY n"), "-4 9;-3 4;-2 7;-1 1");
+}
+
+#[test]
+fn sys_columns_vector_metadata_is_gated_by_sql2025() {
+    let mut s22 = session();
+    s22.execute_batch("CREATE TABLE dbo.t22 (id INT NOT NULL)").unwrap();
+    let cols22 = s22.execute_batch("SELECT TOP 0 * FROM sys.columns").unwrap();
+    let col_count_22 = cols22.into_iter().find_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.columns.len()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(col_count_22, 40);
+    assert_eq!(
+        s22.execute_batch("SELECT vector_dimensions FROM sys.columns").unwrap_err().number,
+        207
+    );
+
+    let inst25 = Instance::in_memory().unwrap();
+    inst25.set_sql_version(pockettsql_types::version::SqlServerVersion::Sql2025);
+    let mut s25 = Engine::new(inst25).open_session("master", "sa").unwrap();
+    s25.execute_batch("CREATE TABLE dbo.t25 (id INT NOT NULL, emb VECTOR(3) NULL)").unwrap();
+    let cols25 = s25.execute_batch("SELECT TOP 0 * FROM sys.columns").unwrap();
+    let col_count_25 = cols25.into_iter().find_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.columns.len()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(col_count_25, 43);
+    assert_eq!(
+        text(&mut s25, "SELECT name, vector_dimensions, vector_base_type, vector_base_type_desc FROM sys.columns WHERE object_id = OBJECT_ID('dbo.t25') ORDER BY column_id"),
+        "id NULL NULL NULL;emb 3 0 float32"
+    );
+    assert_eq!(
+        text(&mut s25, "SELECT COUNT(*) FROM sys.all_columns WHERE vector_dimensions IS NOT NULL"),
+        "1"
+    );
 }

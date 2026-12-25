@@ -65,6 +65,44 @@ fn all_of((physical, mut columns): (&'static str, Vec<ColumnCatalogMeta>)) -> (&
     (physical, columns)
 }
 
+/// SQL Server 2025+ (17.x) and Azure SQL expose three vector metadata columns
+/// at the end of `sys.columns`, `sys.all_columns`, and `sys.system_columns`.
+fn with_sql2025_vector_columns(
+    (physical, mut cols): (&'static str, Vec<ColumnCatalogMeta>),
+) -> (&'static str, Vec<ColumnCatalogMeta>) {
+    if pockettsql_types::version::has_json_type() {
+        let base_id = cols.len() as i32;
+        for (offset, (name, sql_type)) in [
+            ("vector_dimensions", INT),
+            ("vector_base_type", TINYINT),
+            ("vector_base_type_desc", SqlType::NVarChar(Some(10))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cols.push(ColumnCatalogMeta {
+                column_id: base_id + (offset as i32) + 1,
+                name: name.to_string(),
+                sql_type,
+                nullable: true,
+                is_identity: false,
+                identity_seed: 1,
+                identity_increment: 1,
+                is_primary_key: false,
+                is_computed: false,
+                default_expr: None,
+                collation_name: None,
+                masking_function: None,
+                period: None,
+                hidden: false,
+                rowguid: false,
+                user_type: None,
+            });
+        }
+    }
+    (physical, cols)
+}
+
 /// `master.dbo.spt_values`.
 pub fn spt_values() -> (&'static str, Vec<ColumnCatalogMeta>) {
     view("__view_sys_spt_values", &[
@@ -115,7 +153,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ("SYS", "SCHEMAS") => Some(view("__view_sys_schemas", &[
             ("name", NV128, false), ("schema_id", INT, false), ("principal_id", INT, true),
         ])),
-        ("SYS", "COLUMNS") => Some(view("__view_sys_shown_columns", &[
+        ("SYS", "COLUMNS") => Some(with_sql2025_vector_columns(view("__view_sys_shown_columns", &[
             ("object_id", INT, false), ("name", NV128, true), ("column_id", INT, false),
             ("system_type_id", TINYINT, false), ("user_type_id", INT, false),
             ("max_length", SMALLINT, false), ("precision", TINYINT, false), ("scale", TINYINT, false),
@@ -133,8 +171,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_masked", BIT, false), ("graph_type", INT, true), ("graph_type_desc", NV60, true),
             ("is_data_deletion_filter_column", BIT, true), ("ledger_view_column_type", INT, true),
             ("ledger_view_column_type_desc", NV60, true), ("is_dropped_ledger_column", BIT, true),
-        ])),
-        ("SYS", "ALL_COLUMNS") => Some(view("__view_sys_all_columns", &[
+        ]))),
+        ("SYS", "ALL_COLUMNS") => Some(with_sql2025_vector_columns(view("__view_sys_all_columns", &[
             ("object_id", INT, false), ("name", NV128, true), ("column_id", INT, false),
             ("system_type_id", TINYINT, false), ("user_type_id", INT, false),
             ("max_length", SMALLINT, false), ("precision", TINYINT, false), ("scale", TINYINT, false),
@@ -152,8 +190,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_masked", BIT, false), ("graph_type", INT, true), ("graph_type_desc", NV60, true),
             ("is_data_deletion_filter_column", BIT, true), ("ledger_view_column_type", INT, true),
             ("ledger_view_column_type_desc", NV60, true), ("is_dropped_ledger_column", BIT, true),
-        ])),
-        ("SYS", "SYSTEM_COLUMNS") => Some(view("__view_sys_system_columns", &[
+        ]))),
+        ("SYS", "SYSTEM_COLUMNS") => Some(with_sql2025_vector_columns(view("__view_sys_system_columns", &[
             ("object_id", INT, false), ("name", NV128, true), ("column_id", INT, false),
             ("system_type_id", TINYINT, false), ("user_type_id", INT, false),
             ("max_length", SMALLINT, false), ("precision", TINYINT, false), ("scale", TINYINT, false),
@@ -171,7 +209,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("is_masked", BIT, false), ("graph_type", INT, true), ("graph_type_desc", NV60, true),
             ("is_data_deletion_filter_column", BIT, false), ("ledger_view_column_type", INT, true),
             ("ledger_view_column_type_desc", NV60, true), ("is_dropped_ledger_column", BIT, false),
-        ])),
+        ]))),
         ("SYS", "TYPES") => Some(view("__view_sys_types", &[
             ("name", NV128, false), ("system_type_id", TINYINT, false), ("user_type_id", INT, false),
             ("schema_id", INT, false), ("principal_id", INT, true), ("max_length", SMALLINT, false),

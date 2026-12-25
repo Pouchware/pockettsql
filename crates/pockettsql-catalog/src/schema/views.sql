@@ -255,7 +255,10 @@ SELECT
     0 AS is_data_deletion_filter_column,
     CAST(NULL AS INTEGER) AS ledger_view_column_type,
     CAST(NULL AS TEXT) AS ledger_view_column_type_desc,
-    0 AS is_dropped_ledger_column
+    0 AS is_dropped_ledger_column,
+    CASE WHEN c.system_type_id = 245 AND c.max_length > 0 THEN c.max_length / 4 ELSE NULL END AS vector_dimensions,
+    CASE WHEN c.system_type_id = 245 THEN 0 ELSE NULL END AS vector_base_type,
+    CASE WHEN c.system_type_id = 245 THEN 'float32' ELSE NULL END AS vector_base_type_desc
 FROM __sys_columns c;
 
 DROP VIEW IF EXISTS __view_sys_types;
@@ -2136,7 +2139,7 @@ SELECT * FROM __view_sys_columns WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL
 FROM tsql_system_columns c WHERE c.in_database = 1 AND tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_all_columns;
@@ -2145,7 +2148,7 @@ SELECT * FROM __view_sys_columns WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL
 FROM tsql_system_columns c WHERE c.in_database = 0 OR tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_system_columns;
@@ -2154,7 +2157,7 @@ SELECT * FROM __view_sys_columns WHERE 0
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL
 FROM tsql_system_columns c WHERE c.in_database = 0;
 
 DROP VIEW IF EXISTS __view_sys_spt_values;

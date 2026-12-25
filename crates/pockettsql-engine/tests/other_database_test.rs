@@ -267,6 +267,103 @@ fn verify_cross_db_transactions(engine: &Engine) {
     s.execute_batch("INSERT INTO xdb1.dbo.t1 VALUES (99, 'fresh1'); INSERT INTO xdb2.dbo.t2 VALUES (99, 'fresh2');").unwrap();
     assert_eq!(rows(&mut s, "SELECT v FROM xdb1.dbo.t1 WHERE id = 99"), ["fresh1"]);
     assert_eq!(rows(&mut s, "SELECT v FROM xdb2.dbo.t2 WHERE id = 99"), ["fresh2"]);
+
+    // 9. Cross-DB JOIN read -> local write -> remote write in one transaction (no self-deadlock)
+    s.execute_batch(
+        "USE xdb1;
+         BEGIN TRAN;
+         SELECT t1.id FROM dbo.t1 JOIN xdb2.dbo.t2 ON t1.id = xdb2.dbo.t2.id;
+         INSERT INTO dbo.t1 VALUES (201, 'join_local');
+         INSERT INTO xdb2.dbo.t2 VALUES (201, 'join_remote');
+         COMMIT;",
+    ).unwrap();
+    assert_eq!(rows(&mut s, "SELECT v FROM xdb1.dbo.t1 WHERE id = 201"), ["join_local"]);
+    assert_eq!(rows(&mut s, "SELECT v FROM xdb2.dbo.t2 WHERE id = 201"), ["join_remote"]);
+
+    // Cross-DB INSERT local SELECT remote -> remote write in same tx (no self-deadlock)
+    s.execute_batch(
+        "USE xdb1;
+         BEGIN TRAN;
+         INSERT INTO dbo.t1 SELECT id + 1000, v FROM xdb2.dbo.t2 WHERE id = 201;
+         INSERT INTO xdb2.dbo.t2 VALUES (202, 'after_cross_ins');
+         COMMIT;",
+    ).unwrap();
+    assert_eq!(rows(&mut s, "SELECT v FROM xdb1.dbo.t1 WHERE id = 1201"), ["join_remote"]);
+    assert_eq!(rows(&mut s, "SELECT v FROM xdb2.dbo.t2 WHERE id = 202"), ["after_cross_ins"]);
+
+    // Cross-DB SELECT INTO local FROM remote -> remote write in same tx + ROLLBACK
+    s.execute_batch(
+        "USE xdb1;
+         BEGIN TRAN;
+         SELECT id, v INTO dbo.local_from_remote FROM xdb2.dbo.t2 WHERE id = 201;
+         INSERT INTO xdb2.dbo.t2 VALUES (203, 'after_local_into');
+         ROLLBACK;",
+    ).unwrap();
+    assert_eq!(rows(&mut s, "SELECT OBJECT_ID('xdb1.dbo.local_from_remote')"), ["NULL"]);
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM xdb2.dbo.t2 WHERE id = 203"), ["0"]);
+
+    // 10. EXEC other_db.dbo.proc and EXEC(N'USE other_db') inside a transaction restore caller DB_NAME()
+    s.execute_batch(
+        "USE xdb2;
+         GO
+         CREATE PROCEDURE dbo.p_in_xdb2 AS
+         BEGIN
+             INSERT INTO dbo.t2 VALUES (301, 'from_p2');
+             SELECT DB_NAME(), @@TRANCOUNT;
+         END",
+    ).unwrap();
+    s.execute_batch("USE xdb1; BEGIN TRAN;").unwrap();
+    assert_eq!(rows(&mut s, "EXEC xdb2.dbo.p_in_xdb2"), ["xdb2|1"]);
+    assert_eq!(rows(&mut s, "SELECT DB_NAME(), @@TRANCOUNT"), ["xdb1|1"]);
+    assert_eq!(
+        rows(&mut s, "EXEC(N'USE xdb2; INSERT INTO dbo.t2 VALUES (302, ''from_dyn''); SELECT DB_NAME();')"),
+        ["xdb2"],
+    );
+    assert_eq!(rows(&mut s, "SELECT DB_NAME(), @@TRANCOUNT"), ["xdb1|1"]);
+    s.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM xdb2.dbo.t2 WHERE id IN (301, 302)"), ["0"]);
+
+    s.execute_batch("USE xdb1; BEGIN TRAN; EXEC xdb2.dbo.p_in_xdb2; EXEC(N'USE xdb2; INSERT INTO dbo.t2 VALUES (302, ''from_dyn'');'); COMMIT;").unwrap();
+    assert_eq!(rows(&mut s, "SELECT DB_NAME(), @@TRANCOUNT"), ["xdb1|0"]);
+    assert_eq!(rows(&mut s, "SELECT id FROM xdb2.dbo.t2 WHERE id IN (301, 302) ORDER BY id"), ["301", "302"]);
+
+    // 11. EXECUTE AS USER = 'lowpriv' cannot escalate into another database and never loses its user context
+    s.execute_batch(
+        "USE xdb1;
+         CREATE USER lowpriv WITHOUT LOGIN;
+         GRANT SELECT ON dbo.t1 TO lowpriv;
+         GRANT CREATE TABLE TO lowpriv;
+         EXECUTE AS USER = 'lowpriv';",
+    ).unwrap();
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["lowpriv"]);
+
+    let err_ins = s.execute_batch("BEGIN TRAN; INSERT INTO xdb2.dbo.t2 SELECT id + 500, v FROM dbo.t1 WHERE id = 1;").unwrap_err();
+    assert_eq!(err_ins.number, 916);
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["lowpriv"]);
+    s.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK;").unwrap();
+
+    let err_into = s.execute_batch("BEGIN TRAN; SELECT id INTO xdb2.dbo.t_stolen FROM dbo.t1 WHERE id = 1;").unwrap_err();
+    assert_eq!(err_into.number, 916);
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["lowpriv"]);
+    s.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK;").unwrap();
+
+    let err_upd = s.execute_batch("BEGIN TRAN; UPDATE xdb2.dbo.t2 SET v = 'hacked' WHERE id = 2;").unwrap_err();
+    assert_eq!(err_upd.number, 916);
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["lowpriv"]);
+    s.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK;").unwrap();
+
+    let err_exec = s.execute_batch("BEGIN TRAN; EXEC xdb2.dbo.p_in_xdb2;").unwrap_err();
+    assert_eq!(err_exec.number, 916);
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["lowpriv"]);
+    s.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK;").unwrap();
+
+    let err_use = s.execute_batch("BEGIN TRAN; USE xdb2;").unwrap_err();
+    assert_eq!(err_use.number, 916);
+    assert_eq!(rows(&mut s, "SELECT DB_NAME(), USER_NAME()"), ["xdb1|lowpriv"]);
+    s.execute_batch("IF @@TRANCOUNT > 0 ROLLBACK; REVERT;").unwrap();
+    assert_eq!(rows(&mut s, "SELECT USER_NAME()"), ["dbo"]);
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM xdb2.dbo.t2 WHERE id = 501"), ["0"]);
+    assert_eq!(rows(&mut s, "SELECT OBJECT_ID('xdb2.dbo.t_stolen')"), ["NULL"]);
 }
 
 #[test]

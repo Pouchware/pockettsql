@@ -171,13 +171,17 @@ impl Session {
         } else if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
             self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rows))?;
         } else if let Some(dest_db) = dest.db_name().filter(|db| !db.same_name(&self.current_db())).map(str::to_owned) {
+            self.require_cross_db_access(&dest_db)?;
+            if self.replica_boundary {
+                return Err(SqlError::internal("Cross-database SELECT INTO is unsupported inside a replication boundary."));
+            }
             if self.instance.resolve_database_name(&dest_db)?.is_none() {
                 return Err(SqlError::new(2702, 16, 2, format!("Database '{dest_db}' does not exist.")));
             }
             self.instance.require_online(&dest_db)?;
             let own = self.current_db();
             let was_moved = self.moved;
-            self.switch_database(&dest_db)?;
+            self.switch_database_internal(&dest_db)?;
             self.moved = true;
             let copy_res = (|| {
                 if self.transaction.depth() > 0 && !self.transaction.storage_active() {
@@ -193,10 +197,16 @@ impl Session {
                 Ok(())
             })();
             self.moved = was_moved;
-            let back = self.switch_database(&own);
+            let back = self.switch_database_internal(&own);
             copy_res?;
             back?;
         } else {
+            if self.transaction.depth() > 0 && !self.transaction.storage_active() {
+                if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+                    self.detach_databases()?;
+                }
+                self.materialize_tx_to_sqlite()?;
+            }
             create_copy(&self.conn, dest, col_defs, &rows)?;
         }
         if let Some(error) = failure {

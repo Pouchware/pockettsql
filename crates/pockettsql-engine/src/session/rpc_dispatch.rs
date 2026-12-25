@@ -1263,7 +1263,8 @@ impl Session {
         // The procedure of another database runs in that database.
         let database = self.current_db();
         if let Some(other) = self.called_database(&exec_stmt.proc_name)? {
-            self.switch_database(&other)?;
+            self.require_cross_db_access(&other)?;
+            self.switch_database_internal(&other)?;
         }
         self.cursor_output_handoff.clear();
         let mut rpc_outputs = Vec::new();
@@ -1298,8 +1299,8 @@ impl Session {
             )
         };
         self.nestlevel -= levels;
-        let returned = if self.transaction.depth() == 0 && self.current_db() != database {
-            self.switch_database(&database)
+        let returned = if self.current_db() != database {
+            self.switch_database_internal(&database)
         } else {
             Ok(())
         };
@@ -1664,9 +1665,9 @@ impl Session {
             last_res
         });
         self.quiet_database_change = nested;
-        // An open transaction holds its database.
-        let last_res = if self.transaction.depth() == 0 && self.current_db() != database {
-            self.switch_database(&database).and(last_res)
+        // Restore caller's database context even when inside an open transaction.
+        let last_res = if self.current_db() != database {
+            self.switch_database_internal(&database).and(last_res)
         } else {
             last_res
         };

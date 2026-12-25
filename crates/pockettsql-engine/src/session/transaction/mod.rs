@@ -991,6 +991,9 @@ impl Session {
             }
             // Wake schema waiters only after publishing the committed catalog version.
             self.instance.lock_manager.release_all(self.session_id);
+            if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+                let _ = self.detach_databases();
+            }
             if let Some(err) = enlisted_err {
                 return Err(err);
             }
@@ -1469,6 +1472,9 @@ impl Session {
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
+        if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+            let _ = self.detach_databases();
+        }
         retained
     }
 

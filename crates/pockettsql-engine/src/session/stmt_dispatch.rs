@@ -534,6 +534,13 @@ impl Session {
             Some(database) => self.exec_in_database(&database, stmt, outputs),
             None => self.exec_stmt_or_wait(stmt, outputs),
         };
+        if self.transaction.depth() > 0
+            && !self.transaction.storage_active()
+            && self.conn.is_autocommit()
+            && !self.attached_dbs.borrow().is_empty()
+        {
+            let _ = self.detach_databases();
+        }
         if self.transaction.depth() == 0 && self.conn.is_autocommit() {
             self.flush_late_captures()?;
         }
@@ -560,6 +567,32 @@ impl Session {
             return Ok(None);
         };
         self.instance.resolve_database_name(db)
+    }
+
+    /// True if any table referenced by `reads` lives in a database other than `current_db`.
+    fn reads_other_db(&self, reads: &pockettsql_parser::Reads<'_>) -> bool {
+        reads.scopes.iter().flat_map(|s| &s.tables).any(|t| {
+            let tbl = t.name.table_name();
+            !tbl.starts_with(['#', '@'])
+                && t.name.db_name().is_some_and(|db| !db.is_empty() && !db.same_name(&self.current_db_cached))
+        })
+    }
+
+    /// Database-scoped impersonation (`EXECUTE AS USER` / application role) cannot
+    /// cross into another database without server-level trust (SQL Server error 916).
+    pub(super) fn require_cross_db_access(&self, target_db: &str) -> Result<(), SqlError> {
+        if !self.user_stack.is_empty() || self.app_role_cookie.is_some() {
+            return Err(SqlError::new(
+                916,
+                14,
+                2,
+                format!(
+                    "The server principal \"{}\" is not able to access the database \"{target_db}\" under the current security context.",
+                    self.current_user_name()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// True if any table referenced by `reads` lives in the current database or in session `temp`.
@@ -804,24 +837,21 @@ impl Session {
     pub(super) fn exec_in_database(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         let own = self.current_db();
         let stmt = pockettsql_binder::binder::moved_statement(stmt, &self.conn, self);
-        self.switch_database(database)?;
+        self.switch_database_internal(database)?;
         self.moved = true;
         let result = self.exec_stmt_or_wait(&stmt, outputs);
         self.moved = false;
-        self.switch_database(&own).and(result)
+        self.switch_database_internal(&own).and(result)
     }
 
-    /// Execute `INSERT INTO other_db..t SELECT ...` inside an active transaction
-    /// when the SELECT reads uncommitted local tables or session `#temp` tables:
-    /// materialize the source rows on the current database first, then insert
-    /// them on the target database's enlisted connection.
-    fn exec_cross_db_insert_select(
+    /// Materialize a `SELECT` source into `VALUES` rows (or an empty `SELECT` when
+    /// zero rows match) so cross-DB reads can be detached before acquiring a write
+    /// transaction or handed off across enlisted connections.
+    fn materialize_insert_source(
         &mut self,
         ins: &InsertStmt,
         sel: &SelectStmt,
-        dest_db: &str,
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<FlowSignal, SqlError> {
+    ) -> Result<InsertStmt, SqlError> {
         let bound = bind_select(sel, &self.conn, self)?;
         let rs = self.run_bound_query(&bound)?;
         let mut rewritten = ins.clone();
@@ -866,6 +896,21 @@ impl Session {
             rewritten.source = pockettsql_parser::InsertSource::Values(value_rows);
         }
         rewritten.ctes.clear();
+        Ok(rewritten)
+    }
+
+    /// Execute `INSERT INTO other_db..t SELECT ...` inside an active transaction
+    /// when the SELECT reads uncommitted local tables or session `#temp` tables:
+    /// materialize the source rows on the current database first, then insert
+    /// them on the target database's enlisted connection.
+    fn exec_cross_db_insert_select(
+        &mut self,
+        ins: &InsertStmt,
+        sel: &SelectStmt,
+        dest_db: &str,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let rewritten = self.materialize_insert_source(ins, sel)?;
         self.exec_in_database(dest_db, &Stmt::Insert(rewritten), outputs)
     }
 
@@ -1216,6 +1261,16 @@ impl Session {
     /// USE and MARS environment restoration share the same physical switch.
     /// A session owns its TEMP schema across changes of the main database.
     pub(super) fn switch_database(&mut self, name: &str) -> Result<(), SqlError> {
+        self.switch_database_inner(name, true)
+    }
+
+    /// Internal cross-database switch (for `exec_in_database`, cross-DB `SELECT INTO`,
+    /// and `EXEC` database-context call/restore). Preserves the caller's security context.
+    pub(super) fn switch_database_internal(&mut self, name: &str) -> Result<(), SqlError> {
+        self.switch_database_inner(name, false)
+    }
+
+    fn switch_database_inner(&mut self, name: &str, reset_security: bool) -> Result<(), SqlError> {
         if name.same_name(&self.current_db_cached) {
             return Ok(());
         }
@@ -1241,7 +1296,7 @@ impl Session {
                 return Err(SqlError::new(50000, 16, 1,
                     "Switching databases inside a replication boundary is not supported by PocketTSQL."));
             }
-            return self.switch_database_in_tx(name, !self.moved);
+            return self.switch_database_in_tx(name, reset_security);
         }
         if self.transaction.storage_active() || !self.conn.is_autocommit() {
             return Err(SqlError::new(50000, 16, 1,
@@ -1277,12 +1332,17 @@ impl Session {
         self.db_pin = Some(pin);
         self.attach_scalar_udf_hook();
         self.attached_dbs.borrow_mut().clear();
-        self.user_stack.clear();
-        self.app_role_cookie = None;
+        if reset_security {
+            self.user_stack.clear();
+            self.app_role_cookie = None;
+            self.user_schema = None;
+        }
         {
             let mut rt = self.runtime.write();
-            rt.open_symmetric_keys.clear();
-            rt.current_user_name = "dbo".into();
+            if reset_security {
+                rt.open_symmetric_keys.clear();
+                rt.current_user_name = "dbo".into();
+            }
             self.db_collation = rt.collation;
             self.default_collation = rt.collation.name == pockettsql_types::DEFAULT_COLLATION;
             pockettsql_types::collation::DatabaseCollation::change(rt.collation);
@@ -1294,7 +1354,7 @@ impl Session {
     /// Switch the active database while keeping the open transaction alive across
     /// all participating databases. Each participating database keeps its own
     /// live SQLite connection, transaction, and savepoints in `tx_resources.enlisted_dbs`.
-    fn switch_database_in_tx(&mut self, name: &str, is_use: bool) -> Result<(), SqlError> {
+    fn switch_database_in_tx(&mut self, name: &str, reset_security: bool) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
         self.release_read_snapshot();
         if !self.tx_resources.staged_ops.is_empty() {
@@ -1319,6 +1379,27 @@ impl Session {
         let new_target = if already_enlisted {
             None
         } else {
+            // Never open a second connection to a database that an active SQLite
+            // transaction in this same session still holds via `ATTACH DATABASE`
+            // (which would self-deadlock on SQLite's RESERVED/WRITE lock).
+            if self.attached_dbs.borrow().contains_key(&target_lower) {
+                if self.conn.is_autocommit() {
+                    self.detach_databases()?;
+                } else {
+                    return Err(SqlError::internal(format!(
+                        "Database '{canonical}' is already attached inside the active storage transaction of '{}'.",
+                        self.current_db_cached
+                    )));
+                }
+            }
+            if let Some(holder) = self.tx_resources.enlisted_dbs.values().find(|e| {
+                e.storage_active && e.attached_dbs.contains_key(&target_lower)
+            }) {
+                return Err(SqlError::internal(format!(
+                    "Database '{canonical}' is already attached inside the active storage transaction of '{}'.",
+                    holder.canonical_db
+                )));
+            }
             let pin = self.instance.pin_database(&canonical)?;
             let opened = (|| {
                 let (canon, mut conn) = self.instance.open_database_connection(&canonical, Arc::clone(&self.runtime))?;
@@ -1401,7 +1482,7 @@ impl Session {
             // `refresh_db_schema_handle` clears `ddl`, so restore per-DB DDL state after it.
             self.transaction.set_ddl(enlisted.has_ddl);
         }
-        if is_use {
+        if reset_security {
             self.user_stack.clear();
             self.app_role_cookie = None;
             self.user_schema = None;
@@ -1513,12 +1594,28 @@ impl Session {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => self.exec_select_stmt(sel, outputs),
             Stmt::Insert(ins) => {
-                if self.transaction.depth() > 0
+                if let Some(dest_db) = self.resolve_other_db(&ins.table)? {
+                    self.require_cross_db_access(&dest_db)?;
+                    if self.transaction.depth() > 0
+                        && !self.moved
+                        && !self.replica_boundary
+                        && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
+                    {
+                        return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
+                    }
+                } else if self.transaction.depth() > 0
+                    && !self.transaction.storage_active()
+                    && self.conn.is_autocommit()
                     && !self.moved
+                    && !self.replica_boundary
                     && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
-                    && let Some(dest_db) = self.resolve_other_db(&ins.table)?
+                    && self.reads_other_db(&Stmt::Select((**sel).clone()).reads())
                 {
-                    return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
+                    // Evaluate cross-DB SELECT while still autocommit, detach the
+                    // source DB so BEGIN IMMEDIATE on `current_db` never locks it.
+                    let rewritten = self.materialize_insert_source(ins, sel)?;
+                    self.detach_databases()?;
+                    return self.exec_stmt_inner(&Stmt::Insert(rewritten), outputs);
                 }
                 let through = self.insert_through(ins)?;
                 let through_view = through.as_ref().is_some_and(|t| t.written.through_view);
@@ -1605,8 +1702,22 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::Update(upd) => self.exec_update_stmt(upd, outputs),
-            Stmt::Delete(del) => self.exec_delete_stmt(del, outputs),
+            Stmt::Update(upd) => {
+                let target = pockettsql_binder::binder::named_target(&upd.target, &upd.from, &upd.ctes)?
+                    .unwrap_or(&upd.target);
+                if let Some(dest_db) = self.resolve_other_db(target)? {
+                    self.require_cross_db_access(&dest_db)?;
+                }
+                self.exec_update_stmt(upd, outputs)
+            }
+            Stmt::Delete(del) => {
+                let target = pockettsql_binder::binder::named_target(&del.target, &del.from, &del.ctes)?
+                    .unwrap_or(&del.target);
+                if let Some(dest_db) = self.resolve_other_db(target)? {
+                    self.require_cross_db_access(&dest_db)?;
+                }
+                self.exec_delete_stmt(del, outputs)
+            }
             Stmt::CreateDatabase { name, collation } => {
                 if self.transaction.depth() > 0 {
                     return Err(SqlError::new(226, 16, 5,
@@ -1749,6 +1860,9 @@ impl Session {
             }
             Stmt::UseDatabase { name } => {
                 let (old_db, old) = (self.current_db(), self.database_collation());
+                if !name.same_name(&self.current_db_cached) {
+                    self.require_cross_db_access(name)?;
+                }
                 self.switch_database(name)?;
                 let new = self.database_collation();
                 if !self.quiet_database_change {
@@ -2202,7 +2316,12 @@ impl Session {
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
         if let Some(dest) = sel.body.into_target() {
             let result = (|| {
-                if self.transaction.depth() > 0 && !self.transaction.storage_active() {
+                let reads_other = self.reads_other_db(&Stmt::Select(eff_sel.clone()).reads());
+                let dest_is_other = dest.db_name().is_some_and(|db| !db.same_name(&self.current_db_cached));
+                if dest_is_other && let Some(db) = dest.db_name() {
+                    self.require_cross_db_access(db)?;
+                }
+                if self.transaction.depth() > 0 && !self.transaction.storage_active() && !reads_other && !dest_is_other {
                     self.materialize_tx_to_sqlite()?;
                 }
                 self.exec_select_into(eff_sel, dest, outputs)

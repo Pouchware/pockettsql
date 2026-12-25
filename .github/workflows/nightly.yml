@@ -1,0 +1,178 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.meta.outputs.should_run }}
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      date: ${{ steps.meta.outputs.date }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: meta
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          short_sha="${GITHUB_SHA:0:8}"
+          date_utc=$(date -u +%Y-%m-%d)
+          prev_sha=$(git rev-parse -q --verify refs/tags/nightly^{commit} 2>/dev/null || true)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "date=$date_utc" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && "$prev_sha" == "$GITHUB_SHA" ]]; then
+            echo "Nightly already points to $GITHUB_SHA; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: pockettsql-linux-x86_64.tar.gz
+            is_windows: false
+          - os: ubuntu-24.04-arm
+            archive: pockettsql-linux-aarch64.tar.gz
+            is_windows: false
+          - os: macos-latest
+            archive: pockettsql-macos-aarch64.tar.gz
+            is_windows: false
+          - os: windows-latest
+            archive: pockettsql-windows-x86_64.zip
+            is_windows: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --locked --release --bin pockettsql-server --bin pockettsql-migrate
+      - name: Smoke test native server
+        shell: bash
+        run: test "$(target/release/pockettsql-server --version)" = "pockettsql-server ${{ needs.check.outputs.version }}"
+      - name: Package Unix archive
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/pockettsql-server target/release/pockettsql-migrate README.md ARCHITECTURE.md LICENSE-MIT LICENSE-APACHE dist/
+          tar -czf "${{ matrix.archive }}" -C dist .
+      - name: Package Windows archive
+        if: ${{ matrix.is_windows }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/pockettsql-server.exe, target/release/pockettsql-migrate.exe, README.md, ARCHITECTURE.md, LICENSE-MIT, LICENSE-APACHE -Destination dist/
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}" -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nightly-${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.should_run == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-pockettsql-*
+          path: assets
+          merge-multiple: true
+      - name: Update rolling nightly tag and prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATE: ${{ needs.check.outputs.date }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+          FULL_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cd ..
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -f nightly "$FULL_SHA"
+          git push -f origin refs/tags/nightly
+
+          notes=$(cat <<EOF
+          Rolling nightly build from \`main\` commit \`$SHORT_SHA\` ($DATE, base version \`$VERSION\`).
+
+          Container image:
+          \`\`\`bash
+          docker pull ghcr.io/pouchware/pockettsql:nightly
+          \`\`\`
+
+          This is an automated prerelease built from \`main\` for testing the latest changes. For stable releases, see the latest versioned tag.
+          EOF
+          )
+
+          if gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit nightly \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Nightly ($DATE · $SHORT_SHA)" \
+              --notes "$notes" \
+              --prerelease \
+              --latest=false
+            gh release upload nightly assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create nightly assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Nightly ($DATE · $SHORT_SHA)" \
+              --notes "$notes" \
+              --prerelease \
+              --latest=false
+          fi
+
+  container:
+    needs: [check, publish]
+    if: needs.check.outputs.should_run == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          sbom: true
+          provenance: mode=min
+          push: true
+          tags: |
+            ghcr.io/pouchware/pockettsql:nightly
+            ghcr.io/pouchware/pockettsql:nightly-${{ needs.check.outputs.short_sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}

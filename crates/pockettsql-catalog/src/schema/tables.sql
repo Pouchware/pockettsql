@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS __sys_tables (
     filegroup TEXT NOT NULL DEFAULT 'PRIMARY',
     UNIQUE(schema_id, name)
 );
+-- Start user table object_ids well above SQL Server's low system thresholds
+-- (e.g. WHERE object_id > 100) while keeping synthetic PK/UQ (500M + id*100)
+-- and DEFAULT (1B + id*1000) IDs disjoint within signed 32-bit INT and
+-- preserving existing object_ids on reopened databases.
+INSERT INTO sqlite_sequence (name, seq) SELECT '__sys_tables', 100000
+    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = '__sys_tables');
+UPDATE sqlite_sequence SET seq = 100000 WHERE name = '__sys_tables' AND seq < 100000;
 
 CREATE TABLE IF NOT EXISTS __sys_columns (
     object_id INTEGER NOT NULL,

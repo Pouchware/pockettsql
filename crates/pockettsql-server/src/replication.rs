@@ -1641,8 +1641,15 @@ mod follower_tests {
             panic!()
         };
         assert_eq!(rows.rows, vec![vec![pockettsql_types::SqlValue::Int(7)]]);
+        let weak = Arc::downgrade(&node);
         shutdown.send(true).unwrap();
         drop((reader, engine, node));
+        for _ in 0..200 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1785,6 +1792,7 @@ mod follower_tests {
             )
             .unwrap();
         assert_eq!(stored, (2, 1));
+        let weak = Arc::downgrade(&node);
         shutdown.send(true).unwrap();
         assert!(
             ClusterNode::start(config, instance, shutdown.subscribe())
@@ -1794,6 +1802,12 @@ mod follower_tests {
         drop(reader);
         drop(engine);
         drop(node);
+        for _ in 0..200 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1845,8 +1859,15 @@ mod leader_vote_tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.last_applied, idx);
         assert!(loaded.log[0].applied_locally);
+        let weak = Arc::downgrade(&node);
         stop.send(true).unwrap();
         drop(node);
+        for _ in 0..200 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1878,9 +1899,16 @@ mod leader_vote_tests {
         assert_eq!(node.commit_index(), 0);
         assert_eq!(node.state.lock().unwrap().last_applied, 0);
         assert!(node.store.as_ref().unwrap().load().is_err());
+        let weak = Arc::downgrade(&node);
         instance.set_replication_hook(None);
         stop.send(true).unwrap();
         drop((node, engine, instance));
+        for _ in 0..200 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

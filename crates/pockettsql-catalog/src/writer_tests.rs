@@ -22,7 +22,7 @@ fn run(
         &mut WriterStmtCache::new(),
         &mut batch,
         &mut Vec::new(),
-        coord,
+        &coord.shared,
         Some(epoch),
     );
     replies.into_iter().map(|rx| rx.recv().unwrap()).collect()
@@ -178,4 +178,39 @@ fn returning_cannot_hide_an_autocommit_constraint_error() {
         exec_raw_write_stmt(&db, &mut cache, &sql, &[]).unwrap().0,
         1
     );
+}
+
+#[test]
+fn coordinator_drop_shuts_down_worker_and_releases_db_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "pt-writer-drop-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let db_path = dir.join("test.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER);")
+            .unwrap();
+    }
+    let coord = Arc::new(WriteCoordinator::new());
+    let weak = Arc::downgrade(&coord);
+    coord
+        .execute_on_shard(
+            "test",
+            "__main__",
+            db_path.clone(),
+            StorageConfig::default(),
+            "INSERT INTO t VALUES (1)".into(),
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    drop(coord);
+    assert!(
+        weak.upgrade().is_none(),
+        "WriteCoordinator leaked via Arc cycle with writer_loop"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

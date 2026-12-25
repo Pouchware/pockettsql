@@ -248,17 +248,23 @@ impl Drop for InflightGuard {
     }
 }
 
+struct WriterShared {
+    window_us: AtomicU64,
+    batches_committed: Arc<AtomicU64>,
+    ops_committed: Arc<AtomicU64>,
+}
+
 pub struct WriteCoordinator {
     workers: RwLock<HashMap<ShardKey, WorkerHandle>>,
-    window_us: AtomicU64,
-    pub batches_committed: AtomicU64,
-    pub ops_committed: AtomicU64,
+    shared: Arc<WriterShared>,
+    pub batches_committed: Arc<AtomicU64>,
+    pub ops_committed: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WriteCoordinator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WriteCoordinator")
-            .field("window_us", &self.window_us.load(Ordering::Relaxed))
+            .field("window_us", &self.shared.window_us.load(Ordering::Relaxed))
             .field("batches_committed", &self.batches_committed.load(Ordering::Relaxed))
             .field("ops_committed", &self.ops_committed.load(Ordering::Relaxed))
             .finish()
@@ -273,20 +279,27 @@ impl Default for WriteCoordinator {
 
 impl WriteCoordinator {
     pub fn new() -> Self {
+        let batches_committed = Arc::new(AtomicU64::new(0));
+        let ops_committed = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(WriterShared {
+            window_us: AtomicU64::new(1000),
+            batches_committed: Arc::clone(&batches_committed),
+            ops_committed: Arc::clone(&ops_committed),
+        });
         Self {
             workers: RwLock::new(HashMap::new()),
-            window_us: AtomicU64::new(1000),
-            batches_committed: AtomicU64::new(0),
-            ops_committed: AtomicU64::new(0),
+            shared,
+            batches_committed,
+            ops_committed,
         }
     }
 
     pub fn set_window_us(&self, window_us: u64) {
-        self.window_us.store(window_us, Ordering::Relaxed);
+        self.shared.window_us.store(window_us, Ordering::Relaxed);
     }
 
     pub fn window_us(&self) -> u64 {
-        self.window_us.load(Ordering::Relaxed)
+        self.shared.window_us.load(Ordering::Relaxed)
     }
 
     pub fn get_or_spawn_handle(
@@ -322,7 +335,7 @@ impl WriteCoordinator {
             }),
             cv: Condvar::new(),
         });
-        let coord = Arc::clone(self);
+        let shared = Arc::clone(&self.shared);
         let inflight = Arc::new(AtomicUsize::new(0));
         let inflight_loop = Arc::clone(&inflight);
         let queue_loop = Arc::clone(&queue);
@@ -331,7 +344,7 @@ impl WriteCoordinator {
             .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
             .spawn(move || {
                 writer_loop(
-                    coord,
+                    shared,
                     db_clone,
                     db_path,
                     storage_cfg,
@@ -708,7 +721,7 @@ fn exec_raw_write_stmt(
 }
 
 fn writer_loop(
-    coord: Arc<WriteCoordinator>,
+    shared: Arc<WriterShared>,
     db_name: String,
     db_path: PathBuf,
     storage_cfg: StorageConfig,
@@ -743,7 +756,7 @@ fn writer_loop(
             // concurrent writers already queued in `g.pending` and were swapped in O(1) above.
             // Avoid OS timer sleeps (`Condvar::wait_for` oversleeps 500-1000µs on macOS); only do a
             // brief yield if we grabbed a single op while sibling writers are already in flight.
-            if coord.window_us() > 0 && batch.len() == 1 && inflight.load(Ordering::Relaxed) > 1 {
+            if shared.window_us.load(Ordering::Relaxed) > 0 && batch.len() == 1 && inflight.load(Ordering::Relaxed) > 1 {
                 for _ in 0..2 {
                     thread::yield_now();
                     let mut g = queue.state.lock();
@@ -761,7 +774,7 @@ fn writer_loop(
                 &mut stmt_cache,
                 &mut batch,
                 &mut outcomes,
-                &coord,
+                &shared,
                 write_epoch.as_deref(),
             );
         }
@@ -798,7 +811,7 @@ fn execute_group_commit_batch(
     stmt_cache: &mut WriterStmtCache,
     batch: &mut Vec<WriteRequest>,
     outcomes: &mut Vec<(WriteReply, WriteResult)>,
-    coord: &WriteCoordinator,
+    shared: &WriterShared,
     write_epoch: Option<&AtomicU64>,
 ) {
     let record = |successful: u64| {
@@ -806,8 +819,8 @@ fn execute_group_commit_batch(
             if let Some(ep) = write_epoch {
                 ep.fetch_add(1, Ordering::Release);
             }
-            coord.batches_committed.fetch_add(1, Ordering::Release);
-            coord.ops_committed.fetch_add(successful, Ordering::Release);
+            shared.batches_committed.fetch_add(1, Ordering::Release);
+            shared.ops_committed.fetch_add(successful, Ordering::Release);
         }
     };
     if batch.len() == 1 {

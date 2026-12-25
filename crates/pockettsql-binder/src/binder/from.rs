@@ -843,8 +843,40 @@ fn lower_table_source(
         }
     }
 
+    if hints.iter().any(|h| h == "SNAPSHOT") {
+        return Err(SqlError::new(
+            367,
+            16,
+            1,
+            "The hint 'SNAPSHOT' is valid only with memory optimized tables.",
+        ));
+    }
+    if hints.iter().any(|h| h == "IGNORE_TRIGGERS") {
+        return Err(SqlError::new(
+            8171,
+            16,
+            1,
+            format!("Hint 'ignore_triggers' on object '{}' is invalid.", name.display()),
+        ));
+    }
+    let bad_readpast = hints.iter().any(|h| h == "READPAST")
+        && hints.iter().any(|h| {
+            matches!(
+                h.as_str(),
+                "SERIALIZABLE" | "HOLDLOCK" | "NOLOCK" | "READUNCOMMITTED"
+            )
+        });
+
     match ctx.resolve_table_or_view(name) {
         Ok((mut phys, cols, meta_opt)) => {
+            if hints.iter().any(|h| h == "NOEXPAND") {
+                return Err(SqlError::new(
+                    8171,
+                    16,
+                    2,
+                    format!("Hint 'noexpand' on object '{}' is invalid.", name.display()),
+                ));
+            }
             let in_tempdb = name.db_name().map_or_else(|| ctx.vars.current_database(), str::to_owned).eq_ignore_ascii_case("tempdb");
             if meta_opt.is_none() && in_tempdb && name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case("sys")) {
                 // A later statement can see other temporary tables.
@@ -882,14 +914,14 @@ fn lower_table_source(
             let versions = temporal_opt.is_some();
             if let Some(meta) = meta_opt {
                 ctx.mark_storage_statement();
-                if !versions && tablesample.is_none() && hints.iter().any(|h| h == "READPAST") {
+                if !versions && tablesample.is_none() && !bad_readpast && hints.iter().any(|h| h == "READPAST") {
                     ctx.skip_locked.push((qual.clone(), format!("{}.{}", sqlite_ident(&qual), meta.storage_rowid()?)));
                 }
                 // Policies and keys of this database have their own object numbers.
                 let object_id = if foreign.is_some() { 0 } else { meta.object_id };
                 ctx.table_aliases.push((qual.clone(), TableMeta { object_id, ..meta }));
             }
-            let sql = if let (Some(st_clause), Some(tm)) = (system_time, temporal_opt) {
+            let mut src_sql = if let (Some(st_clause), Some(tm)) = (system_time, temporal_opt) {
                 let hist_ident = foreign.iter().chain([&tm.history_physical_name]).map(|part| sqlite_ident(part)).collect::<Vec<_>>().join(".");
                 let sc = sqlite_ident(&tm.start_col);
                 let ec = sqlite_ident(&tm.end_col);
@@ -927,8 +959,7 @@ fn lower_table_source(
                     }
                 };
                 format!(
-                    "(SELECT {col_csv} FROM {union_src} WHERE {pred} AND {sc} < {ec}) AS {}",
-                    sqlite_ident(&qual)
+                    "(SELECT {col_csv} FROM {union_src} WHERE {pred} AND {sc} < {ec})"
                 )
             } else if let Some(ts) = tablesample {
                 let val_sql = lower_expr(&ts.expr, ctx, outer_scope)?.sql;
@@ -944,7 +975,7 @@ fn lower_table_source(
                     col_list.join(", ")
                 };
                 let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
-                let sub_sql = if ts.is_percent {
+                if ts.is_percent {
                     format!(
                         "(SELECT {col_csv} FROM {phys} WHERE tsql_tablesample_keep({key}, {val_sql}, 1, {seed_sql}) = 1)"
                     )
@@ -952,11 +983,16 @@ fn lower_table_source(
                     format!(
                         "(SELECT {col_csv} FROM {phys} ORDER BY tsql_tablesample_keep({key}, 0, 0, {seed_sql}), {key} LIMIT CAST(({val_sql}) AS INTEGER))"
                     )
-                };
-                format!("{sub_sql} AS {}", sqlite_ident(&qual))
+                }
             } else {
-                format!("{phys} AS {}", sqlite_ident(&qual))
+                phys
             };
+            if bad_readpast {
+                src_sql = format!(
+                    "(SELECT __pql_rp.* FROM (SELECT tsql_raise_err(650, 'You can only specify the READPAST lock in the READ COMMITTED or REPEATABLE READ isolation levels.') AS __pql_e) AS __pql_chk LEFT JOIN {src_sql} AS __pql_rp ON 1 = 1 WHERE __pql_chk.__pql_e IS NOT NULL)"
+                );
+            }
+            let sql = format!("{src_sql} AS {}", sqlite_ident(&qual));
             let scope = cols
                 .into_iter()
                 .map(|c| ScopeColumn {
@@ -1014,6 +1050,24 @@ fn lower_table_source(
             let Stmt::CreateView(cv) = &m.definition else {
                 return Err(orig_err);
             };
+            if hints.iter().any(|h| h == "NOEXPAND") {
+                let indexed: bool = ctx
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1)",
+                        [m.meta.object_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !indexed {
+                    return Err(SqlError::new(
+                        8171,
+                        16,
+                        2,
+                        format!("Hint 'noexpand' on object '{}' is invalid.", name.display()),
+                    ));
+                }
+            }
             ctx.has_volatile_sysvar |= m.foreign;
             let time = system_time.clone().or_else(|| ctx.view_time.clone());
             let outer = std::mem::replace(&mut ctx.view_time, time);

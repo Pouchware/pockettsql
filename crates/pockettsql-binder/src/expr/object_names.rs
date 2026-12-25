@@ -216,15 +216,20 @@ pub(super) fn table_property(
                 "COALESCE((SELECT last_value FROM temp.__pql_temp_identity_state WHERE object_id = {id}), {})", c.identity_seed),
         }));
     }
+    let target_id = if at.is_empty() {
+        format!("tsql_view_identity_table({})", id.sql)
+    } else {
+        id.sql.clone()
+    };
     Ok(bound(match function {
         "IDENT_CURRENT" => format!("(SELECT COALESCE(CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END
                 + CASE WHEN st.seq = CASE WHEN i.object_id IS NOT NULL THEN i.last_value ELSE sq.seq END THEN c.identity_increment ELSE 0 END, c.identity_seed)
             FROM {at}__sys_tables t JOIN {at}__sys_columns c ON c.object_id = t.object_id AND c.is_identity = 1
             LEFT JOIN {at}sqlite_sequence sq ON sq.name = t.physical_name
             LEFT JOIN {at}sqlite_sequence st ON st.name = '#start' || t.object_id
-            LEFT JOIN {at}__sys_identity_state i ON i.object_id = t.object_id WHERE t.object_id = {} LIMIT 1)", id.sql),
-        _ => format!("(SELECT c.{} FROM {at}__sys_columns c WHERE c.object_id = {} AND c.is_identity = 1 LIMIT 1)",
-            if function == "IDENT_SEED" { "identity_seed" } else { "identity_increment" }, id.sql),
+            LEFT JOIN {at}__sys_identity_state i ON i.object_id = t.object_id WHERE t.object_id = {target_id} LIMIT 1)"),
+        _ => format!("(SELECT c.{} FROM {at}__sys_columns c WHERE c.object_id = {target_id} AND c.is_identity = 1 LIMIT 1)",
+            if function == "IDENT_SEED" { "identity_seed" } else { "identity_increment" }),
     }))
 }
 
@@ -277,7 +282,11 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     const CONSTRAINTS: &str = "'PK','UQ','D','C','F'";
     let mut branches = String::new();
     let mut add = |name: &str, value: String| {
-        branches.push_str(&format!(" WHEN '{name}' THEN {value}"));
+        if extended {
+            branches.push_str(&format!(" WHEN '{name}' THEN tsql_variant_pack('INT', ({value}))"));
+        } else {
+            branches.push_str(&format!(" WHEN '{name}' THEN {value}"));
+        }
     };
     let is = |kinds: &str| format!("kind IN ({kinds})");
     let has = |source: &str, test: &str| format!(
@@ -339,8 +348,7 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     let option = |name: &str| format!("(SELECT tsql_module_option(x.definition, '{name}') FROM __sys_modules x WHERE x.object_id = id)");
     add("ISSCHEMABOUND", format!("CASE WHEN kind IN ('V','P','FN','IF','TF') THEN {} END", option("SCHEMABINDING")));
     add("ISENCRYPTED", format!("CASE WHEN kind IN ({MODULES}) THEN {} WHEN kind IN ('D','C') THEN 0 END", option("ENCRYPTION")));
-    // Only a module with SCHEMABINDING can be deterministic. That is not worked out here.
-    add("ISDETERMINISTIC", format!("CASE WHEN kind IN ('V','FN','IF','TF') AND NOT {} THEN 0 END", option("SCHEMABINDING")));
+    add("ISDETERMINISTIC", "CASE WHEN kind IN ('V','FN','IF','TF') THEN tsql_module_is_deterministic(id) END".into());
     add("CNSTISDISABLED", of_constraint("x.is_disabled", &of_check("is_disabled")));
     add("CNSTISNOTTRUSTED", of_constraint("x.is_not_trusted", &of_check("is_not_trusted")));
     add("CNSTISDELETECASCADE", of_constraint("x.delete_referential_action = 1", "WHEN 'C' THEN 0"));
@@ -353,7 +361,9 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     add("CNSTISCLUSTKEY", of_key(1));
     add("CNSTISNONCLUSTKEY", of_key(0));
     if extended {
-        add("BASETYPE", "substr(NULLIF(kind, 'SN') || ' ', 1, 2)".into());
+        branches.push_str(
+            " WHEN 'BASETYPE' THEN tsql_variant_pack('CHAR(2)', CASE WHEN kind = 'SN' THEN tsql_synonym_base_type(id) ELSE substr(kind || ' ', 1, 2) END)",
+        );
     }
     format!("(SELECT CASE UPPER(TRIM(({property}))){branches} END
         FROM (SELECT __pql_o.object_id AS id, RTRIM(__pql_o.type) AS kind, __pql_o.schema_id FROM __view_sys_all_objects __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1))")

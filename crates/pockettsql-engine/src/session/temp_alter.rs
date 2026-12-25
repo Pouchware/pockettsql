@@ -436,6 +436,11 @@ impl Edit {
                 if column.collation.is_some() {
                     target.collation.clone_from(&column.collation);
                 }
+                let stored: Vec<SqlType> = self.definition.columns.iter()
+                    .filter(|c| c.computed_expr.is_none() && !c.is_sparse)
+                    .map(|c| resolve_sql_type_alias(&session.conn, &c.sql_type).map_or_else(|_| c.sql_type.clone(), |(t, _)| t))
+                    .collect();
+                pockettsql_binder::ddl::check_row_size(&table.table_name, stored.iter())?;
                 Ok(())
             }
             AlterTableAction::AddConstraint(constraint) => self.add_constraint(constraint, true, table),

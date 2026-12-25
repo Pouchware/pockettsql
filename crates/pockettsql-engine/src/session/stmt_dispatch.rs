@@ -2441,15 +2441,24 @@ impl Session {
             Stmt::CreateSequence { name, sql_type, start_with, increment_by, min_value, max_value, cycle, cache } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let shown = name.display();
-                let (ty, _) = match sql_type {
-                    Some(ty) => pockettsql_catalog::resolve_sql_type_alias(&self.conn, ty)?,
+                let (ty, user_type_id) = match sql_type {
+                    Some(ty) => {
+                        let (resolved, _) = pockettsql_catalog::resolve_sql_type_alias(&self.conn, ty)?;
+                        let utid = pockettsql_catalog::schema::user_type(&self.conn, ty)?;
+                        (resolved, utid)
+                    }
                     None => (SqlType::BigInt, None),
                 };
                 let Some((low, high)) = sequence_bounds(&ty) else {
                     return Err(SqlError::new(11702, 16, 2, format!(
                         "The sequence object '{shown}' must be of data type int, bigint, smallint, tinyint, or decimal or numeric with a scale of 0, or any user-defined data type that is based on one of the above integer data types.")));
                 };
-                for (value, argument) in [(start_with, "START WITH"), (min_value, "MINVALUE"), (max_value, "MAXVALUE")] {
+                for (value, argument) in [
+                    (start_with, "START WITH"),
+                    (&Some(*increment_by), "INCREMENT BY"),
+                    (min_value, "MINVALUE"),
+                    (max_value, "MAXVALUE"),
+                ] {
                     if value.is_some_and(|v| !(low..=high).contains(&v)) {
                         return Err(SqlError::new(11708, 16, 1, format!(
                             "An invalid value was specified for argument '{argument}' for the given data type.")));
@@ -2463,8 +2472,23 @@ impl Session {
                         "The start value for sequence object '{shown}' must be between the minimum and maximum value of the sequence object.")));
                 }
                 let state = SequenceState::new(start, *increment_by, min, max).with(*cycle, false, covered_values(*cache));
-                self.remember_sequence(schema, name.table_name());
-                self.instance.create_sequence(&self.current_db(), &self.conn, (schema, name.table_name()), state, &ty, cache.size())?;
+                let cache_cap = state.cache;
+                self.remember_sequence(schema, name.table_name(), false);
+                self.instance.create_sequence(&self.current_db(), &self.conn, (schema, name.table_name()), state, (&ty, user_type_id), cache.size())?;
+                if !*cycle
+                    && *cache != pockettsql_parser::SequenceCache::Off
+                    && i128::from(cache_cap) > available_sequence_values(start, *increment_by, min, max)
+                {
+                    outputs.push(ExecOutput::info(
+                        11729,
+                        0,
+                        1,
+                        format!(
+                            "The sequence object '{}' cache size is greater than the number of available values.",
+                            name.table_name()
+                        ),
+                    ));
+                }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -2479,7 +2503,7 @@ impl Session {
                     return Err(SqlError::new(3729, 16, 1, format!(
                         "Cannot DROP SEQUENCE '{}' because it is being referenced by object '{user}'.", name.display())));
                 }
-                self.remember_sequence(schema, name.table_name());
+                self.remember_sequence(schema, name.table_name(), false);
                 self.instance.drop_sequence(
                     &db,
                     &self.conn,
@@ -2495,8 +2519,8 @@ impl Session {
                 let seq_name = name.table_name();
                 let shown = name.display();
                 let db = self.current_db();
-                let row: Option<(i64, i64, SqlType)> = self.conn.query_row(
-                    "SELECT sq.object_id, coalesce(sq.start_value, sq.current_value), sq.system_type_id, sq.precision
+                let row: Option<(i64, i64, SqlType, bool)> = self.conn.query_row(
+                    "SELECT sq.object_id, coalesce(sq.start_value, sq.current_value), sq.system_type_id, sq.precision, sq.is_cached
                      FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id
                      WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
                        AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -2504,13 +2528,19 @@ impl Session {
                     |r| Ok((r.get(0)?, r.get(1)?, match r.get::<_, u8>(2)? {
                         48 => SqlType::TinyInt, 52 => SqlType::SmallInt, 56 => SqlType::Int,
                         106 | 108 => SqlType::fixed_decimal(r.get(3)?, 0, false), _ => SqlType::BigInt,
-                    })),
+                    }, r.get::<_, i64>(4)? != 0)),
                 ).optional().map_err(|e| self.map_sqlite_err(e))?;
-                let (Some((oid, start, ty)), Some(mut state)) = (row, self.instance.sequence(&db, schema, seq_name)) else {
+                let (Some((oid, start, ty, was_cached)), Some(mut state)) = (row, self.instance.sequence(&db, schema, seq_name)) else {
                     return Err(SqlError::invalid_object(&shown));
                 };
                 let (low, high) = sequence_bounds(&ty).unwrap_or((i64::MIN, i64::MAX));
-                if let Some(value) = increment_by { state.increment = *value; }
+                if let Some(value) = increment_by {
+                    if !(low..=high).contains(value) {
+                        return Err(SqlError::new(11708, 16, 1,
+                            "An invalid value was specified for argument 'INCREMENT BY' for the given data type."));
+                    }
+                    state.increment = *value;
+                }
                 if let Some(value) = min_value { state.min_val = value.unwrap_or(low); }
                 if let Some(value) = max_value { state.max_val = value.unwrap_or(high); }
                 if let Some(value) = cycle { state.cycle = *value; }
@@ -2536,8 +2566,26 @@ impl Session {
                     self.conn.execute("UPDATE __sys_sequences SET is_cached = ?1, cache_size = ?2 WHERE object_id = ?3",
                         params![*cache != pockettsql_parser::SequenceCache::Off, cache.size(), oid]).map_err(|e| self.map_sqlite_err(e))?;
                 }
-                self.remember_sequence(schema, seq_name);
+                let (is_cyc, cache_cap, cur_v, inc_v, min_v, max_v) = (state.cycle, state.cache, state.current, state.increment, state.min_val, state.max_val);
+                self.remember_sequence(schema, seq_name, restart_with.is_some());
                 self.instance.update_sequence_cache(&db, schema, seq_name, Some(state));
+                let is_cached = match cache {
+                    Some(c) => *c != pockettsql_parser::SequenceCache::Off,
+                    None => was_cached,
+                };
+                if !is_cyc
+                    && is_cached
+                    && i128::from(cache_cap) > available_sequence_values(cur_v, inc_v, min_v, max_v)
+                {
+                    outputs.push(ExecOutput::info(
+                        11729,
+                        0,
+                        1,
+                        format!(
+                            "The sequence object '{seq_name}' cache size is greater than the number of available values."
+                        ),
+                    ));
+                }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -2624,8 +2672,8 @@ impl Session {
                         )
                         .map_err(|e| self.map_sqlite_err(e))?;
                     let db = self.current_db();
-                    self.remember_sequence(src_schema, obj_name);
-                    self.remember_sequence(target_schema, obj_name);
+                    self.remember_sequence(src_schema, obj_name, false);
+                    self.remember_sequence(target_schema, obj_name, false);
                     let state = self.instance.sequence(&db, src_schema, obj_name);
                     self.instance.update_sequence_cache(&db, src_schema, obj_name, None);
                     self.instance.update_sequence_cache(&db, target_schema, obj_name, state);
@@ -2781,4 +2829,23 @@ fn check_sequence(shown: &str, increment: i64, min: i64, max: i64, cache: Option
         return error(11706, format!("The cache size for sequence object '{shown}' must be greater than 0."));
     }
     Ok(())
+}
+
+fn available_sequence_values(current: i64, increment: i64, min: i64, max: i64) -> i128 {
+    let inc = i128::from(increment);
+    if inc > 0 {
+        if current > max {
+            0
+        } else {
+            (i128::from(max) - i128::from(current)) / inc + 1
+        }
+    } else if inc < 0 {
+        if current < min {
+            0
+        } else {
+            (i128::from(current) - i128::from(min)) / (-inc) + 1
+        }
+    } else {
+        0
+    }
 }

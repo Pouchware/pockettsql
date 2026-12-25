@@ -474,11 +474,15 @@ Measured on SQL Server 2022 and 2025.
 Differences that remain:
 
 - 11727 and 11731 come when the statement runs, after the results of the statements before it.
-- `sys.sequences` and `INFORMATION_SCHEMA.SEQUENCES` show bigint or text and not `sql_variant`.
 - An insert that fails while it converts a written value has not used the sequence of a default.
-- A default of a temporary table can use a sequence of the current database (208 on the server).
-- `EXEC` rejects `NEXT VALUE FOR` as an argument with 102. The warning 11729 is missing.
-- `ROLLBACK` to a savepoint does not restore a changed definition.
+
+Resolved against SQL Server 2022 (`sequences_metadata_ddl.jsonl`): `sys.sequences` and
+`INFORMATION_SCHEMA.SEQUENCES` return `sql_variant` with the sequence type (including alias types
+in `user_type_id` and `DECLARED_DATA_TYPE`), `INFORMATION_SCHEMA.SEQUENCES` enforces metadata
+visibility, cache size larger than available values emits informational message 11729,
+`CREATE TABLE #t (... DEFAULT (NEXT VALUE FOR dbo.s))` reports 208, `EXEC` rejects
+`NEXT VALUE FOR` with 102, `ROLLBACK` to a savepoint restores sequence definitions while keeping
+allocated values, and `DROP TYPE` rejects types referenced by tables, modules, or sequences (3732).
 
 ### Text functions on char and nchar
 
@@ -4980,10 +4984,10 @@ Measured on SQL Server 2022.
 - A filtered index compares columns with constants, joined by AND. BETWEEN, OR, LIKE
   and NOT are errors, and any other comparison gives 10735.
 
-Known differences: an index that a hint names need not exist (307, 308); SNAPSHOT,
-NOEXPAND, IGNORE_TRIGGERS and READPAST beside another isolation level are accepted
-(367, 8171, 650); an index entry above 900 or 1700 bytes is stored and does not give
-1946; ALTER COLUMN and SELECT INTO do not check the row size.
+Known differences: an index that a hint names need not exist (307, 308); an index entry above 900
+or 1700 bytes is stored and does not give 1946. `SNAPSHOT` (367), `NOEXPAND` on tables or unindexed
+views (8171/2), `IGNORE_TRIGGERS` (8171/1), `READPAST` beside incompatible isolation hints (650),
+and `ALTER COLUMN` / `SELECT INTO` row size limits (1701) now match SQL Server 2022.
 
 `CATCH` sees the first error of a batch that does not compile, and the last
 error of a statement that fails while it runs. `@@ERROR` has the last one. A
@@ -5004,8 +5008,8 @@ Known differences:
 - `MERGE` on a table variable of a function is refused with error 443.
 - When a function with constant arguments fails, its error comes without the
   empty result set that the server sends first.
-- A named constraint in `RETURNS @r TABLE` is accepted (156 on the server).
 - The hexadecimal name of a table variable in a message has other digits.
+  (Named constraints in `RETURNS @r TABLE` now give 156 as on the server.)
 
 ## Names, numbers and texts of objects
 
@@ -5036,8 +5040,8 @@ and a value below the current maximum is accepted.
 Known differences:
 
 - System objects such as `sys.objects` and `sp_help` have no object number.
-- `OBJECTPROPERTYEX` returns nvarchar for `BaseType`, not sql_variant, and NULL
-  for a synonym. `IsDeterministic` is NULL for a module with SCHEMABINDING.
+  (`OBJECTPROPERTYEX` now returns `sql_variant`, resolves synonym `BaseType`,
+  and computes `IsDeterministic` for `WITH SCHEMABINDING` modules.)
 - `IDENT_CURRENT` and `CHECKIDENT` show another value between `RESEED` on an
   unused table and its first row.
 - `sys.dm_sql_referenced_entities`, `sys.dm_db_stats_histogram`,
@@ -5301,7 +5305,7 @@ Known differences:
   another constraint.
 - A constraint that stands between two columns of `CREATE TABLE` counts as one after them.
 - `ALTER INDEX ... DISABLE` of a clustered index of a temporary table fails with error 50000.
-- `ALTER INDEX ... SET` of a disabled index succeeds. The server reports error 1973.
+  (`ALTER INDEX ... SET` on a disabled index now reports error 1973 as on the server.)
 
 ## GROUP BY ALL
 
@@ -5505,9 +5509,9 @@ synonyms and sequences in queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE`. It 
   a name, such as `[dbo].[t]`, `db..t` and `#t`. A name without a schema means `dbo`, not any schema.
 - A `MERGE` without its semicolon fails with 10713. This engine accepted it.
 
-Known differences: `IDENT_SEED` and similar functions of a view give the values of its table on the server;
-`HAS_PERMS_BY_NAME` with an unknown permission gives NULL there, and 0 for a column that
-does not exist (1 here); `sys.all_columns` has no columns of system views here.
+Known differences: `sys.all_columns` has no columns of system views here.
+(`IDENT_SEED`, `IDENT_INCR` and `IDENT_CURRENT` on single-table views now resolve the base table's
+identity column; `HAS_PERMS_BY_NAME` validates permission names, sub-securable classes and columns.)
 
 ## Options of functions, CREATE SCHEMA, DROP TYPE and sequences
 
@@ -5517,11 +5521,8 @@ Measured with SQL Server 2022:
   `sys.sql_modules.null_on_null_input` shows the option.
 - `CREATE SCHEMA` with elements creates the tables first, whatever their order and foreign keys, and then the views in
   the order of the text. An error (followed by 2759) leaves neither the schema nor any of its objects.
-- `DROP TYPE` fails with 3732 while a parameter or a result of a module has the type.
-- The values in `sys.sequences` are `sql_variant` with the type of the sequence.
-
-Known differences: a column of a table does not keep its type from `DROP TYPE`; message 11729 about the size of the
-cache of a sequence is missing.
+- `DROP TYPE` fails with 3732 while a table column, a sequence, or a parameter/result of a module has the type.
+- The values in `sys.sequences`, `INFORMATION_SCHEMA.SEQUENCES`, and `sys.partition_range_values` are `sql_variant` with their declared base types, and sequence cache overflow emits informational message 11729.
 
 ## System objects in the catalog
 
@@ -6241,10 +6242,6 @@ Known differences:
 
 - The rows of a `UNION` without `ALL` can have another order, for example
   `[{"k":[1]},{}]` there and `[{},{"k":[1]}]` here. The query has no `ORDER BY`.
-- `SELECT @x=1 FOR XML RAW` gives 6809 on the server, because the column has no
-  name, and 6819 here.
-- `((SELECT 1) UNION (SELECT 2) FOR JSON PATH)` is 156 near `FOR` there. Here
-  it is 156 near `UNION`, followed by 102.
 
 ## Triggers that call each other
 

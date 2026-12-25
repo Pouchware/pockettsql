@@ -328,3 +328,8 @@ fn sql_server_2022_pass2_parity_rules() {
     let out = answer(&mut s, "SELECT DATALENGTH(COALESCE(CAST(N'a' AS nchar(2)), CAST('b' AS char(5)))), LEN(COALESCE(CAST(N'a' AS nchar(2)), CAST('b' AS char(5))) + N'x')");
     assert_eq!(out, vec!["ROW 10 | 6", "DONE 1"]);
 }
+
+#[test]
+fn sequences_metadata_and_ddl() {
+    replay(include_str!("recorded/sequences_metadata_ddl.jsonl"));
+}

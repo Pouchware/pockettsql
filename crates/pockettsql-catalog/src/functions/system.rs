@@ -1084,6 +1084,18 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 ValueRef::Text(t) => {
                     let s = String::from_utf8_lossy(t).into_owned();
                     match base_ty {
+                        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => {
+                            s.trim().parse::<i64>().ok()
+                                .and_then(|i| SqlValue::BigInt(i).coerce_numeric(&base_ty).ok())
+                                .unwrap_or(SqlValue::String(s))
+                        }
+                        SqlType::Bit => match s.trim().to_ascii_lowercase().as_str() {
+                            "1" | "true" => SqlValue::Bit(true),
+                            "0" | "false" => SqlValue::Bit(false),
+                            _ => SqlValue::String(s),
+                        },
+                        SqlType::Real => s.trim().parse::<f32>().map(SqlValue::Real).unwrap_or(SqlValue::String(s)),
+                        SqlType::Float => s.trim().parse::<f64>().map(SqlValue::Float).unwrap_or(SqlValue::String(s)),
                         SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => SqlDecimal::parse(&s)
                             .and_then(|d| d.rescale(scale))
                             .map(SqlValue::Decimal)
@@ -1091,6 +1103,29 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                         SqlType::Money | SqlType::SmallMoney => SqlDecimal::parse(&s)
                             .and_then(|d| d.rescale(4))
                             .map(SqlValue::Decimal)
+                            .unwrap_or(SqlValue::String(s)),
+                        SqlType::Date => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                            .ok()
+                            .or_else(|| parse_datetime_any(s.trim()).map(|dt| dt.date()))
+                            .map(SqlValue::Date)
+                            .unwrap_or(SqlValue::String(s)),
+                        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => parse_datetime_any(s.trim())
+                            .map(SqlValue::DateTime2)
+                            .unwrap_or(SqlValue::String(s)),
+                        SqlType::UniqueIdentifier => parse_guid_str(s.trim())
+                            .map(SqlValue::Guid)
+                            .unwrap_or(SqlValue::String(s)),
+                        SqlType::Binary(_) | SqlType::VarBinary(_) => s
+                            .trim()
+                            .strip_prefix("0x")
+                            .or_else(|| s.trim().strip_prefix("0X"))
+                            .and_then(|hex| {
+                                (0..hex.len())
+                                    .step_by(2)
+                                    .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                                    .collect::<Option<Vec<u8>>>()
+                            })
+                            .map(SqlValue::Binary)
                             .unwrap_or(SqlValue::String(s)),
                         _ => SqlValue::String(s),
                     }

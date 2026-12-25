@@ -66,6 +66,7 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_indexes ADD COLUMN xml_index_purpose TEXT NULL",
         "ALTER TABLE __sys_partition_functions ADD COLUMN expression TEXT NULL",
         "ALTER TABLE __sys_schemas ADD COLUMN principal_id INTEGER NULL",
+        "ALTER TABLE __sys_sequences ADD COLUMN user_type_id INTEGER NULL",
     ];
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);

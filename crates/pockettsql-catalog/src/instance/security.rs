@@ -672,7 +672,7 @@ impl Instance {
         conn: &Connection,
         (schema_name, name): (&str, &str),
         state: SequenceState,
-        ty: &pockettsql_types::SqlType,
+        (ty, user_type_id): (&pockettsql_types::SqlType, Option<i32>),
         cache_size: Option<i64>,
     ) -> Result<(), SqlError> {
         let schema_id = ensure_schema(conn, schema_name)?;
@@ -688,9 +688,9 @@ impl Instance {
         }
         conn.execute(
             "INSERT INTO __sys_sequences (schema_id, name, current_value, increment_by, min_value, max_value, is_cycling, has_started,
-                start_value, is_cached, cache_size, system_type_id, precision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?3, ?8, ?9, ?10, ?11)",
+                start_value, is_cached, cache_size, system_type_id, user_type_id, precision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?3, ?8, ?9, ?10, ?11, ?12)",
             params![schema_id, name, state.current, state.increment, state.min_val, state.max_val, state.cycle,
-                state.cache > 1 || cache_size.is_some(), cache_size, ty.system_type_id(), ty.catalog_precision_scale().0],
+                state.cache > 1 || cache_size.is_some(), cache_size, ty.system_type_id(), user_type_id, ty.catalog_precision_scale().0],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
         self.sequences.insert(sequence_key(db_name, schema_name, name), state);

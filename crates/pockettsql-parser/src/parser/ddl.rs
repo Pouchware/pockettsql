@@ -578,7 +578,7 @@ impl<'a> Parser<'a> {
             let mut sql_type = None;
             loop {
                 if self.eat_kw("AS") {
-                    sql_type = Some(self.parse_sql_type()?);
+                    sql_type = Some(self.parse_sql_type_or_alias()?);
                 } else if self.eat_kw("START") {
                     self.expect_kw("WITH")?;
                     start_with = Some(self.parse_i64_lit()?);
@@ -2212,7 +2212,29 @@ impl<'a> Parser<'a> {
             };
             self.mark_variable(Role::Parameter);
             self.expect_kw("TABLE")?;
+            let body_start = self.pos;
             let (columns, constraints, _) = self.parse_table_body()?;
+            let has_named = columns.iter().any(|c| {
+                c.pk_constraint_name.is_some()
+                    || c.uq_constraint_name.is_some()
+                    || c.check_constraint_name.is_some()
+                    || c.fk_constraint_name.is_some()
+                    || c.default_metadata.as_ref().is_some_and(|d| d.name.is_some())
+            }) || constraints.iter().any(|c| match c {
+                TableConstraint::PrimaryKey { name, .. }
+                | TableConstraint::Unique { name, .. }
+                | TableConstraint::Check { name, .. }
+                | TableConstraint::ForeignKey { name, .. } => name.is_some(),
+                _ => false,
+            });
+            if has_named
+                && let Some(at) = (body_start..self.pos).find(|&i| {
+                    matches!(&self.tokens[i].kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("CONSTRAINT"))
+                })
+            {
+                self.pos = at;
+                return Err(self.unexpected());
+            }
             self.module_options("FUNCTION")?;
             let _ = self.eat_kw("AS");
             self.body.start = Some(self.pos);

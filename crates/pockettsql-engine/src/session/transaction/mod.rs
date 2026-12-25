@@ -26,8 +26,8 @@ pub(super) struct Resources {
     pub(super) queued_as_writer: bool,
     // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
     bulk_untrusted: Vec<(&'static str, i64, i64)>,
-    /// Sequences that DDL has changed, with their state before the change.
-    altered_sequences: Vec<(String, String, String, Option<SequenceState>)>,
+    /// Sequences that DDL has changed: `(savepoint_depth, db, schema, name, prev_state, restarted)`.
+    altered_sequences: Vec<(usize, String, String, String, Option<SequenceState>, bool)>,
     /// How many statements were open when storage got each user savepoint.
     mark_boundaries: RefCell<HashMap<usize, u32>>,
 }
@@ -1118,11 +1118,12 @@ impl Session {
     }
 
     /// A rollback restores the definition of a sequence, but not its values.
-    pub(super) fn remember_sequence(&mut self, schema: &str, name: &str) {
+    pub(super) fn remember_sequence(&mut self, schema: &str, name: &str, restarted: bool) {
         if self.transaction.depth() > 0 {
             let db = self.current_db();
             let state = self.instance.sequence(&db, schema, name);
-            self.tx_resources.altered_sequences.push((db, schema.to_owned(), name.to_owned(), state));
+            let mark = self.transaction.mark_count();
+            self.tx_resources.altered_sequences.push((mark, db, schema.to_owned(), name.to_owned(), state, restarted));
         }
     }
 
@@ -1172,6 +1173,20 @@ impl Session {
                 self.tx_resources.staged_ops.truncate(index);
                 self.transaction.rolled_back_to(slot);
             }
+            while self.tx_resources.altered_sequences.last().is_some_and(|e| e.0 > slot) {
+                let (_, db, schema, name, prev, restarted) = self.tx_resources.altered_sequences.pop().unwrap();
+                let restored = prev.map(|mut old| {
+                    if !restarted
+                        && let Some(cur) = self.instance.sequence(&db, &schema, &name)
+                        && cur.started
+                    {
+                        old.current = cur.current;
+                        old.started = true;
+                    }
+                    old
+                });
+                self.instance.update_sequence_cache(&db, &schema, &name, restored);
+            }
             self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
             self.instance.app_locks.rollback_savepoint(self.session_id, slot as u64);
             return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
@@ -1200,8 +1215,19 @@ impl Session {
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }
-        for (db, schema, name, state) in std::mem::take(&mut self.tx_resources.altered_sequences).into_iter().rev() {
-            self.instance.update_sequence_cache(&db, &schema, &name, state);
+        for (_, db, schema, name, prev, restarted) in std::mem::take(&mut self.tx_resources.altered_sequences).into_iter().rev() {
+            let restored = prev.map(|mut old| {
+                if keep_allocations
+                    && !restarted
+                    && let Some(cur) = self.instance.sequence(&db, &schema, &name)
+                    && cur.started
+                {
+                    old.current = cur.current;
+                    old.started = true;
+                }
+                old
+            });
+            self.instance.update_sequence_cache(&db, &schema, &name, restored);
         }
         self.record_transaction(transaction_events::Change::Rollback);
         let completed = self.transaction.finish();

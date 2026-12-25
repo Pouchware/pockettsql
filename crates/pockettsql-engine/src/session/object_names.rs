@@ -159,10 +159,15 @@ impl Session {
         let id = find_alias_type(&self.conn, schema, name)?.map(|ty| ty.user_type_id);
         // The object with the lowest id is named.
         let mut found: Option<(i64, String)> = self.conn.query_row(
-            "SELECT o.object_id, o.name FROM __sys_columns c
-             JOIN (SELECT object_id, name FROM __sys_tables UNION ALL
-                   SELECT object_id, name FROM __sys_modules WHERE object_type = 'TF') o ON o.object_id = c.object_id
-             WHERE c.user_type_id = ?1 ORDER BY o.object_id LIMIT 1",
+            "SELECT o.object_id, o.name FROM (
+                 SELECT t.object_id, t.name FROM __sys_columns c
+                 JOIN (SELECT object_id, name FROM __sys_tables UNION ALL
+                       SELECT object_id, name FROM __sys_modules WHERE object_type = 'TF') t ON t.object_id = c.object_id
+                 WHERE c.user_type_id = ?1
+                 UNION ALL
+                 SELECT sq.object_id, sq.name FROM __sys_sequences sq
+                 WHERE sq.user_type_id = ?1
+             ) o ORDER BY o.object_id LIMIT 1",
             [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(failed)?;
         let mut modules = self.conn.prepare_cached(
             "SELECT m.object_id, m.name, m.definition FROM __sys_modules m
@@ -380,22 +385,44 @@ impl Session {
             AlterTableAction::AddColumn(column) => Some(column.name.as_str()),
             _ => None,
         });
-        if added().next().is_none() {
+        let has_added = added().next().is_some();
+        let has_altered = stmt.actions.iter().any(|a| matches!(a, AlterTableAction::AlterColumn(_)));
+        if !has_added && !has_altered {
             return Ok(());
         }
-        unique_columns(added(), stmt.name.table_name())?;
         let table = self.resolve_user_table(&stmt.name)?;
-        for name in added() {
-            if table.columns.iter().any(|column| column.name.same_name(name)) {
-                return Err(duplicate_column(4, name, &shown));
+        if has_added {
+            unique_columns(added(), stmt.name.table_name())?;
+            for name in added() {
+                if table.columns.iter().any(|column| column.name.same_name(name)) {
+                    return Err(duplicate_column(4, name, &shown));
+                }
             }
         }
-        let old = table.columns.iter().filter(|column| !column.is_computed).map(|column| &column.sql_type);
-        let new = stmt.actions.iter().filter_map(|action| match action {
-            AlterTableAction::AddColumn(column) if column.computed_expr.is_none() && !column.is_sparse => Some(&column.sql_type),
-            _ => None,
-        });
-        pockettsql_binder::ddl::check_row_size(&table.table_name, old.chain(new))
+        let mut stored: Vec<SqlType> = Vec::with_capacity(table.columns.len() + stmt.actions.len());
+        for column in table.columns.iter().filter(|column| !column.is_computed) {
+            if let Some(altered) = stmt.actions.iter().rev().find_map(|action| match action {
+                AlterTableAction::AlterColumn(col) if col.name.same_name(&column.name) => Some(col),
+                _ => None,
+            }) {
+                let (ty, _) = pockettsql_catalog::resolve_sql_type_alias(&self.conn, &altered.sql_type)
+                    .unwrap_or_else(|_| (altered.sql_type.clone(), None));
+                stored.push(ty);
+            } else {
+                stored.push(column.sql_type.clone());
+            }
+        }
+        for action in &stmt.actions {
+            if let AlterTableAction::AddColumn(column) = action
+                && column.computed_expr.is_none()
+                && !column.is_sparse
+            {
+                let (ty, _) = pockettsql_catalog::resolve_sql_type_alias(&self.conn, &column.sql_type)
+                    .unwrap_or_else(|_| (column.sql_type.clone(), None));
+                stored.push(ty);
+            }
+        }
+        pockettsql_binder::ddl::check_row_size(&table.table_name, stored.iter())
     }
 
     pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {

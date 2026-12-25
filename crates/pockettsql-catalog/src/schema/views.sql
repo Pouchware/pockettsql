@@ -724,7 +724,7 @@ SELECT
     s.is_cached AS is_cached,
     s.cache_size AS cache_size,
     s.system_type_id AS system_type_id,
-    s.system_type_id AS user_type_id,
+    COALESCE(s.user_type_id, s.system_type_id) AS user_type_id,
     s.precision AS precision,
     0 AS scale,
     tsql_variant_pack(s.spec, coalesce(tsql_sequence(n.name, s.name, 'current'), s.current_value)) AS current_value,
@@ -1306,8 +1306,10 @@ FROM __sys_partition_functions
 
 DROP VIEW IF EXISTS __view_sys_partition_range_values;
 CREATE VIEW __view_sys_partition_range_values AS
-SELECT function_id, boundary_id, 1 AS parameter_id, value_text AS value
-FROM __sys_partition_range_values;
+SELECT v.function_id, v.boundary_id, 1 AS parameter_id,
+       tsql_variant_pack(COALESCE(f.type_spec, f.type_name), v.value_text) AS value
+FROM __sys_partition_range_values v
+JOIN __sys_partition_functions f ON f.function_id = v.function_id;
 
 DROP VIEW IF EXISTS __view_sys_partition_schemes;
 CREATE VIEW __view_sys_partition_schemes AS
@@ -2330,17 +2332,19 @@ SELECT
     seq.precision AS NUMERIC_PRECISION,
     10 AS NUMERIC_PRECISION_RADIX,
     0 AS NUMERIC_SCALE,
-    coalesce(seq.start_value, seq.current_value) AS START_VALUE,
-    seq.min_value AS MINIMUM_VALUE,
-    seq.max_value AS MAXIMUM_VALUE,
-    seq.increment_by AS INCREMENT,
+    tsql_variant_pack(seq.spec, coalesce(seq.start_value, seq.current_value)) AS START_VALUE,
+    tsql_variant_pack(seq.spec, seq.min_value) AS MINIMUM_VALUE,
+    tsql_variant_pack(seq.spec, seq.max_value) AS MAXIMUM_VALUE,
+    tsql_variant_pack(seq.spec, seq.increment_by) AS INCREMENT,
     seq.is_cycling AS CYCLE_OPTION,
-    CASE seq.system_type_id WHEN 56 THEN 'int' WHEN 52 THEN 'smallint' WHEN 48 THEN 'tinyint'
-        WHEN 106 THEN 'decimal' WHEN 108 THEN 'numeric' ELSE 'bigint' END AS DECLARED_DATA_TYPE,
+    COALESCE(at.name, CASE seq.system_type_id WHEN 56 THEN 'int' WHEN 52 THEN 'smallint' WHEN 48 THEN 'tinyint'
+        WHEN 106 THEN 'decimal' WHEN 108 THEN 'numeric' ELSE 'bigint' END) AS DECLARED_DATA_TYPE,
     seq.precision AS DECLARED_NUMERIC_PRECISION,
     0 AS DECLARED_NUMERIC_SCALE
-FROM __sys_sequences seq
-JOIN __sys_schemas s ON s.schema_id = seq.schema_id;
+FROM (SELECT *, CASE system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT' WHEN 106 THEN 'DECIMAL(' || precision || ',0)' WHEN 108 THEN 'NUMERIC(' || precision || ',0)' ELSE 'BIGINT' END AS spec FROM __sys_sequences) seq
+JOIN __sys_schemas s ON s.schema_id = seq.schema_id
+LEFT JOIN __sys_alias_types at ON at.user_type_id = seq.user_type_id
+WHERE tsql_can_see_object(seq.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_column_domain_usage;
 CREATE VIEW __view_info_column_domain_usage AS

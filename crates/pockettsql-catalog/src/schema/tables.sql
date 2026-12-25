@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS __sys_sequences (
     is_cached INTEGER NOT NULL DEFAULT 1,
     cache_size INTEGER NULL,
     system_type_id INTEGER NOT NULL DEFAULT 127,
+    user_type_id INTEGER NULL,
     precision INTEGER NOT NULL DEFAULT 19,
     UNIQUE(schema_id, name)
 );

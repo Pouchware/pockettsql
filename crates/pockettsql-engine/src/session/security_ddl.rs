@@ -564,14 +564,24 @@ impl Session {
             let stored = columns.iter().filter(|c| c.computed_expr.is_none() && !c.is_sparse).map(|c| &c.sql_type);
             pockettsql_binder::ddl::check_row_size(name, stored)?;
             pockettsql_binder::ddl::check_own_columns(name, columns)?;
-            // The types of a database are not in tempdb.
-            if !self.current_db().same_name("tempdb")
-                && let Some(alias) = columns.iter().find_map(|c| match &c.sql_type {
+            // The types and sequences of a user database are not in tempdb.
+            if !self.current_db().same_name("tempdb") {
+                if let Some(alias) = columns.iter().find_map(|c| match &c.sql_type {
                     SqlType::UserDefined(alias) if !alias.eq_ignore_ascii_case("sysname") => Some(alias),
                     _ => None,
-                })
-            {
-                return Err(SqlError::new(2715, 16, 6, format!("Column, parameter, or variable: Cannot find data type {alias}.")));
+                }) {
+                    return Err(SqlError::new(2715, 16, 6, format!("Column, parameter, or variable: Cannot find data type {alias}.")));
+                }
+                if let Some(seq_name) = columns.iter().find_map(|c| match &c.default {
+                    Some(Expr::NextValueFor { name: seq, .. })
+                        if self.instance.sequence("tempdb", seq.schema_name().unwrap_or("dbo"), seq.table_name()).is_none() =>
+                    {
+                        Some(seq)
+                    }
+                    _ => None,
+                }) {
+                    return Err(SqlError::new(208, 16, 211, format!("Invalid object name '{}'.", seq_name.display())));
+                }
             }
         }
         self.create_temp_storage(name, columns, constraints, InitialRows::Copied(&[]))
@@ -1284,6 +1294,21 @@ impl Session {
             return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{}'.", index_name.unwrap_or(""))));
         }
 
+        if matches!(action, AlterIndexAction::Set) {
+            for (_, nm, _, is_disabled, ..) in &matching {
+                if *is_disabled {
+                    return Err(SqlError::new(
+                        1973,
+                        16,
+                        1,
+                        format!(
+                            "Cannot perform the specified operation on disabled index '{nm}' on table '{}'.",
+                            table.display()
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(ignore) = ignore_dup_key {
             for (id, name, unique, _, _, _, constraint, primary, _, _) in &matching {
                 if *constraint || *primary {

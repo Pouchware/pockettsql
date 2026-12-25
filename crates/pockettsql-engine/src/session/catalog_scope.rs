@@ -73,7 +73,17 @@ impl Session {
             _ => {}
         }
         match stmt {
-            Stmt::Select(s) => s.body.into_target().map_or(Ok(()), check),
+            Stmt::Select(s) => match s.body.into_target() {
+                None => Ok(()),
+                Some(dest) if dest.parts.len() == 3 && dest.db_name().is_some_and(|db| !db.same_name(&self.current_db_cached)) => {
+                    let db = dest.db_name().unwrap_or_default();
+                    if self.instance.resolve_database_name(db)?.is_none() {
+                        return Err(SqlError::new(2702, 16, 2, format!("Database '{db}' does not exist.")));
+                    }
+                    self.instance.require_online(db)
+                }
+                Some(dest) => check(dest),
+            },
             Stmt::Merge(m) => check(&m.target),
             Stmt::CreateTable(t) => {
                 check(&t.name)?;

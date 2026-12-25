@@ -214,10 +214,13 @@ their source type so fractional numbers and fractional text differ.
   tracking still needs independent validation.
 - Autocommit trigger writes use a session transaction so nested BEGIN and
   COMMIT see the enclosing statement. Babelfish JDBC/BABEL-2079 covers this.
-- Switching databases via USE during an open transaction is unsupported
-  and raises PocketTSQL error 50000 before replacing the connection. A
-  failed reset must prevent dispatch of the associated request. The inline
-  path closes the connection on failure. Buffered dispatch sends an error.
+- Switching databases via USE during an open transaction is supported
+  via multi-database transaction coordination (each participating database
+  keeps its own live SQLite connection and savepoints until COMMIT, ROLLBACK,
+  or session disconnect); switching inside a replication archive boundary
+  remains unsupported and raises PocketTSQL error 50000. A failed reset must
+  prevent dispatch of the associated request. The inline path closes the
+  connection on failure. Buffered dispatch sends an error.
 - Checked TDS encoders reject invalid GUID and temporal representations and
   overlong binary payloads. Live temporal comparisons, variant properties and RPC return status remain open.
 
@@ -6362,22 +6365,25 @@ Measured against SQL Server 2022 and recorded as regression suites:
   (262/18 for procedure/view/function/default/rule, 262/1 for table/type/synonym, 2104 for triggers,
   15247 for sequences and schemas plus 2759 for schemas, 15151 for `DROP SCHEMA`, 1088/12 for statistics).
   `CREATE DEFAULT` and `CREATE RULE` check permissions first and remain unsupported when authorized.
-- **Metadata visibility** (`metadata_visibility.jsonl`, 1,232 batches across 22 permission states, 1,182 exact
+- **Metadata visibility** (`metadata_visibility.jsonl`, 1,232 batches across 22 permission states, 1,191 exact
   matches): restricted principals only see objects, child objects (constraints/triggers via parent), user
   types, and database principals they own or hold non-denied permissions on; `sys.sql_modules.definition`,
   `OBJECT_DEFINITION`, `sp_helptext`, and default/check constraint definitions require `VIEW DEFINITION`,
-  `ALTER`, `CONTROL`, schema ownership, or `db_ddladmin`/`db_owner`. The 50 recorded `null` differences are
-  non-visibility engine boundaries: `EXEC sp_help 't'` includes wall-clock `Created_datetime` (11 states),
-  `WHERE object_id > 100` differs because PocketTSQL user table `object_id`s start at 1 while SQL Server
-  assigns high positive IDs plus internal system tables (17 states), and `sp_tables` on SQL Server includes
-  internal Extended Events tables `sys.trace_xe_action_map` and `sys.trace_xe_event_map` (22 states).
+  `ALTER`, `CONTROL`, schema ownership, or `db_ddladmin`/`db_owner`. User tables allocate `object_id`s from
+  `100001` (`sqlite_sequence` base `100000`, keeping synthetic PK/UQ and DEFAULT IDs disjoint within 32-bit
+  `INT` and preserving existing IDs on reopened databases), matching SQL Server 2022 `WHERE object_id > 100`
+  1:1 across all user-object-only states. The 41 remaining recorded `null` differences are non-visibility
+  engine boundaries: `EXEC sp_help 't'` includes wall-clock `Created_datetime` (11 states), `WHERE object_id > 100`
+  differs only where SQL Server exposes internal Service Broker `queue_messages_*`, table-type `TT_*`, or
+  internal ledger/system tables (8 states), and `sp_tables` on SQL Server includes internal Extended Events
+  tables `sys.trace_xe_action_map` and `sys.trace_xe_event_map` (22 states).
 - **System catalog views** (`system_catalog_views.jsonl`, 187 SQL Server 2022 `sys.*` and `INFORMATION_SCHEMA.*`
   views, 0 differences): column names, order, SQL types, lengths/precisions/scales, and nullability match
   SQL Server 2022 1:1. Six PocketTSQL compatibility/legacy views (`sys.sp_databases_view`,
   `sys.sp_tables_view`, `sys.spt_columns_view_managed`, `sys.syspolicy_configuration`,
   `sys.syspolicy_system_health_state`, `sys.dm_exec_cursors`) remain outside this list for existing tests.
 
-## Global temporary tables in transactions
+## Global temporary tables and cross-database transactions
 
 A `##` table that a transaction creates or changes belongs to its session until
 `COMMIT`. `ROLLBACK` brings the earlier table back. Another session sees the state
@@ -6385,13 +6391,14 @@ before the transaction and does not wait. Two sessions at the same time were not
 compared with the server.
 Names such as `tempdb..#t` and `other.dbo.#t` name the temporary table, with
 compile-time message 2701 sent before the batch's statements run, as on the
-server. Differences in 163 recorded answers:
+server. Cross-database DDL/DML (including `tempdb..kperm`, `SELECT ... INTO` across
+databases, `USE other_db` inside an open transaction, savepoints, `XACT_ABORT`, and
+disconnect rollback) coordinates per-database SQLite connections and savepoints
+atomically across all participating databases in memory and on disk, with zero
+overhead on single-database transactions. Differences in 163 recorded answers:
 
 - Deferred resolution of a temporary table that does not yet exist at batch
   compile time can send an extra copy of message 2701 on the server.
-- `CREATE TABLE tempdb.dbo.t` inside a transaction of another database gives
-  error 50000. One transaction writes to one SQLite database. Outside of a
-  transaction it works.
 
 ## Views and functions over a changed table
 

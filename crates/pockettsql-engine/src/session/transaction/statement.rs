@@ -101,6 +101,7 @@ impl Session {
                     | Stmt::Label(_)
                     | Stmt::Throw(_)
                     | Stmt::RaisError { .. }
+                    | Stmt::UseDatabase { .. }
                     | Stmt::NoOp
             )
         {

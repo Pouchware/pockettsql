@@ -84,6 +84,65 @@ fn command_name(stmt: &Stmt) -> Option<&'static str> {
     })
 }
 
+/// Convert an evaluated `SqlValue` into an AST literal `Expr` for cross-database
+/// `INSERT ... SELECT` row handoff inside a multi-DB transaction.
+fn sql_value_to_expr(val: SqlValue) -> Expr {
+    let signed_int = |v: i64| -> Expr {
+        if v < 0 {
+            Expr::Unary {
+                op: pockettsql_parser::UnaryOp::Minus,
+                expr: Box::new(Expr::Int(v.unsigned_abs().to_string())),
+            }
+        } else {
+            Expr::Int(v.to_string())
+        }
+    };
+    match val {
+        SqlValue::Null => Expr::Null,
+        SqlValue::Bit(b) => Expr::Int(if b { "1" } else { "0" }.into()),
+        SqlValue::TinyInt(v) => Expr::Int(v.to_string()),
+        SqlValue::SmallInt(v) => signed_int(i64::from(v)),
+        SqlValue::Int(v) => signed_int(i64::from(v)),
+        SqlValue::BigInt(v) => signed_int(v),
+        SqlValue::Real(f) => {
+            if f.is_finite() {
+                let abs = f64::from(f).abs();
+                let lit = Expr::Float(format!("{abs:e}"));
+                if f.is_sign_negative() {
+                    Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr: Box::new(lit) }
+                } else {
+                    lit
+                }
+            } else {
+                Expr::Null
+            }
+        }
+        SqlValue::Float(f) => {
+            if f.is_finite() {
+                let lit = Expr::Float(format!("{:e}", f.abs()));
+                if f.is_sign_negative() {
+                    Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr: Box::new(lit) }
+                } else {
+                    lit
+                }
+            } else {
+                Expr::Null
+            }
+        }
+        SqlValue::Decimal(d) => {
+            let s = d.to_string();
+            if let Some(rest) = s.strip_prefix('-') {
+                Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr: Box::new(Expr::Float(rest.to_owned())) }
+            } else {
+                Expr::Float(s)
+            }
+        }
+        SqlValue::String(s) => Expr::String { value: s, is_unicode: true },
+        SqlValue::Binary(b) => Expr::Binary(b),
+        other => Expr::String { value: other.to_display_string(), is_unicode: true },
+    }
+}
+
 /// A table variable is not part of a transaction.
 fn writes_table(stmt: &Stmt) -> bool {
     use pockettsql_binder::binder::named_target;
@@ -485,16 +544,255 @@ impl Session {
         result
     }
 
+    /// Resolve a 3-part (or synonym-expanded) name that targets another existing database
+    /// without needing `ATTACH DATABASE` (safe inside active SQLite transactions).
+    fn resolve_other_db(&self, name: &ObjectName) -> Result<Option<String>, SqlError> {
+        let resolved = if name.parts.len() < 3 && !name.table_name().starts_with(['#', '@']) {
+            self.resolve_synonym_obj(name)?
+        } else {
+            None
+        };
+        let eff = resolved.as_ref().unwrap_or(name);
+        if eff.parts.len() != 3 || eff.table_name().starts_with(['#', '@']) {
+            return Ok(None);
+        }
+        let Some(db) = eff.db_name().filter(|db| !db.is_empty() && !db.same_name(&self.current_db_cached)) else {
+            return Ok(None);
+        };
+        self.instance.resolve_database_name(db)
+    }
+
+    /// True if any table referenced by `reads` lives in the current database or in session `temp`.
+    fn reads_local_or_temp(&self, reads: &pockettsql_parser::Reads<'_>) -> bool {
+        reads.scopes.iter().flat_map(|s| &s.tables).any(|t| {
+            let tbl = t.name.table_name();
+            if tbl.starts_with('#') {
+                return !tbl.starts_with("##");
+            }
+            if tbl.starts_with('@') {
+                return false;
+            }
+            t.name.db_name().is_none_or(|db| db.is_empty() || db.same_name(&self.current_db_cached))
+        })
+    }
+
+    /// Inside a transaction, route reads that touch ONLY a single other database
+    /// to that database's connection. This observes uncommitted DDL/rows when that
+    /// database is already enlisted, and avoids `ATTACH DATABASE` inside an active
+    /// SQLite transaction (or locking an unrelated DB on `BEGIN IMMEDIATE`).
+    fn enlisted_read_home(&self, stmt: &Stmt) -> Result<Option<String>, SqlError> {
+        if self.transaction.depth() == 0 && self.tx_resources.enlisted_dbs.is_empty() {
+            return Ok(None);
+        }
+        if !matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::SetVar { .. } | Stmt::Declare(_)) {
+            return Ok(None);
+        }
+        let reads = stmt.reads();
+        let mut target: Option<String> = None;
+        let mut saw_table = false;
+        for table in reads.scopes.iter().flat_map(|s| &s.tables) {
+            let tbl = table.name.table_name();
+            if tbl.starts_with('@') {
+                continue;
+            }
+            if tbl.starts_with('#') {
+                return Ok(None);
+            }
+            saw_table = true;
+            let Some(db) = table.name.db_name().filter(|db| !db.is_empty() && !db.same_name(&self.current_db_cached)) else {
+                return Ok(None);
+            };
+            // `tempdb.sys.*` merges session-local `##` temp tables from `self.conn`
+            // unless `tempdb` itself has active uncommitted storage in `enlisted_dbs`.
+            if db.eq_ignore_ascii_case("tempdb")
+                && table.name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case("sys"))
+                && !self.tx_resources.enlisted_dbs.get("tempdb").is_some_and(|e| e.storage_active)
+            {
+                return Ok(None);
+            }
+            let Some(canon) = self.instance.resolve_database_name(db)? else {
+                return Ok(None);
+            };
+            match &target {
+                None => target = Some(canon),
+                Some(prev) if prev.same_name(&canon) => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        if let Some(canon) = target {
+            let key = canon.to_ascii_lowercase();
+            if self.transaction.storage_active()
+                || self.tx_resources.enlisted_dbs.get(&key).is_some_and(|e| e.storage_active)
+            {
+                return Ok(Some(canon));
+            }
+            return Ok(None);
+        }
+        // Handle table-less metadata queries like `SELECT OBJECT_ID('tempdb..kperm')`
+        // when the referenced database is enlisted or the current DB has an active SQLite tx.
+        if !saw_table && let Stmt::Select(sel) = stmt && let SetExpr::Query(q) = &sel.body {
+            let mut meta_db: Option<String> = None;
+            let mut ambiguous = false;
+            for item in &q.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    Self::collect_object_id_dbs(expr, &self.current_db_cached, &mut |db| {
+                        if let Ok(Some(canon)) = self.instance.resolve_database_name(db) {
+                            let key = canon.to_ascii_lowercase();
+                            if self.transaction.storage_active()
+                                || self.tx_resources.enlisted_dbs.get(&key).is_some_and(|e| e.storage_active)
+                            {
+                                match &meta_db {
+                                    None => meta_db = Some(canon),
+                                    Some(prev) if prev.same_name(&canon) => {}
+                                    Some(_) => ambiguous = true,
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            if !ambiguous && let Some(canon) = meta_db {
+                return Ok(Some(canon));
+            }
+        }
+        Ok(None)
+    }
+
+    fn collect_object_id_dbs(expr: &Expr, current_db: &str, visit: &mut impl FnMut(&str)) {
+        match expr {
+            Expr::FunctionCall { name, args, .. } => {
+                if name.table_name().eq_ignore_ascii_case("OBJECT_ID")
+                    && let Some(pockettsql_parser::FunctionArg::Expr(Expr::String { value, .. })) = args.first()
+                    && let Ok(obj) = pockettsql_parser::parse_object_name(value)
+                    && obj.parts.len() == 3
+                    && !obj.table_name().starts_with('#')
+                    && let Some(db) = obj.db_name().filter(|db| !db.is_empty() && !db.same_name(current_db))
+                {
+                    visit(db);
+                }
+                for arg in args {
+                    if let pockettsql_parser::FunctionArg::Expr(e) = arg {
+                        Self::collect_object_id_dbs(e, current_db, visit);
+                    }
+                }
+            }
+            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                Self::collect_object_id_dbs(left, current_db, visit);
+                Self::collect_object_id_dbs(right, current_db, visit);
+            }
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => {
+                Self::collect_object_id_dbs(expr, current_db, visit);
+            }
+            Expr::Case { operand, when_clauses, else_clause } => {
+                if let Some(op) = operand {
+                    Self::collect_object_id_dbs(op, current_db, visit);
+                }
+                for (w, t) in when_clauses {
+                    Self::collect_object_id_dbs(w, current_db, visit);
+                    Self::collect_object_id_dbs(t, current_db, visit);
+                }
+                if let Some(e) = else_clause {
+                    Self::collect_object_id_dbs(e, current_db, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Route cross-database DDL/DML and enlisted-DB reads while a transaction
+    /// (or IMPLICIT_TRANSACTIONS) is active, without calling ATTACH on an active tx.
+    fn cross_db_tx_home(&self, stmt: &Stmt) -> Result<Option<String>, SqlError> {
+        match stmt {
+            Stmt::Insert(i) if !matches!(i.source, pockettsql_parser::InsertSource::Exec(_)) => {
+                if let Some(db) = self.resolve_other_db(&i.table)? {
+                    if let pockettsql_parser::InsertSource::Select(sel) = &i.source {
+                        let sel_stmt = Stmt::Select((**sel).clone());
+                        if self.reads_local_or_temp(&sel_stmt.reads()) {
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(Some(db));
+                }
+                if let Some((into, _)) = i.output.as_ref().and_then(|o| o.into_table.as_ref())
+                    && !self.transaction.storage_active()
+                    && let Some(db) = self.resolve_other_db(into)?
+                {
+                    return Ok(Some(db));
+                }
+                Ok(None)
+            }
+            Stmt::Update(u) => {
+                let target = pockettsql_binder::binder::named_target(&u.target, &u.from, &u.ctes)?
+                    .unwrap_or(&u.target);
+                if let Some(db) = self.resolve_other_db(target)? {
+                    return Ok(Some(db));
+                }
+                Ok(None)
+            }
+            Stmt::Delete(d) => {
+                let target = pockettsql_binder::binder::named_target(&d.target, &d.from, &d.ctes)?
+                    .unwrap_or(&d.target);
+                if let Some(db) = self.resolve_other_db(target)? {
+                    return Ok(Some(db));
+                }
+                Ok(None)
+            }
+            Stmt::Merge(m) => self.resolve_other_db(&m.target),
+            Stmt::Select(q) if q.body.into_target().is_some() => {
+                let into = q.body.into_target().unwrap();
+                if let Some(db) = self.resolve_other_db(into)?
+                    && !self.reads_local_or_temp(&stmt.reads())
+                {
+                    return Ok(Some(db));
+                }
+                Ok(None)
+            }
+            Stmt::CreateTable(t) => self.resolve_other_db(&t.name),
+            Stmt::AlterTable(t) => self.resolve_other_db(&t.name),
+            Stmt::CreateIndex(i) => self.resolve_other_db(&i.table),
+            Stmt::DropTables { names, .. } => {
+                let Some(first) = names.first() else { return Ok(None) };
+                if names.iter().all(|n| n.db_name().zip(first.db_name()).is_some_and(|(a, b)| a.same_name(b))) {
+                    self.resolve_other_db(first)
+                } else {
+                    Ok(None)
+                }
+            }
+            Stmt::DropStatistics { targets } if targets.len() == 1 => self.resolve_other_db(&targets[0].0),
+            Stmt::DropTable { name, .. }
+            | Stmt::TruncateTable { name, .. }
+            | Stmt::UpdateStatistics { target: name }
+            | Stmt::DropIndex { table: Some(name), .. }
+            | Stmt::AlterIndex { table: name, .. }
+            | Stmt::CreateStatistics { table: name, .. }
+            | Stmt::DbccCheckIdent { table: name, .. } => self.resolve_other_db(name),
+            _ => self.enlisted_read_home(stmt),
+        }
+    }
+
     /// The other database that has to run the statement.
     fn home_of(&mut self, stmt: &Stmt) -> Result<Option<String>, SqlError> {
         use super::execution_mode::Dispatch;
         if !matches!(self.execution_mode().dispatch(stmt), Dispatch::Execute) {
             return Ok(None);
         }
-        let Some(home) = pockettsql_binder::binder::statement_home(stmt, &self.conn, self)? else { return Ok(None) };
-        let moves = self.transaction.depth() == 0 && !self.transaction.storage_active() && self.conn.is_autocommit()
-            && !self.implicit_transactions && !self.moved && !self.replica_boundary
+        let can_move = !self.moved && !self.replica_boundary
             && self.user_stack.is_empty() && self.app_role_cookie.is_none();
+        if self.transaction.depth() > 0 || self.implicit_transactions {
+            if !can_move {
+                if let Some(home) = pockettsql_binder::binder::statement_home(stmt, &self.conn, self)?
+                    && home.fires
+                {
+                    return Err(SqlError::internal(format!(
+                        "This statement fires triggers in the database '{}'. That is unsupported inside a transaction, a module of another database or EXECUTE AS.",
+                        home.database)));
+                }
+                return Ok(None);
+            }
+            return self.cross_db_tx_home(stmt);
+        }
+        let Some(home) = pockettsql_binder::binder::statement_home(stmt, &self.conn, self)? else { return Ok(None) };
+        let moves = can_move && !self.transaction.storage_active() && self.conn.is_autocommit();
         if !moves && home.fires {
             return Err(SqlError::internal(format!(
                 "This statement fires triggers in the database '{}'. That is unsupported inside a transaction, a module of another database or EXECUTE AS.",
@@ -511,6 +809,64 @@ impl Session {
         let result = self.exec_stmt_or_wait(&stmt, outputs);
         self.moved = false;
         self.switch_database(&own).and(result)
+    }
+
+    /// Execute `INSERT INTO other_db..t SELECT ...` inside an active transaction
+    /// when the SELECT reads uncommitted local tables or session `#temp` tables:
+    /// materialize the source rows on the current database first, then insert
+    /// them on the target database's enlisted connection.
+    fn exec_cross_db_insert_select(
+        &mut self,
+        ins: &InsertStmt,
+        sel: &SelectStmt,
+        dest_db: &str,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let bound = bind_select(sel, &self.conn, self)?;
+        let rs = self.run_bound_query(&bound)?;
+        let mut rewritten = ins.clone();
+        if rs.rows.is_empty() {
+            let nulls = vec![
+                SelectItem::Expr { expr: Expr::Null, alias: None };
+                rs.columns.len().max(1)
+            ];
+            let empty_sel = SelectStmt {
+                ctes: Vec::new(),
+                xml_namespaces: Vec::new(),
+                body: SetExpr::Query(pockettsql_parser::QuerySpec {
+                    distinct: false,
+                    top: None,
+                    projection: nulls,
+                    into: None,
+                    from: Vec::new(),
+                    where_clause: Some(Expr::BinaryOp {
+                        left: Box::new(Expr::Int("1".into())),
+                        op: pockettsql_parser::BinaryOp::Eq,
+                        right: Box::new(Expr::Int("0".into())),
+                    }),
+                    group_by: Vec::new(),
+                    group_by_sets: None,
+                    group_all: false,
+                    having: None,
+                    window_defs: Vec::new(),
+                }),
+                order_by: Vec::new(),
+                offset: None,
+                fetch: None,
+                for_json: None,
+                for_xml: None,
+                max_recursion: None,
+                query_hints: Default::default(),
+            };
+            rewritten.source = pockettsql_parser::InsertSource::Select(Box::new(empty_sel));
+        } else {
+            let value_rows = rs.rows.into_iter().map(|row| {
+                row.into_iter().map(sql_value_to_expr).collect::<Vec<_>>()
+            }).collect::<Vec<_>>();
+            rewritten.source = pockettsql_parser::InsertSource::Values(value_rows);
+        }
+        rewritten.ctes.clear();
+        self.exec_in_database(dest_db, &Stmt::Insert(rewritten), outputs)
     }
 
     fn exec_stmt_or_wait(
@@ -867,17 +1223,29 @@ impl Session {
             return Err(SqlError::new(911, 16, 1, format!(
                 "Database '{name}' does not exist. Make sure that the name is entered correctly.")));
         }
-        if self.own_execute && self.transaction.depth() == 1 && !self.transaction.storage_active() && self.conn.is_autocommit() {
+        if self.own_execute
+            && self.transaction.depth() == 1
+            && !self.transaction.storage_active()
+            && self.tx_resources.enlisted_dbs.is_empty()
+            && self.conn.is_autocommit()
+        {
             // The module has not written yet.
             self.own_execute = false;
             self.commit_tx()?;
         }
-        if self.transaction.depth() > 0 || self.transaction.storage_active() || !self.conn.is_autocommit() {
-            return Err(SqlError::new(50000, 16, 1,
-                "Switching databases inside a transaction is not supported by PocketTSQL."));
-        }
         if self.db_pin.is_none() {
             return Err(SqlError::internal("Cannot change databases during archive replay"));
+        }
+        if self.transaction.depth() > 0 {
+            if self.replica_boundary {
+                return Err(SqlError::new(50000, 16, 1,
+                    "Switching databases inside a replication boundary is not supported by PocketTSQL."));
+            }
+            return self.switch_database_in_tx(name, !self.moved);
+        }
+        if self.transaction.storage_active() || !self.conn.is_autocommit() {
+            return Err(SqlError::new(50000, 16, 1,
+                "Switching databases inside a transaction is not supported by PocketTSQL."));
         }
         self.release_read_snapshot();
         let pin = self.instance.pin_database(name)?;
@@ -920,6 +1288,127 @@ impl Session {
             pockettsql_types::collation::DatabaseCollation::change(rt.collation);
         }
         self.refresh_db_schema_handle(&canonical);
+        Ok(())
+    }
+
+    /// Switch the active database while keeping the open transaction alive across
+    /// all participating databases. Each participating database keeps its own
+    /// live SQLite connection, transaction, and savepoints in `tx_resources.enlisted_dbs`.
+    fn switch_database_in_tx(&mut self, name: &str, is_use: bool) -> Result<(), SqlError> {
+        self.transaction.require_usable()?;
+        self.release_read_snapshot();
+        if !self.tx_resources.staged_ops.is_empty() {
+            if self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_))) {
+                self.materialize_tx_to_sqlite()?;
+            } else {
+                // Savepoint-only queue: `transaction.mark_count()` tracks all active
+                // savepoints and any DB that later starts storage will catch them up.
+                self.tx_resources.staged_ops.clear();
+            }
+        }
+        let canonical = self.instance.resolve_database_name(name)?.ok_or_else(|| {
+            SqlError::new(911, 16, 1, format!(
+                "Database '{name}' does not exist. Make sure that the name is entered correctly."))
+        })?;
+        let target_lower = canonical.to_ascii_lowercase();
+        let (prev_compat, prev_collation) = {
+            let rt = self.runtime.read();
+            (rt.compat_level, rt.collation)
+        };
+        let already_enlisted = self.tx_resources.enlisted_dbs.contains_key(&target_lower);
+        let new_target = if already_enlisted {
+            None
+        } else {
+            let pin = self.instance.pin_database(&canonical)?;
+            let opened = (|| {
+                let (canon, mut conn) = self.instance.open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                // Copy session TEMP tables when `temp` does not hold an uncommitted write
+                // transaction on `self.conn` (SQLite's backup API rejects locked TEMP pages).
+                let temp_locked = self.conn.transaction_state(Some("temp")).ok()
+                    == Some(rusqlite::TransactionState::Write);
+                if !self.temp_tables.is_empty() && !temp_locked {
+                    let backup = rusqlite::backup::Backup::new_with_names(&self.conn, "temp", &mut conn, "temp")
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    if !matches!(backup.step(-1).map_err(|e| self.map_sqlite_err(e))?, rusqlite::backup::StepResult::Done) {
+                        return Err(SqlError::internal("Could not transfer the session TEMP schema."));
+                    }
+                }
+                Ok((canon, conn))
+            })();
+            let (canon, conn) = opened.inspect_err(|_| {
+                let mut rt = self.runtime.write();
+                rt.db_name.clone_from(&self.current_db_cached);
+                rt.compat_level = prev_compat;
+                rt.collation = prev_collation;
+            })?;
+            Some((canon, conn, pin))
+        };
+
+        // Swap current connection into `enlisted_dbs`.
+        self.fast_stmts.clear();
+        self.tx_resources.committed_reader = None;
+        let prev_conn = std::mem::replace(&mut self.conn, SessionConn::detached());
+        let prev_enlisted = super::transaction::EnlistedDb {
+            canonical_db: self.current_db_cached.clone(),
+            db_lower: self.current_db_lower.clone(),
+            conn: prev_conn,
+            db_pin: self.db_pin.take(),
+            attached_dbs: std::mem::take(&mut *self.attached_dbs.borrow_mut()),
+            storage_active: self.transaction.storage_active(),
+            has_writes: self.transaction.has_writes(),
+            has_ddl: self.transaction.schema_changed(),
+            touched_rows: std::mem::take(&mut self.tx_resources.touched_rows),
+            bulk_untrusted: std::mem::take(&mut self.tx_resources.bulk_untrusted),
+            collation: prev_collation,
+            compat_level: prev_compat,
+        };
+        self.tx_resources.enlisted_dbs.insert(prev_enlisted.db_lower.clone(), prev_enlisted);
+
+        if let Some((canon, raw_conn, pin)) = new_target {
+            self.conn.replace(raw_conn);
+            self.db_pin = Some(pin);
+            self.attached_dbs.borrow_mut().clear();
+            self.transaction.set_storage_active(false);
+            self.transaction.set_writes(false);
+            self.attach_scalar_udf_hook();
+            {
+                let rt = self.runtime.read();
+                self.db_collation = rt.collation;
+                self.default_collation = rt.collation.name == pockettsql_types::DEFAULT_COLLATION;
+                pockettsql_types::collation::DatabaseCollation::change(rt.collation);
+            }
+            self.refresh_db_schema_handle(&canon);
+        } else {
+            let enlisted = self.tx_resources.enlisted_dbs.remove(&target_lower)
+                .expect("checked enlisted_dbs.contains_key");
+            self.conn = enlisted.conn;
+            self.db_pin = enlisted.db_pin;
+            *self.attached_dbs.borrow_mut() = enlisted.attached_dbs;
+            self.tx_resources.touched_rows = enlisted.touched_rows;
+            self.tx_resources.bulk_untrusted = enlisted.bulk_untrusted;
+            self.transaction.set_storage_active(enlisted.storage_active);
+            self.transaction.set_writes(enlisted.has_writes);
+            {
+                let mut rt = self.runtime.write();
+                rt.db_name.clone_from(&enlisted.canonical_db);
+                rt.compat_level = enlisted.compat_level;
+                rt.collation = enlisted.collation;
+                self.db_collation = enlisted.collation;
+                self.default_collation = enlisted.collation.name == pockettsql_types::DEFAULT_COLLATION;
+                pockettsql_types::collation::DatabaseCollation::change(enlisted.collation);
+            }
+            self.refresh_db_schema_handle(&enlisted.canonical_db);
+            // `refresh_db_schema_handle` clears `ddl`, so restore per-DB DDL state after it.
+            self.transaction.set_ddl(enlisted.has_ddl);
+        }
+        if is_use {
+            self.user_stack.clear();
+            self.app_role_cookie = None;
+            self.user_schema = None;
+            let mut rt = self.runtime.write();
+            rt.open_symmetric_keys.clear();
+            rt.current_user_name = "dbo".into();
+        }
         Ok(())
     }
 
@@ -1024,6 +1513,13 @@ impl Session {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => self.exec_select_stmt(sel, outputs),
             Stmt::Insert(ins) => {
+                if self.transaction.depth() > 0
+                    && !self.moved
+                    && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
+                    && let Some(dest_db) = self.resolve_other_db(&ins.table)?
+                {
+                    return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
+                }
                 let through = self.insert_through(ins)?;
                 let through_view = through.as_ref().is_some_and(|t| t.written.through_view);
                 let ins = through.as_ref().map_or(ins, |t| &t.stmt);

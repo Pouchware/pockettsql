@@ -15,21 +15,41 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+/// A secondary database connection participating in the active transaction.
+/// `Resources::enlisted_dbs` stays empty on all single-database transactions,
+/// imposing zero allocation or coordination overhead on the single-DB path.
+pub(in crate::session) struct EnlistedDb {
+    pub(in crate::session) canonical_db: String,
+    pub(in crate::session) db_lower: String,
+    pub(in crate::session) conn: SessionConn,
+    pub(in crate::session) db_pin: Option<Arc<()>>,
+    pub(in crate::session) attached_dbs: HashMap<String, (String, Arc<()>)>,
+    pub(in crate::session) storage_active: bool,
+    pub(in crate::session) has_writes: bool,
+    pub(in crate::session) has_ddl: bool,
+    pub(in crate::session) touched_rows: Vec<(i64, String)>,
+    pub(in crate::session) bulk_untrusted: Vec<(&'static str, i64, i64)>,
+    pub(in crate::session) collation: &'static pockettsql_types::CollationInfo,
+    pub(in crate::session) compat_level: i32,
+}
+
 #[derive(Default)]
 pub(super) struct Resources {
     // Never share a committed reader across logical transactions.
-    committed_reader: Option<(u64, Connection)>,
+    pub(in crate::session) committed_reader: Option<(u64, Connection)>,
     archive: Option<publication::Record>,
     pub(super) snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
     pub(super) touched_rows: Vec<(i64, String)>,
-    staged_ops: Vec<StagedTxOp>,
+    pub(in crate::session) staged_ops: Vec<StagedTxOp>,
     pub(super) queued_as_writer: bool,
     // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
-    bulk_untrusted: Vec<(&'static str, i64, i64)>,
+    pub(in crate::session) bulk_untrusted: Vec<(&'static str, i64, i64)>,
     /// Sequences that DDL has changed: `(savepoint_depth, db, schema, name, prev_state, restarted)`.
     altered_sequences: Vec<(usize, String, String, String, Option<SequenceState>, bool)>,
     /// How many statements were open when storage got each user savepoint.
     mark_boundaries: RefCell<HashMap<usize, u32>>,
+    /// Other databases enlisted in the active transaction (keyed by lowercase DB name).
+    pub(in crate::session) enlisted_dbs: HashMap<String, EnlistedDb>,
 }
 
 // Savepoints use default case-insensitive identifier comparison. The
@@ -377,8 +397,12 @@ impl Session {
     }
 
     fn retain_bulk_trust_loss(&self) -> Result<(), SqlError> {
-        for &(catalog, oid, id) in &self.tx_resources.bulk_untrusted {
-            self.conn.execute(&format!(
+        self.retain_bulk_trust_loss_on(&self.conn, &self.tx_resources.bulk_untrusted)
+    }
+
+    fn retain_bulk_trust_loss_on(&self, conn: &Connection, untrusted: &[(&'static str, i64, i64)]) -> Result<(), SqlError> {
+        for &(catalog, oid, id) in untrusted {
+            conn.execute(&format!(
                 "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND object_id=?2"
             ), params![oid, id]).map_err(|e| self.map_sqlite_err(e))?;
         }
@@ -740,6 +764,10 @@ impl Session {
 
     fn begin_tx_inner(&mut self, name: Option<&str>) -> Result<(), SqlError> {
         if self.transaction.depth() == 0 {
+            // Detach any stale cross-DB attachments from prior autocommit queries so
+            // SQLite's `BEGIN IMMEDIATE` on `main` does not acquire write locks on
+            // unrelated databases that may be enlisted as participants in this transaction.
+            self.detach_databases()?;
             let db_now = self.current_db();
             let (allow_snapshot, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
             if self.isolation_level == IsolationLevel::Snapshot && !allow_snapshot {
@@ -793,6 +821,12 @@ impl Session {
         if self.transaction.depth() > 0 {
             let _ = self.rollback_tx(None);
         }
+        for mut enlisted in std::mem::take(&mut self.tx_resources.enlisted_dbs).into_values() {
+            if enlisted.storage_active && !enlisted.conn.is_autocommit() {
+                let _ = enlisted.conn.execute_batch("ROLLBACK");
+            }
+            enlisted.storage_active = false;
+        }
         if self.transaction.storage_active() || !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.transaction.finish();
@@ -817,6 +851,7 @@ impl Session {
             // The statement still needs its savepoint.
             && self.open_boundaries == 0
             && !self.has_staged_ops()
+            && self.tx_resources.enlisted_dbs.is_empty()
             && self.isolation_level == IsolationLevel::ReadCommitted
     }
 
@@ -865,6 +900,12 @@ impl Session {
                 self.finish_replica_vote(false)?;
                 return Err(err);
             }
+            if !self.tx_resources.enlisted_dbs.is_empty()
+                && self.tx_resources.enlisted_dbs.values().any(|e| e.storage_active && e.conn.is_autocommit())
+            {
+                self.transaction.doom();
+                return Err(SqlError::internal("An enlisted database transaction rolled back unexpectedly."));
+            }
             if self.transaction.storage_active() {
                 let publishing = self.tx_resources.archive.is_some() || self.replica_vote.is_some();
                 if let Err(err) = self.commit_storage(publication::Boundary::Explicit) {
@@ -880,6 +921,34 @@ impl Session {
                 }
                 self.transaction.storage_ended();
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+            }
+            let mut enlisted_err: Option<SqlError> = None;
+            if !self.tx_resources.enlisted_dbs.is_empty() {
+                let enlisted = std::mem::take(&mut self.tx_resources.enlisted_dbs);
+                for mut db in enlisted.into_values() {
+                    if db.storage_active {
+                        let commit_res = retry_busy_cancellable(&self.cancel_flag, || db.conn.execute_batch("COMMIT"))
+                            .map_err(|e| self.map_sqlite_err(e));
+                        if let Err(err) = commit_res {
+                            if !db.conn.is_autocommit() {
+                                let _ = db.conn.execute_batch("ROLLBACK");
+                            }
+                            if enlisted_err.is_none() {
+                                enlisted_err = Some(err);
+                            }
+                            continue;
+                        }
+                        let _ = db.conn.execute_batch("PRAGMA foreign_keys = ON;");
+                        db.storage_active = false;
+                    }
+                    if db.has_writes || !db.touched_rows.is_empty() {
+                        self.instance.snapshot_manager.record_commit(&db.canonical_db, &db.touched_rows);
+                        self.instance.db_write_epoch_handle(&db.canonical_db).fetch_add(1, Ordering::Release);
+                    }
+                    if db.has_ddl {
+                        self.instance.bump_db_schema_version(&db.canonical_db);
+                    }
+                }
             }
             self.tx_resources.altered_sequences.clear();
             self.record_transaction(transaction_events::Change::Commit);
@@ -922,6 +991,9 @@ impl Session {
             }
             // Wake schema waiters only after publishing the committed catalog version.
             self.instance.lock_manager.release_all(self.session_id);
+            if let Some(err) = enlisted_err {
+                return Err(err);
+            }
         } else {
             self.transaction.commit_nested()?;
         }
@@ -936,8 +1008,14 @@ impl Session {
         let slot = self.transaction.mark_count();
         if self.transaction.storage_active() {
             self.create_storage_mark(slot)?;
-        } else {
+        } else if self.tx_resources.enlisted_dbs.is_empty() {
             self.tx_resources.staged_ops.push(StagedTxOp::Savepoint(slot));
+        }
+        for enlisted in self.tx_resources.enlisted_dbs.values() {
+            if enlisted.storage_active {
+                enlisted.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            }
         }
         self.instance.app_locks.mark_savepoint(self.session_id, slot as u64);
         self.transaction.save(name);
@@ -950,17 +1028,17 @@ impl Session {
         self.user_schema = self.default_schema_of_user().ok().flatten();
     }
 
-    // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
-    // identity numbers even when the corresponding rows are rolled back.
-    fn allocation_counters(&mut self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
+    fn persistent_allocation_counters(
+        conn: &Connection,
+        attached: &HashMap<String, (String, Arc<()>)>,
+    ) -> rusqlite::Result<Vec<CatalogSnapshot>> {
         let mut snapshots = Vec::new();
-        let attached = self.attached_dbs.borrow();
         for alias in std::iter::once("main").chain(attached.values().map(|(alias, _)| alias.as_str())) {
-            if self.conn.transaction_state(Some(alias))? != rusqlite::TransactionState::Write {
+            if conn.transaction_state(Some(alias))? != rusqlite::TransactionState::Write {
                 continue;
             }
             let schema = sqlite_ident(alias);
-            let mut stmt = self.conn.prepare_cached(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT t.object_id, t.physical_name, sq.seq, 0
                  FROM {schema}.sqlite_sequence sq
                  JOIN {schema}.__sys_tables t ON t.physical_name = sq.name
@@ -976,12 +1054,24 @@ impl Session {
             ))?;
             let identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let rowversion = self.conn.query_row(
+            let rowversion = conn.query_row(
                 &format!("SELECT val FROM {schema}.__sys_rowversion_seq WHERE id=1"), [], |r| r.get(0))?;
-            snapshots.push(AllocationSnapshot::Persistent(CatalogSnapshot { schema, rowversion, identities }));
+            snapshots.push(CatalogSnapshot { schema, rowversion, identities });
         }
+        Ok(snapshots)
+    }
+
+    // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
+    // identity numbers even when the corresponding rows are rolled back.
+    fn allocation_counters(&mut self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
+        let mut snapshots: Vec<AllocationSnapshot> = {
+            let attached = self.attached_dbs.borrow();
+            Self::persistent_allocation_counters(&self.conn, &attached)?
+                .into_iter()
+                .map(AllocationSnapshot::Persistent)
+                .collect()
+        };
         if !self.temp_tables.is_empty() || !self.dropped_temps.is_empty() {
-            drop(attached);
             let (conn, cleanup) = self.prepare_cleanup()?;
             let snapshot = cleanup.snapshot(conn)?;
             if !snapshot.is_empty() {
@@ -1029,19 +1119,28 @@ impl Session {
         Ok(())
     }
 
-    fn retain_catalog_counters(&self, snapshot: CatalogSnapshot, mut replay: Option<&mut String>) -> Result<(), SqlError> {
+    fn retain_catalog_counters(&self, snapshot: CatalogSnapshot, replay: Option<&mut String>) -> Result<(), SqlError> {
+        self.retain_catalog_counters_on(&self.conn, snapshot, replay)
+    }
+
+    fn retain_catalog_counters_on(
+        &self,
+        conn: &Connection,
+        snapshot: CatalogSnapshot,
+        mut replay: Option<&mut String>,
+    ) -> Result<(), SqlError> {
         let schema = snapshot.schema;
         // OUTPUT may already have exposed an aborted token. Never lower a newer watermark.
         if snapshot.rowversion > 0 {
             let table = format!("{schema}.__sys_rowversion_seq");
-            retry_busy(|| self.conn.execute(
+            retry_busy(|| conn.execute(
                 &format!("UPDATE {table} SET val=?1 WHERE id=1 AND val<?1"),
                 [snapshot.rowversion],
             )).map_err(|e| self.map_sqlite_err(e))?;
         }
         for (oid, name, seq, increment) in snapshot.identities {
             let changed = if increment != 0 {
-                retry_busy(|| self.conn.execute(
+                retry_busy(|| conn.execute(
                     &format!("UPDATE {schema}.__sys_identity_state SET last_value=?3
                      WHERE object_id=?1 AND EXISTS(SELECT 1 FROM {schema}.__sys_tables
                        WHERE object_id=?1 AND physical_name=?2)
@@ -1051,7 +1150,7 @@ impl Session {
             } else {
                 // Do not resurrect rolled-back tables or lower a newer counter.
                 // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
-                retry_busy(|| self.conn.execute(
+                retry_busy(|| conn.execute(
                     &format!("INSERT OR REPLACE INTO {schema}.sqlite_sequence(rowid, name, seq)
                      SELECT sq.rowid, t.physical_name, ?3 FROM {schema}.__sys_tables t
                      LEFT JOIN {schema}.sqlite_sequence sq ON sq.name = t.physical_name
@@ -1063,7 +1162,7 @@ impl Session {
             if changed != 0 && schema == sqlite_ident("main")
                 && let Some(sql) = replay.as_deref_mut()
             {
-                let (owner, table): (String, String) = self.conn.query_row(
+                let (owner, table): (String, String) = conn.query_row(
                     "SELECT s.name,t.name FROM main.__sys_tables t JOIN main.__sys_schemas s
                      ON t.schema_id=s.schema_id WHERE t.object_id=?1 AND t.physical_name=?2",
                     params![oid, name], |r| Ok((r.get(0)?,r.get(1)?)),
@@ -1072,6 +1171,52 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn rollback_enlisted_savepoint(&self, enlisted: &mut EnlistedDb, slot: usize) -> Result<(), SqlError> {
+        if !enlisted.storage_active {
+            return Ok(());
+        }
+        let counters = Self::persistent_allocation_counters(&enlisted.conn, &enlisted.attached_dbs)
+            .map_err(|e| self.map_sqlite_err(e))?;
+        enlisted.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}; RELEASE SAVEPOINT __pql_user_{slot};"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        for catalog in counters {
+            self.retain_catalog_counters_on(&enlisted.conn, catalog, None)?;
+        }
+        self.retain_bulk_trust_loss_on(&enlisted.conn, &enlisted.bulk_untrusted)
+    }
+
+    fn rollback_enlisted_db(&self, enlisted: &mut EnlistedDb, keep_allocations: bool) -> Result<(), SqlError> {
+        if !enlisted.storage_active {
+            return Ok(());
+        }
+        let res = if enlisted.conn.is_autocommit() {
+            Ok(())
+        } else if !keep_allocations {
+            enlisted.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))
+        } else {
+            let outcome = (|| {
+                let counters = Self::persistent_allocation_counters(&enlisted.conn, &enlisted.attached_dbs)
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if counters.is_empty() && enlisted.bulk_untrusted.is_empty() {
+                    return enlisted.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e));
+                }
+                enlisted.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
+                for catalog in counters {
+                    self.retain_catalog_counters_on(&enlisted.conn, catalog, None)?;
+                }
+                self.retain_bulk_trust_loss_on(&enlisted.conn, &enlisted.bulk_untrusted)?;
+                retry_busy(|| enlisted.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))
+            })();
+            if outcome.is_err() && !enlisted.conn.is_autocommit() {
+                let _ = enlisted.conn.execute_batch("ROLLBACK");
+            }
+            outcome
+        };
+        enlisted.storage_active = false;
+        let _ = enlisted.conn.execute_batch("PRAGMA foreign_keys = ON;");
+        res
     }
 
     // Keep SQLite's write lock until rollback and allocation retention are
@@ -1113,6 +1258,20 @@ impl Session {
     // Retry only acquisition. Once BEGIN succeeds, a failure to establish
     // the root mark must be unwound before another BEGIN can be attempted.
     fn begin_storage(&mut self, immediate: bool, cancellable: bool) -> rusqlite::Result<()> {
+        if !self.tx_resources.enlisted_dbs.is_empty() && !self.attached_dbs.borrow().is_empty() {
+            self.fast_stmts.clear();
+            self.conn.flush_prepared_statement_cache();
+            let mut attached = self.attached_dbs.borrow_mut();
+            let to_detach: Vec<(String, String)> = attached
+                .iter()
+                .filter(|(k, _)| self.tx_resources.enlisted_dbs.contains_key(*k))
+                .map(|(k, (alias, _))| (k.clone(), alias.clone()))
+                .collect();
+            for (k, alias) in to_detach {
+                self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(&alias)), [])?;
+                attached.remove(&k);
+            }
+        }
         let acquire = || self.conn.execute_batch(if immediate { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" });
         if cancellable {
             retry_busy_cancellable(&self.cancel_flag, acquire)?;
@@ -1175,33 +1334,51 @@ impl Session {
                 return Err(SqlError::new(3931, 16, 1,
                     "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));
             }
-            if self.transaction.storage_active() {
-                let tv_snap = self.snapshot_table_vars()?;
-                let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-                self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
-                // The savepoints of the statements that began after the mark
-                // are gone, but a trigger can roll back while they still run.
-                let kept = self.tx_resources.mark_boundaries.borrow().get(&slot).copied().unwrap_or(self.open_boundaries);
-                for _ in kept..self.open_boundaries {
-                    self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
-                }
-                self.transaction.rolled_back_to(slot);
-                let restored = self.restore_table_vars(tv_snap)
-                    .and_then(|()| self.purge_retired_temp_storage())
-                    .and_then(|()| self.reconcile_temp_tables())
-                    .and_then(|()| self.retain_allocation_counters(counters, None))
-                    .and_then(|()| self.retain_bulk_trust_loss());
-                if let Err(err) = restored {
-                    self.transaction.doom();
-                    return Err(err);
-                }
-            } else {
+            if !self.transaction.storage_active() && self.tx_resources.enlisted_dbs.is_empty() {
                 let index = self.tx_resources.staged_ops.iter()
                     .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
                     .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
                 self.tx_resources.staged_ops.truncate(index);
+                self.transaction.rolled_back_to(slot);
+            } else {
+                if self.transaction.storage_active() {
+                    let tv_snap = self.snapshot_table_vars()?;
+                    let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
+                    // The savepoints of the statements that began after the mark
+                    // are gone, but a trigger can roll back while they still run.
+                    let kept = self.tx_resources.mark_boundaries.borrow().get(&slot).copied().unwrap_or(self.open_boundaries);
+                    for _ in kept..self.open_boundaries {
+                        self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
+                    }
+                    let restored = self.restore_table_vars(tv_snap)
+                        .and_then(|()| self.purge_retired_temp_storage())
+                        .and_then(|()| self.reconcile_temp_tables())
+                        .and_then(|()| self.retain_allocation_counters(counters, None))
+                        .and_then(|()| self.retain_bulk_trust_loss());
+                    if let Err(err) = restored {
+                        self.transaction.rolled_back_to(slot);
+                        self.transaction.doom();
+                        return Err(err);
+                    }
+                }
+                if !self.tx_resources.enlisted_dbs.is_empty() {
+                    let mut enlisted = std::mem::take(&mut self.tx_resources.enlisted_dbs);
+                    let mut err = None;
+                    for db in enlisted.values_mut() {
+                        if let Err(e) = self.rollback_enlisted_savepoint(db, slot) && err.is_none() {
+                            err = Some(e);
+                        }
+                    }
+                    self.tx_resources.enlisted_dbs = enlisted;
+                    if let Some(e) = err {
+                        self.transaction.rolled_back_to(slot);
+                        self.transaction.doom();
+                        return Err(e);
+                    }
+                }
                 self.transaction.rolled_back_to(slot);
             }
             while self.tx_resources.altered_sequences.last().is_some_and(|e| e.0 > slot) {
@@ -1245,6 +1422,15 @@ impl Session {
             retained = retained.and(kept);
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
+        }
+        if !self.tx_resources.enlisted_dbs.is_empty() {
+            for mut db in std::mem::take(&mut self.tx_resources.enlisted_dbs).into_values() {
+                let res = self.rollback_enlisted_db(&mut db, keep_allocations);
+                retained = retained.and(res);
+                if db.has_ddl {
+                    self.instance.bump_db_schema_version(&db.canonical_db);
+                }
+            }
         }
         for (_, db, schema, name, prev, restarted) in std::mem::take(&mut self.tx_resources.altered_sequences).into_iter().rev() {
             let restored = prev.map(|mut old| {
@@ -1871,6 +2057,7 @@ impl Session {
         if self.transaction.depth() == 0 || !self.transaction.storage_active()
             || self.isolation_level != IsolationLevel::ReadCommitted
             || self.has_staged_ops() || self.transaction.schema_changed()
+            || !self.tx_resources.enlisted_dbs.is_empty()
             || !self.attached_dbs.borrow().is_empty()
             || self.conn.transaction_state(Some("main")).map_err(|e| self.map_sqlite_err(e))?
                 == rusqlite::TransactionState::Write
@@ -2017,6 +2204,19 @@ impl Session {
         self.begin_storage(immediate, true)
             .map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_started();
+        // Catch up any user savepoints already established in the logical transaction
+        // (for instance, a database enlisted after SAVE TRAN ran in another DB).
+        if self.tx_resources.staged_ops.is_empty() && self.transaction.mark_count() > 0 {
+            for slot in 0..self.transaction.mark_count() {
+                if let Err(error) = self.create_storage_mark(slot) {
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                    self.transaction.storage_ended();
+                    return Err(error);
+                }
+            }
+        }
         // The SQLite transaction is fresh. On replay failure discard the entire
         // prefix and keep the original queue, including named savepoints.
         if let Err(error) = self.replay_staged_ops() {
@@ -2065,6 +2265,7 @@ impl Session {
             || bound.track_identity
             || bound.sql.contains(" RETURNING ")
             || !self.attached_dbs.borrow().is_empty()
+            || !self.tx_resources.enlisted_dbs.is_empty()
             || bound.sql.contains("\"__temp_")
             || bound.sql.contains("\"#")
         {
@@ -2379,12 +2580,22 @@ mod tests {
         s.conn.execute_batch("ROLLBACK").unwrap();
         s.begin_tx().unwrap();
         assert!(s.instance.snapshot_manager.has_snapshot_activity());
-        assert!(s.execute_batch("USE msdb").is_err());
-        assert_eq!(s.current_db(), "master");
+        s.execute_batch("USE msdb").unwrap();
+        assert_eq!(s.current_db(), "msdb");
         assert_eq!(s.trancount(), 1);
+        assert!(s.instance.snapshot_manager.has_snapshot_activity());
         s.reset_connection(false).unwrap();
         assert!(!s.instance.snapshot_manager.has_snapshot_activity());
+        assert_eq!(s.current_db(), "master");
         assert_eq!(s.trancount(), 0);
+        // Error 911 (missing database) aborts the transaction and releases snapshot history.
+        s.isolation_level = IsolationLevel::Snapshot;
+        s.begin_tx().unwrap();
+        assert!(s.instance.snapshot_manager.has_snapshot_activity());
+        assert_eq!(s.execute_batch("USE no_such_db_snapshot_test").unwrap_err().number, 911);
+        assert_eq!(s.current_db(), "master");
+        assert_eq!(s.trancount(), 0);
+        assert!(!s.instance.snapshot_manager.has_snapshot_activity());
     }
 
     #[test]

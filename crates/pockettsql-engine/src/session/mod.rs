@@ -1197,6 +1197,7 @@ impl Session {
             || !self.read_snap_allowed
             || self.transaction.depth() != 0
             || self.transaction.storage_active()
+            || !self.tx_resources.enlisted_dbs.is_empty()
             || !self.temp_tables.is_empty()
             || !self.attached_dbs.borrow().is_empty()
         {
@@ -2355,6 +2356,7 @@ impl Drop for Session {
                 && self.reset_clean
                 && self.transaction.depth() == 0
                 && !self.transaction.storage_active()
+                && self.tx_resources.enlisted_dbs.is_empty()
             {
                 self.detach_shard_conn_if_clean();
             } else {

@@ -59,8 +59,20 @@ impl State {
     pub(in crate::session) fn storage_active(&self) -> bool {
         self.storage
     }
+    pub(in crate::session) fn set_storage_active(&mut self, active: bool) {
+        self.storage = active;
+    }
+    pub(in crate::session) fn has_writes(&self) -> bool {
+        self.writes
+    }
+    pub(in crate::session) fn set_writes(&mut self, writes: bool) {
+        self.writes = writes;
+    }
     pub(in crate::session) fn schema_changed(&self) -> bool {
         self.ddl
+    }
+    pub(in crate::session) fn set_ddl(&mut self, ddl: bool) {
+        self.ddl = ddl;
     }
     pub(in crate::session) fn mark_count(&self) -> usize {
         self.marks.len()

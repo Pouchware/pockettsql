@@ -74,6 +74,7 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected());
             }
             let query = self.parse_select()?;
+            super::select::refuse_document(&query, "INSERT")?;
             written = self.take_nested_write(&query, top.is_some(), output.as_ref(), start)?;
             InsertSource::Select(Box::new(query))
         };

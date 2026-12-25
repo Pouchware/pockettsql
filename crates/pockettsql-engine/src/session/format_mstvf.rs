@@ -781,7 +781,7 @@ pub(super) fn format_resultset_as_json(
             return Err(SqlError::internal("FOR JSON row width differs from projection."));
         }
         rs.columns.iter().zip(row).enumerate().map(|(i, (column, value))| {
-            let raw = semantics.get(i).is_some_and(|info| info.raw_json);
+            let raw = semantics.get(i).is_some_and(|info| info.json.applies_to(&column.sql_type));
             (!value.is_null()).then(|| Cell::from_sql(value, &column.sql_type, raw)).transpose()
         }).collect::<Result<Vec<_>, _>>()
     }).collect::<Result<Vec<_>, _>>()?;
@@ -816,17 +816,7 @@ pub(super) fn format_resultset_as_xml(
     let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns, semantics, &[])?;
     let rows = rs.rows.iter().map(|row| {
         row.iter().zip(&rs.columns).map(|(value, column)| {
-            Ok(match value {
-                SqlValue::Null => None,
-                SqlValue::Binary(bytes) if column.sql_type.is_clr() => Some(pockettsql_types::clr::to_text(&column.sql_type, bytes)?),
-                SqlValue::Binary(bytes) => Some(pockettsql_catalog::functions::base64_encode_bytes(bytes, false)),
-                _ if column.sql_type.is_datetime() || matches!(column.sql_type,
-                    SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) =>
-                {
-                    Some(pockettsql_types::text::serialized(value, &column.sql_type)?)
-                }
-                _ => Some(value.to_display_string()),
-            })
+            pockettsql_catalog::functions::xml_text(value, &column.sql_type)
         }).collect::<Result<Vec<_>, SqlError>>()
     }).collect::<Result<Vec<_>, SqlError>>()?;
     pockettsql_catalog::for_xml::render(&spec, &rows)

@@ -1224,6 +1224,7 @@ impl Session {
     }
 
     pub(super) fn parse_cached(&self, sql: &str) -> Result<ParsedBatchEntry, SqlError> {
+        let _types = pockettsql_types::version::ServerTypes::enter(self.instance.sql_version());
         if !self.quoted_identifier {
             let parsed = parse_batches_with_options(sql, false)?;
             return Ok(build_parsed_batch_entry(parsed));
@@ -1453,12 +1454,12 @@ impl Session {
 
     /// The default collation of literals, variables and new columns while
     /// this session runs on the current thread.
-    pub fn enter_database_collation(&self) -> pockettsql_types::collation::DatabaseCollation {
+    pub fn enter_database_collation(&self) -> (pockettsql_types::collation::DatabaseCollation, pockettsql_types::version::ServerTypes) {
         let outer = pockettsql_types::collation::DatabaseCollation::enter(self.database_collation());
         pockettsql_types::language::Language::change(&self.language);
         pockettsql_types::hierarchy::enter_database(&self.current_db_cached);
         inline_budget::watch(&self.cancel_flag);
-        outer
+        (outer, pockettsql_types::version::ServerTypes::enter(self.instance.sql_version()))
     }
 
     pub fn database_collation(&self) -> &'static pockettsql_types::CollationInfo {

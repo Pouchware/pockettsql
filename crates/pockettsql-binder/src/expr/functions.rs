@@ -7,6 +7,19 @@ use super::*;
 
 // NULLIF exposes the first literal's narrow integer type. Compare in
 // the ordinary promoted domain first, including mixed text and numbers.
+/// Reports a damaged JSON text or path of a constant when the statement is compiled.
+fn check_folded(bound: &BoundExpr, ctx: &BindContext<'_>) -> Result<(), SqlError> {
+    let values = ctx.params.iter().map(crate::lower::sql_value_to_sqlite_param);
+    let read = ctx.conn.prepare_cached(&format!("SELECT {}", bound.sql)).and_then(|mut statement| {
+        let used = statement.parameter_count();
+        statement.query(rusqlite::params_from_iter(values.take(used)))?.next().map(|_| ())
+    });
+    match read.err().and_then(|error| SqlError::from_storage_function(&error.to_string())) {
+        Some(error) if matches!(error.number, 13607..=13609 | 13623..=13625) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn integer_constant(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int(n) => n.parse().ok(),
@@ -379,15 +392,13 @@ fn lower_call_body(
         argument_types::check(&fn_upper, 0, args.len(), &e0.sql_type)?;
         let sql = if args.len() >= 2 {
             match &args[1] {
+                FunctionArg::Expr(Expr::Ident(kind)) if !["VALUE", "SCALAR", "ARRAY", "OBJECT"].iter().any(|known| kind.eq_ignore_ascii_case(known)) =>
+                    return Err(SqlError::new(155, 15, 1, format!("'{kind}' is not a recognized isjson option."))),
                 FunctionArg::Expr(Expr::Ident(kind_id)) => {
                     let k_idx = ctx.push_param(SqlValue::String(kind_id.to_ascii_uppercase()));
                     format!("tsql_isjson({}, ?{k_idx})", e0.sql)
                 }
-                FunctionArg::Expr(e) => {
-                    let e1 = lower_expr(e, ctx, scope)?;
-                    format!("tsql_isjson({}, {})", e0.sql, e1.sql)
-                }
-                FunctionArg::Star => return Err(SqlError::invalid_syntax("Invalid ISJSON argument.")),
+                _ => return Err(SqlError::new(1023, 15, 1, "Invalid parameter 2 specified for isjson.")),
             }
         } else {
             format!("tsql_isjson({})", e0.sql)
@@ -639,7 +650,6 @@ fn lower_call_body(
                 }
             }
             FunctionArg::Expr(e) => {
-                ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
                 nullable_iif_branch |= !arg_types.is_empty() && be.nullable;
                 nullable_argument |= be.nullable;
@@ -660,7 +670,7 @@ fn lower_call_body(
                         coalesce_constant.get_or_insert(constant.then(|| be.sql_type.clone()));
                     }
                 }
-                arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
+                arg_is_raw.push(fn_upper == "JSON_MODIFY" && crate::binder::json_mark(e, &be.sql_type, true, ctx, scope) != crate::binder::JsonMark::None);
                 let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
                 } else if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
@@ -840,6 +850,9 @@ fn lower_call_body(
     };
     if let Some(at) = whole && let (Some(sql), Some(ty)) = (arg_sqls.get_mut(at), arg_types.get(at)) {
         *sql = string_position(sql, ty);
+    }
+    if fn_upper == "JSON_CONTAINS" && ctx.vars.server_level() < 170 {
+        return Err(SqlError::new(195, 15, 10, "'JSON_CONTAINS' is not a recognized built-in function name."));
     }
     let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
         let constructed = fn_upper.ends_with("FROMPARTS");
@@ -1764,18 +1777,33 @@ fn lower_call_body(
             sql_type: SqlType::Int,
             nullable: true,
         },
-        "JSON_MODIFY" => {
-            let sql = if arg_sqls.len() == 3 {
-                let kind = match arg_types.get(2) {
-                    _ if arg_is_raw.get(2).copied().unwrap_or(false) => "json",
-                    Some(SqlType::Bit) => "bit",
-                    Some(SqlType::Decimal { .. } | SqlType::Numeric { .. }) => "decimal",
-                    _ => "scalar",
-                };
-                format!("tsql_json_modify({}, '{}')", arg_sqls.join(", "), kind)
-            } else {
-                format!("tsql_json_modify({})", arg_sqls.join(", "))
+        "JSON_VALUE" | "JSON_QUERY" | "JSON_PATH_EXISTS" => {
+            let large = matches!(arg_types[0], SqlType::NVarChar(None) | SqlType::VarChar(None));
+            // Any other text is read as nvarchar(4000).
+            if matches!(arg_types[0], SqlType::VarChar(Some(4001..)) | SqlType::Char(4001..)) {
+                arg_sqls[0] = format!("substr({}, 1, 4000)", arg_sqls[0]);
+            }
+            let path = arg_sqls.get(1).map_or("'$'", String::as_str);
+            let bound = BoundExpr {
+                sql: format!("tsql_{}({}, {path}, {})", fn_upper.to_ascii_lowercase(), arg_sqls[0], if large { 2 } else { 1 }),
+                sql_type: match fn_upper.as_str() {
+                    "JSON_PATH_EXISTS" => SqlType::Int,
+                    "JSON_QUERY" if large => SqlType::NVarChar(None),
+                    _ => SqlType::NVarChar(Some(4000)),
+                },
+                nullable: true,
             };
+            if args.iter().all(|arg| matches!(arg, FunctionArg::Expr(e) if crate::binder::is_folded(e))) {
+                check_folded(&bound, ctx)?;
+            }
+            bound
+        }
+        "JSON_MODIFY" => {
+            let raw = arg_is_raw.get(2).copied().unwrap_or(false);
+            let value = BoundExpr { sql: arg_sqls[2].clone(), sql_type: arg_types[2].clone(), nullable: true };
+            // A real is written as a float.
+            let value = if value.sql_type == SqlType::Real { BoundExpr { sql_type: SqlType::Float, ..value } } else { value };
+            let sql = format!("tsql_json_modify({}, {}, {})", arg_sqls[0], arg_sqls[1], super::json_cell(&value, raw));
             BoundExpr {
                 sql,
                 sql_type: SqlType::NVarChar(None),
@@ -2753,9 +2781,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::SmallDateTime, true),
         ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, true),
         ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, true),
-        ("JSON_VALUE", 0, false, "tsql_json_value", SqlType::NVarChar(Some(4000)), true),
-        ("JSON_QUERY", 0, false, "tsql_json_query", SqlType::NVarChar(None), true),
-        ("JSON_PATH_EXISTS", 0, false, "tsql_json_path_exists", SqlType::Int, true),
         ("ISJSON", 0, false, "tsql_isjson", SqlType::Int, true),
         ("EOMONTH", 0, false, "tsql_eomonth", SqlType::Date, true),
         ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::SqlVariant, true),

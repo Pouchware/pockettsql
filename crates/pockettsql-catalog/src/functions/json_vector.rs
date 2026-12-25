@@ -13,65 +13,29 @@ pub(super) fn register_json_format_udfs(
         _ => json_path::PathGrammar::Legacy,
     };
     // 10. JSON, FORMAT, ROWVERSION, STRING_SPLIT helpers
-    reg_det(conn, "tsql_json_value", 2, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let json_str = value_ref_to_string(ctx.get_raw(0));
-        let path = value_ref_to_string(ctx.get_raw(1));
-        json_path::read_document(&json_str, &path, true, grammar)
-            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
-    })?;
+    // The third argument is the state of a damaged text, which depends on the type of the text.
+    for (name, function, wanted) in [
+        ("tsql_json_value", "JSON_VALUE", json_path::Wanted::Scalar),
+        ("tsql_json_query", "JSON_QUERY", json_path::Wanted::Container),
+    ] {
+        reg_det(conn, name, -1, move |ctx| {
+            let Some((json, path)) = document_and_path(ctx, function)? else { return Ok(Value::Null) };
+            let state = if ctx.len() > 2 { ctx.get::<u8>(2)? } else { 1 };
+            json_path::read(&json, &path, wanted, grammar, state, false).map_err(json_error)
+        })?;
+    }
 
-    reg_det(conn, "tsql_json_query", -1, move |ctx| {
-        if ctx.is_empty() || ctx.len() > 2 {
-            return Err(rusqlite::Error::UserFunctionError(
-                "TSQL_ERR_174_15_1:The json_query function requires 1 to 2 arguments.".into(),
-            ));
-        }
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let path = if ctx.len() == 2 {
-            if matches!(ctx.get_raw(1), ValueRef::Null) {
-                return Ok(Value::Null);
-            }
-            value_ref_to_string(ctx.get_raw(1))
-        } else {
-            "$".to_string()
-        };
-        let json_str = value_ref_to_string(ctx.get_raw(0));
-        json_path::read_document(&json_str, &path, false, grammar)
-            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
+    reg_det(conn, "tsql_json_path_exists", -1, move |ctx| {
+        let Some((json, path)) = document_and_path(ctx, "JSON_PATH_EXISTS")? else { return Ok(Value::Null) };
+        json_path::exists(&json, &path, grammar).map(|found| Value::Integer(found.into())).map_err(json_error)
     })?;
 
     reg_det(conn, "tsql_isjson", -1, |ctx| {
-        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let kind = if ctx.len() >= 2 {
-            value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_uppercase()
-        } else {
-            String::new()
-        };
-        let valid = match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => match kind.as_str() {
-                "VALUE" => true,
-                "ARRAY" => matches!(v, serde_json::Value::Array(_)),
-                "OBJECT" => matches!(v, serde_json::Value::Object(_)),
-                "SCALAR" => matches!(
-                    v,
-                    serde_json::Value::Null
-                        | serde_json::Value::Bool(_)
-                        | serde_json::Value::Number(_)
-                        | serde_json::Value::String(_)
-                ),
-                _ => matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_)),
-            },
-            Err(_) => false,
-        };
-        Ok(Value::Integer(if valid { 1 } else { 0 }))
+        let kind = if ctx.len() > 1 { value_ref_to_string(ctx.get_raw(1)) } else { String::new() };
+        Ok(Value::Integer(json_path::is_json(&value_ref_to_string(ctx.get_raw(0)), &kind).into()))
     })?;
 
     reg_det(conn, "tsql_base64_encode", -1, |ctx| {
@@ -117,46 +81,6 @@ pub(super) fn register_json_format_udfs(
         let text = value_ref_to_string(ctx.get_raw(0));
         let parts = text.split(&separator).map(|part| serde_json::Value::String(part.to_owned())).collect();
         Ok(Value::Text(serde_json::Value::Array(parts).to_string()))
-    })?;
-
-    for (name, typed) in [("tsql_openjson_iter", true), ("tsql_openjson_raw", false)] {
-        reg_det(conn, name, -1, move |ctx| {
-            if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null)
-                || (ctx.len() > 1 && matches!(ctx.get_raw(1), ValueRef::Null)) {
-                return Ok(Value::Text("[]".into()));
-            }
-            let input = ctx.get::<String>(0)?;
-            let path = if ctx.len() > 1 { ctx.get::<String>(1)? } else { "$".into() };
-            json_path::open(&input, &path, typed, grammar).map(Value::Text)
-                .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
-        })?;
-    }
-
-    let rt_ojcol = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_openjson_col", 4, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let input = ctx.get::<String>(0)?;
-        let path = ctx.get::<String>(1)?;
-        let target_spec = ctx.get::<String>(2)?;
-        let as_json = ctx.get::<i64>(3)? != 0;
-        let value = json_path::read(&input, &path, !as_json, false, grammar)
-            .map_err(json_path::of_column)
-            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
-        if as_json { return Ok(value); }
-        let Value::Text(scalar_str) = value else { return Ok(Value::Null); };
-        let (dfmt, num_ra) = {
-            let guard = rt_ojcol.read();
-            (guard.dateformat.clone(), guard.numeric_roundabort)
-        };
-        let vr = ValueRef::Text(scalar_str.as_bytes());
-        if SqlType::deserialize_spec(&target_spec).is_some_and(|ty| ty.is_datetime()) {
-            return typed_convert(&target_spec, vr, "NVARCHAR(MAX)", 0, &dfmt, num_ra)
-                .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message));
-        }
-        convert_value_with_style_fmt(&target_spec, vr, 0, &dfmt, num_ra, "")
-            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
     reg_det(conn, "tsql_eomonth", -1, |ctx| {
@@ -702,7 +626,7 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     reg_det(conn, "tsql_json_modify", -1, move |ctx| {
-        if ctx.len() < 3 || ctx.len() > 4 {
+        if ctx.len() != 3 {
             return Err(tsql_udf_err(
                 174,
                 15,
@@ -710,30 +634,10 @@ pub(super) fn register_json_format_udfs(
                 "The json_modify function requires 3 arguments.",
             ));
         }
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let kind = if ctx.len() == 4 { ctx.get::<String>(3)? } else { String::new() };
-        let input = ctx.get::<String>(0)?;
-        let path = ctx.get::<String>(1)?;
-        let replacement = match ctx.get_raw(2) {
-            ValueRef::Null => None,
-            ValueRef::Integer(i) if kind == "bit" => Some((i != 0).to_string()),
-            ValueRef::Integer(i) => Some(i.to_string()),
-            ValueRef::Real(f) if f.is_finite() => Some(f.to_string()),
-            ValueRef::Real(_) => return Err(tsql_udf_err(8115, 16, 1, "Invalid JSON number.")),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
-                Some(match kind.as_str() {
-                    "decimal" => SqlDecimal::parse(s).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?.to_string(),
-                    "json" if serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok() => s.to_owned(),
-                    _ => for_json::quoted(s),
-                })
-            }
-            ValueRef::Blob(_) => Some(for_json::quoted(&value_ref_to_string(ctx.get_raw(2)))),
-        };
-        json_path::modify(&input, &path, replacement.as_deref(), grammar)
-            .map(Value::Text).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
+        let Some((input, path)) = document_and_path(ctx, "JSON_MODIFY")? else { return Ok(Value::Null) };
+        // The binder has made JSON of the value.
+        let replacement = ctx.get::<Option<String>>(2)?;
+        json_path::modify(&input, &path, replacement.as_deref(), grammar).map(Value::Text).map_err(json_error)
     })?;
 
     reg_det(conn, "tsql_split_json_ord", 2, |ctx| {
@@ -755,47 +659,79 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut i = 1;
-        while i + 2 < ctx.len() {
-            if matches!(ctx.get_raw(i), ValueRef::Null) {
-                return Err(rusqlite::Error::UserFunctionError(
-                    "TSQL_ERR_13641_16_1:The key name in JSON_OBJECT cannot be NULL.".into(),
-                ));
-            }
-            let key = value_ref_to_string(ctx.get_raw(i));
-            let raw_val = ctx.get_raw(i + 1);
-            let is_raw = ctx.get::<i64>(i + 2).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    entries.push((key, "null".into()));
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    json_text(raw_val)
-                };
-                entries.push((key, val_json));
-            } else {
-                entries.push((key, json_text(raw_val)));
-            }
-            i += 3;
+    // A value as JSON text: the value, its type, and whether it is JSON.
+    reg_det(conn, "tsql_json_cell", 3, |ctx| {
+        let value = ctx.get_raw(0);
+        if matches!(value, ValueRef::Null) {
+            return Ok(Value::Null);
         }
+        let spec = ctx.get::<String>(1)?;
+        let raw = ctx.get::<i64>(2)? != 0;
+        let failed = |e: pockettsql_types::SqlError| tsql_udf_err(e.number, e.severity, e.state, e.message);
+        let ty = SqlType::deserialize_spec(&spec).unwrap_or(SqlType::NVarChar(None));
+        if ty == SqlType::SqlVariant {
+            let (base, value) = super::system::variant_parts(value)?;
+            return for_json::Cell::of_variant(&value, &base).map(|cell| Value::Text(cell.into_text())).map_err(failed);
+        }
+        let value = match value {
+            ValueRef::Integer(bit) if ty == SqlType::Bit => SqlValue::Bit(bit != 0),
+            ValueRef::Blob(bytes) if matches!(ty, SqlType::Image | SqlType::RowVersion) => SqlValue::Binary(bytes.to_vec()),
+            _ => typed_value(value, &ty, &spec).map_err(failed)?,
+        };
+        for_json::Cell::from_sql(&value, &ty, raw).map(|cell| Value::Text(cell.into_text())).map_err(failed)
+    })?;
+
+    // A variant in a subquery with FOR JSON or FOR XML.
+    reg_det(conn, "tsql_variant_cell", 2, |ctx| {
+        let value = ctx.get_raw(0);
+        if matches!(value, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let failed = |e: pockettsql_types::SqlError| tsql_udf_err(e.number, e.severity, e.state, e.message);
+        let (base, value) = super::system::variant_parts(value)?;
+        if ctx.get::<i64>(1)? != 0 {
+            return for_json::Cell::from_sql(&value, &base, false).map(|cell| Value::Text(cell.into_text())).map_err(failed);
+        }
+        super::xml_text(&value, &base).map(|text| text.map_or(Value::Null, Value::Text)).map_err(failed)
+    })?;
+
+    // The values come from tsql_json_cell. The first argument tells whether a NULL is left out.
+    reg_det(conn, "tsql_json_members", -1, |ctx| {
+        let absent = ctx.get::<i64>(0)? != 0;
         let mut out = String::from("{");
-        for (idx, (k, v)) in entries.iter().enumerate() {
-            if idx > 0 {
+        for i in (1..ctx.len()).step_by(2) {
+            let Some(name) = ctx.get::<Option<String>>(i)? else {
+                return Err(tsql_udf_err(13638, 16, 1, "User error : Name parameter value in 'json_object' cannot be null"));
+            };
+            let value = ctx.get::<Option<String>>(i + 1)?;
+            if value.is_none() && absent {
+                continue;
+            }
+            if out.len() > 1 {
                 out.push(',');
             }
-            out.push_str(&super::for_json::quoted(k));
+            if name.starts_with('"') {
+                out.push_str(&name);
+            } else {
+                out.push_str(&format!("\"{name}\""));
+            }
             out.push(':');
-            out.push_str(v);
+            out.push_str(value.as_deref().unwrap_or("null"));
         }
         out.push('}');
         Ok(Value::Text(out))
+    })?;
+
+    reg_det(conn, "tsql_json_items", -1, |ctx| {
+        let absent = ctx.get::<i64>(0)? != 0;
+        let mut items = Vec::with_capacity(ctx.len());
+        for i in 1..ctx.len() {
+            match ctx.get::<Option<String>>(i)? {
+                None if absent => {}
+                item => items.push(item.unwrap_or_else(|| "null".into())),
+            }
+        }
+        Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
     reg_det(conn, "tsql_percentile_eval", 4, |ctx| {
@@ -1046,33 +982,6 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
-        let mut items: Vec<String> = Vec::new();
-        let mut i = 1;
-        while i + 1 < ctx.len() {
-            let raw_val = ctx.get_raw(i);
-            let is_raw = ctx.get::<i64>(i + 1).unwrap_or(0) != 0;
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    items.push("null".into());
-                }
-            } else if is_raw {
-                let rs = value_ref_to_string(raw_val);
-                let val_json = if serde_json::from_str::<serde_json::Value>(&rs).is_ok() {
-                    rs
-                } else {
-                    json_text(raw_val)
-                };
-                items.push(val_json);
-            } else {
-                items.push(json_text(raw_val));
-            }
-            i += 2;
-        }
-        Ok(Value::Text(format!("[{}]", items.join(","))))
-    })?;
-
     reg_det(conn, "tsql_typed_greatest", -1, |ctx| {
         eval_greatest_or_least(ctx, true)
     })?;
@@ -1081,62 +990,7 @@ pub(super) fn register_json_format_udfs(
         eval_greatest_or_least(ctx, false)
     })?;
 
-    reg_det(conn, "tsql_json_path_exists", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let json_str = value_ref_to_string(ctx.get_raw(0));
-        let path = value_ref_to_string(ctx.get_raw(1));
-        let root = serde_json::from_str::<serde_json::Value>(&json_str).map_err(|_| {
-            rusqlite::Error::UserFunctionError(
-                "TSQL_ERR_13609_16_4:JSON text is not properly formatted. Unexpected character is found.".into(),
-            )
-        })?;
-        Ok(Value::Integer(if resolve_json_path(&root, &path).is_some() { 1 } else { 0 }))
-    })?;
-
-    reg_det(conn, "tsql_json_object", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
-        let mut map = serde_json::Map::new();
-        let mut i = 1;
-        while i + 1 < ctx.len() {
-            if matches!(ctx.get_raw(i), ValueRef::Null) {
-                return Err(rusqlite::Error::UserFunctionError(
-                    "TSQL_ERR_13641_16_1:The key name in JSON_OBJECT cannot be NULL.".into(),
-                ));
-            }
-            let key = value_ref_to_string(ctx.get_raw(i));
-            let raw_val = ctx.get_raw(i + 1);
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    map.insert(key, serde_json::Value::Null);
-                }
-            } else {
-                map.insert(key, value_ref_to_serde_json(raw_val));
-            }
-            i += 2;
-        }
-        Ok(Value::Text(serde_json::Value::Object(map).to_string()))
-    })?;
-
-    reg_det(conn, "tsql_json_array", -1, |ctx| {
-        let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
-        let mut arr = Vec::new();
-        for i in 1..ctx.len() {
-            let raw_val = ctx.get_raw(i);
-            if matches!(raw_val, ValueRef::Null) {
-                if !absent_on_null {
-                    arr.push(serde_json::Value::Null);
-                }
-            } else {
-                arr.push(value_ref_to_serde_json(raw_val));
-            }
-        }
-        Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
-    })?;
-
-
-    Ok(())
+    super::json_rows::register(conn, grammar, runtime)
 }
 
 pub(super) fn register_sql2025_udfs(
@@ -1404,29 +1258,60 @@ pub(super) fn register_sql2025_udfs(
     Ok(())
 }
 
-/// The words of a path are in lower case, and need no space behind them.
-pub(super) fn strip_json_path_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    s.strip_prefix(kw).map(str::trim_start)
+/// The bytes of a base64 text for a column with this many bytes. `max` and `row` are
+/// a column without a limit, and a rowversion. Other characters do not count.
+pub(super) fn openjson_binary(text: &str, size: &str) -> rusqlite::Result<Vec<u8>> {
+    let long = |state| Err(tsql_udf_err(13613, 16, state,
+        "Base64 encoded string cannot be converted to binary value. Binary data would be truncated."));
+    let bad = |state| Err(tsql_udf_err(13612, 16, state,
+        "Cannot convert a string value found in the JSON text to binary value because it is not Base64 encoded."));
+    if size == "row" {
+        return long(2);
+    }
+    let limit = size.parse::<usize>().unwrap_or(usize::MAX);
+    let length = text.encode_utf16().count();
+    if length > limit.div_ceil(3).saturating_mul(4) {
+        return long(1);
+    }
+    let state = if size == "max" { 8 } else { 5 };
+    // The last group does not fit whole. The server then looks at its padding first.
+    let crowded = length / 4 * 3 > limit;
+    if crowded && !text.ends_with('=') {
+        return long(5);
+    }
+    // Other characters do not count.
+    let mut digits: String = text.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/')).collect();
+    digits.push_str(&text[text.trim_end_matches('=').len()..]);
+    match base64_decode_str(&digits).filter(|_| digits.len().is_multiple_of(4)) {
+        Some(bytes) if bytes.len() > limit => long(4),
+        Some(bytes) => Ok(bytes),
+        None => bad(if crowded && limit < 3 { 4 } else { state }),
+    }
 }
 
-fn resolve_json_path<'a>(cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    resolve_json_path_mode(cur, path).ok().and_then(|(v, _)| v)
+fn json_error(error: String) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(error.into())
 }
 
-fn resolve_json_path_mode<'a>(
-    mut cur: &'a serde_json::Value,
-    path: &str,
-) -> Result<(Option<&'a serde_json::Value>, bool), &'static str> {
-    let (steps, strict) = json_path::parse(path, json_path::PathGrammar::Sql2025)?;
-    for step in steps {
-        let next = match step {
+/// The arguments of a JSON function. Nothing reads the path for a text that is NULL.
+fn document_and_path(ctx: &FnContext<'_>, function: &str) -> rusqlite::Result<Option<(String, String)>> {
+    if matches!(ctx.get_raw(1), ValueRef::Null) {
+        return Err(tsql_udf_err(8116, 16, 8, format!("Argument data type NULL is invalid for argument 2 of {function} function.")));
+    }
+    if matches!(ctx.get_raw(0), ValueRef::Null) {
+        return Ok(None);
+    }
+    Ok(Some((value_ref_to_string(ctx.get_raw(0)), value_ref_to_string(ctx.get_raw(1)))))
+}
+
+fn resolve_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    for step in json_path::parse(path, json_path::PathGrammar::Sql2025, false).ok()?.steps {
+        cur = match step {
             json_path::Seg::Key(key) => cur.get(&key),
             json_path::Seg::Idx(i) => cur.get(i),
-        };
-        let Some(next) = next else { return Ok((None, strict)); };
-        cur = next;
+        }?;
     }
-    Ok((Some(cur), strict))
+    Some(cur)
 }
 
 fn build_tsql_regex(pattern: &str, flags: &str) -> rusqlite::Result<regex::Regex> {
@@ -1619,14 +1504,6 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         return Ok(Value::Text(row_strs.join(",")));
     }
     Ok(Value::Text(format!("[{}]", row_strs.join(","))))
-}
-
-/// A value of SQL as JSON, which also escapes the slash.
-fn json_text(value: ValueRef<'_>) -> String {
-    match value_ref_to_serde_json(value) {
-        serde_json::Value::String(text) => super::for_json::quoted(&text),
-        other => other.to_string(),
-    }
 }
 
 pub fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {

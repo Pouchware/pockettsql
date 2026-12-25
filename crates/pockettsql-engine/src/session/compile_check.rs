@@ -10,9 +10,15 @@ use pockettsql_types::collation::Name;
 /// other error can come from the state of the session, which the batch can
 /// still change.
 const COMPILE_ERRORS: &[i32] = &[
-    107, 108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 157, 158, 162, 174, 195, 205, 206, 207, 209, 213, 243, 257,
+    107, 108, 109, 110, 116, 120, 121, 130, 144, 145, 147, 155, 157, 158, 162, 174, 189, 195, 205, 206, 207, 209, 213, 243, 257,
     264, 271, 306, 313, 330, 331, 332, 333, 334, 354, 355, 356, 402, 421, 425, 426, 529, 1013, 1015, 1033, 4104, 4418, 4420, 4421, 4108, 4109, 4187, 8101, 8102, 8116, 8117, 8120,
     8121, 8127, 8144, 8155, 8156, 8158, 8159, 1002, 1060, 6506, 10743, 10760, 16948,
+    // A JSON text or path that is a constant.
+    13607, 13608, 13609, 13623, 13624, 13625,
+    // The columns of OPENJSON.
+    2715, 13614, 13616, 13618,
+    // A name of ISJSON.
+    1023,
 ];
 
 /// Errors of the plan of a statement. The server makes no plan where a name or
@@ -21,6 +27,14 @@ const PLAN_ERRORS: &[i32] = &[4403, 4405, 4406, 4426, 4436, 4442, 8710, 8711];
 
 /// Errors after which the server does not read the rest of the batch.
 const LAST_ERRORS: &[i32] = &[334, 425, 426, 4187, 4403, 4405, 4406, 4426, 4436, 4442, 8710, 8711];
+
+/// The server also names a variable whose type is not there.
+fn of_variable(name: &str, error: SqlError) -> SqlError {
+    if error.number != 2715 {
+        return error;
+    }
+    error.followed_by(SqlError::new(2724, 0, 2, format!("Parameter or variable '{}{name}' has an invalid data type.", if name.is_empty() { "" } else { "@" })))
+}
 
 /// What the check of one batch or module knows and finds out.
 pub(super) struct Compiled {
@@ -79,7 +93,9 @@ impl Session {
     pub(super) fn check_text(
         &self, sql: &str, statements: &StmtList, parameters: impl IntoIterator<Item = (String, SqlType)>,
     ) -> Result<(), SqlError> {
-        if !has_several_statements(statements) || self.parseonly || self.fmtonly {
+        let names_a_type = statements.iter().any(|stmt| matches!(stmt, Stmt::Declare(variables)
+            if variables.iter().any(|v| v.table_type.is_some() || matches!(v.sql_type, SqlType::UserDefined(_)))));
+        if !(has_several_statements(statements) || names_a_type) || self.parseonly || self.fmtonly {
             return Ok(());
         }
         self.check_once(sql, statements, parameters, true, None)
@@ -112,10 +128,10 @@ impl Session {
             Stmt::CreateFunction(CreateFunctionStmt { kind: FunctionKind::Scalar { return_type, .. }, .. }) => Some((0, return_type, None)),
             _ => None,
         };
-        let types = parameters.iter().enumerate().map(|(i, p)| (i + 1, &p.sql_type, p.table_type.as_ref()));
-        let unknown = types.filter_map(|(at, ty, table)| self.check_type_name(at, ty, table));
+        let unknown = parameters.iter().enumerate()
+            .filter_map(|(i, p)| self.check_type_name(i + 1, &p.sql_type, p.table_type.as_ref()).map(|error| of_variable(&p.name, error)));
         // Nothing after an unknown type of the result is read.
-        let result = result.and_then(|(at, ty, table)| self.check_type_name(at, ty, table));
+        let result = result.and_then(|(at, ty, table)| self.check_type_name(at, ty, table)).map(|error| of_variable("", error));
         if let Some(error) = result.or_else(|| unknown.reduce(SqlError::followed_by)) {
             return Err(error.in_module(Some(name.table_name().into())));
         }
@@ -182,9 +198,11 @@ impl Session {
 
     /// The server counts the columns up to the one whose type is not there.
     pub(super) fn place_unknown_type(&self, stmt: &Stmt, mut error: SqlError) -> SqlError {
-        let Some(rest) = error.message.strip_prefix("Column, parameter, or variable: Cannot find data type ")
-            .filter(|_| error.number == 2715) else { return error };
-        let wrong = |column: &ColumnDef| matches!(&column.sql_type, SqlType::UserDefined(name) if rest.strip_suffix('.') == Some(&**name));
+        let Some((problem, rest)) = ["Cannot find data type ", "Cannot specify a column width on data type "].into_iter()
+            .filter(|_| matches!(error.number, 2715 | 2716))
+            .find_map(|problem| Some((problem, error.message.strip_prefix("Column, parameter, or variable: ")?.strip_prefix(problem)?)))
+            else { return error };
+        let wrong = |column: &ColumnDef| matches!(&column.sql_type, SqlType::UserDefined(name) if rest.strip_suffix('.') == Some(pockettsql_types::without_size(name)));
         let place = match stmt {
             Stmt::CreateTable(table) => table.columns.iter().position(wrong),
             Stmt::CreateTypeTable { columns, .. } | Stmt::DeclareTable { columns, .. } => columns.iter().position(wrong),
@@ -205,7 +223,7 @@ impl Session {
             _ => None,
         };
         if let Some(place) = place {
-            error.message = format!("Column, parameter, or variable #{}: Cannot find data type {rest}", place + 1);
+            error.message = format!("Column, parameter, or variable #{}: {problem}{rest}", place + 1);
         }
         error
     }
@@ -217,6 +235,9 @@ impl Session {
             (SqlType::UserDefined(name), None) => name.to_string(),
             _ => return None,
         };
+        let sized = written.ends_with('(');
+        let written = pockettsql_types::without_size(&written).to_owned();
+        let ty = &SqlType::UserDefined(Box::new(written.clone()));
         let (schema, name) = match table {
             Some(name) => (name.schema_name().unwrap_or("dbo"), name.table_name()),
             None => written.split_once('.').unwrap_or(("dbo", &written)),
@@ -224,6 +245,10 @@ impl Session {
         let known = table.is_none() && !matches!(pockettsql_catalog::schema::user_type(&self.conn, ty), Ok(None))
             || !matches!(find_alias_type(&self.conn, schema, name), Ok(None))
             || !matches!(find_table_type(&self.conn, schema, name), Ok(None));
+        if known && sized {
+            return Some(SqlError::new(2716, 16, 3, format!(
+                "Column, parameter, or variable #{at}: Cannot specify a column width on data type {written}.")));
+        }
         (!known).then(|| SqlError::new(2715, 16, 3, format!(
             "Column, parameter, or variable #{at}: Cannot find data type {written}.")))
     }
@@ -314,7 +339,8 @@ impl Session {
                             compiled.declared += 1;
                             compiled.declared
                         });
-                        errors.extend(self.check_type_name(at, &variable.sql_type, variable.table_type.as_ref()));
+                        errors.extend(self.check_type_name(at, &variable.sql_type, variable.table_type.as_ref())
+                            .map(|error| of_variable(&variable.name, error)));
                         if let Some(value) = &variable.init {
                             self.check(stmt, || {
                                 let bound = self.bind_scalar_expression(value)?;

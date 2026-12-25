@@ -784,3 +784,9 @@ impl fmt::Display for SqlType {
         f.write_str(&self.serialize_spec())
     }
 }
+
+/// The name of a type that is not one of the system. The parser leaves a `(` at its end
+/// where the statement gives a size, which no such type takes.
+pub fn without_size(name: &str) -> &str {
+    name.strip_suffix('(').unwrap_or(name)
+}

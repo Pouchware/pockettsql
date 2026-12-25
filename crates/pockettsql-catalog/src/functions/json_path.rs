@@ -1,376 +1,719 @@
-//! Bind the complete path before traversal, including the suffix after
-//! a missing member. Scalar reads retain the original numeric lexeme.
-use super::json_vector::strip_json_path_kw;
-use rusqlite::types::Value;
-use serde::Deserializer;
-use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
-use std::fmt;
+//! The JSON functions read a text node by node, as the server does: what they
+//! never reach is not checked. A path is checked completely before the text.
+use std::fmt::Display;
+use std::ops::Range;
 
+use rusqlite::types::Value;
+
+/// SQL Server 2025 reports other states, and also reads a text that is one value.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PathGrammar { Legacy, Sql2025 }
+
+#[derive(PartialEq)]
 pub(super) enum Seg {
+    /// As written in the path: an escape is not decoded, also not in the text.
     Key(String),
     Idx(usize),
 }
 
-// State codes identify the path grammar failure and vary by engine version.
-#[derive(Clone, Copy)]
-pub(super) enum PathGrammar { Legacy, Sql2025 }
-
-impl PathGrammar {
-    fn diagnostic(self, legacy: &'static str, modern: &'static str) -> &'static str {
-        match self {
-            Self::Legacy => legacy,
-            Self::Sql2025 => modern,
-        }
-    }
+pub(super) struct Path {
+    pub append: bool,
+    pub strict: bool,
+    pub steps: Vec<Seg>,
+    /// JSON_MODIFY names a new property like this if an index addresses an object.
+    first: char,
 }
 
-macro_rules! path_error {
-    ($grammar:expr, $old:literal, $new:literal) => {
-        $grammar.diagnostic(
-            concat!("TSQL_ERR_13607_16_", $old, ":JSON path is not properly formatted."),
-            concat!("TSQL_ERR_13607_16_", $new, ":JSON path is not properly formatted."),
-        )
+/// An error of a user function.
+type Fault = String;
+
+fn fault(number: i32, state: u8, message: impl Display) -> Fault {
+    format!("TSQL_ERR_{number}_16_{state}:{message}")
+}
+
+/// The character at a place, or a period at the end of the text.
+fn unexpected(what: &str, text: &str, at: usize) -> String {
+    let found = text[at..].chars().next().unwrap_or('.');
+    let position = text[..at].encode_utf16().count();
+    format!("{what} is not properly formatted. Unexpected character '{found}' is found at position {position}.")
+}
+
+pub(super) fn parse(path: &str, grammar: PathGrammar, may_append: bool) -> Result<Path, Fault> {
+    let modern = grammar == PathGrammar::Sql2025;
+    let bytes = path.as_bytes();
+    let byte = |at: usize| bytes.get(at).copied();
+    let bad = |at: usize, state: u8, newer: u8| {
+        fault(13607, if modern { newer } else { state }, unexpected("JSON path", path, at))
     };
+    let blanks = |at: usize| at + bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    // The first letter decides which word it has to be.
+    let word = |at: usize, word: &str, state: u8| -> Result<usize, Fault> {
+        match word.bytes().enumerate().find(|&(i, letter)| byte(at + i) != Some(letter)) {
+            Some((i, _)) => Err(bad(at + i, state, 22)),
+            None => Ok(at + word.len()),
+        }
+    };
+    let mut parsed = Path { append: false, strict: false, steps: Vec::new(), first: path.chars().next().unwrap_or('$') };
+    let mut at = blanks(0);
+    if byte(at) == Some(b'a') {
+        at = word(at, "append", 12)?;
+        if !may_append {
+            return Err(bad(at, 12, 22));
+        }
+        parsed.append = true;
+        at = blanks(at);
+    }
+    match byte(at) {
+        Some(b'l') => at = blanks(word(at, "lax", 1)?),
+        Some(b's') => {
+            at = blanks(word(at, "strict", 2)?);
+            parsed.strict = true;
+        }
+        _ => {}
+    }
+    if byte(at) != Some(b'$') {
+        return Err(bad(at, 3, 22));
+    }
+    at += 1;
+    while let Some(next) = byte(at) {
+        match next {
+            b'.' if byte(at + 1) == Some(b'"') => {
+                let start = at + 2;
+                let mut end = start;
+                loop {
+                    match byte(end) {
+                        None => return Err(bad(start - 1, 9, 20)),
+                        Some(b'"') => break,
+                        Some(b'\\') => end = escape_end(bytes, end).ok_or_else(|| bad(end, 7, 20))?,
+                        Some(_) => end += 1,
+                    }
+                }
+                parsed.steps.push(Seg::Key(path[start..end].to_owned()));
+                at = end + 1;
+            }
+            b'.' => {
+                let start = at + 1;
+                let part = |b: &u8| if modern { !matches!(b, b'.' | b'[' | b']' | b'"') && !b.is_ascii_whitespace() } else { b.is_ascii_alphanumeric() || *b == b'_' };
+                let end = start + bytes[start..].iter().take_while(|b| part(b)).count();
+                if start == end || !modern && bytes[start].is_ascii_digit() {
+                    return Err(bad(start, 4, if byte(start).is_some_and(|b| b.is_ascii_whitespace()) { 22 } else { 14 }));
+                }
+                if byte(end) == Some(b'"') && !bytes[end + 1..].contains(&b'"') {
+                    return Err(bad(end, 9, 14));
+                }
+                parsed.steps.push(Seg::Key(path[start..end].to_owned()));
+                at = end;
+            }
+            b'[' => {
+                at += 1;
+                if modern { at = blanks(at); }
+                let start = at;
+                let mut index = 0_u32;
+                while let Some(digit) = byte(at).filter(u8::is_ascii_digit) {
+                    // The server only sees an overflow that makes the number smaller.
+                    let next = index.wrapping_mul(10).wrapping_add(u32::from(digit - b'0'));
+                    if next < index {
+                        return Err(bad(at, 11, 14));
+                    }
+                    index = next;
+                    at += 1;
+                }
+                let end = at;
+                if modern { at = blanks(at); }
+                if start == end || byte(at) != Some(b']') {
+                    return Err(bad(at, 4, if byte(at).is_none() { 14 } else if start == end { 21 } else { 15 }));
+                }
+                parsed.steps.push(Seg::Idx(index as usize));
+                at += 1;
+            }
+            _ if blanks(at) == path.len() => break,
+            _ => return Err(bad(at, 4, 22)),
+        }
+    }
+    Ok(parsed)
 }
-const BAD_JSON: &str = "TSQL_ERR_13609_16_1:JSON text is not properly formatted.";
 
-pub(super) fn parse(path: &str, grammar: PathGrammar) -> Result<(Vec<Seg>, bool), &'static str> {
-    let path = path.trim();
-    let strict = strip_json_path_kw(path, "strict");
-    let path = strict
-        .or_else(|| strip_json_path_kw(path, "lax"))
-        .unwrap_or(path);
-    let mut rest = path.strip_prefix('$').ok_or(path_error!(grammar, 3, 22))?;
-    let mut steps = Vec::new();
-    while !rest.is_empty() {
-        if let Some(key) = rest.strip_prefix('.') {
-            if key.starts_with('"') {
-                let mut iter = serde_json::Deserializer::from_str(key).into_iter::<String>();
-                let name = iter.next().ok_or(path_error!(grammar, 9, 20))?.map_err(|_| path_error!(grammar, 9, 20))?;
-                steps.push(Seg::Key(name));
-                rest = &key[iter.byte_offset()..];
-            } else {
-                let end = key.find(['.', '[']).unwrap_or(key.len());
-                let name = &key[..end];
-                if name.contains(char::is_whitespace) {
-                    return Err(path_error!(grammar, 4, 22));
-                }
-                if name.is_empty()
-                    || name
-                        .chars()
-                        .any(|c| matches!(c, '"' | ']'))
-                {
-                    return Err(path_error!(grammar, 4, 14));
-                }
-                steps.push(Seg::Key(name.to_owned()));
-                rest = &key[end..];
-            }
-        } else if let Some(index) = rest.strip_prefix('[') {
-            let (digits, tail) = index.split_once(']').ok_or(path_error!(grammar, 4, 14))?;
-            let digits = digits.trim();
-            if let Some(bad) = digits.bytes().position(|c| !c.is_ascii_digit()) {
-                return Err(if bad == 0 { path_error!(grammar, 4, 21) } else { path_error!(grammar, 4, 15) });
-            }
-            steps.push(Seg::Idx(digits.parse().map_err(|_| path_error!(grammar, 4, 14))?));
-            rest = tail;
+/// The end of the escape that starts with a backslash.
+fn escape_end(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes.get(at + 1)? {
+        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Some(at + 2),
+        b'u' => bytes.get(at + 2..at + 6)?.iter().all(u8::is_ascii_hexdigit).then_some(at + 6),
+        _ => None,
+    }
+}
+
+/// The text of a string without its quotes.
+fn decode(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let (mut units, mut at) = (Vec::with_capacity(raw.len()), 0);
+    while at < bytes.len() {
+        let end = if bytes[at] == b'\\' { escape_end(bytes, at).unwrap_or(bytes.len()) } else {
+            at + raw[at..].find('\\').unwrap_or(raw.len() - at)
+        };
+        if bytes[at] != b'\\' {
+            units.extend(raw[at..end].encode_utf16());
         } else {
-            return Err(path_error!(grammar, 4, 22));
+            units.push(match bytes[at + 1] {
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => 10,
+                b'r' => 13,
+                b't' => 9,
+                b'u' => u16::from_str_radix(&raw[at + 2..end], 16).unwrap_or(0xFFFD),
+                plain => u16::from(plain),
+            });
         }
+        at = end;
     }
-    Ok((steps, strict.is_some()))
+    String::from_utf16_lossy(&units)
 }
 
-// Deserialize one level only. Object lookup must select the first match,
-// while a general-purpose JSON map would overwrite it with the last one.
-impl<'de> Visitor<'de> for &Seg {
-    type Value = Option<&'de RawValue>;
+#[derive(Clone, Copy, PartialEq)]
+enum Shape { Object, Array }
 
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON array or object")
+#[derive(Clone, PartialEq)]
+enum Node {
+    /// The name of a property, between its quotes.
+    Key(Range<usize>),
+    Begin(Shape, usize),
+    /// The place of the closing bracket.
+    End(usize),
+    Scalar(Range<usize>),
+    Finish,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Expected { Colon, Value, First, Next, Nothing }
+
+/// The place of the character that does not fit.
+struct Unexpected(usize);
+
+pub(super) struct Reader<T> {
+    text: T,
+    at: usize,
+    open: Vec<Shape>,
+    expected: Expected,
+    /// The text can be a single value.
+    scalars: bool,
+    /// For JSON_MODIFY.
+    changes: bool,
+}
+
+enum Target {
+    Found(Node),
+    /// The step that finds nothing, what it looked into, and whether a value follows.
+    Missing(usize, Place, bool),
+}
+
+enum Place {
+    /// The closing bracket, if the reader has passed it.
+    Object(Option<usize>),
+    Array,
+    Scalar,
+}
+
+impl<T: AsRef<str>> Reader<T> {
+    fn new(text: T, scalars: bool) -> Self {
+        Self { text, at: 0, open: Vec::new(), expected: Expected::Value, scalars, changes: false }
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut found = None;
-        while let Some((name, value)) = map.next_entry::<String, &'de RawValue>()? {
-            if found.is_none() && matches!(self, Seg::Key(k) if *k == name) {
-                found = Some(value);
+    fn peek(&mut self) -> Option<u8> {
+        let bytes = self.text.as_ref().as_bytes();
+        self.at += bytes[self.at..].iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).count();
+        bytes.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Result<Node, Unexpected> {
+        let mut next = self.peek();
+        let shape = self.open.last().copied();
+        match self.expected {
+            Expected::Nothing => return if next.is_none() { Ok(Node::Finish) } else { Err(Unexpected(self.at)) },
+            Expected::First | Expected::Next => {
+                let close = if shape == Some(Shape::Object) { b'}' } else { b']' };
+                if next == Some(close) {
+                    self.open.pop();
+                    self.at += 1;
+                    self.after_value();
+                    return Ok(Node::End(self.at - 1));
+                }
+                if self.expected == Expected::Next {
+                    if next != Some(b',') {
+                        return Err(Unexpected(self.at));
+                    }
+                    self.at += 1;
+                    next = self.peek();
+                }
+                if shape == Some(Shape::Object) {
+                    if next != Some(b'"') {
+                        return Err(Unexpected(self.at));
+                    }
+                    let name = self.string()?;
+                    self.expected = Expected::Colon;
+                    return Ok(Node::Key(name.start + 1..name.end - 1));
+                }
             }
-        }
-        Ok(found)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut found = None;
-        let mut i = 0;
-        while let Some(value) = seq.next_element::<&'de RawValue>()? {
-            if matches!(self, Seg::Idx(index) if *index == i) {
-                found = Some(value);
+            Expected::Colon => {
+                if next != Some(b':') {
+                    return Err(Unexpected(self.at));
+                }
+                self.at += 1;
+                next = self.peek();
             }
-            i += 1;
+            Expected::Value => {}
         }
-        Ok(found)
-    }
-}
-
-fn lookup<'a>(json: &'a str, path: &str, grammar: PathGrammar) -> Result<(Option<&'a str>, bool), &'static str> {
-    let (steps, strict) = parse(path, grammar)?;
-    Ok((locate(json, &steps, strict)?, strict))
-}
-
-const MISSING: &str = "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.";
-/// The state tells who looked for the property.
-const MISSING_ROWS: &str = "TSQL_ERR_13608_16_3:Property cannot be found on the specified JSON path.";
-const MISSING_TYPED_ROWS: &str = "TSQL_ERR_13608_16_4:Property cannot be found on the specified JSON path.";
-const MISSING_COLUMN: &str = "TSQL_ERR_13608_16_6:Property cannot be found on the specified JSON path.";
-const MISSING_CHANGED: &str = "TSQL_ERR_13608_16_2:Property cannot be found on the specified JSON path.";
-const NO_ARRAY: &str = "TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.";
-
-fn locate<'a>(json: &'a str, steps: &[Seg], strict: bool) -> Result<Option<&'a str>, &'static str> {
-    let mut raw = serde_json::from_str::<&RawValue>(json)
-        .map_err(|_| BAD_JSON)?
-        .get();
-    for step in steps {
-        let mut de = serde_json::Deserializer::from_str(raw);
-        let next = match (raw.as_bytes().first(), step) {
-            (Some(b'{'), Seg::Key(_)) => de.deserialize_map(step).map_err(|_| BAD_JSON)?,
-            (Some(b'['), Seg::Idx(_)) => de.deserialize_seq(step).map_err(|_| BAD_JSON)?,
+        let start = self.at;
+        let begin = match next {
+            Some(b'{') => Some(Shape::Object),
+            Some(b'[') => Some(Shape::Array),
             _ => None,
         };
-        let Some(next) = next else {
-            return if strict { Err(MISSING) } else { Ok(None) };
-        };
-        raw = next.get();
+        if let Some(shape) = begin {
+            self.open.push(shape);
+            self.at += 1;
+            self.expected = Expected::First;
+            return Ok(Node::Begin(shape, start));
+        }
+        if self.open.is_empty() && !self.scalars {
+            return Err(Unexpected(start));
+        }
+        let scalar = if next == Some(b'"') { self.string()? } else { self.word()? };
+        self.after_value();
+        Ok(Node::Scalar(scalar))
     }
-    Ok(Some(raw))
-}
 
-pub(super) fn read(
-    json: &str,
-    path: &str,
-    scalar: bool,
-    bounded: bool,
-    grammar: PathGrammar,
-) -> Result<Value, &'static str> {
-    let (raw, strict) = lookup(json, path, grammar)?;
-    let Some(raw) = raw else {
-        return Ok(Value::Null);
-    };
-    let container = raw.starts_with(['{', '[']);
-    if container == scalar {
-        return match (strict, scalar) {
-            (false, _) => Ok(Value::Null),
-            (true, true) => {
-                Err("TSQL_ERR_13623_16_2:Scalar value cannot be found in the specified JSON path.")
+    fn after_value(&mut self) {
+        self.expected = if self.open.is_empty() { Expected::Nothing } else { Expected::Next };
+    }
+
+    fn string(&mut self) -> Result<Range<usize>, Unexpected> {
+        let start = self.at;
+        let bytes = self.text.as_ref().as_bytes();
+        let mut end = start + 1;
+        loop {
+            match bytes.get(end) {
+                None | Some(0..0x20) => return Err(Unexpected(start)),
+                Some(b'"') => break,
+                Some(b'\\') => end = escape_end(bytes, end).ok_or(Unexpected(start))?,
+                Some(_) => end += 1,
             }
-            (true, false) => Err(
-                "TSQL_ERR_13624_16_2:Object or array cannot be found in the specified JSON path.",
-            ),
-        };
+        }
+        self.at = end + 1;
+        Ok(start..self.at)
     }
-    if raw == "null" {
-        return Ok(Value::Null);
+
+    /// A number, or one of the three words.
+    fn word(&mut self) -> Result<Range<usize>, Unexpected> {
+        let start = self.at;
+        let rest = &self.text.as_ref().as_bytes()[start..];
+        let length = rest.iter().take_while(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b':')).count();
+        let word = &rest[..length];
+        if !matches!(word, b"null" | b"true" | b"false") && !is_number(word) {
+            return Err(Unexpected(start));
+        }
+        self.at += length;
+        Ok(start..self.at)
     }
-    let text = if raw.starts_with('"') {
-        serde_json::from_str::<String>(raw).map_err(|_| BAD_JSON)?
-    } else {
-        raw.to_owned()
-    };
-    if bounded && scalar && text.len() > 4000 && text.encode_utf16().count() > 4000 {
-        return if strict {
-            Err("TSQL_ERR_13625_16_1:String value in the specified JSON path would be truncated.")
-        } else {
-            Ok(Value::Null)
-        };
+
+    /// Reads the rest of a node, and gives its end.
+    fn finish(&mut self, node: &Node) -> Result<usize, Unexpected> {
+        if let Node::Begin(..) = node {
+            return self.close(self.open.len());
+        }
+        Ok(self.at)
     }
-    Ok(Value::Text(text))
+
+    /// Reads up to the end of the container at this depth, and gives the place behind it.
+    fn close(&mut self, depth: usize) -> Result<usize, Unexpected> {
+        while self.open.len() >= depth {
+            self.next()?;
+        }
+        Ok(self.at)
+    }
+
+    /// A reader that found nothing stops at the next name or value. One that changes
+    /// the text does not check that value, and tells that there is one.
+    fn past_ends(&mut self) -> Result<bool, Unexpected> {
+        loop {
+            if self.open.last() == Some(&Shape::Array) && self.expected == Expected::Next && self.peek() == Some(b',') {
+                return Ok(true);
+            }
+            if !matches!(self.next()?, Node::End(_)) {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// What follows a value in its container. The value behind a comma is not read.
+    fn separator(&mut self) -> Result<(), Unexpected> {
+        match self.peek() {
+            Some(b',' | b']') => Ok(()),
+            _ => Err(Unexpected(self.at)),
+        }
+    }
+
+    fn rest(&mut self) -> Result<(), Unexpected> {
+        while self.next()? != Node::Finish {}
+        Ok(())
+    }
+
+    fn locate(&mut self, steps: &[Seg], matched: &mut bool) -> Result<Target, Unexpected> {
+        *matched = steps.is_empty();
+        let mut node = self.next()?;
+        for (number, step) in steps.iter().enumerate() {
+            let Node::Begin(shape, _) = node else {
+                let more = self.past_ends()?;
+                return Ok(Target::Missing(number, Place::Scalar, more));
+            };
+            let mut index = 0;
+            let last = number + 1 == steps.len();
+            loop {
+                // An index is reached before its value is read.
+                *matched = last && shape == Shape::Array && matches!(step, Seg::Idx(wanted) if index == *wanted && index > 0)
+                    && self.peek() == Some(b',');
+                node = self.next()?;
+                let found = match (&node, step) {
+                    (Node::End(at), _) => {
+                        *matched = false;
+                        let place = if shape == Shape::Object { Place::Object(Some(*at)) } else { Place::Array };
+                        let more = self.past_ends()?;
+                        return Ok(Target::Missing(number, place, more));
+                    }
+                    (Node::Key(name), Seg::Key(key)) => self.text.as_ref()[name.clone()] == **key,
+                    (Node::Key(_), Seg::Idx(_)) => return Ok(Target::Missing(number, Place::Object(None), false)),
+                    (_, Seg::Key(_)) => return Ok(Target::Missing(number, Place::Array, true)),
+                    (_, Seg::Idx(wanted)) => index == *wanted,
+                };
+                *matched = found && last;
+                if shape == Shape::Object {
+                    node = self.next()?;
+                }
+                if found {
+                    break;
+                }
+                self.finish(&node)?;
+                index += 1;
+            }
+        }
+        Ok(Target::Found(node))
+    }
+
+    /// The text of a scalar, and the kind that OPENJSON gives it.
+    fn scalar(&self, at: Range<usize>) -> (Option<String>, i64) {
+        let raw = &self.text.as_ref()[at];
+        match raw.as_bytes()[0] {
+            b'"' => (Some(decode(&raw[1..raw.len() - 1])), 1),
+            b'n' => (None, 0),
+            b't' | b'f' => (Some(raw.to_owned()), 3),
+            _ => (Some(raw.to_owned()), 2),
+        }
+    }
+
+    fn bad_text(&self, at: &Unexpected, state: u8) -> Fault {
+        fault(13609, state, unexpected("JSON text", self.text.as_ref(), at.0))
+    }
 }
 
-// SQLite must never parse a user numeric token as a floating-point JSON
-// number. Give json_each a list of opaque documents or typed row triples.
-struct Members;
-
-impl<'de> Visitor<'de> for Members {
-    type Value = Vec<(String, &'de RawValue)>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON object")
+fn is_number(word: &[u8]) -> bool {
+    let digits = |word: &[u8]| word.iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut rest = word.strip_prefix(b"-").unwrap_or(word);
+    let whole = digits(rest);
+    if whole == 0 || whole > 1 && rest[0] == b'0' {
+        return false;
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut rows = Vec::new();
-        while let Some(pair) = map.next_entry()? {
-            rows.push(pair);
+    rest = &rest[whole..];
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let count = digits(fraction);
+        if count == 0 {
+            return false;
+        }
+        rest = &fraction[count..];
+    }
+    if let Some(exponent) = rest.strip_prefix(b"e").or_else(|| rest.strip_prefix(b"E")) {
+        let exponent = exponent.strip_prefix(b"-").or_else(|| exponent.strip_prefix(b"+")).unwrap_or(exponent);
+        let count = digits(exponent);
+        return count > 0 && count == exponent.len();
+    }
+    rest.is_empty()
+}
+
+/// The state tells who looked for the property.
+fn missing(state: u8) -> Fault {
+    fault(13608, state, "Property cannot be found on the specified JSON path.")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Wanted { Scalar, Container }
+
+/// JSON_VALUE and JSON_QUERY. A column of OPENJSON reads its row with them, and has no limit of the length.
+pub(super) fn read(
+    json: &str, path: &str, wanted: Wanted, grammar: PathGrammar, state: u8, column: bool,
+) -> Result<Value, Fault> {
+    let path = parse(path, grammar, false)?;
+    let mut reader = Reader::new(json, column || grammar == PathGrammar::Sql2025);
+    let node = match reader.locate(&path.steps, &mut false) {
+        Err(at) => return Err(reader.bad_text(&at, state)),
+        Ok(Target::Missing(..)) if path.strict => return Err(missing(if column { 6 } else { 1 })),
+        Ok(Target::Missing(..)) => return Ok(Value::Null),
+        Ok(Target::Found(node)) => node,
+    };
+    match node {
+        Node::Scalar(at) if wanted == Wanted::Scalar => {
+            let Some(text) = reader.scalar(at).0 else { return Ok(Value::Null) };
+            if !column && text.len() > 4000 && text.encode_utf16().count() > 4000 {
+                return if path.strict {
+                    Err(fault(13625, 1, "String value in the specified JSON path would be truncated."))
+                } else {
+                    Ok(Value::Null)
+                };
+            }
+            Ok(Value::Text(text))
+        }
+        Node::Begin(..) if wanted == Wanted::Scalar => match reader.finish(&node) {
+            Ok(_) if !path.strict => Ok(Value::Null),
+            Ok(_) if column => Err(fault(13624, 1, "Object or array cannot be found in the specified JSON path.")),
+            Ok(_) => Err(fault(13623, 2, "Scalar value cannot be found in the specified JSON path.")),
+            Err(at) => Err(reader.bad_text(&at, state)),
+        },
+        Node::Begin(_, start) if wanted == Wanted::Container => match reader.finish(&node) {
+            Ok(end) => Ok(Value::Text(json[start..end].to_owned())),
+            Err(at) => Err(reader.bad_text(&at, state)),
+        },
+        Node::Scalar(at) if &json[at.clone()] == "null" => Ok(Value::Null),
+        _ if !path.strict => Ok(Value::Null),
+        _ if column => Err(fault(13624, 1, "Object or array cannot be found in the specified JSON path.")),
+        _ => Err(fault(13624, 2, "Object or array cannot be found in the specified JSON path.")),
+    }
+}
+
+/// JSON_PATH_EXISTS checks the whole text first, and has no error for it.
+pub(super) fn exists(json: &str, path: &str, grammar: PathGrammar) -> Result<bool, Fault> {
+    let path = parse(path, grammar, false)?;
+    let modern = grammar == PathGrammar::Sql2025;
+    Ok(Reader::new(json, modern).rest().is_ok()
+        && matches!(Reader::new(json, modern).locate(&path.steps, &mut false), Ok(Target::Found(_))))
+}
+
+/// ISJSON. Without a kind it is an object or an array.
+pub(super) fn is_json(json: &str, kind: &str) -> bool {
+    let mut reader = Reader::new(json, true);
+    let Ok(first) = reader.next() else { return false };
+    let fits = match (&first, kind) {
+        (_, "VALUE") => true,
+        (Node::Begin(shape, _), "ARRAY") => *shape == Shape::Array,
+        (Node::Begin(shape, _), "OBJECT") => *shape == Shape::Object,
+        (Node::Scalar(at), "SCALAR") => !json[at.clone()].starts_with(['n', 't', 'f']),
+        (Node::Begin(..), "") => true,
+        _ => false,
+    };
+    fits && reader.rest().is_ok()
+}
+
+pub(super) fn modify(input: &str, path: &str, value: Option<&str>, grammar: PathGrammar) -> Result<String, Fault> {
+    let path = parse(path, grammar, true)?;
+    let Some(last) = path.steps.last() else {
+        if path.append {
+            return append_to_all(input, value, grammar);
+        }
+        return Err(fault(13619, 1, "Unsupported JSON path found in argument 2 of JSON_MODIFY."));
+    };
+    let mut reader = Reader::new(input, grammar == PathGrammar::Sql2025);
+    reader.changes = true;
+    change(&mut reader, input, &path, last, value).map_err(|at| reader.bad_text(&at, 7))?
+}
+
+/// `append $` adds to a text that is an array, and leaves an object as it is.
+fn append_to_all(input: &str, value: Option<&str>, grammar: PathGrammar) -> Result<String, Fault> {
+    let mut reader = Reader::new(input, grammar == PathGrammar::Sql2025);
+    let read = (|| {
+        let node = reader.next()?;
+        let end = reader.finish(&node)?;
+        reader.rest()?;
+        Ok((matches!(node, Node::Begin(Shape::Array, _)), end))
+    })();
+    let (is_array, end) = read.map_err(|at| reader.bad_text(&at, 7))?;
+    if !is_array {
+        return Ok(input.to_owned());
+    }
+    let comma = if input[..end - 1].trim_end_matches([' ', '\t', '\r', '\n']).ends_with('[') { "" } else { "," };
+    Ok([&input[..end - 1], comma, value.unwrap_or("null"), &input[end - 1..]].concat())
+}
+
+/// The new text, or the error of a strict path. The outer error is one of the old text.
+fn change(
+    reader: &mut Reader<&str>, input: &str, path: &Path, last: &Seg, value: Option<&str>,
+) -> Result<Result<String, Fault>, Unexpected> {
+    let new = value.unwrap_or("null");
+    let unchanged = || Ok(Ok(input.to_owned()));
+    let splice = |from: usize, to: usize, text: &str| [&input[..from], text, &input[to..]].concat();
+    // Before a closing bracket.
+    let add = |close: usize, member: &str| {
+        let empty = input[..close].trim_end_matches([' ', '\t', '\r', '\n']).ends_with(['{', '[']);
+        splice(close, close, &format!("{}{member}", if empty { "" } else { "," }))
+    };
+    match reader.locate(&path.steps, &mut false)? {
+        Target::Found(node) => {
+            let start = match &node {
+                Node::Begin(_, start) => *start,
+                Node::Scalar(at) => at.start,
+                _ => return unchanged(),
+            };
+            let end = reader.finish(&node)?;
+            reader.rest()?;
+            if path.append {
+                return Ok(match node {
+                    Node::Begin(Shape::Array, _) => Ok(add(end - 1, new)),
+                    _ if path.strict => Err(fault(13621, 1, "Array cannot be found in the specified JSON path.")),
+                    _ => Ok(input.to_owned()),
+                });
+            }
+            let Seg::Key(key) = last else { return Ok(Ok(splice(start, end, new))) };
+            if value.is_some() || path.strict {
+                return Ok(Ok(splice(start, end, new)));
+            }
+            // Without a value the property goes, together with one comma.
+            let blank = [' ', '\t', '\r', '\n'];
+            let before = input[..start].trim_end_matches([' ', '\t', '\r', '\n', ':']);
+            let name = before.len() - key.len() - 2;
+            let comma = input[..name].trim_end_matches(blank);
+            if comma.ends_with(',') {
+                return Ok(Ok(splice(comma.len() - 1, end, "")));
+            }
+            let after = input.len() - input[end..].trim_start_matches(blank).len();
+            Ok(Ok(splice(name, if input[after..].starts_with(',') { after + 1 } else { end }, "")))
+        }
+        Target::Missing(..) if path.strict => Ok(Err(missing(2))),
+        Target::Missing(step, place, more) => {
+            if step + 1 < path.steps.len() {
+                return unchanged();
+            }
+            let depth = path.steps.len();
+            let close = match place {
+                Place::Object(Some(close)) => close,
+                Place::Object(None) => reader.close(depth)? - 1,
+                Place::Array | Place::Scalar if more => return unchanged(),
+                Place::Array | Place::Scalar => {
+                    reader.rest()?;
+                    return unchanged();
+                }
+            };
+            reader.rest()?;
+            let name = match last {
+                Seg::Key(key) => key.clone(),
+                Seg::Idx(_) => path.first.to_string(),
+            };
+            Ok(Ok(if path.append {
+                add(close, &format!("\"{name}\":[{new}]"))
+            } else if value.is_some() {
+                add(close, &format!("\"{name}\":{new}"))
+            } else {
+                input.to_owned()
+            }))
+        }
+    }
+}
+
+/// The rows of OPENJSON, read one after another. A damaged text has the rows before the damage.
+pub(super) struct Rows {
+    reader: Reader<String>,
+    /// With columns, a row is a whole element, and an object is one row.
+    typed: bool,
+    /// The start and the depth of an object that is one row.
+    whole: Option<(usize, usize)>,
+    index: i64,
+    /// Read behind the last row.
+    pending: Option<Node>,
+    ended: bool,
+}
+
+/// The kind of an object that is the only row of an OPENJSON with columns.
+pub(super) const WHOLE: i64 = 6;
+
+pub(super) struct Row {
+    pub key: String,
+    pub value: Option<String>,
+    pub kind: i64,
+}
+
+impl Rows {
+    pub fn open(json: String, path: &str, typed: bool, grammar: PathGrammar) -> Result<Self, Fault> {
+        let path = parse(path, grammar, false)?;
+        let mut reader = Reader::new(json, grammar == PathGrammar::Sql2025);
+        let mut matched = false;
+        let found = match reader.locate(&path.steps, &mut matched) {
+            Err(at) => return Err(reader.bad_text(&at, if matched { 4 } else { 3 })),
+            Ok(Target::Missing(..)) if path.strict => return Err(missing(if typed { 4 } else { 3 })),
+            Ok(Target::Found(node)) => Some(node),
+            Ok(Target::Missing(..)) => None,
+        };
+        let mut rows = Self { reader, typed, whole: None, index: 0, pending: None, ended: false };
+        let depth = rows.reader.open.len();
+        match &found {
+            Some(Node::Begin(..)) => {
+                let first = rows.next_node()?;
+                // An empty container has no row, also with columns.
+                rows.ended = matches!(first, Node::End(_));
+                rows.pending = Some(first);
+            }
+            _ => rows.ended = true,
+        }
+        if rows.ended && path.strict {
+            return Err(fault(13611, if typed { 2 } else { 1 },
+                "Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON."));
+        }
+        if typed && let Some(Node::Begin(Shape::Object, start)) = found {
+            rows.whole = Some((start, depth));
         }
         Ok(rows)
     }
-}
 
-/// Up to SQL Server 2022 a document is an object or an array.
-fn check_document(json: &str, grammar: PathGrammar, error: &'static str) -> Result<(), &'static str> {
-    let scalar = matches!(grammar, PathGrammar::Legacy) && !json.trim_start().starts_with(['{', '[']);
-    if scalar { Err(error) } else { Ok(()) }
-}
-
-pub(super) fn read_document(json: &str, path: &str, scalar: bool, grammar: PathGrammar) -> Result<Value, &'static str> {
-    check_document(json, grammar, BAD_JSON)?;
-    read(json, path, scalar, scalar, grammar)
-}
-
-const BAD_ROWS: &str = "TSQL_ERR_13609_16_4:JSON text is not properly formatted.";
-const NOT_OPENED: [&str; 2] = [
-    "TSQL_ERR_13611_16_1:Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON.",
-    "TSQL_ERR_13611_16_2:Value referenced by JSON path is not an array or object and cannot be opened with OPENJSON.",
-];
-
-/// The error of a value in a column of OPENJSON.
-pub(super) fn of_column(error: &'static str) -> &'static str {
-    if error == MISSING {
-        MISSING_COLUMN
-    } else if error.starts_with("TSQL_ERR_13623") || error.starts_with("TSQL_ERR_13624") {
-        "TSQL_ERR_13624_16_1:Object or array cannot be found in the specified JSON path."
-    } else {
-        error
+    fn next_node(&mut self) -> Result<Node, Fault> {
+        self.reader.next().map_err(|at| self.reader.bad_text(&at, 4))
     }
-}
 
-pub(super) fn open(json: &str, path: &str, typed: bool, grammar: PathGrammar) -> Result<String, &'static str> {
-    check_document(json, grammar, BAD_ROWS)?;
-    let (target, strict) = lookup(json, path, grammar)
-        .map_err(|e| if e == BAD_JSON { BAD_ROWS } else if e != MISSING { e } else if typed { MISSING_TYPED_ROWS } else { MISSING_ROWS })?;
-    let Some(raw) = target else {
-        return Ok("[]".into());
-    };
-    // An empty object has no row, also with columns.
-    let empty = raw.starts_with(['{', '[']) && raw[1..raw.len() - 1].trim().is_empty();
-    if empty && !strict {
-        return Ok("[]".into());
-    }
-    let members = if empty {
-        return Err(NOT_OPENED[usize::from(typed)]);
-    } else if raw.starts_with('[') {
-        let items = serde_json::from_str::<Vec<&RawValue>>(raw).map_err(|_| BAD_JSON)?;
-        if typed {
-            return serde_json::to_string(&items.iter().map(|v| v.get()).collect::<Vec<_>>())
-                .map_err(|_| BAD_JSON);
+    pub fn next(&mut self) -> Result<Option<Row>, Fault> {
+        if self.ended {
+            return Ok(None);
         }
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| (i.to_string(), v))
-            .collect()
-    } else if raw.starts_with('{') {
-        if typed {
-            return serde_json::to_string(&[raw]).map_err(|_| BAD_JSON);
+        if let Some((start, depth)) = self.whole.take() {
+            let end = self.reader.close(depth).map_err(|at| self.reader.bad_text(&at, 4))?;
+            self.ended = true;
+            return Ok(Some(Row { key: String::new(), value: Some(self.reader.text[start..end].to_owned()), kind: WHOLE }));
         }
-        serde_json::Deserializer::from_str(raw)
-            .deserialize_map(Members)
-            .map_err(|_| BAD_JSON)?
-    } else if strict {
-        return Err(NOT_OPENED[usize::from(typed)]);
-    } else {
-        return Ok("[]".into());
-    };
-    let mut rows = Vec::with_capacity(members.len());
-    for (key, value) in members {
-        let raw = value.get();
-        let (value, kind) = match raw.as_bytes()[0] {
-            b'n' => (None, 0),
-            b'"' => (
-                Some(serde_json::from_str::<String>(raw).map_err(|_| BAD_JSON)?),
-                1,
-            ),
-            b't' | b'f' => (Some(raw.to_owned()), 3),
-            b'[' => (Some(raw.to_owned()), 4),
-            b'{' => (Some(raw.to_owned()), 5),
-            _ => (Some(raw.to_owned()), 2),
+        let mut node = match self.pending.take() {
+            Some(node) => node,
+            None => self.next_node()?,
         };
-        rows.push((key, value, kind));
-    }
-    serde_json::to_string(&rows).map_err(|_| BAD_JSON)
-}
-
-// The borrowed target is a slice of the validated document. Replace that
-// span only. Never serialize the rest of the document through a JSON map.
-fn substitute(input: &str, span: &str, replacement: &str) -> Result<String, &'static str> {
-    let start = span
-        .as_ptr()
-        .addr()
-        .checked_sub(input.as_ptr().addr())
-        .ok_or(BAD_JSON)?;
-    let end = start.checked_add(span.len()).ok_or(BAD_JSON)?;
-    if input.get(start..end) != Some(span) {
-        return Err(BAD_JSON);
-    }
-    Ok([&input[..start], replacement, &input[end..]].concat())
-}
-
-fn append_to(input: &str, container: &str, field: &str) -> Result<String, &'static str> {
-    let tail = &container[container.len() - 1..];
-    let comma = if container[1..container.len() - 1].trim().is_empty() {
-        ""
-    } else {
-        ","
-    };
-    substitute(input, tail, &format!("{comma}{field}{tail}"))
-}
-
-pub(super) fn modify(input: &str, path: &str, value: Option<&str>, grammar: PathGrammar) -> Result<String, &'static str> {
-    let append = strip_json_path_kw(path.trim(), "append");
-    let (steps, strict) = parse(append.unwrap_or(path), grammar)?;
-    check_document(input, grammar, "TSQL_ERR_13609_16_7:JSON text is not properly formatted.")?;
-    let new = value.unwrap_or("null");
-    let target = locate(input, &steps, false)?;
-    if append.is_some() {
-        if let Some(array) = target.filter(|s| s.starts_with('[')) {
-            return append_to(input, array, new);
-        }
-        if strict {
-            return Err(NO_ARRAY);
-        }
-        if target.is_some() {
-            return Ok(input.into());
-        }
-    } else if let Some(old) = target {
-        if value.is_some() || strict || matches!(steps.last(), Some(Seg::Idx(_))) {
-            return substitute(input, old, new);
-        }
-    } else if strict {
-        return Err(MISSING_CHANGED);
-    }
-    let Some((Seg::Key(key), parent_steps)) = steps.split_last() else {
-        return Ok(input.into());
-    };
-    let Some(object) = locate(input, parent_steps, false)?.filter(|s| s.starts_with('{')) else {
-        return Ok(input.into());
-    };
-    if append.is_some() || value.is_some() {
-        let body = if append.is_some() {
-            format!("[{new}]")
-        } else {
-            new.into()
+        let key = match &node {
+            Node::End(_) | Node::Finish => {
+                self.ended = true;
+                return Ok(None);
+            }
+            Node::Key(name) => {
+                let key = decode(&self.reader.text[name.clone()]);
+                node = self.next_node()?;
+                key
+            }
+            _ => self.index.to_string(),
         };
-        return append_to(
-            input,
-            object,
-            &format!("{}:{body}", super::for_json::quoted(key)),
-        );
-    }
-    if target.is_none() {
-        return Ok(input.into());
-    }
-
-    // Deleting a property also removes its separator. Only the first
-    // occurrence is addressed, and other values retain their exact tokens.
-    let members = serde_json::Deserializer::from_str(object)
-        .deserialize_map(Members)
-        .map_err(|_| BAD_JSON)?;
-    let mut deleted = false;
-    let mut kept = Vec::with_capacity(members.len());
-    for (name, raw) in members {
-        if !deleted && name == *key {
-            deleted = true;
-        } else {
-            kept.push(format!("{}:{}", super::for_json::quoted(&name), raw.get()));
+        let row = match &node {
+            Node::Begin(shape, start) => {
+                let end = self.reader.close(self.reader.open.len()).map_err(|at| self.reader.bad_text(&at, 4))?;
+                Row { key, value: Some(self.reader.text[*start..end].to_owned()), kind: if *shape == Shape::Array { 4 } else { 5 } }
+            }
+            Node::Scalar(at) if self.typed => Row { key, value: Some(self.reader.text[at.clone()].to_owned()), kind: 0 },
+            Node::Scalar(at) => {
+                let (value, kind) = self.reader.scalar(at.clone());
+                Row { key, value, kind }
+            }
+            _ => return Ok(None),
+        };
+        self.index += 1;
+        if self.typed {
+            self.reader.separator().map_err(|at| self.reader.bad_text(&at, 4))?;
         }
+        Ok(Some(row))
     }
-    substitute(input, object, &format!("{{{}}}", kept.join(",")))
 }

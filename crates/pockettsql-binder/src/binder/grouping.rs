@@ -60,6 +60,27 @@ pub(crate) fn is_constant(e: &Expr) -> bool {
     }
 }
 
+/// Whether the server computes the expression when it compiles the statement.
+pub(crate) fn is_folded(e: &Expr) -> bool {
+    match e {
+        Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => is_folded(expr),
+        Expr::BinaryOp { left, right, .. } => is_folded(left) && is_folded(right),
+        Expr::Case { operand, when_clauses, else_clause } => operand.as_deref().into_iter()
+            .chain(when_clauses.iter().flat_map(|(w, t)| [w, t])).chain(else_clause.as_deref()).all(is_folded),
+        Expr::FunctionCall { name, args, over: None, .. } => name.parts.len() == 1
+            && ["CONCAT", "UPPER", "LOWER", "REPLICATE", "SPACE", "CHAR", "NCHAR", "ISNULL", "COALESCE", "NULLIF", "IIF", "LTRIM", "RTRIM",
+                "TRIM", "LEFT", "RIGHT", "SUBSTRING", "REPLACE", "STUFF", "REVERSE", "JSON_VALUE", "JSON_QUERY"]
+                .iter().any(|known| name.table_name().same_name(known))
+            && args.iter().all(|arg| matches!(arg, FunctionArg::Expr(e) if is_folded(e))),
+        Expr::Subquery(query) if query.ctes.is_empty() && query.for_json.is_none() && query.for_xml.is_none() => match &query.body {
+            SetExpr::Query(q) => q.from.is_empty() && q.where_clause.is_none() && q.top.is_none()
+                && matches!(q.projection.as_slice(), [SelectItem::Expr { expr, .. }] if is_folded(expr)),
+            _ => false,
+        },
+        _ => is_constant(e),
+    }
+}
+
 /// `(SELECT NULL)` and the like, which give every row the same place.
 pub(crate) fn gives_no_order(e: &Expr) -> bool {
     match e {
@@ -297,7 +318,7 @@ impl Block<'_> {
         let grouped = expanded || !keys.is_empty() || self.query.having.is_some()
             || self.query.projection.iter().filter_map(|item| if let SelectItem::Expr { expr, .. } = item { Some(expr) } else { None })
                 .chain(order_by.iter().map(|o| &o.expr))
-                .any(|e| !plain(e) && has_aggregate(&mut e.clone()));
+                .any(|e| !plain(e) && (has_aggregate(&mut e.clone()) || self.aggregates_inside(e)));
         if !grouped && order_by.is_empty() {
             return Ok(None);
         }
@@ -328,6 +349,44 @@ impl Block<'_> {
                     .map(|(at, c)| (c.qualifier.clone(), c.display_name.clone(), self.column_name(at))).collect(),
             }
         }))
+    }
+
+    /// An aggregate in a subquery belongs to this query if it reads only its columns.
+    fn aggregates_inside(&self, e: &Expr) -> bool {
+        self.owns_aggregate(&mut e.clone(), None)
+    }
+
+    /// `inner` are the names of the tables of the subqueries around the expression.
+    fn owns_aggregate(&self, e: &mut Expr, inner: Option<&[String]>) -> bool {
+        if let Expr::Subquery(query) = e {
+            let SetExpr::Query(block) = &query.body else { return false };
+            if !query.ctes.is_empty() {
+                return false;
+            }
+            let mut names = inner.unwrap_or_default().to_vec();
+            names.extend(block.from.iter().flat_map(TableRef::relations).map(|factor| match factor {
+                TableFactor::TableFunction { name, alias, .. } => alias.clone().unwrap_or_else(|| name.table_name().to_owned()),
+                _ => super::select::relation_name(factor, false),
+            }));
+            return block.projection.iter().any(|item| match item {
+                SelectItem::Expr { expr, .. } => self.owns_aggregate(&mut expr.clone(), Some(&names)),
+                _ => false,
+            });
+        }
+        if let Some(inner) = inner && is_aggregate(e) {
+            if parts(e).into_iter().any(has_subquery) {
+                return false;
+            }
+            let columns = written_columns(e);
+            return !columns.is_empty() && columns.iter().all(|column| {
+                let hidden = match column.as_slice() {
+                    [.., table, _] => inner.iter().any(|name| name.same_name(table)),
+                    _ => !inner.is_empty(),
+                };
+                !hidden && self.local(&column.iter().map(String::as_str).collect::<Vec<_>>()).is_some()
+            });
+        }
+        parts(e).into_iter().any(|part| self.owns_aggregate(part, inner))
     }
 
     fn outputs(&self) -> Vec<(&str, Expr)> {

@@ -1010,21 +1010,6 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
-    fn variant_parts(raw: ValueRef<'_>) -> rusqlite::Result<(SqlType, SqlValue)> {
-        match raw {
-            ValueRef::Text(t) => std::str::from_utf8(t).ok()
-                .and_then(SqlValue::decode_variant_json)
-                .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid sql_variant storage".into())),
-            ValueRef::Integer(i) => Ok(match i32::try_from(i) {
-                Ok(n) => (SqlType::Int, SqlValue::Int(n)),
-                Err(_) => (SqlType::BigInt, SqlValue::BigInt(i)),
-            }),
-            ValueRef::Real(f) => Ok((SqlType::Float, SqlValue::Float(f))),
-            ValueRef::Blob(b) => Ok((SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)), SqlValue::Binary(b.to_vec()))),
-            ValueRef::Null => Ok((SqlType::Null, SqlValue::Null)),
-        }
-    }
-
     reg_det(conn, "tsql_variant_datalength", 1, |ctx| {
         let (ty, value) = variant_parts(ctx.get_raw(0))?;
         if value.is_null() { return Ok(Value::Null); }
@@ -1117,6 +1102,22 @@ fn lock_call<'a>(ctx: &FnContext<'_>, runtime: &'a SessionRuntimeInfo, function:
         _ => return Err(tsql_udf_err(1226, 16, 1, format!("An invalid application lock owner was passed to {function}."))),
     };
     Ok(Some(LockCall { locks, principal, resource: value_ref_to_string(ctx.get_raw(1)), owner }))
+}
+
+/// The base type and the value of a stored variant.
+pub(super) fn variant_parts(raw: ValueRef<'_>) -> rusqlite::Result<(SqlType, SqlValue)> {
+    match raw {
+        ValueRef::Text(t) => std::str::from_utf8(t).ok()
+            .and_then(SqlValue::decode_variant_json)
+            .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid sql_variant storage".into())),
+        ValueRef::Integer(i) => Ok(match i32::try_from(i) {
+            Ok(n) => (SqlType::Int, SqlValue::Int(n)),
+            Err(_) => (SqlType::BigInt, SqlValue::BigInt(i)),
+        }),
+        ValueRef::Real(f) => Ok((SqlType::Float, SqlValue::Float(f))),
+        ValueRef::Blob(b) => Ok((SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)), SqlValue::Binary(b.to_vec()))),
+        ValueRef::Null => Ok((SqlType::Null, SqlValue::Null)),
+    }
 }
 
 /// The value of a variant in the form that its base type has in storage.

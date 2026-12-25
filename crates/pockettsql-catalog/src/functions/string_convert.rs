@@ -1013,49 +1013,7 @@ pub(super) fn register_string_and_convert_udfs(
         if source == "xml" && !(0..=3).contains(&style) && !is_try {
             return Err(tsql_udf_err(6358, 16, 1, format!("{style} is not a valid style number when converting to XML.")));
         }
-        // `=TYPE` carries an explicit style, `~TYPE` none and `^TYPE` asks for
-        // the FOR XML and FOR JSON form.
-        if let Some(spec) = source.strip_prefix(['=', '~', '^']) {
-            let text_target = matches!(target.split('(').next(),
-                Some("NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT"));
-            if !text_target {
-                let (dateformat, round_abort) = {
-                    let guard = rt_conv.read();
-                    (guard.dateformat.clone(), guard.numeric_roundabort)
-                };
-                return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
-                    Ok(value) => Ok(value),
-                    Err(e) if is_try && e.number != 529 => Ok(Value::Null),
-                    Err(e) if matches!(e.number, 220 | 232 | 237 | 242 | 244 | 248 | 294 | 8115)
-                        && rt_conv.write().suppress_arithmetic(8115) => Ok(if target == "REAL" && spec == "FLOAT" { Value::Real(0.0) } else { Value::Null }),
-                    Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
-                };
-            }
-            let style = match source.as_bytes()[0] {
-                b'=' => Some(style),
-                b'~' => Some(pockettsql_types::text::NO_STYLE),
-                _ => None,
-            };
-            return match typed_text(target, val, spec, style) {
-                Ok(text) => Ok(Value::Text(text)),
-                Err(e) if is_try && !pockettsql_types::clr::is_truncation(&e) => Ok(Value::Null),
-                Err(e) if matches!(e.number, 232 | 8115) && rt_conv.write().suppress_arithmetic(8115) => Ok(Value::Null),
-                Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
-            };
-        }
-        if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
-            return Ok(midnight);
-        }
-        // Without a source type the value has its stored form.
-        let num_ra = rt_conv.read().numeric_roundabort;
-        match convert_value_with_style_fmt(target, val, style, "ymd", num_ra, source) {
-            Ok(v) => Ok(v),
-            Err(_) if is_try => Ok(Value::Null),
-            Err(e) if pockettsql_types::SqlError::from_storage_function(&e)
-                .is_some_and(|fault| matches!(fault.number, 220 | 248 | 8115)
-                    && rt_conv.write().suppress_arithmetic(fault.number)) => Ok(Value::Null),
-            Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
-        }
+        convert_from(&rt_conv, target, val, style, is_try, source)
     })?;
 
     let approx_runtime = Arc::clone(&runtime);
@@ -1364,6 +1322,55 @@ fn format_value(val: ValueRef<'_>, spec: &str, format: &str, culture: &Culture) 
             Number::Integer(value.as_i64()?.ok_or_else(invalid)?, bytes).format(format, culture)
         }
     })
+}
+
+/// The conversion of a value that is not NULL.
+pub(super) fn convert_from(
+    runtime: &RwLock<SessionRuntimeInfo>, target: &str, val: ValueRef<'_>, style: i64, is_try: bool, source: &str,
+) -> rusqlite::Result<Value> {
+    // `=TYPE` carries an explicit style, `~TYPE` none and `^TYPE` asks for
+    // the FOR XML and FOR JSON form.
+    if let Some(spec) = source.strip_prefix(['=', '~', '^']) {
+        let text_target = matches!(target.split('(').next(),
+            Some("NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT"));
+        if !text_target {
+            let (dateformat, round_abort) = {
+                let guard = runtime.read();
+                (guard.dateformat.clone(), guard.numeric_roundabort)
+            };
+            return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
+                Ok(value) => Ok(value),
+                Err(e) if is_try && e.number != 529 => Ok(Value::Null),
+                Err(e) if matches!(e.number, 220 | 232 | 237 | 242 | 244 | 248 | 294 | 8115)
+                    && runtime.write().suppress_arithmetic(8115) => Ok(if target == "REAL" && spec == "FLOAT" { Value::Real(0.0) } else { Value::Null }),
+                Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
+            };
+        }
+        let style = match source.as_bytes()[0] {
+            b'=' => Some(style),
+            b'~' => Some(pockettsql_types::text::NO_STYLE),
+            _ => None,
+        };
+        return match typed_text(target, val, spec, style) {
+            Ok(text) => Ok(Value::Text(text)),
+            Err(e) if is_try && !pockettsql_types::clr::is_truncation(&e) => Ok(Value::Null),
+            Err(e) if matches!(e.number, 232 | 8115) && runtime.write().suppress_arithmetic(8115) => Ok(Value::Null),
+            Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
+        };
+    }
+    if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
+        return Ok(midnight);
+    }
+    // Without a source type the value has its stored form.
+    let num_ra = runtime.read().numeric_roundabort;
+    match convert_value_with_style_fmt(target, val, style, "ymd", num_ra, source) {
+        Ok(v) => Ok(v),
+        Err(_) if is_try => Ok(Value::Null),
+        Err(e) if pockettsql_types::SqlError::from_storage_function(&e)
+            .is_some_and(|fault| matches!(fault.number, 220 | 248 | 8115)
+                && runtime.write().suppress_arithmetic(fault.number)) => Ok(Value::Null),
+        Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
+    }
 }
 
 /// Conversion whose error or rounding depends on the declared source type.

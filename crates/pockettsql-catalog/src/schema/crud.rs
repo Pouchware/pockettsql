@@ -1186,19 +1186,24 @@ pub fn resolve_sql_type_alias(
     if is_sysname(raw_name) {
         return Ok((SqlType::NVarChar(Some(128)), None));
     }
-    let (schema, tname) = if let Some((s, t)) = raw_name.split_once('.') {
+    let written = pockettsql_types::without_size(raw_name);
+    let (schema, tname) = if let Some((s, t)) = written.split_once('.') {
         (s.trim(), t.trim())
     } else {
-        ("dbo", raw_name.trim())
+        ("dbo", written.trim())
     };
     if let Some(meta) = find_alias_type(conn, schema, tname)? {
+        if written.len() < raw_name.len() {
+            return Err(SqlError::new(2716, 16, 3, format!(
+                "Column, parameter, or variable: Cannot specify a column width on data type {written}.")));
+        }
         return Ok((meta.base_type, Some(meta.nullable)));
     }
     Err(SqlError::new(
         2715,
         16,
         6,
-        format!("Column, parameter, or variable: Cannot find data type {raw_name}."),
+        format!("Column, parameter, or variable: Cannot find data type {written}."),
     ))
 }
 

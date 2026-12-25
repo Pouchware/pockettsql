@@ -1163,6 +1163,9 @@ impl TableRef {
 pub struct TableFuncCol {
     pub name: String,
     pub sql_type: SqlType,
+    /// `sysname` is a type without NULL.
+    pub nullable: bool,
+    pub collation: Option<String>,
     pub path: Option<String>,
     pub as_json: bool,
 }

@@ -36,7 +36,7 @@ pub use decimal::SqlDecimal;
 pub use error::SqlError;
 pub use guid::{guid_order_key, guid_from_order_key, guid_from_bytes_le, guid_to_bytes_le, parse_guid_str, format_guid_upper};
 pub use result::{ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet};
-pub use types::SqlType;
+pub use types::{SqlType, without_size};
 pub use util::{
     split_top_level_csv, sqlite_ident, tsql_like_matches, tsql_patindex_pos, xml_escape,
     xml_escape_text,

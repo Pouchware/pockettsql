@@ -44,7 +44,8 @@ fn some_caught_errors_doom_the_transaction() {
     let mut s = session();
     for (statement, expected) in [
         ("MERGE dbo.w t USING (VALUES (2),(2)) v(i) ON t.id = v.i WHEN MATCHED THEN UPDATE SET c = 1", "8672 -1"),
-        ("UPDATE dbo.w SET c = JSON_VALUE('{\"a\":1}', 'strict $.b')", "13608 -1"),
+        ("UPDATE dbo.w SET c = JSON_VALUE('{\"a\":1}', 'strict $.b' + LEFT(s, 0))", "13608 -1"),
+        ("UPDATE dbo.w SET s = JSON_MODIFY('{\"a\":1}', 'append strict $.a', 2)", "13621 -1"),
         ("UPDATE dbo.w SET s = STRING_ESCAPE('a', 'bad' + s)", "13622 -1"),
         ("UPDATE dbo.w SET c = LEN(LEFT('abc', -id))", "537 1"),
     ] {

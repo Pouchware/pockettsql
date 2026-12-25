@@ -138,3 +138,28 @@ impl SqlServerVersion {
         }
     }
 }
+
+thread_local! {
+    static JSON_TYPE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the server of the request on this thread has the types json and vector.
+pub fn has_json_type() -> bool {
+    JSON_TYPE.get()
+}
+
+/// The version of the server of the requests on this thread, until the guard is dropped.
+#[must_use]
+pub struct ServerTypes(bool);
+
+impl ServerTypes {
+    pub fn enter(version: SqlServerVersion) -> Self {
+        Self(JSON_TYPE.replace(matches!(version, SqlServerVersion::Sql2025 | SqlServerVersion::AzureSql)))
+    }
+}
+
+impl Drop for ServerTypes {
+    fn drop(&mut self) {
+        JSON_TYPE.set(self.0);
+    }
+}

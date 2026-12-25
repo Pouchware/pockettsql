@@ -77,6 +77,9 @@ impl<'a> Parser<'a> {
                         "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
                     ));
                 }
+                if self.check_kw("FOR") && (self.check_kw_at(1, "JSON") || self.check_kw_at(1, "XML")) {
+                    return Err(document_error(false, 3, "ASSIGNMENT"));
+                }
                 let (max_recursion, _) = self.parse_query_options()?;
                 return Ok(Stmt::SelectAssign(SelectAssignStmt {
                     ctes,
@@ -309,11 +312,14 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if nested && matches!(body, SetExpr::SetOp { .. }) && (for_json.is_some() || for_xml.is_some()) {
+            return Err(set_operation_error());
+        }
         let (max_recursion, query_hints) = self.parse_query_options()?;
 
         // A query inside the statement writes the same namespaces.
         let xml_namespaces = if for_xml.is_some() && xml_namespaces.is_empty() { self.xml_namespaces.clone() } else { xml_namespaces };
-        Ok(SelectStmt {
+        let query = SelectStmt {
             ctes,
             xml_namespaces,
             body,
@@ -324,7 +330,11 @@ impl<'a> Parser<'a> {
             for_xml,
             max_recursion,
             query_hints,
-        })
+        };
+        if query.body.into_target().is_some() {
+            refuse_document(&query, "SELECT INTO")?;
+        }
+        Ok(query)
     }
 
     /// Parse an OPTION clause, if there is one. Hints without an effect here
@@ -1442,7 +1452,16 @@ impl<'a> Parser<'a> {
         if self.eat_tok(&TokenKind::LParen) {
             let fn_up = name.table_name().to_ascii_uppercase();
             let mut args = Vec::new();
-            if !self.check_tok(&TokenKind::RParen) {
+            if fn_up == "OPENJSON" {
+                if name.parts.len() > 1 {
+                    self.pos -= 2;
+                    return Err(self.unexpected());
+                }
+                args.push(self.parse_expr()?);
+                if self.eat_tok(&TokenKind::Comma) {
+                    args.push(self.parse_expr()?);
+                }
+            } else if !self.check_tok(&TokenKind::RParen) {
                 if fn_up == "CHANGETABLE" && self.eat_kw("CHANGES") {
                     let target = self.parse_object_name()?;
                     self.expect_tok(&TokenKind::Comma)?;
@@ -1516,41 +1535,26 @@ impl<'a> Parser<'a> {
             let with_schema = if self.eat_kw("WITH") {
                 self.expect_tok(&TokenKind::LParen)?;
                 let mut cols = Vec::new();
-                if !self.check_tok(&TokenKind::RParen) {
-                    loop {
-                        let col_name = self.parse_new_name()?;
-                        let sql_type = self.parse_sql_type_or_alias()?;
-                let _ = self.eat_kw("VARYING");
-                if self.eat_kw("NOT") {
-                    self.expect_kw("NULL")?;
-                } else {
-                    let _ = self.eat_kw("NULL");
-                }
-                        let path = if let Some(Token {
-                            kind: TokenKind::StringLit { value, .. },
-                            ..
-                        }) = self.peek().cloned()
-                        {
-                            self.advance();
-                            Some(value)
-                        } else {
-                            None
-                        };
-                        let as_json = if self.eat_kw("AS") {
-                            self.expect_kw("JSON")?;
-                            true
-                        } else {
-                            false
-                        };
-                        cols.push(TableFuncCol {
-                            name: col_name,
-                            sql_type,
-                            path,
-                            as_json,
-                        });
-                        if !self.eat_tok(&TokenKind::Comma) {
-                            break;
-                        }
+                loop {
+                    let name = self.parse_new_name()?;
+                    let from = self.pos;
+                    let sql_type = self.parse_sql_type_or_alias()?;
+                    let nullable = sql_type != SqlType::RowVersion
+                        && !(self.pos == from + 1 && self.tokens[from].lexeme.trim_matches(['[', ']', '"']).eq_ignore_ascii_case("sysname"));
+                    let collation = if self.eat_kw("COLLATE") { Some(self.parse_collation()?) } else { None };
+                    let path = if let Some(Token { kind: TokenKind::StringLit { value, .. }, .. }) = self.peek().cloned() {
+                        self.advance();
+                        Some(value)
+                    } else {
+                        None
+                    };
+                    let as_json = self.eat_kw("AS");
+                    if as_json {
+                        self.expect_kw("JSON")?;
+                    }
+                    cols.push(TableFuncCol { name, sql_type, nullable, collation, path, as_json });
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
                     }
                 }
                 self.expect_tok(&TokenKind::RParen)?;
@@ -1833,6 +1837,26 @@ fn check_xml_namespaces(all: &[(Option<String>, String)]) -> Result<(), SqlError
             return Err(SqlError::new(6872, 16, 1, format!(
                 "XML namespace prefix 'xml' can only be associated with the URI {XML_URI}. This URI cannot be used with other prefixes.")));
         }
+    }
+    Ok(())
+}
+
+/// FOR XML or FOR JSON after a UNION, INTERSECT or EXCEPT that is not a whole statement.
+fn set_operation_error() -> SqlError {
+    SqlError::new(1086, 15, 1, "The FOR XML and FOR JSON clauses are invalid in views, inline functions, derived tables, and subqueries \
+        when they contain a set operator. To work around, wrap the SELECT containing a set operator using derived table or common table \
+        expression or view and apply FOR XML or FOR JSON on top of it.")
+}
+
+fn document_error(json: bool, state: u8, statement: &str) -> SqlError {
+    let (number, clause) = if json { (13602, "JSON") } else { (6819, "XML") };
+    SqlError::new(number, 16, state, format!("The FOR {clause} clause is not allowed in a {statement} statement."))
+}
+
+/// A statement that reads rows takes no document, also not with TYPE.
+pub(super) fn refuse_document(query: &SelectStmt, statement: &str) -> Result<(), SqlError> {
+    if query.for_json.is_some() || query.for_xml.is_some() {
+        return Err(document_error(query.for_json.is_some(), 1, statement));
     }
     Ok(())
 }

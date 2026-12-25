@@ -268,11 +268,13 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
-    if let Some(info) = &err.trailing_info {
+    let mut next = err.trailing_info.as_deref();
+    while let Some(info) = next.take() {
         if info.severity > 10 {
             encode_error(buf, info);
         } else {
             encode_message(buf, info);
+            next = info.trailing_info.as_deref();
         }
     }
     encode_termination_info(buf, err);

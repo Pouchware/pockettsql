@@ -828,6 +828,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw("FOR")?;
         let query = self.parse_select()?;
+        super::select::refuse_document(&query, "CURSOR")?;
         let mut update_of = None;
         if self.eat_kw("FOR") {
             if self.eat_kw("READ") {
@@ -942,7 +943,12 @@ impl<'a> Parser<'a> {
                     Err(_) => {
                         self.pos = saved;
                         self.marks.roles.insert(declared, Role::Other);
-                        (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                        let name = self.parse_object_name()?;
+                        if self.skip_type_size() == Some(true) {
+                            (SqlType::UserDefined(Box::new(name.display() + "(")), None)
+                        } else {
+                            (SqlType::NVarChar(None), Some(name))
+                        }
                     }
                 };
                 let init = if self.eat_tok(&TokenKind::Eq) {

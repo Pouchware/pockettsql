@@ -67,7 +67,7 @@ impl Policy {
         let thrown = error.origin == ErrorOrigin::Throw;
         let is_dml = is_dml || thrown;
         let conversion = (runtime || thrown || error.origin == ErrorOrigin::ColumnRewrite) && matches!(error.number, 241 | 245 | 8114 | 8169)
-            || runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 9400..=9499 | 13607..=13609 | 13611 | 13622..=13624);
+            || runtime && matches!(error.number, 235 | 281 | 4199 | 8672 | 9400..=9499 | 13607..=13609 | 13611..=13613 | 13621..=13625 | 13638);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
         // A constraint whose keys do not exist ends the transaction. One that is

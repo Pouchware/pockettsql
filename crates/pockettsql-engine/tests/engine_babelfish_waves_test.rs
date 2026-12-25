@@ -1569,7 +1569,7 @@ fn wave17_babelfish_tsql_compat() {
         sess.execute_batch("SELECT JSON_MODIFY(N'{\"a\":1}', N'append strict $.a', 2);")
             .unwrap_err()
             .number,
-        13610
+        13621
     );
     assert_eq!(
         sess.execute_batch("SELECT JSON_MODIFY(N'{\"a\":1}', N'strict $.missing', 2);")

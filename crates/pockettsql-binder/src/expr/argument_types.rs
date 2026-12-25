@@ -33,11 +33,8 @@ pub(super) fn check(function: &str, position: usize, count: usize, ty: &SqlType)
         ("ISNUMERIC" | "ISDATE", 0) => !later_date && !large && !matches!(ty, SqlType::SqlVariant | SqlType::Xml),
         ("ISJSON" | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "JSON_PATH_EXISTS", 0) => text && !large || null || *ty == SqlType::Json,
         ("JSON_VALUE" | "JSON_MODIFY" | "STRING_ESCAPE", 1) | ("HASHBYTES", 0) => text,
-        ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) if null => {
-            let mut error = invalid_argument(ty, position, function);
-            error.state = 8;
-            return Err(error);
-        }
+        ("JSON_MODIFY", 2) => text && !large || null || ty.is_integer()
+            || matches!(ty, SqlType::Bit | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Float | SqlType::Real | SqlType::Json),
         ("STRING_ESCAPE", 0) => text && !large || null,
         ("JSON_QUERY" | "JSON_PATH_EXISTS", 1) | ("TRANSLATE", 1 | 2) => text || null,
         ("SESSION_CONTEXT", 0) => matches!(ty, SqlType::NVarChar(_) | SqlType::NChar(_)),

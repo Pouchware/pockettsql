@@ -473,7 +473,7 @@ fn lower_select(
     let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
         && matches!(stmt.body, SetExpr::Query(_));
     ctx.applied = applied;
-    let (body_sql, mut columns, top_spec_opt, mut scope_for_order, projection_semantics) =
+    let (body_sql, mut columns, top_spec_opt, mut scope_for_order, mut projection_semantics) =
         match &stmt.body {
             SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
             _ => lower_set_expr(&stmt.body, ctx, &stmt.order_by)?,
@@ -515,6 +515,12 @@ fn lower_select(
     }
 
     if let Some(fj) = &stmt.for_json {
+        // The first query names the columns, and FOR JSON takes its nvarchar as plain text.
+        if is_set {
+            for (info, column) in projection_semantics.iter_mut().zip(&ctx.set_marks) {
+                info.json = if column.plain { JsonMark::None } else { column.mark };
+            }
+        }
         if fj.auto_mode && !has_named_relation(&stmt.body) {
             return Err(SqlError::new(13600, 16, 1,
                 "FOR JSON AUTO requires at least one table for generating JSON objects. Use FOR JSON PATH or add a FROM clause with a table name."));
@@ -945,7 +951,16 @@ fn lower_set_expr(
             // The other operators compare the columns.
             let applied = applied.filter(|_| *op == SetOp::Union && *all && outer_order_by.is_empty());
             ctx.applied.clone_from(&applied);
+            ctx.set_marks.clear();
             let (lsql, left_cols, _, lscope, left_info) = lower_set_operand(left, ctx)?;
+            let first = if matches!(left.as_ref(), SetExpr::SetOp { .. }) {
+                std::mem::take(&mut ctx.set_marks)
+            } else {
+                left_cols.iter().zip(&left_info).map(|(c, info)| SetMark {
+                    plain: matches!(c.sql_type, SqlType::NVarChar(Some(_))) && info.json == JsonMark::None,
+                    mark: info.json,
+                }).collect()
+            };
             ctx.applied = applied;
             let (rsql, rcols, _, _, right_info) = lower_set_operand(right, ctx)?;
             if left_cols.len() != rcols.len() {
@@ -993,7 +1008,11 @@ fn lower_set_expr(
             let output_info = left_info.iter().zip(&right_info).zip(&lcols)
                 .map(|((&l, &r), col)| {
                     if col.sql_type.is_string() {
-                        l.combine(r, operation).map_err(|error| match (l.collation, r.collation) {
+                        l.combine(r, operation).map(|both| {
+                            // The rows come from the left side.
+                            let left = matches!(op, SetOp::Except | SetOp::Intersect) && l.json == JsonMark::Long;
+                            if left { ProjectionSemantics { json: l.json, ..both } } else { both }
+                        }).map_err(|error| match (l.collation, r.collation) {
                             (Some(a), Some(b)) if operation == "UNION ALL" && col.sql_type.is_ansi() =>
                                 crate::expr::unresolved_collation(a, b, &col.sql_type, operation),
                             _ => error,
@@ -1002,6 +1021,22 @@ fn lower_set_expr(
                         Ok(ProjectionSemantics::default())
                     }
                 }).collect::<Result<Vec<_>, SqlError>>()?;
+            ctx.set_marks = first.into_iter().zip(&right_info).zip(&output_info).map(|((first, right), both)| SetMark {
+                plain: first.plain,
+                mark: if [first.mark, right.json].contains(&JsonMark::Short) { JsonMark::Short } else { both.json },
+            }).collect();
+            // A table expression loses the mark where a value stays as it is.
+            let mut output_info = output_info;
+            for (info, (left, right)) in output_info.iter_mut().zip(left_cols.iter().zip(&rcols)) {
+                if info.json == JsonMark::Short && (matches!(left.sql_type, SqlType::NChar(_)) || matches!(right.sql_type, SqlType::NChar(_))) {
+                    info.json = JsonMark::None;
+                }
+            }
+            for (info, (left, column)) in output_info.iter_mut().zip(left_info.iter().zip(&left_cols)) {
+                if info.json == JsonMark::Short && left.json == JsonMark::None && column.sql_type == SqlType::NVarChar(Some(4000)) {
+                    info.json = JsonMark::None;
+                }
+            }
             let lsql = normalize_set_operand(lsql, &left_cols, &lcols, &left_info, &output_info);
             let rsql = normalize_set_operand(rsql, &rcols, &lcols, &right_info, &output_info);
             // SQLite takes 500 terms in one compound SELECT.
@@ -1929,7 +1964,6 @@ fn lower_group_branch(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                ctx.last_subquery_is_raw_json = false;
                 ctx.last_subquery = ProjectionSemantics::default();
                 let (value, is_identity) = crate::expr::lower_projection(expr, ctx, &expr_scope)?;
                 let mut be = value.with_key_collation();
@@ -1938,7 +1972,7 @@ fn lower_group_branch(
                 if matches!(expr, Expr::String { .. }) {
                     be.sql = format!("{} COLLATE {}", be.sql, pockettsql_types::collation::comparison_name(pockettsql_types::DEFAULT_COLLATION, &be.sql_type));
                 }
-                let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
+                let json = json_mark(expr, &be.sql_type, false, ctx, &expr_scope);
                 let info = if be.sql_type.is_string() {
                     if matches!(expr, Expr::Subquery(_)) { ctx.last_subquery } else { crate::expr::text_semantics(expr, ctx) }
                 } else {
@@ -1954,7 +1988,7 @@ fn lower_group_branch(
                     c.answers_to(name)
                         && qualifier.is_none_or(|q| c.qualifier.as_deref().is_some_and(|own| own.same_name(q)))
                 })).map_or(0, source_of);
-                projected.push(ProjectionSemantics { raw_json: is_raw, source, user_type: crate::expr::user_type(expr, ctx), ..info });
+                projected.push(ProjectionSemantics { json, source, user_type: crate::expr::user_type(expr, ctx), ..info });
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
@@ -2170,7 +2204,7 @@ fn lower_group_branch(
 
 /// The name of a relation. AUTO mode shows a table as FROM has it, and a
 /// column refers to its last part.
-fn relation_name(relation: &TableFactor, shown: bool) -> String {
+pub(super) fn relation_name(relation: &TableFactor, shown: bool) -> String {
     match relation {
         // OPENJSON and the like are no tables here. A user function has a schema.
         TableFactor::TableFunction { name, .. } if name.parts.len() == 1 => String::new(),
@@ -2365,7 +2399,7 @@ pub(crate) fn lower_for_xml_scalar(
         if column.sql_type.is_binary() {
             format!("tsql_base64_encode({name})")
         } else {
-            serialized_cell(&column.sql_type, name)
+            serialized_cell(&column.sql_type, name, false)
         }
     }).collect();
     let sql = format!(
@@ -2379,71 +2413,15 @@ pub(crate) fn lower_for_xml_scalar(
 }
 
 // FOR XML and FOR JSON render dates, floats and money in their own style.
-fn serialized_cell(ty: &SqlType, cell: &str) -> String {
-    if *ty == SqlType::HierarchyId {
+fn serialized_cell(ty: &SqlType, cell: &str, json: bool) -> String {
+    if *ty == SqlType::SqlVariant {
+        format!("tsql_variant_cell({cell}, {})", u8::from(json))
+    } else if *ty == SqlType::HierarchyId {
         format!("tsql_hid_to_string({cell})")
     } else if ty.is_datetime() || matches!(ty, SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) {
         format!("tsql_convert('NVARCHAR(MAX)', {cell}, 0, 0, '^{}')", ty.serialize_spec())
     } else {
         format!("tsql_display_cell({cell})")
-    }
-}
-
-pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
-    match e {
-        Expr::FunctionCall { name, .. } => matches!(
-            name.table_name().to_ascii_uppercase().as_str(),
-            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
-        ),
-        Expr::Subquery(sel) => {
-            sel.for_json
-                .as_ref()
-                .is_some_and(|fj| !fj.without_array_wrapper)
-                || ctx.last_subquery_is_raw_json
-        }
-        Expr::Ident(id) => ctx.column_semantics(None, id).raw_json,
-        Expr::CompoundIdent(parts) if !parts.is_empty() => {
-            let cname = parts[parts.len() - 1].as_str();
-            let qual = if parts.len() >= 2 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            ctx.column_semantics(qual, cname).raw_json
-        }
-        _ => false,
-    }
-}
-
-pub fn expr_is_raw_json(e: &Expr) -> bool {
-    match e {
-        Expr::FunctionCall { name, .. } => matches!(
-            name.table_name().to_ascii_uppercase().as_str(),
-            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
-        ),
-        Expr::Subquery(sel) => sel
-            .for_json
-            .as_ref()
-            .is_some_and(|fj| !fj.without_array_wrapper),
-        _ => false,
-    }
-}
-
-pub fn select_json_col_flags(sel: &SelectStmt) -> Vec<bool> {
-    if let SetExpr::Query(q) = &sel.body
-        && q.projection
-            .iter()
-            .all(|item| matches!(item, SelectItem::Expr { .. }))
-    {
-        q.projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::Expr { expr, .. } => Some(expr_is_raw_json(expr)),
-                _ => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
     }
 }
 
@@ -2481,13 +2459,13 @@ pub(crate) fn lower_for_json_scalar(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let kind = if json_flags.get(i).is_some_and(|info| info.raw_json) {
+            let kind = if c.sql_type == SqlType::SqlVariant || json_flags.get(i).is_some_and(|info| info.json.applies_to(&c.sql_type)) {
                 "json"
             } else {
                 match &c.sql_type {
                     SqlType::Bit => "bit",
                     SqlType::UniqueIdentifier => "guid",
-                    SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion => "binary",
+                    SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion | SqlType::Image => "binary",
                     SqlType::Money | SqlType::SmallMoney | SqlType::Float | SqlType::Real => "number",
                     SqlType::Decimal { .. } | SqlType::Numeric { .. } => "decimal",
                     _ => "other",
@@ -2509,9 +2487,9 @@ pub(crate) fn lower_for_json_scalar(
             };
             let col = sqlite_ident(&cname);
             match c.sql_type {
-                SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion =>
+                SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion | SqlType::Image =>
                     format!("tsql_base64_encode(__fj.{col})"),
-                _ => serialized_cell(&c.sql_type, &format!("__fj.{col}")),
+                _ => serialized_cell(&c.sql_type, &format!("__fj.{col}"), true),
             }
         })
         .collect();

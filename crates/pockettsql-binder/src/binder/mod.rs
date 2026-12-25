@@ -46,6 +46,10 @@ pub use row_writes::{InsertThrough, ViewCheck, insert_through, MergeTarget, RowP
 mod select;
 pub(crate) mod startup;
 mod unread;
+pub(crate) use grouping::is_folded;
+mod json_mark;
+pub use json_mark::JsonMark;
+pub(crate) use json_mark::{SetMark, json_mark};
 pub use startup::{depends_on_variables, may_move_rows, may_have_constants, output_constants};
 mod temp_catalog;
 
@@ -53,7 +57,7 @@ pub use describe::{describe_undeclared_parameters, describe_undeclared_parameter
 pub(crate) use dml::{assignment_sql, bind_default_assignment};
 pub use dml::{column_default, required_value, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
-    auto_tables, bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
+    auto_tables, bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, lower_select_with_ctx,
 };
 pub(crate) use select::{
     lower_for_json_scalar, lower_for_xml_scalar,
@@ -290,7 +294,7 @@ impl Relation {
 /// Properties of a projected value that survive a positional rename.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProjectionSemantics {
-    pub raw_json: bool,
+    pub json: JsonMark,
     pub collation: Option<&'static str>,
     pub explicit_collation: bool,
     /// The alias type of a column.
@@ -313,7 +317,7 @@ impl ProjectionSemantics {
             (a, b) => a.or(b),
         };
         Ok(Self {
-            raw_json: self.raw_json && other.raw_json,
+            json: if [self.json, other.json].contains(&JsonMark::Short) { JsonMark::Short } else { JsonMark::None },
             collation,
             explicit_collation: self.explicit_collation || other.explicit_collation,
             user_type: self.user_type.filter(|_| self.user_type == other.user_type),
@@ -417,9 +421,10 @@ pub struct BindContext<'a> {
     pub cte_semantics: HashMap<String, Vec<ProjectionSemantics>>,
     pub relation_semantics: RelationSemantics,
     pub outer_semantics: Vec<RelationSemantics>,
-    pub last_subquery_is_raw_json: bool,
     /// The column of the scalar subquery that was lowered last.
     pub last_subquery: ProjectionSemantics,
+    /// The marks that the columns of the last set operation have if FOR JSON reads it directly.
+    pub(crate) set_marks: Vec<SetMark>,
     /// Slots of the variables that an UPDATE assigns row by row. A subquery
     /// reads the values from before the statement.
     pub(crate) running: Option<HashMap<String, usize>>,
@@ -502,8 +507,8 @@ impl<'a> BindContext<'a> {
             cte_semantics: HashMap::new(),
             relation_semantics: HashMap::new(),
             outer_semantics: Vec::new(),
-            last_subquery_is_raw_json: false,
             last_subquery: ProjectionSemantics::default(),
+            set_marks: Vec::new(),
             running: None,
             clause: Clause::Select,
             in_projection: false,

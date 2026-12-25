@@ -210,7 +210,7 @@ fn lower_apply_derived(
         ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, ..Default::default() }],
+            &[ProjectionSemantics { json: JsonMark::of_for_json(fj), ..Default::default() }],
         );
         let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
         return Ok(wrap_inner_subquery_apply(
@@ -491,7 +491,9 @@ fn bind_values(
         for ((expr, (_, ty, nullable)), text) in row.iter().zip(&mut columns).zip(&mut texts) {
             let field = lower_expr(expr, ctx, scope)?;
             if field.sql_type.is_string() {
+                let json = json_mark(expr, &field.sql_type, false, ctx, scope);
                 *text = text.combine(crate::expr::text_semantics(expr, ctx), "UNION ALL")?;
+                text.json = if rows.len() == 1 || json == JsonMark::Short { json } else { text.json };
             }
             type_pair::check(type_pair::Operation::Branch, ty, &field.sql_type)?;
             *ty = crate::expr::widen_branch_type(ty.clone(), &field.sql_type);
@@ -1031,7 +1033,7 @@ fn lower_derived_table(
         ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, ..Default::default() }],
+            &[ProjectionSemantics { json: JsonMark::of_for_json(fj), ..Default::default() }],
         );
         let sql = format!(
             "(SELECT ({}) AS {}) AS {}",
@@ -1645,6 +1647,8 @@ fn lower_table_function(
                 let subst = inline_arguments(name, &cf.params, args, ctx, outer_scope)?;
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
+                let names: Vec<String> = sub.columns.iter().map(|c| c.name.clone()).collect();
+                ctx.record_projection(&qual, &names, &sub.projection_semantics);
                 let scope = sub
                     .columns
                     .iter()
@@ -1893,79 +1897,96 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
     if ctx.vars.compat_level() < 130 {
         return Err(SqlError::invalid_object("OPENJSON"));
     }
-    if args.is_empty() {
-        return Err(SqlError::invalid_syntax("OPENJSON requires at least 1 argument."));
-    }
-    let mut lowered_args = Vec::with_capacity(args.len());
+    let mut texts = Vec::with_capacity(args.len());
     for a in args {
-        lowered_args.push(lower_expr(a, ctx, outer_scope)?.sql);
+        let bound = lower_expr(a, ctx, outer_scope)?;
+        texts.push(match bound.sql_type {
+            SqlType::Xml => return Err(SqlError::new(257, 16, 3,
+                "Implicit conversion from data type xml to nvarchar(max) is not allowed. Use the CONVERT function to run this query.")),
+            ref ty if ty.is_binary() => crate::expr::convert_sql(bound.sql, ty, &SqlType::NVarChar(None)),
+            _ => bound.sql,
+        });
     }
+    let mut texts = texts.into_iter();
+    let json = texts.next().unwrap_or_else(|| "NULL".into());
+    let path = texts.next().unwrap_or_else(|| "'$'".into());
     let q_ident = rowset_ident(qual, ctx);
+    let column = |name: &str, physical: String, sql_type: SqlType, nullable: bool| ScopeColumn {
+        qualifier: Some(qual.to_owned()),
+        display_name: name.to_owned(),
+        physical_name: name.to_owned(),
+        sql_type,
+        nullable,
+        is_identity: false,
+        hidden: false,
+        rowguid: false,
+        computed_sql: Some(format!("{q_ident}.\"{physical}\"")),
+    };
     if with_schema.is_empty() {
         // The names of JSON properties keep their case.
         ctx.record_projection(qual, &["key".into()], &[ProjectionSemantics {
             collation: Some("Latin1_General_BIN2"), ..Default::default()
         }]);
-        let sql = format!(
-            "json_each(tsql_openjson_raw({})) AS {q_ident}",
-            lowered_args.join(", "),
-        );
         let scope = [
             ("key", SqlType::NVarChar(Some(4000)), false),
             ("value", SqlType::NVarChar(None), true),
             ("type", SqlType::TinyInt, false),
-        ].into_iter().enumerate().map(|(i, (name, sql_type, nullable))| ScopeColumn {
-            qualifier: Some(qual.to_owned()),
-            display_name: name.into(),
-            physical_name: name.into(),
-            sql_type,
-            nullable,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$[{i}]')")),
-        }).collect();
-        Ok((sql, scope))
-    } else {
-        let mut scope = Vec::with_capacity(with_schema.len());
-        for col in with_schema {
-            if col.as_json
-                && !matches!(col.sql_type, SqlType::NVarChar(None) | SqlType::Json)
-            {
-                return Err(SqlError::new(
-                    13618,
-                    16,
-                    1,
-                    "AS JSON option can be specified only for column of nvarchar(max) type in WITH clause.",
-                ));
-            }
-            let jpath = col
-                .path
-                .clone()
-                .unwrap_or_else(|| format!("$.{}", pockettsql_catalog::functions::for_json::quoted(&col.name)));
-            let (path, spec) = (sql_text(&jpath), sql_text(&col.sql_type.serialize_spec()));
-            let as_json_flag = if col.as_json { 1 } else { 0 };
-            let computed_sql = format!(
-                "tsql_openjson_col({q_ident}.\"value\", {path}, {spec}, {as_json_flag})"
-            );
-            scope.push(ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: col.name.clone(),
-                physical_name: col.name.clone(),
-                sql_type: col.sql_type.clone(),
-                nullable: true,
-                is_identity: false,
-                hidden: false,
-                rowguid: false,
-                computed_sql: Some(computed_sql),
-            });
-        }
-        let sql = format!(
-            "json_each(tsql_openjson_iter({})) AS {q_ident}",
-            lowered_args.join(", "),
-        );
-        Ok((sql, scope))
+        ].into_iter().map(|(name, sql_type, nullable)| column(name, name.to_owned(), sql_type, nullable)).collect();
+        return Ok((format!("tsql_openjson({json}, {path}, NULL) AS {q_ident}"), scope));
     }
+    let mut scope = Vec::with_capacity(with_schema.len());
+    let mut columns = Vec::with_capacity(with_schema.len());
+    let mut names = Vec::with_capacity(with_schema.len());
+    let mut semantics = Vec::with_capacity(with_schema.len());
+    for (at, col) in with_schema.iter().enumerate() {
+        let (sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, &col.sql_type).map_err(|error| match &col.sql_type {
+            SqlType::UserDefined(name) if error.number == 2715 =>
+                SqlError::new(2715, 16, 14, format!("Column, parameter, or variable #0: Cannot find data type {name}.")),
+            _ => error,
+        })?;
+        if matches!(sql_type, SqlType::Text | SqlType::NText | SqlType::SqlVariant | SqlType::Image) {
+            return Err(SqlError::new(13614, 16, 1,
+                "TEXT, NTEXT, SQL_VARIANT and IMAGE types cannot be used as column types in OPENJSON function with explicit schema. These types are not supported in WITH clause."));
+        }
+        if sql_type.is_clr() {
+            return Err(SqlError::new(13616, 16, 1,
+                "CLR types cannot be used as column types in OPENJSON function with explicit schema. CLR types are not supported in WITH clause."));
+        }
+        if col.as_json && !matches!(sql_type, SqlType::NVarChar(None) | SqlType::Json) {
+            return Err(SqlError::new(13618, 16, 1,
+                "AS JSON option can be specified only for column of nvarchar(max) type in WITH clause."));
+        }
+        let source = SqlType::NVarChar(Some(4000));
+        let target = match &sql_type {
+            // The server does not fill the text with blanks.
+            SqlType::NChar(size) => SqlType::NVarChar(Some(*size)),
+            other => other.clone(),
+        };
+        columns.push(pockettsql_catalog::functions::JsonColumn {
+            path: col.path.clone().unwrap_or_else(|| format!("$.\"{}\"", col.name)),
+            form: match &sql_type {
+                _ if col.as_json => "json".into(),
+                SqlType::Binary(size) => format!("binary{size}"),
+                SqlType::VarBinary(Some(size)) => format!("binary{size}"),
+                SqlType::VarBinary(None) => "binarymax".into(),
+                SqlType::RowVersion => "binaryrow".into(),
+                _ => String::new(),
+            },
+            target: target.serialize_spec(),
+            source: crate::expr::conversion_source(&source, &target).trim_matches([',', ' ', '\'']).to_owned(),
+        });
+        let collation = match &col.collation {
+            None => None,
+            Some(name) => Some(pockettsql_types::canonical_collation_name(name)
+                .ok_or_else(|| SqlError::new(448, 16, 1, format!("Invalid collation '{name}'.")))?),
+        };
+        names.push(col.name.clone());
+        semantics.push(ProjectionSemantics { collation, ..Default::default() });
+        scope.push(column(&col.name, format!("c{at}"), sql_type, col.nullable));
+    }
+    ctx.record_projection(qual, &names, &semantics);
+    let sql = format!("tsql_openjson({json}, {path}, {}) AS {q_ident}", sql_text(&pockettsql_catalog::functions::json_columns(&columns)));
+    Ok((sql, scope))
 }
 
 

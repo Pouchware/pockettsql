@@ -2078,3 +2078,174 @@ fn json_constructors_escape_the_slash() {
     let mut s = session();
     assert_eq!(run(&mut s, "SELECT JSON_OBJECT('a/b':'x/y'), JSON_ARRAY('x/y')"), r#"{"a\/b":"x\/y"} ["x\/y"]"#);
 }
+
+/// The unexpected character of a JSON text and its position.
+fn unexpected(s: &mut Session, sql: &str) -> String {
+    let message = match s.execute_batch(sql) {
+        Err(e) => e.message.to_string(),
+        Ok(out) => out.into_iter().find_map(|o| if let ExecOutput::Error(e) = o { Some(e.message.to_string()) } else { None }).unwrap_or_default(),
+    };
+    message.split_once("Unexpected character ").map_or(message.clone(), |(_, rest)| rest.trim_end_matches('.').replace(" is found at position", ""))
+}
+
+#[test]
+fn json_errors_name_the_character_where_the_reader_stops() {
+    let mut s = session();
+    for (sql, found) in [
+        (r#"SELECT JSON_QUERY(N'.5','$.n')"#, "'.' 0"),
+        (r#"SELECT JSON_VALUE(N'{"a":"\x"}','$.A')"#, "'\"' 5"),
+        (r#"SELECT JSON_VALUE(N'{"a":1,}','$..a')"#, "'.' 2"),
+        (r#"SELECT JSON_VALUE(N'[','$.b')"#, "'.' 1"),
+        (r#"SELECT JSON_MODIFY(N'{"a"}','$.a',5)"#, "'}' 4"),
+        (r#"SELECT JSON_VALUE(N'{"b":[1,,2],"a":1}','$.a')"#, "',' 8"),
+        (r#"SELECT JSON_VALUE(N'{"a":1]','$.a.b')"#, "']' 6"),
+        (r#"SELECT JSON_MODIFY(N'{"a":"x"y}','strict $.c',0)"#, "'y' 8"),
+        (r#"SELECT JSON_QUERY(N'[1,[2,3],{"a":[]}]','$[last]')"#, "'l' 2"),
+        (r#"SELECT * FROM OPENJSON(N'{"a":1/*c*/}')"#, "'1' 5"),
+    ] {
+        assert_eq!(unexpected(&mut s, sql), found, "{sql}");
+    }
+    // The reader stops at the value, so what follows is not checked.
+    for (sql, rows) in [
+        (r#"SELECT JSON_VALUE(N'{"a":1 "b":2}','$.a')"#, "1"),
+        (r#"SELECT JSON_QUERY(N'{"a":1]','$.a')"#, "NULL"),
+        (r#"SELECT * FROM OPENJSON(N'{"a":[1,2]x','$.a')"#, "0 1 2;1 2 2"),
+        (r#"SELECT JSON_PATH_EXISTS(N'{"a" 1}','$.A')"#, "0"),
+        (r#"SELECT JSON_MODIFY(N'{"a"x}','$[0][0][0]',0)"#, r#"{"a"x}"#),
+    ] {
+        assert_eq!(run(&mut s, sql), rows, "{sql}");
+    }
+}
+
+#[test]
+fn a_constant_json_text_is_checked_before_the_batch_runs() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "IF 1=0 SELECT JSON_QUERY(N'x'+N'y','$.a') ELSE SELECT 5"), "E13609.1");
+    assert_eq!(run(&mut s, "SELECT 1 SELECT JSON_VALUE((SELECT 'x'),'$.a')"), "E13609.1");
+    assert_eq!(run(&mut s, "DECLARE @j nvarchar(9)='x' IF 1=0 SELECT JSON_VALUE(@j,'$.a') ELSE SELECT 5"), "5");
+    assert_eq!(run(&mut s, "DECLARE @n nvarchar(9) BEGIN TRY SELECT JSON_VALUE('{\"a\":1}',@n) END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_STATE() END CATCH").split(';').next_back().unwrap(), "8116 8");
+}
+
+#[test]
+fn openjson_converts_its_columns_like_the_server() {
+    let mut s = session();
+    for (sql, rows) in [
+        (r#"SELECT * FROM OPENJSON('{"a":99999999999}') WITH(a char(3))"#, "999"),
+        (r#"SELECT * FROM OPENJSON('{"a":"POINT(1 1)"}') WITH(a bit)"#, "E245.1"),
+        (r#"SELECT * FROM OPENJSON('{"a":99999999999}') WITH(a binary(4))"#, "E13613.1"),
+        (r#"SELECT * FROM OPENJSON('{"a":"A"}') WITH(a binary(4))"#, "E13612.5"),
+        (r#"SELECT * FROM OPENJSON('{"a":{"b":1}}') WITH(a varchar(max))"#, "NULL"),
+        (r#"SELECT * FROM OPENJSON(N'[1]') WITH()"#, "E102.1"),
+        (r#"SELECT * FROM OPENJSON(N'[]','strict $.r')"#, "E13608.3"),
+        (r#"SELECT * FROM OPENJSON(N'[]','strict $.r') WITH(a int)"#, "E13608.4"),
+        (r#"SELECT TOP 1 value FROM OPENJSON(N'{"r":[]}')"#, "[]"),
+    ] {
+        assert_eq!(run(&mut s, sql), rows, "{sql}");
+    }
+}
+
+#[test]
+fn json_modify_changes_the_text_like_the_server() {
+    let mut s = session();
+    for (sql, rows) in [
+        (r#"SELECT JSON_MODIFY('{"a":[1]}','$.b',CAST(12.5 AS money))"#, "E8116.1"),
+        (r#"SELECT JSON_MODIFY('{"a":[1]}','$.b',CAST(1 AS bit))"#, r#"{"a":[1],"b":true}"#),
+        (r#"SELECT JSON_MODIFY('{"a":[1]}','$.b',CAST(0.1 AS float))"#, r#"{"a":[1],"b":1.000000000000000e-001}"#),
+        (r#"SELECT JSON_MODIFY(N'{"a":{"b":[1,{"c":"d"}]}}','append $.a.b',5)"#, r#"{"a":{"b":[1,{"c":"d"},5]}}"#),
+        (r#"SELECT JSON_MODIFY(N'{"a":1}','$.""','new/')"#, r#"{"a":1,"":"new\/"}"#),
+        (r#"SELECT JSON_MODIFY('{}','append $.b[3]',9),JSON_MODIFY('{}','$[0].a',9)"#, "{} {}"),
+        (r#"SELECT JSON_MODIFY('{}','strict $.c.x',9)"#, "E13608.2"),
+    ] {
+        assert_eq!(run(&mut s, sql), rows, "{sql}");
+    }
+}
+
+#[test]
+fn json_texts_keep_their_mark_where_the_server_does() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t(id int, s nvarchar(50)) INSERT t VALUES(1,'[1]'),(2,'x')");
+    run(&mut s, "CREATE FUNCTION f(@a nvarchar(max)) RETURNS TABLE AS RETURN SELECT JSON_QUERY(@a) x, @a y, JSON_ARRAY(1) z, (SELECT 1 a FOR JSON PATH) w");
+    for (sql, rows) in [
+        ("SELECT * FROM f('[1]') FOR JSON PATH", r#"[{"x":[1],"y":"[1]","z":[1],"w":[{"a":1}]}]"#),
+        ("SELECT JSON_ARRAY(x),JSON_ARRAY(y) FROM f('[1]')", r#"[[1]] ["[1]"]"#),
+        ("SELECT CONVERT(nvarchar(max),JSON_QUERY('[1]')) k FOR JSON PATH", r#"[{"k":"[1]"}]"#),
+        // JSON_QUERY of a short text: every value of the expression is written as JSON.
+        ("SELECT COALESCE(s,JSON_QUERY('[1]')) k FROM t ORDER BY id FOR JSON PATH", r#"[{"k":[1]},{"k":x}]"#),
+        ("SELECT 'z' k UNION ALL SELECT JSON_QUERY('[1]') FOR JSON PATH", r#"[{"k":z},{"k":[1]}]"#),
+        ("SELECT N'z' k UNION ALL SELECT JSON_QUERY('[1]') FOR JSON PATH", r#"[{"k":"z"},{"k":"[1]"}]"#),
+        ("SELECT k FROM (SELECT N'z' k UNION ALL SELECT JSON_QUERY('[1]')) d FOR JSON PATH", r#"[{"k":z},{"k":[1]}]"#),
+        ("SELECT k FROM (SELECT CAST('q' AS nvarchar(4000)) k UNION ALL SELECT JSON_QUERY('[1]')) d FOR JSON PATH", r#"[{"k":"q"},{"k":"[1]"}]"#),
+    ] {
+        assert_eq!(run(&mut s, sql), rows, "{sql}");
+    }
+}
+
+#[test]
+fn json_and_xml_write_a_variant_by_its_base_type() {
+    let mut s = session();
+    for (value, json, array, xml) in [
+        ("CAST(1.5 AS float)", "1.500000000000000e+000", "\"1.500000000000000e+000\"", "1.500000000000000e+000"),
+        ("CAST('2020-01-02T03:04:05' AS datetime)", "\"2020-01-02T03:04:05\"", "\"2020-01-02T03:04:05\"", "2020-01-02T03:04:05"),
+        ("CAST('03:04' AS time(0))", "\"03:04:00\"", "\"03:04:00\"", "03:04:00"),
+        ("CAST(1.5 AS money)", "1.5000", "\"1.5000\"", "1.5000"),
+        ("CAST(1 AS bit)", "true", "\"1\"", "1"),
+        ("0x0102", "\"AQI=\"", "\"AQI=\"", "AQI="),
+        ("'x'", "\"x\"", "\"x\"", "x"),
+    ] {
+        let v = format!("CAST({value} AS sql_variant)");
+        assert_eq!(run(&mut s, &format!("SELECT {v} k,(SELECT {v} z FOR JSON PATH) q FOR JSON PATH")), format!(r#"[{{"k":{json},"q":[{{"z":{json}}}]}}]"#));
+        assert_eq!(run(&mut s, &format!("SELECT JSON_ARRAY({v})")), format!("[{array}]"));
+        assert_eq!(run(&mut s, &format!("SELECT {v} k FOR XML PATH")), format!("<row><k>{xml}</k></row>"));
+    }
+    assert_eq!(run(&mut s, "SELECT JSON_ARRAY(CAST(0x0102 AS image)),(SELECT CAST(0x0102 AS image) z FOR JSON PATH)"), r#"["AQI="] [{"z":"AQI="}]"#);
+}
+
+#[test]
+fn only_a_query_of_its_own_returns_a_document() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t(a int, b nvarchar(max))");
+    for (clause, number) in [("FOR JSON PATH", 13602), ("FOR XML PATH", 6819), ("FOR XML PATH,TYPE", 6819)] {
+        for sql in [
+            format!("SELECT 7 INSERT t(b) SELECT 1 a {clause}"), format!("INSERT nosuch(b) SELECT nosuch {clause}"),
+            format!("SELECT 1 a INTO #z {clause}"), format!("DECLARE c CURSOR FOR SELECT 1 a {clause}"),
+            format!("BEGIN TRY INSERT t(b) SELECT 1 a {clause} END TRY BEGIN CATCH SELECT 1 END CATCH"),
+        ] {
+            assert_eq!(run(&mut s, &sql), format!("E{number}.1"), "{sql}");
+        }
+        assert_eq!(run(&mut s, &format!("DECLARE @x int SELECT @x=1 {clause}")), "E6819.3");
+        for sql in [
+            format!("SELECT (SELECT 1 a UNION SELECT 5 {clause})"), format!("CREATE VIEW v(x) AS SELECT 1 a UNION SELECT 5 {clause}"),
+            format!("SELECT * FROM (SELECT 1 a EXCEPT SELECT 5 {clause}) d(x)"),
+        ] {
+            assert_eq!(run(&mut s, &sql), "E1086.1", "{sql}");
+        }
+    }
+    assert_eq!(run(&mut s, "INSERT t(b) VALUES((SELECT 1 a FOR JSON PATH)) SELECT b FROM t"), r#"[{"a":1}]"#);
+}
+
+#[test]
+fn the_types_json_and_vector_come_with_a_later_version() {
+    let mut s = session();
+    for (sql, error) in [
+        ("DECLARE @x json='1' SELECT 1", "E2715.3"), ("CREATE TABLE q(a int, b json)", "E2715.6"), ("SELECT CAST('1' AS json)", "E243.1"),
+        ("DECLARE @x vector(3)", "E2715.3"), ("CREATE TABLE q(a vector(3))", "E2715.6"), ("CREATE PROC p @a json AS SELECT 1", "E2715.3"),
+        ("DECLARE @x foo(3,2)", "E2715.3"), ("SELECT CAST(1 AS foo(3))", "E243.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+    run(&mut s, "CREATE TYPE json FROM int");
+    assert_eq!(run(&mut s, "DECLARE @x json=5 SELECT @x+1"), "6");
+    assert_eq!(run(&mut s, "DECLARE @x json(3)"), "E2716.3");
+}
+
+#[test]
+fn an_aggregate_in_a_subquery_groups_the_query_that_has_its_columns() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t(id int, g int) INSERT t VALUES(1,1),(2,1),(3,2)");
+    for value in ["(SELECT MAX(t.id))", "1+(SELECT MAX(t.id))", "(SELECT MAX(t.id)+1)", "(SELECT (SELECT MAX(t.id)))", "(SELECT MAX(t.id) FROM (VALUES(1)) v(x))"] {
+        assert_eq!(run(&mut s, &format!("SELECT {value} q FROM t ORDER BY id")), "E8127.1", "{value}");
+        assert_eq!(run(&mut s, &format!("SELECT {value} q, t.id FROM t")), "E8120.1", "{value}");
+        assert_eq!(run(&mut s, &format!("SELECT t.id FROM t ORDER BY {value}")), "E8120.1", "{value}");
+    }
+    assert_eq!(run(&mut s, "SELECT 1+(SELECT MAX(t.id)) q FROM t"), "4");
+}

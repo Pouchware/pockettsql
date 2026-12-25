@@ -16,6 +16,7 @@ mod ddl;
 mod dml;
 mod expr;
 mod indexes;
+mod json;
 mod recovery;
 mod select;
 mod statement_end;
@@ -1461,13 +1462,34 @@ impl<'a> Parser<'a> {
         self.parse_sql_type_or_alias_with_default_len(1)
     }
 
+    /// A size after the name of a type that is not one of the system. None is another text in parentheses.
+    pub(super) fn skip_type_size(&mut self) -> Option<bool> {
+        if !self.check_tok(&TokenKind::LParen) {
+            return Some(false);
+        }
+        let number = |p: &Self, at: usize| matches!(p.peek_n(at), Some(Token { kind: TokenKind::IntLit(_), .. }));
+        let length = if self.check_kw_at(1, "MAX") || number(self, 1) && self.check_tok_at(2, &TokenKind::RParen) {
+            3
+        } else if number(self, 1) && self.check_tok_at(2, &TokenKind::Comma) && number(self, 3) {
+            5
+        } else {
+            return None;
+        };
+        if !self.check_tok_at(length - 1, &TokenKind::RParen) {
+            return None;
+        }
+        self.pos += length;
+        Some(true)
+    }
+
     fn parse_sql_type_or_alias_with_default_len(
         &mut self,
         default_len: u16,
     ) -> Result<SqlType, SqlError> {
         if self.check_tok_at(1, &TokenKind::Dot) && !self.check_kw("SYS") {
             let obj = self.parse_object_name()?;
-            return Ok(SqlType::UserDefined(Box::new(obj.display())));
+            let sized = self.skip_type_size().unwrap_or(false);
+            return Ok(SqlType::UserDefined(Box::new(obj.display() + if sized { "(" } else { "" })));
         }
         let saved = self.pos;
         match self.parse_sql_type_with_default_len(default_len) {
@@ -1475,9 +1497,17 @@ impl<'a> Parser<'a> {
             Err(error) if is_type_size_error(&error) => Err(error),
             Err(orig_err) => {
                 self.pos = saved;
-                if let Ok(obj) = self.parse_object_name()
-                    && !self.check_tok(&TokenKind::LParen)
-                {
+                if let Ok(obj) = self.parse_object_name() {
+                    let sized = match self.skip_type_size() {
+                        Some(sized) => sized,
+                        None => {
+                            self.pos = saved;
+                            return Err(orig_err);
+                        }
+                    };
+                    if sized {
+                        return Ok(SqlType::UserDefined(Box::new(obj.display() + "(")));
+                    }
                     return Ok(SqlType::UserDefined(Box::new(obj.display())));
                 }
                 self.pos = saved;
@@ -1560,7 +1590,7 @@ impl<'a> Parser<'a> {
                         _ => SqlType::Float,
                     }
                 }
-                "VECTOR" => {
+                "VECTOR" if pockettsql_types::version::has_json_type() => {
                     let dims = self.parse_u16()?;
                     if dims == 0 || dims > 1998 {
                         return Err(self.syntax_err("VECTOR dimensions must be between 1 and 1998."));
@@ -1645,7 +1675,7 @@ fn plain_type(upper: &str, default_len: u16) -> Option<SqlType> {
         "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
         "NTEXT" => SqlType::NText,
         "XML" => SqlType::Xml,
-        "JSON" => SqlType::Json,
+        "JSON" if pockettsql_types::version::has_json_type() => SqlType::Json,
         "HIERARCHYID" => SqlType::HierarchyId,
         "SQL_VARIANT" => SqlType::SqlVariant,
         "GEOMETRY" => SqlType::Geometry,

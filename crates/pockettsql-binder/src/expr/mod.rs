@@ -551,15 +551,31 @@ pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
     conversion_hint(source, target).to_owned()
 }
 
-/// JSON_OBJECT and JSON_ARRAY write a node as an empty XML element.
-fn json_value(value: BoundExpr) -> String {
-    if let Some(geography) = pockettsql_types::spatial::is_geography(&value.sql_type) {
-        return format!("tsql_spatial_element({}, {})", u8::from(geography), value.sql);
+/// A value as JSON text, for JSON_OBJECT, JSON_ARRAY and JSON_MODIFY.
+pub(crate) fn json_cell(value: &BoundExpr, raw: bool) -> String {
+    if value.sql_type == SqlType::Null {
+        return "NULL".into();
     }
-    if value.sql_type == SqlType::HierarchyId {
-        return format!("CASE WHEN ({}) IS NOT NULL THEN '{}' END", value.sql, pockettsql_types::hierarchy::JSON_ELEMENT);
-    }
-    value.sql
+    let (sql, ty) = if let Some(geography) = pockettsql_types::spatial::is_geography(&value.sql_type) {
+        // The server writes a CLR value as an empty XML element.
+        (format!("tsql_spatial_element({}, {})", u8::from(geography), value.sql), SqlType::NVarChar(None))
+    } else if value.sql_type == SqlType::HierarchyId {
+        (format!("CASE WHEN ({}) IS NOT NULL THEN '{}' END", value.sql, pockettsql_types::hierarchy::JSON_ELEMENT), SqlType::NVarChar(None))
+    } else {
+        (value.sql.clone(), value.sql_type.clone())
+    };
+    format!("tsql_json_cell({sql}, '{}', {})", ty.serialize_spec(), u8::from(raw))
+}
+
+fn json_member(value: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<String, SqlError> {
+    let bound = lower_expr(value, ctx, scope)?;
+    let mark = crate::binder::json_mark(value, &bound.sql_type, true, ctx, scope);
+    Ok(json_cell(&bound, mark != crate::binder::JsonMark::None))
+}
+
+/// The type of JSON_OBJECT and JSON_ARRAY.
+fn json_type(ctx: &BindContext<'_>) -> SqlType {
+    if ctx.vars.compat_level() >= 170 { SqlType::Json } else { SqlType::NVarChar(None) }
 }
 
 fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
@@ -660,6 +676,8 @@ pub(crate) fn pack_variant(ctx: &mut BindContext<'_>, ty: &SqlType, sql: &str, e
 /// CAST takes only the types of the system.
 pub fn unknown_cast_type(ty: &SqlType, conn: &rusqlite::Connection) -> Option<SqlError> {
     let SqlType::UserDefined(name) = ty else { return None };
+    let name = pockettsql_types::without_size(name);
+    let ty = &SqlType::UserDefined(Box::new(name.to_owned()));
     let known = pockettsql_catalog::resolve_sql_type_alias(conn, ty).is_ok();
     Some(SqlError::new(243, 16, if known { 2 } else { 1 }, format!("Type {name} is not a defined system type.")))
 }
@@ -1323,19 +1341,15 @@ fn lower_value(
             pairs,
             absent_on_null,
         } => {
-            let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
-            for (k, v) in pairs {
-                fn_args.push(lower_expr(k, ctx, scope)?.sql);
-                let v_be = lower_expr(v, ctx, scope)?;
-                let is_raw = matches!(v_be.sql_type, SqlType::Json)
-                    || matches!(v, Expr::JsonObject { .. } | Expr::JsonArray { .. })
-                    || matches!(v, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
-                fn_args.push(json_value(v_be));
-                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
+            let mut fn_args = vec![u8::from(*absent_on_null).to_string()];
+            for (key, value) in pairs {
+                let key = lower_expr(key, ctx, scope)?;
+                fn_args.push(json_cell(&key, false));
+                fn_args.push(json_member(value, ctx, scope)?);
             }
             Ok(BoundExpr {
-                sql: format!("tsql_json_object_typed({})", fn_args.join(", ")),
-                sql_type: SqlType::Json,
+                sql: format!("tsql_json_members({})", fn_args.join(", ")),
+                sql_type: json_type(ctx),
                 nullable: true,
             })
         }
@@ -1343,18 +1357,13 @@ fn lower_value(
             items,
             absent_on_null,
         } => {
-            let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
+            let mut fn_args = vec![u8::from(*absent_on_null).to_string()];
             for item in items {
-                let b = lower_expr(item, ctx, scope)?;
-                let is_raw = matches!(b.sql_type, SqlType::Json)
-                    || matches!(item, Expr::JsonObject { .. } | Expr::JsonArray { .. })
-                    || matches!(item, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
-                fn_args.push(json_value(b));
-                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
+                fn_args.push(json_member(item, ctx, scope)?);
             }
             Ok(BoundExpr {
-                sql: format!("tsql_json_array_typed({})", fn_args.join(", ")),
-                sql_type: SqlType::Json,
+                sql: format!("tsql_json_items({})", fn_args.join(", ")),
+                sql_type: json_type(ctx),
                 nullable: true,
             })
         }
@@ -1364,12 +1373,7 @@ fn lower_value(
             absent_on_null,
         } => {
             if ctx.vars.compat_level() < 170 {
-                return Err(SqlError::new(
-                    195,
-                    15,
-                    10,
-                    "'JSON_OBJECTAGG' is not a recognized built-in function name.",
-                ));
+                return Err(SqlError::new(102, 15, 10, "Incorrect syntax near 'JSON_OBJECTAGG'."));
             }
             let bk = lower_expr(key, ctx, scope)?;
             let bv = lower_expr(value, ctx, scope)?;
@@ -1629,13 +1633,10 @@ fn lower_value(
         }
         Expr::Subquery(sq) => {
             if let Some(fx) = &sq.for_xml {
-                ctx.last_subquery_is_raw_json = false;
                 return crate::binder::lower_for_xml_scalar(sq, fx, ctx, scope);
             }
             if let Some(fj) = &sq.for_json {
-                let res = crate::binder::lower_for_json_scalar(sq, fj, ctx, scope)?;
-                ctx.last_subquery_is_raw_json = !fj.without_array_wrapper;
-                return Ok(res);
+                return crate::binder::lower_for_json_scalar(sq, fj, ctx, scope);
             }
             let sub = lower_correlated_subquery(sq, ctx, scope)?;
             let [column] = sub.columns.as_slice() else {
@@ -1645,7 +1646,6 @@ fn lower_value(
                 ));
             };
             ctx.last_subquery = sub.projection_semantics.first().copied().unwrap_or_default();
-            ctx.last_subquery_is_raw_json = sub.projection_semantics.first().is_some_and(|info| info.raw_json);
             // SQLite scalar subqueries silently discard every row after the first.
             // Inspect at most two rows of the completed relation in one pass.
             // COUNT(*) includes NULLs. The bare value is read only for a singleton.

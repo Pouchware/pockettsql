@@ -1014,16 +1014,8 @@ and [escaping rules](https://learn.microsoft.com/en-us/sql/relational-databases/
 as hypotheses for the live comparison. Check Base64 slash escaping, AUTO
 grouping, temporal formats, MONEY, raw fragment detection and empty sets.
 
-JSON_VALUE, JSON_QUERY, OPENJSON and JSON_MODIFY share path parsing.
-Validate the full path even after a lookup miss. Read borrowed raw spans
-to preserve repeated properties, exponent spelling and fractional zeros.
-JSON_VALUE checks its 4,000 UTF-16 unit limit separately from OPENJSON.
-OPENJSON sends raw text through SQLite to avoid coercion to REAL.
-JSON_MODIFY replaces a selected span. Removing a property rebuilds its
-parent, preserving other values and their multiplicity. Revisit partial
-document validation, nesting limits, extended 2025 path grammar, strict
-append and scalar OPENJSON errors, array insertion and JSON aggregate
-precision. Full fidelity for these paths remains unverified.
+The section "JSON" at the end of this document has the rules of the JSON
+functions, of `OPENJSON` and of broken texts and paths.
 
 Local SqlClient seeds 2999, 5077 and 8731 cover 72 RPC datasets across
 three APPLY shapes. Seeds 2063, 6841 and 11719 cover 72 nested documents
@@ -5674,8 +5666,7 @@ depends on the order of the additions (1); an error that the server reports twic
   removes it.
 - `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
 
-Known differences: JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
-and not 2.
+Known difference: `ROUND` of a decimal that overflows has state 8 and not 2.
 
 ## Constants of a statement
 
@@ -6168,6 +6159,45 @@ Known differences, all of them in computed coordinates and measures:
   553706.633960462 here, and Vincenty's formula gives 553706.633946.
 - `STBuffer` has other vertices, and a hole that `ReorientObject` turns, the
   parts of `MakeValid` and the arcs of `STBoundary` can start at another point.
+
+## JSON
+
+Measured with SQL Server 2022, about 12,500 answers: the functions, the
+constructors, `OPENJSON`, `FOR JSON`, broken texts and broken paths.
+
+- The reader goes through the text only as far as it needs to. Error 13609
+  names the character where it stops and the position. It says `.` at the end
+  of the text. What follows the value that the path names is not checked, so
+  `JSON_VALUE('{"a":1 "b":2}','$.a')` is 1.
+- A JSON text and a path that are constants are checked before the batch runs,
+  also in a branch that does not run. With a variable, the error comes from the
+  statement, after its columns, and `CATCH` can handle it.
+- `FOR JSON` and the JSON functions write the result of a JSON function as
+  JSON. The server keeps that mark through few expressions. The mark of
+  `JSON_QUERY` over a text without `max` belongs to its type, so every value of
+  a `CASE`, `COALESCE` or `UNION` with it is written without quotes, also `x`.
+- `OPENJSON … WITH` converts every column of each row that is read, also a
+  column that the query does not name. Errors of base64 are 13612 and 13613.
+- A `sql_variant` is written by its base type. `FOR JSON` writes a number, and
+  the constructors write it as a string.
+- `INSERT … SELECT`, `SELECT … INTO` and cursors refuse `FOR JSON` (13602) and
+  `FOR XML` (6819), an assignment refuses both with 6819 state 3, and a query
+  with a set operator inside another one gives 1086. The whole batch does not run.
+  Earlier versions ignored the clause and wrote the rows.
+- The types `json` and `vector` are unknown before SQL Server 2025 (2715, 243).
+  Only a server with `--sql-version 2025` or Azure SQL has them.
+
+- Errors that a statement finds in a JSON text or path (13607 to 13609, 13611
+  to 13613, 13621 to 13625, 13638) doom the transaction.
+
+Known differences:
+
+- The rows of a `UNION` without `ALL` can have another order, for example
+  `[{"k":[1]},{}]` there and `[{},{"k":[1]}]` here. The query has no `ORDER BY`.
+- `SELECT @x=1 FOR XML RAW` gives 6809 on the server, because the column has no
+  name, and 6819 here.
+- `((SELECT 1) UNION (SELECT 2) FOR JSON PATH)` is 156 near `FOR` there. Here
+  it is 156 near `UNION`, followed by 102.
 
 ## Triggers that call each other
 

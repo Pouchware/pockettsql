@@ -33,6 +33,8 @@ pub use sequences::SequenceState;
 mod date_input;
 mod datetime;
 mod json_path;
+mod json_rows;
+pub use json_rows::{JsonColumn, json_columns};
 mod json_vector;
 pub use json_vector::base64_encode_bytes;
 mod series;
@@ -316,6 +318,20 @@ pub fn register_sqlite_extensions(
 }
 
 type KeyComparison = fn(&str, &str) -> std::cmp::Ordering;
+
+/// A value in FOR XML.
+pub fn xml_text(value: &SqlValue, ty: &SqlType) -> Result<Option<String>, pockettsql_types::SqlError> {
+    Ok(Some(match value {
+        SqlValue::Null => return Ok(None),
+        SqlValue::Variant { base_type, value } => return xml_text(value, base_type),
+        SqlValue::Binary(bytes) if ty.is_clr() => pockettsql_types::clr::to_text(ty, bytes)?,
+        SqlValue::Binary(bytes) => base64_encode_bytes(bytes, false),
+        SqlValue::String(text) => text.clone(),
+        _ if ty.is_datetime() || matches!(ty, SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) =>
+            pockettsql_types::text::serialized(value, ty)?,
+        _ => value.to_display_string(),
+    }))
+}
 
 /// SQLite asks for every other collation by name.
 fn needed_collation(conn: &Connection, name: &str) -> rusqlite::Result<()> {

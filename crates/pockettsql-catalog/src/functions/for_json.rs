@@ -100,6 +100,10 @@ impl Document<'_> {
 }
 
 impl Cell {
+    pub(super) fn into_text(self) -> String {
+        self.0
+    }
+
     pub fn from_sql(value: &SqlValue, ty: &SqlType, raw: bool) -> Result<Self, SqlError> {
         Ok(match value {
             SqlValue::Null => Self("null".into()),
@@ -111,9 +115,12 @@ impl Cell {
                 return Err(SqlError::arithmetic_overflow("float"));
             }
             SqlValue::Real(_) | SqlValue::Float(_) => Self(pockettsql_types::text::serialized(value, ty)?),
+            // The engine and the stored form of a variant give a time as text.
+            SqlValue::String(s) if ty.is_datetime() => Self(quoted(s)),
             _ if ty.is_datetime() => {
                 Self(quoted(&pockettsql_types::text::serialized(value, ty)?))
             }
+            SqlValue::Variant { base_type, value } => Self::from_sql(value, base_type, false)?,
             SqlValue::TinyInt(_)
             | SqlValue::SmallInt(_)
             | SqlValue::Int(_)
@@ -123,9 +130,20 @@ impl Cell {
             SqlValue::Binary(bytes) => {
                 Self(serde_json::Value::String(base64_encode_bytes(bytes, false)).to_string())
             }
-            SqlValue::String(s) if raw => Self::fragment(s),
+            SqlValue::String(s) if raw => Self(s.clone()),
             SqlValue::String(s) => Self(quoted(s)),
             _ => Self(quoted(&value.to_display_string())),
+        })
+    }
+
+    /// A JSON function writes the numbers of a variant as strings.
+    pub(super) fn of_variant(value: &SqlValue, ty: &SqlType) -> Result<Self, SqlError> {
+        let cell = Self::from_sql(value, ty, false)?;
+        Ok(match value {
+            SqlValue::Null => cell,
+            SqlValue::Bit(b) => Self(quoted(&u8::from(*b).to_string())),
+            _ if cell.0.starts_with('"') => cell,
+            _ => Self(quoted(&cell.0)),
         })
     }
 
@@ -133,7 +151,7 @@ impl Cell {
         use serde_json::Value;
         Ok(match value {
             Value::Null => Self("null".into()),
-            Value::String(s) if kind == "json" => Self::fragment(&s),
+            Value::String(s) if kind == "json" => Self(s),
             Value::String(s) if kind == "decimal" => Self(
                 SqlDecimal::parse(&s)
                     .map_err(|e| e.to_string())?
@@ -149,14 +167,6 @@ impl Cell {
             Value::String(s) if kind != "binary" => Self(quoted(&s)),
             other => Self(other.to_string()),
         })
-    }
-
-    fn fragment(s: &str) -> Self {
-        if serde_json::from_str::<serde_json::Value>(s).is_ok() {
-            Self(s.to_owned())
-        } else {
-            Self(quoted(s))
-        }
     }
 }
 

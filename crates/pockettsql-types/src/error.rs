@@ -105,6 +105,8 @@ impl SqlError {
     /// outside the procedure or batch of the statement.
     pub fn is_local_compile_error(&self) -> bool {
         !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow)
+            // The path of a JSON function is wrong when the statement starts.
+            && !(self.number == 8116 && matches!(self.state, 8 | 9))
             && matches!(self.number,
                 102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 1038 | 2705 | 2715 | 2744 | 2749
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8147 | 8155 | 8156 | 8168 | 10733)

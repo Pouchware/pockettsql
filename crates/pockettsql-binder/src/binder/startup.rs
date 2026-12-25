@@ -607,7 +607,7 @@ fn literal(e: &Expr) -> Option<Literal> {
 }
 
 /// The value of a condition without columns, where false also means unknown.
-fn truth(e: &Expr) -> Option<bool> {
+pub(super) fn truth(e: &Expr) -> Option<bool> {
     match e {
         Expr::BinaryOp { op: BinaryOp::And, left, right } => match (truth(left), truth(right)) {
             (Some(false), _) | (_, Some(false)) => Some(false),

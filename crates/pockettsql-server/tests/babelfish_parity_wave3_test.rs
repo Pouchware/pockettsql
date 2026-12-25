@@ -590,6 +590,7 @@ fn wave3_v073_analytics_2025_xml_tablesample_openrowset_exec_at_udf() {
         bulk_dir: Some(bulk_dir.clone()),
         backup_dir: None,
     });
+    instance.set_sql_version(pockettsql_types::SqlServerVersion::Sql2025);
     let engine = Engine::new(Arc::clone(&instance));
     let mut sess = engine.open_session("master", "sa").unwrap();
     sess.execute_batch(

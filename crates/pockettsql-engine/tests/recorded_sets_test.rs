@@ -114,3 +114,50 @@ fn recursive_triggers() {
 fn rows_that_exchange_their_keys() {
     replay(include_str!("recorded/swapped_keys.jsonl"));
 }
+
+#[test]
+fn columns_that_wait_for_the_order() {
+    replay(include_str!("recorded/late_columns.jsonl"));
+}
+
+#[test]
+fn cursors() {
+    replay(include_str!("recorded/cursors.jsonl"));
+}
+
+#[test]
+fn errors_inside_functions() {
+    replay(include_str!("recorded/function_errors.jsonl"));
+}
+
+#[test]
+fn views_over_missing_or_changed_tables() {
+    replay(include_str!("recorded/broken_views.jsonl"));
+}
+
+#[test]
+fn conditions_known_before_the_statement_runs() {
+    replay(include_str!("recorded/constant_conditions.jsonl"));
+}
+
+#[test]
+fn constants_of_two_types() {
+    replay(include_str!("recorded/constant_values.jsonl"));
+}
+
+#[test]
+fn constants_in_a_case_sensitive_database() {
+    let engine = pockettsql_engine::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch("CREATE DATABASE cs COLLATE Latin1_General_CS_AS").unwrap();
+    session.execute_batch("USE cs; CREATE TABLE t(a int); INSERT t VALUES(1),(2)").unwrap();
+    // The rows of SQL Server 2022.
+    for (condition, rows) in [("'a'='A'", 0), ("a=1 OR 'a'='A'", 1), ("a=1 OR 'a' IN ('A','B')", 1), ("NOT ('a'='A')", 2), ("'a' IS DISTINCT FROM 'A'", 2)] {
+        let out = session.execute_batch(&format!("SELECT a FROM t WHERE {condition}")).unwrap();
+        let found = out.iter().find_map(|o| match o {
+            pockettsql_types::ExecOutput::ResultSet(set) => Some(set.rows.len()),
+            _ => None,
+        });
+        assert_eq!(found, Some(rows), "{condition}");
+    }
+}

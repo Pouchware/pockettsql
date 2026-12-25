@@ -1071,6 +1071,7 @@ impl Session {
                         self.exec_scalar_udf_as_proc(
                             &fn_mod.definition,
                             fn_mod.object_id,
+                            &call.proc_name,
                             &call.params,
                             &mut outputs,
                         )?;
@@ -1253,10 +1254,12 @@ impl Session {
         let mut rpc_params = Vec::with_capacity(exec_stmt.args.len());
         let mut caller_var_refs: Vec<(usize, String)> = Vec::new();
         let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
+        let mut cursor_arguments = Vec::new();
         for (idx, arg) in exec_stmt.args.iter().enumerate() {
             if let Expr::Var(v) = &arg.value {
                 let vkey = v.name_key();
                 if self.cursor_vars.contains_key(&vkey) {
+                    cursor_arguments.push((idx, vkey.clone()));
                     if arg.is_output {
                         cursor_out_targets.push((
                             arg.name.as_ref().map(|n| n.trim_start_matches('@').name_key()),
@@ -1350,6 +1353,7 @@ impl Session {
         let parent_base = self.transaction_trace.as_mut().map(|trace| {
             std::mem::replace(&mut trace.base, trace.position)
         });
+        self.cursor_arguments = if levels == 2 { cursor_arguments } else { Vec::new() };
         self.nestlevel += levels;
         let rpc_res = self.execute_rpc_into(
             RpcCall {
@@ -1530,6 +1534,7 @@ impl Session {
 
     fn run_parsed_rpc(&mut self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>, stmt_sql: String, parsed: &ParsedBatchEntry) -> Result<(), SqlError> {
         let start = outputs.len();
+        let cursor_arguments = std::mem::take(&mut self.cursor_arguments);
         let batches = &parsed.batches;
         let has_write = parsed.has_write;
         if has_write
@@ -1555,6 +1560,8 @@ impl Session {
         let mut decl_inits: Vec<String> = Vec::new();
         let mut table_params: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
+        // The cursor variables of the text and the ones of the caller that they stand for.
+        let mut cursor_params: Vec<(String, String, bool)> = Vec::new();
 
         let pdef_str = params.get(1).filter(|p| !p.value.is_null())
             .map(|p| p.value.to_display_string()).unwrap_or_default();
@@ -1576,6 +1583,21 @@ impl Session {
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {
                 bindings.check_direction(i, arguments, &d.orig_name, d.is_output)?;
+                if d.is_cursor {
+                    if bindings.position(i).is_none() {
+                        return Err(d.missing_argument(pdef_trimmed, &stmt_sql));
+                    }
+                    let given = bindings.position(i).and_then(|pos| cursor_arguments.iter().find(|(at, _)| *at == pos + 2));
+                    if let Some((at, variable)) = given {
+                        let is_output = params[*at].is_output;
+                        if is_output && matches!(self.cursor_vars.get(variable), Some(Some(_))) {
+                            return Err(SqlError::new(16951, 16, 1, format!(
+                                "The variable '@{variable}' cannot be used as a parameter because a CURSOR OUTPUT parameter must not have a cursor allocated to it before execution of the procedure.")));
+                        }
+                        cursor_params.push((d.name_lower.to_string(), variable.clone(), is_output));
+                    }
+                    continue;
+                }
                 if let Some(table_type) = self.table_type_name(&d.sql_type)? {
                     let provided = bindings.given(i, arguments);
                     if needs_wal_sql {
@@ -1649,6 +1671,11 @@ impl Session {
         } else { replay_sql };
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let own_cursors = cursor_params.iter().map(|(name, variable, is_output)| {
+            let cursor = if *is_output { None } else { self.cursor_vars.get_mut(variable).and_then(Option::take) };
+            (name.clone(), cursor)
+        }).collect();
+        let cursors = self.enter_cursor_scope(own_cursors);
         let caller = self.module_name.take();
         let module_schema = self.module_schema.take();
         let saved_scope_id = self.scope_identity.take();
@@ -1692,6 +1719,16 @@ impl Session {
         self.ownership_chain_schema = saved_chain;
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
+        let names: Vec<String> = cursor_params.iter().map(|(name, ..)| name.clone()).collect();
+        let mut returned = self.leave_cursor_scope(cursors, &names);
+        if !cursor_params.is_empty() {
+            for (name, variable, _) in cursor_params {
+                if let Some(cursor) = returned.remove(&name) {
+                    self.cursor_vars.insert(variable, cursor);
+                }
+            }
+            self.sync_cursor_status();
+        }
         self.module_name = caller;
         self.module_schema = module_schema;
 

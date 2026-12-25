@@ -29,9 +29,11 @@ mod describe;
 mod dml;
 mod change_tracking;
 mod from;
+pub(crate) use from::one_value;
 pub use from::{function_arguments, is_value_rowset};
 pub(crate) mod group_windows;
 mod indexed_views;
+mod late;
 mod management_functions;
 mod module_names;
 mod natural_order;
@@ -48,6 +50,8 @@ mod select;
 pub(crate) mod startup;
 mod unread;
 pub(crate) use grouping::is_folded;
+pub use grouping::is_settled;
+pub use startup::truth;
 mod json_mark;
 pub use json_mark::JsonMark;
 pub(crate) use json_mark::{SetMark, json_mark};
@@ -405,6 +409,21 @@ pub struct BindContext<'a> {
     /// The source that gets the select list of the next query. A column that
     /// nothing reads from it is not computed.
     pub(crate) applied: Option<String>,
+    /// The next query sorts its rows.
+    pub(crate) takes_sorted: bool,
+    /// In such a query, how to read the columns of an APPLY with one row, and
+    /// their expressions, which can wait until the rows are sorted.
+    pub(crate) late: Option<Vec<(String, String)>>,
+    /// The columns that the query computes after it has sorted its rows.
+    computed_late: Option<late::Late>,
+    /// The query around the next one sorts its rows. The next one gives it the
+    /// data of its computed columns in `inputs`.
+    pub(crate) gives_inputs: bool,
+    /// The scalar functions whose bodies the binder is reading.
+    pub(crate) inlined: Vec<String>,
+    inputs: Option<late::Late>,
+    /// The data of such columns by name, and whether it is known not to be a text.
+    plain_inputs: std::collections::BTreeMap<String, bool>,
     pub(crate) limit_levels: Vec<usize>,
     /// Columns that a subquery of the select list or HAVING cannot read.
     pub(crate) ungrouped: Vec<grouping::Ungrouped>,
@@ -499,6 +518,13 @@ impl<'a> BindContext<'a> {
             outer_clauses: Vec::new(),
             applies: false,
             applied: None,
+            takes_sorted: false,
+            late: None,
+            computed_late: None,
+            gives_inputs: false,
+            plain_inputs: Default::default(),
+            inlined: Vec::new(),
+            inputs: None,
             limit_levels: Vec::new(),
             ungrouped: Vec::new(),
             table_aliases: Vec::new(),

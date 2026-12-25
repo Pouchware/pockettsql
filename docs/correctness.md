@@ -4644,13 +4644,19 @@ Measured on SQL Server 2022 and 2025. A cursor follows its tables:
   list or an order without an index keep the rows of `OPEN` and read their present values. A
   deleted row gives `@@FETCH_STATUS` -2. Without a unique key the cursor is static.
 - `STATIC`, `DISTINCT`, grouping, windows and `UNION` keep the rows and values of `OPEN`.
+- `FETCH` without `INTO` adds the hidden column `ROWSTAT`, which is 1, or 2 for a deleted row. After
+  the last row it sends the columns without a row. The tables and keys of the columns, which the
+  server also names for the client, are not sent.
+- A failed `FETCH` sets `@@FETCH_STATUS` to -1.
+- A local cursor is not visible in a procedure, a trigger, `EXEC('...')` or `sp_executesql`, and ends
+  with the code that declares it. `sp_executesql` takes `@c CURSOR` and `@c CURSOR OUTPUT` (16951).
 - The values of variables are the ones at `DECLARE`.
 - A cursor is forward-only unless it is `SCROLL`, `STATIC`, `KEYSET` or `DYNAMIC` (16911, 16925).
 - `UPDATE` and `DELETE` accept `WHERE CURRENT OF` (16917, 16929, 16931, 16932, 16933, 16947).
 
 Known differences: a cursor over a view, a common table expression or a derived table is static and
 read-only here, and dynamic on the server. A `FAST_FORWARD` cursor with `DISTINCT` is static here.
-`FETCH` without `INTO` does not return the column `ROWSTAT`. When the current row is deleted, a new
+When the current row is deleted, a new
 row with a lower key in the same step is read next. A dynamic cursor over more than 100 rows
 notices a passed row that an `UPDATE` moves ahead only when a new row arrives. Rows of a heap come
 in the order of their insertion, not of the free space in its pages.
@@ -6066,11 +6072,15 @@ Measured on SQL Server 2022 (set q128).
   reports either 515 or 547 on the server. The same rows give another error if
   only ON or WHEN NOT MATCHED BY SOURCE changes, so this depends on the plan.
   PocketTSQL reports 515. In both cases nothing is stored.
-- A scalar function whose body names an object that does not exist: a view or
-  function that calls it can be created, and the error (208 or 4121) comes when
-  the function runs (set q130). The server can also send this error while it
-  prepares the query and still send the rows. PocketTSQL sends no error if the
-  function never runs, and only the error if it does.
+- A scalar function whose body names an object or column that does not exist: the
+  function can be created, and error 208, 207 or 4121 comes when it runs. `TRY` in
+  the calling batch catches it, `XACT_STATE()` is 1 and the batch continues. If the
+  server can inline the body, it also sends the error once before the columns, and
+  `TRY` does not catch that copy. `CREATE FUNCTION f(@n int) RETURNS int AS BEGIN
+  DECLARE @r int SELECT @r=a FROM nosuch RETURN @r END` and then `SELECT dbo.f(1)`
+  gives 208, the columns and 208 again. With `WHILE`, a table variable or a cursor
+  in the body the copy does not come. PocketTSQL sends only the error of the call.
+  This is the difference in 78 of 560 recorded answers. Six others differ.
 - A group of texts that differ only in case shows one of them. Which one can
   change from run to run in PocketTSQL, and SQL Server does not define it.
 
@@ -6091,11 +6101,28 @@ finished statement does not read, also in a query with TOP, GROUP BY or UNION
 ALL inside the APPLY, and in the source of a write. The star of
 `EXISTS (SELECT * ...)` reads no column, and needs no table.
 
+The columns of an APPLY that has no `FROM` are computed where the statement
+reads them, so a row that `WHERE` removes gives no error:
+`SELECT a.i, c.v FROM a CROSS APPLY (SELECT 1/a.n v) c WHERE a.n<>0`.
+
+SQL Server also computes the select list after `ORDER BY`, `TOP`, `OFFSET` and
+`SET ROWCOUNT` if the keys of the order are plain columns. `SELECT TOP 2 i, 1/n
+FROM a ORDER BY n DESC` gives two rows although a later row has `n` 0, and
+without `TOP` the rows before that one come before the error. The binder
+(`binder/late.rs`) puts such expressions in a query around the sorted one. This
+holds for `WITH TIES`, `PERCENT`, views, derived tables, inline functions,
+`INSERT ... SELECT` and cursors. A key that is computed, `DISTINCT` and `GROUP
+BY` compute the expression for every row. About 410 recorded answers cover
+these rules (`late_columns.jsonl`).
+
 These differences are left, and need an expression that fails for some row:
 
-- A filter on a column of the APPLY does not come before the other columns that
-  the statement reads: `SELECT q.v ... CROSS APPLY (SELECT id, 10/x v ...) q
-  WHERE q.id<>2` divides by zero here if row 2 has `x` 0.
+- With a `WHERE` clause the server decides by the number of rows that it
+  expects. For a table with 5 rows and one zero, `SELECT TOP 2 i, 1/n FROM a
+  WHERE k<99 ORDER BY n DESC` gives rows, and the same query with `k<9`, `i>0`
+  or without `TOP` gives 8134. Here the expression always waits.
+- An APPLY with `FROM` or `UNION ALL` computes its columns before the order
+  here. In the server this depends on the plan of the join.
 - `COUNT(*)` of a CTE, a derived table with DISTINCT, and an inline function
   with TOP that takes a column of an outer query compute all their columns.
 
@@ -6275,3 +6302,56 @@ message 2701 as on the server. Differences in 163 recorded answers:
 - `CREATE TABLE tempdb.dbo.t` inside a transaction of another database gives
   error 50000. One transaction writes to one SQLite database. Outside of a
   transaction it works.
+
+## Views and functions over a changed table
+
+A view or an inline function whose table or column is gone gives the error of its
+own text, with its name and line, and then error 4413. With `XACT_ABORT ON` the
+server stops after the first error, and 4413 does not come. `SELECT *` in a view
+keeps the columns that the table had when the view was created, by their place.
+After `DROP COLUMN` the view gives error 4502 if the table has fewer columns, and
+`sp_refreshview` or `sp_refreshsqlmodule` reads the columns again. Differences in
+495 recorded answers:
+
+- The server sends error 207 once for each place that names the missing column.
+  PocketTSQL sends it once, and the line in `CATCH` is that of the first place.
+- Object ids have other values.
+
+## Conditions that are known before a statement runs
+
+`WHERE 1=0 AND 1/x=1` gives no error, because a side that decides the result
+replaces the other one. This is also true for `OR`, `ON`, `HAVING`, `CASE`,
+`EXISTS (SELECT 1)` and functions such as `LEN('a')`, but not for `UPPER` or
+`GETDATE()`. A name that does not exist gives its error also in a side that
+nothing evaluates.
+
+A user function in a condition runs after the other parts of `AND` and `OR`,
+wherever it stands. For some conditions the server runs it first. With
+`dbo.h(a)` that fails for one row, `dbo.h(a)=1 AND s LIKE '2%'` and
+`dbo.h(a)=1 OR NOT(k=2 AND s='2')` give error 8134 on the server, and
+`dbo.h(a)=1 AND k=2` does not. PocketTSQL returns the rows in all of them. The
+order comes from the cost that the server gives to each part of its plan.
+
+Constants of two types follow the rules of a comparison: `'1' IN (1)` is true, and `'a'='A'` follows
+the collation of the database. `IS DISTINCT FROM` converts its values as `=` does. A `CASE` or `IIF`
+whose condition is known has the nullability of the chosen value. If that value must be converted, all
+values count. Measured with 203 batches. One differs: for `CASE WHEN 1 IN (1.0) THEN 1 ELSE n END` the
+server says that the column is not nullable.
+
+## Columns computed after the rows are sorted
+
+`SELECT TOP 1 id, 10/x FROM t ORDER BY id` computes `10/x` only for the row that
+it returns. This is also true for a column of a derived table, a view, an inline
+function or an APPLY. An outer join computes such a column only for rows with a
+match. Measured with 755 answers. The remaining differences depend on the plan:
+
+- `OUTER APPLY (SELECT TOP 1 10/x z FROM a WHERE a.id=b.id ORDER BY a.id)`, and also
+  `MAX(10/x)`, give the error for a row that the outer `TOP` leaves out. The server
+  gives none, but with `DISTINCT` in the APPLY it gives the error also for a row that
+  `WHERE` leaves out.
+- `TOP 2 ... LEFT JOIN (SELECT id, dbo.s(x) z FROM a)` gives the error of a row that
+  is not returned on the server, and with `10/x` in place of the function it does
+  not. PocketTSQL returns the rows in both cases.
+- `CROSS APPLY` with `WHERE b.id<>2 ORDER BY b.id DESC` gives the error of the row
+  that `WHERE` leaves out. With `OUTER APPLY` the server does not.
+- An error can come before or after the rows that precede it.

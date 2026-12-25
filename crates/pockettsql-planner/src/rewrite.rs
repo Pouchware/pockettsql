@@ -61,10 +61,24 @@ fn eval_trivial_bool(expr: &Expr) -> Option<bool> {
             if let (Expr::Int(a), Expr::Int(b)) = (left.as_ref(), right.as_ref()) {
                 return Some(a != b);
             }
-            None
+            pockettsql_binder::binder::truth(expr)
         }
-        _ => None,
+        _ => pockettsql_binder::binder::truth(expr),
     }
+}
+
+/// One side decides, but the other one has names, which must still be checked. The side that
+/// decides comes first, so that the other one never runs.
+fn decided(l: &Expr, r: &Expr, op: BinaryOp, value: bool) -> Option<Expr> {
+    let (first, last) = if eval_trivial_bool(l) == Some(value) {
+        (l, r)
+    } else if eval_trivial_bool(r) == Some(value) {
+        (r, l)
+    } else {
+        return None;
+    };
+    (!pockettsql_binder::binder::is_settled(last))
+        .then(|| Expr::BinaryOp { op, left: Box::new(first.clone()), right: Box::new(last.clone()) })
 }
 
 /// PostgreSQL `prepjointree.c`-inspired trivial boolean simplification
@@ -85,6 +99,10 @@ pub fn simplify_bool_expr(expr: &Expr, changed: &mut bool) -> Expr {
             if eval_trivial_bool(&r) == Some(true) {
                 *changed = true;
                 return l;
+            }
+            if let Some(kept) = decided(&l, &r, BinaryOp::And, false) {
+                *changed |= kept != *expr;
+                return kept;
             }
             if eval_trivial_bool(&l) == Some(false) || eval_trivial_bool(&r) == Some(false) {
                 *changed = true;
@@ -114,6 +132,10 @@ pub fn simplify_bool_expr(expr: &Expr, changed: &mut bool) -> Expr {
             if eval_trivial_bool(&r) == Some(false) {
                 *changed = true;
                 return l;
+            }
+            if let Some(kept) = decided(&l, &r, BinaryOp::Or, true) {
+                *changed |= kept != *expr;
+                return kept;
             }
             if eval_trivial_bool(&l) == Some(true) || eval_trivial_bool(&r) == Some(true) {
                 *changed = true;
@@ -443,10 +465,20 @@ fn rewrite_query_spec(q: &mut QuerySpec, changed: &mut bool) {
         }
     }
 
+    // A condition that is known before the first row does not evaluate the other side of an OR.
+    for on in q.from.iter_mut().flat_map(|entry| &mut entry.joins).filter_map(|join| join.on.as_mut()) {
+        let mut simpler = false;
+        let simple = simplify_bool_expr(on, &mut simpler);
+        if simpler {
+            *on = simple;
+            *changed = true;
+        }
+    }
+
     // 2. Simplify outer WHERE predicate
     if let Some(w) = &q.where_clause {
         let simp = simplify_bool_expr(w, changed);
-        if eval_trivial_bool(&simp) == Some(true) {
+        if eval_trivial_bool(&simp) == Some(true) && pockettsql_binder::binder::is_settled(&simp) {
             q.where_clause = None;
             *changed = true;
         } else {

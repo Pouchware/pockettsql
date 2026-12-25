@@ -356,6 +356,8 @@ pub struct Session {
     trigger_depth: u8,
     /// An INSERT takes the rows of the procedure that runs.
     feeds_insert: bool,
+    /// Table functions give no rows, because only the columns are wanted.
+    skips_functions: bool,
     /// The module of INSERT … EXEC failed, before the INSERT had a row.
     source_failed: bool,
     /// The label that GOTO looks for inside the next statement.
@@ -409,6 +411,8 @@ pub struct Session {
     global_cursors: HashMap<String, CursorState>,
     cursor_vars: HashMap<String, Option<CursorState>>,
     cursor_output_handoff: HashMap<String, CursorState>,
+    /// The cursor variables that sp_executesql gets, with the position of the argument.
+    cursor_arguments: Vec<(usize, String)>,
     last_cursor_rows: i32,
     api_cursors: HashMap<i32, ApiCursorState>,
     api_prepared_cursors: HashMap<i32, (String, String)>,
@@ -949,6 +953,7 @@ impl Session {
             known_texts: RefCell::default(),
             trigger_depth: 0,
             feeds_insert: false,
+            skips_functions: false,
             source_failed: false,
             entering: None,
             nested_write: false,
@@ -982,6 +987,7 @@ impl Session {
             global_cursors: HashMap::new(),
             cursor_vars: HashMap::new(),
             cursor_output_handoff: HashMap::new(),
+            cursor_arguments: Vec::new(),
             last_cursor_rows: 0,
             api_cursors: HashMap::new(),
             api_prepared_cursors: HashMap::new(),

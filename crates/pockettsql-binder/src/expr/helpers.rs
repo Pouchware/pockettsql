@@ -533,11 +533,11 @@ pub(super) fn extract_scalar_udf_return(
 }
 
 /// Whether a function body can evaluate the argument more than once.
-pub(super) fn is_repeatable(expr: &Expr) -> bool {
+pub(crate) fn is_repeatable(expr: &Expr) -> bool {
     match expr {
         Expr::Null | Expr::Int(_) | Expr::Float(_) | Expr::Money(_) | Expr::Bool(_) | Expr::Binary(_)
         | Expr::String { .. } | Expr::Var(_) | Expr::Ident(_) | Expr::CompoundIdent(_) => true,
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => is_repeatable(expr),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => is_repeatable(expr),
         Expr::BinaryOp { left, right, .. } => is_repeatable(left) && is_repeatable(right),
         Expr::FunctionCall { name, args, over: None, .. } => name.schema_name().is_none()
             && !["NEWID", "NEWSEQUENTIALID", "RAND", "CRYPT_GEN_RANDOM"].iter().any(|f| name.table_name().eq_ignore_ascii_case(f))

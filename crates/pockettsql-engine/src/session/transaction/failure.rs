@@ -91,6 +91,7 @@ impl Policy {
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
             || refused_drop
+            || (error.in_function && !thrown)
             || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
             // Only the argument of a procedure has the wrong type; elsewhere the statement does not compile.
             || (matches!(error.origin, ErrorOrigin::ParameterBinding | ErrorOrigin::ExecutedRow) && error.number == 206)

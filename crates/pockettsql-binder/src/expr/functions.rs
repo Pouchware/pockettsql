@@ -490,7 +490,9 @@ fn lower_call_body(
         } else {
             Vec::new()
         };
-        if skipped.is_empty() && values.iter().all(helpers::is_repeatable) {
+        // A function that calls itself runs, and stops at the limit of 32 levels.
+        let called = name.display().name_key();
+        if skipped.is_empty() && !ctx.inlined.contains(&called) && values.iter().all(helpers::is_repeatable) {
             let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
             let mut types = HashMap::with_capacity(cf.params.len());
             let mut subst = Arguments::new(&values, |column| table_of_column(column, scope, ctx));
@@ -507,11 +509,18 @@ fn lower_call_body(
                 let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
                 let before = ctx.clone();
                 ctx.drop_params(first);
-                match lower_expr(&result, ctx, scope) {
+                ctx.inlined.push(called);
+                let lowered = lower_expr(&result, ctx, scope);
+                ctx.inlined.pop();
+                match lowered {
                     // The body names an object that does not exist. That is an
                     // error only when the function runs, so call it.
-                    Err(e) if matches!(e.number, 208 | 4121) => *ctx = before,
-                    result => return Ok(BoundExpr { nullable: true, ..result? }),
+                    Err(e) if matches!(e.number, 207 | 208 | 4121) => *ctx = before,
+                    // The server runs the body for a row, also when it needs no column.
+                    result => {
+                        let value = result?;
+                        return Ok(BoundExpr { nullable: true, sql: format!("/*udf*/({})", value.sql), sql_type: value.sql_type });
+                    }
                 }
             }
         }
@@ -630,6 +639,7 @@ fn lower_call_body(
     let mut nullable_argument = false;
     let mut clr_in_concat = None;
     let mut nullable_iif_branch = false;
+    let mut iif_values = super::Branches::default();
     let mut first_nullable = true;
     // Whether one of the values can be NULL, and the type of a leading constant.
     let mut coalesce_nullable = false;
@@ -652,6 +662,10 @@ fn lower_call_body(
             FunctionArg::Expr(e) => {
                 let be = lower_expr(e, ctx, scope)?;
                 nullable_iif_branch |= !arg_types.is_empty() && be.nullable;
+                if fn_upper == "IIF" && position > 0 {
+                    let condition = if position == 1 && let FunctionArg::Expr(condition) = &args[0] { crate::binder::truth(condition) } else { None };
+                    iif_values.add(condition, &be);
+                }
                 nullable_argument |= be.nullable;
                 if arg_types.is_empty() { first_nullable = be.nullable; }
                 if fn_upper == "COALESCE" {
@@ -1296,10 +1310,10 @@ fn lower_call_body(
                     "At least one of the arguments to COALESCE must be an expression that is not the NULL constant."));
             }
             let packed = arg_types.contains(&SqlType::SqlVariant) && arg_types.iter().any(|ty| *ty != SqlType::SqlVariant);
-            super::convert_branches(&mut arg_sqls, &mut arg_types)?;
+            let converted = super::convert_branches(&mut arg_sqls, &mut arg_types)?;
             let fitted = super::fit_integer_literals(plain_arguments(args), &mut arg_types);
             let mut result = conditional_result(
-                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, packed || fitted || coalesce_nullable,
+                ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, packed || converted || fitted || coalesce_nullable,
             );
             // The server sees that a constant ends the search, unless it converts the constant.
             if !packed && let Some(Some(ty)) = &coalesce_constant
@@ -1307,6 +1321,9 @@ fn lower_call_body(
                     || ty.is_decimal() && arg_types.iter().all(SqlType::is_decimal))
             {
                 result.nullable = false;
+                if matches!((ty, &result.sql_type), (SqlType::VarChar(Some(_)), SqlType::VarChar(Some(_))) | (SqlType::NVarChar(Some(_)), SqlType::NVarChar(Some(_)))) {
+                    result.sql_type = ty.clone();
+                }
             }
             let values = args.iter().filter_map(|a| match a {
                 FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None,
@@ -1318,14 +1335,19 @@ fn lower_call_body(
             if args[1..3].iter().all(|a| matches!(a, FunctionArg::Expr(Expr::Null))) {
                 return Err(super::null_case_error());
             }
-            super::convert_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
+            let converted = super::convert_branches(&mut arg_sqls[1..3], &mut arg_types[1..3])?;
             let fitted = super::fit_integer_literals(plain_arguments(&args[1..3]), &mut arg_types[1..3]);
-            conditional_result(
+            let mut result = conditional_result(
                 ctx,
                 format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
                 &arg_types[1..3],
-                fitted || nullable_iif_branch,
-            )
+                converted || fitted,
+            );
+            result.nullable = iif_values.nullable(true, &result.sql_type, result.nullable);
+            if let Some(ty) = iif_values.known_type(&result.sql_type) {
+                result.sql_type = ty;
+            }
+            result
         }
         "CHOOSE" => {
             super::convert_branches(&mut arg_sqls[1..], &mut arg_types[1..])?;
@@ -2760,7 +2782,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("DECRYPTBYKEY", 1, false, "tsql_decryptbykey", SqlType::VarBinary(Some(8000)), true),
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, true),
-        ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
+        ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, false),
         ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
         ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),
         ("PWDENCRYPT", 0, false, "tsql_pwdencrypt", SqlType::VarBinary(Some(128)), true),

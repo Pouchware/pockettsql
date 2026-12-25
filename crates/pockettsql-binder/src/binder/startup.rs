@@ -572,11 +572,28 @@ pub fn may_have_constants(select: &SelectStmt) -> bool {
         .chain(select.order_by.iter().map(|o| &o.expr)).any(|e| computes(&mut e.clone()))
 }
 
-#[derive(PartialEq, PartialOrd)]
 enum Literal {
     Null,
     Int(i128),
-    Text(String),
+    Text { value: String, national: bool },
+}
+
+/// How two constants compare. None if one is NULL, or if that is only known at run time.
+fn compare(a: &Literal, b: &Literal) -> Option<std::cmp::Ordering> {
+    use Literal::{Int, Text};
+    match (a, b) {
+        (Int(a), Int(b)) => Some(a.cmp(b)),
+        // The type of the number decides.
+        (Int(a), Text { value, .. }) => Some(a.cmp(&whole(value)?)),
+        (Text { value, .. }, Int(b)) => Some(whole(value)?.cmp(b)),
+        (Text { value: a, national: x }, Text { value: b, national: y }) =>
+            Some(pockettsql_types::collation::Collation::of_database().with_national(*x || *y).compare(a, b)),
+        _ => None,
+    }
+}
+
+fn whole(text: &str) -> Option<i128> {
+    text.trim_matches(' ').parse::<i32>().ok().map(i128::from)
 }
 
 fn literal(e: &Expr) -> Option<Literal> {
@@ -587,7 +604,7 @@ fn literal(e: &Expr) -> Option<Literal> {
     match e {
         Expr::Null => Some(Literal::Null),
         Expr::Int(n) => n.parse().ok().map(Literal::Int),
-        Expr::String { value, .. } => Some(Literal::Text(value.name_key())),
+        Expr::String { value, is_unicode } => Some(Literal::Text { value: value.clone(), national: *is_unicode }),
         Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr } => int(expr).map(|n| Literal::Int(-n)),
         Expr::BinaryOp { op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), left, right } => {
             let (a, b) = (int(left)?, int(right)?);
@@ -606,8 +623,22 @@ fn literal(e: &Expr) -> Option<Literal> {
     }
 }
 
+/// The value of `(SELECT 1)`.
+fn selected(e: &Expr) -> &Expr {
+    if let Expr::Subquery(query) = e && super::is_settled(e)
+        && let SetExpr::Query(q) = &query.body && let [SelectItem::Expr { expr, .. }] = q.projection.as_slice()
+    {
+        return expr;
+    }
+    e
+}
+
+fn mentions_null(e: &Expr) -> bool {
+    matches!(e, Expr::Null) || parts(&mut e.clone()).into_iter().any(|part| mentions_null(part))
+}
+
 /// The value of a condition without columns, where false also means unknown.
-pub(super) fn truth(e: &Expr) -> Option<bool> {
+pub fn truth(e: &Expr) -> Option<bool> {
     match e {
         Expr::BinaryOp { op: BinaryOp::And, left, right } => match (truth(left), truth(right)) {
             (Some(false), _) | (_, Some(false)) => Some(false),
@@ -619,8 +650,7 @@ pub(super) fn truth(e: &Expr) -> Option<bool> {
             if !is_comparison { return None }
             // `= NULL` is never true, whatever the other side is.
             if matches!(**left, Expr::Null) || matches!(**right, Expr::Null) { return Some(false) }
-            let (a, b) = (literal(left)?, literal(right)?);
-            let order = a.partial_cmp(&b).filter(|_| std::mem::discriminant(&a) == std::mem::discriminant(&b))?;
+            let order = compare(&literal(selected(left))?, &literal(selected(right))?)?;
             Some(match op {
                 BinaryOp::Eq => order.is_eq(),
                 BinaryOp::Neq => order.is_ne(),
@@ -630,12 +660,28 @@ pub(super) fn truth(e: &Expr) -> Option<bool> {
                 _ => order.is_ge(),
             })
         }
-        Expr::Unary { op: pockettsql_parser::UnaryOp::Not, expr } if truth(expr) == Some(true) => Some(false),
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Not, expr } => match truth(expr)? {
+            true => Some(false),
+            false => (!mentions_null(expr)).then_some(true),
+        },
+        Expr::Exists { negated, .. } if super::is_settled(e) => Some(!negated),
+        Expr::IsNull { expr, negated } => literal(expr).map(|value| matches!(value, Literal::Null) != *negated),
+        Expr::IsDistinctFrom { left, right, negated } => {
+            let distinct = match (literal(left)?, literal(right)?) {
+                (Literal::Null, Literal::Null) => false,
+                (Literal::Null, _) | (_, Literal::Null) => true,
+                (a, b) => compare(&a, &b)?.is_ne(),
+            };
+            Some(distinct != *negated)
+        }
         Expr::InList { expr, list, negated: false } => {
             let value = literal(expr)?;
             let mut found = false;
             for item in list {
-                found |= literal(item)? == value;
+                found |= match literal(item)? {
+                    Literal::Null => false,
+                    item => !matches!(value, Literal::Null) && compare(&value, &item)?.is_eq(),
+                };
             }
             Some(found)
         }
@@ -883,6 +929,11 @@ impl Scanner<'_> {
                         }
                         _ => part.varies = true,
                     }
+                }
+                b'/' if self.sql[self.at..].starts_with("/*udf*/(") => {
+                    self.at += "/*udf*/".len();
+                    self.group(false);
+                    part.varies = true;
                 }
                 _ => self.at += 1,
             }

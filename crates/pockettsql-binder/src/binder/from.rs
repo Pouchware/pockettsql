@@ -9,16 +9,27 @@ use crate::expr::is_unicode;
 // the result scope only, preserving catalog declarations and other aliases.
 fn extend_join_scope(left: &mut Vec<ScopeColumn>, mut right: Vec<ScopeColumn>, join: &JoinType) {
     if matches!(join, JoinType::Right | JoinType::Full) {
-        for col in left.iter_mut() {
-            col.nullable = true;
-        }
+        left.iter_mut().for_each(fill_with_null);
     }
     if matches!(join, JoinType::Left | JoinType::Full | JoinType::OuterApply) {
-        for col in &mut right {
-            col.nullable = true;
-        }
+        right.iter_mut().for_each(fill_with_null);
     }
     left.extend(right);
+}
+
+/// A row without a match has NULL in every column, also in one that is computed late.
+fn fill_with_null(column: &mut ScopeColumn) {
+    column.nullable = true;
+    let (Some(sql), Some(source)) = (&mut column.computed_sql, &column.qualifier) else { return };
+    if !sql.contains(super::late::INPUT) {
+        return;
+    }
+    let matched = format!("{}.\"{}\"", sqlite_ident(source), super::late::INPUT);
+    let (value, collation) = match sql.strip_suffix(')').and_then(|sql| sql.rsplit_once(" COLLATE ")) {
+        Some((_, name)) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => (sql.as_str(), format!(" COLLATE {name}")),
+        _ => (sql.as_str(), String::new()),
+    };
+    *sql = format!("(CASE WHEN {matched} IS NOT NULL THEN {value} END{collation})");
 }
 
 /// initial_outer_scope already contains all enclosing query levels.
@@ -96,7 +107,7 @@ pub(super) fn lower_table_ref(
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) =
-                                lower_apply_derived(&rewritten, &qual, &[], ctx, &combined_outer)?;
+                                lower_apply_derived(&rewritten, &qual, &[], ctx, &combined_outer).map_err(|error| m.broken(error, name))?;
                             extend_join_scope(&mut scope, rscope, &j.join_type);
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
@@ -231,18 +242,83 @@ fn lower_apply_derived(
     ctx.startup.unread = single;
     ctx.applies = true;
     ctx.applied = Some(rowset_ident(alias, ctx));
+    ctx.gives_inputs = ctx.late.is_some() && columns.is_empty() && one_row(query).is_none();
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
+    let inputs = ctx.inputs.take();
     let names = relation_names(alias, columns, &sub.columns)?;
     ctx.record_projection(alias, &names, &sub.projection_semantics);
     let sql = rename_by_position(sub.sql, columns);
     let cols = sub.columns.iter().zip(names)
         .map(|(c, name)| (name, c.sql_type.clone(), c.nullable))
         .collect::<Vec<_>>();
-    let (sql, scope) = wrap_inner_subquery_apply(&sql, &cols, alias, ctx);
+    let (sql, mut scope) = match &inputs {
+        Some(inputs) => {
+            let mut all = cols.clone();
+            all.extend(inputs.inputs().into_iter().map(|name| (name, SqlType::Null, true)));
+            let (sql, mut scope) = wrap_inner_subquery_apply(&sql, &all, alias, ctx);
+            scope.truncate(cols.len());
+            (sql, scope)
+        }
+        None => wrap_inner_subquery_apply(&sql, &cols, alias, ctx),
+    };
+    if let Some(inputs) = inputs {
+        let source = rowset_ident(alias, ctx);
+        let read = |at| format!("tsql_apply_unpack(json_extract({})", super::unread::reading(&source, cols.len() + at));
+        let waits = inputs.unpacked(read);
+        // The inner query has let no text through.
+        note_inputs((0..=inputs.width).map(|at| (read(at), true)), ctx);
+        for (column, sql) in scope.iter_mut().zip(waits) {
+            let Some(sql) = sql else { continue };
+            column.computed_sql = Some(sql);
+            collate_computed(std::slice::from_mut(column), ctx);
+        }
+    }
     if single {
         ctx.startup.name_columns(&scope);
     }
+    if ctx.late.is_some() && let Some(values) = one_row(query) {
+        let types: Vec<SqlType> = cols.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let values = values.into_iter().map(|value| Ok(lower_expr(value, ctx, outer_scope)?.sql)).collect::<Result<Vec<_>, SqlError>>()?;
+        record_late(alias, &types, values, ctx);
+    }
     Ok((sql, scope))
+}
+
+/// The value of a query such as `SELECT 2`.
+pub(crate) fn one_value(query: &SelectStmt) -> Option<&Expr> {
+    match one_row(query)?.as_slice() {
+        [value] => Some(value),
+        _ => None,
+    }
+}
+
+/// The columns of a query that always has one row and can compute them again.
+fn one_row(query: &SelectStmt) -> Option<Vec<&Expr>> {
+    let SetExpr::Query(q) = &query.body else { return None };
+    let plain = query.ctes.is_empty() && query.order_by.is_empty() && query.offset.is_none() && q.from.is_empty()
+        && q.where_clause.is_none() && q.top.is_none() && q.group_by.is_empty() && q.having.is_none();
+    q.projection.iter().map(|item| match item {
+        SelectItem::Expr { expr, .. } if plain && crate::expr::is_repeatable(expr) && !super::grouping::has_aggregate(&mut expr.clone()) => Some(expr),
+        _ => None,
+    }).collect()
+}
+
+fn record_late(alias: &str, types: &[SqlType], values: Vec<String>, ctx: &mut BindContext<'_>) {
+    let source = rowset_ident(alias, ctx);
+    let Some(late) = &mut ctx.late else { return };
+    for (i, (ty, mut value)) in types.iter().zip(values).enumerate() {
+        for (read, earlier) in late.iter() {
+            value = value.replace(read, earlier);
+        }
+        if !value.contains("SELECT") {
+            late.push((unpacked(&source, i, ty), format!("({value})")));
+        }
+    }
+}
+
+/// How the statement reads column `at` of an APPLY.
+fn unpacked(source: &str, at: usize, ty: &SqlType) -> String {
+    format!("tsql_convert({}, tsql_apply_unpack(json_extract({}), 0, 0)", sql_text(&ty.serialize_spec()), super::unread::reading(source, at))
 }
 
 /// The name of a `json_each` source in SQL. That source has columns of its own,
@@ -492,7 +568,6 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &BindContext<'_>) -> 
     let q_ident = rowset_ident(alias, ctx);
     let mut scope = Vec::with_capacity(col_types.len());
     for (i, (cname, sql_type, nullable)) in col_types.iter().enumerate() {
-        let spec = sql_text(&sql_type.serialize_spec());
         scope.push(ScopeColumn {
             qualifier: Some(alias.to_string()),
             display_name: cname.clone(),
@@ -502,10 +577,7 @@ fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &BindContext<'_>) -> 
             is_identity: false,
             hidden: false,
             rowguid: false,
-            computed_sql: Some(format!(
-                "tsql_convert({spec}, tsql_apply_unpack(json_extract({}), 0, 0)",
-                super::unread::reading(&q_ident, i)
-            )),
+            computed_sql: Some(unpacked(&q_ident, i, sql_type)),
         });
     }
     collate_computed(&mut scope, ctx);
@@ -519,8 +591,13 @@ fn lower_apply_values(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    let written = rows;
     let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, outer_scope)?;
     let q_ident = rowset_ident(alias, ctx);
+    if let [row] = rows.as_slice() && written.iter().flatten().all(crate::expr::is_repeatable) {
+        let types: Vec<SqlType> = col_types.iter().map(|(_, ty, _)| ty.clone()).collect();
+        record_late(alias, &types, row.clone(), ctx);
+    }
     let mut row_objs = Vec::with_capacity(rows.len());
     for row in rows {
         let pairs = row.iter().enumerate().map(|(i, sql)| super::unread::pair(&q_ident, i, sql)).collect::<Vec<_>>();
@@ -942,16 +1019,36 @@ fn lower_table_source(
             let time = system_time.clone().or_else(|| ctx.view_time.clone());
             let outer = std::mem::replace(&mut ctx.view_time, time);
             ctx.startup.unread = matches!(cv.query.body, SetExpr::Query(_));
-            let sub = lower_select_with_ctx(&cv.query, ctx);
+            ctx.gives_inputs = ctx.late.is_some() && cv.columns.is_empty();
+            let sub = lower_select_with_ctx(&cv.query, ctx).map_err(|error| m.broken(error, name));
+            let inputs = ctx.inputs.take();
             ctx.view_time = outer;
             let qual = alias.as_deref().unwrap_or(tbl);
-            let (sql, scope) = expose_query(sub?, qual, &cv.columns, ctx)?;
+            let (sql, mut scope) = expose_query(sub?, qual, &cv.columns, ctx).map_err(|error| m.broken(error, name))?;
+            compute_from_inputs(&mut scope, inputs, qual, ctx);
             if matches!(cv.query.body, SetExpr::Query(_)) {
                 ctx.startup.name_columns(&scope);
             }
             Ok((sql, scope))
         }
     }
+}
+
+/// Two sources with one alias can give the same name.
+fn note_inputs(inputs: impl Iterator<Item = (String, bool)>, ctx: &mut BindContext<'_>) {
+    for (name, plain) in inputs {
+        *ctx.plain_inputs.entry(name).or_insert(true) &= plain;
+    }
+}
+
+/// Read the columns that a source has not computed from their data.
+fn compute_from_inputs(scope: &mut [ScopeColumn], inputs: Option<super::late::Late>, alias: &str, ctx: &mut BindContext<'_>) {
+    let Some(inputs) = inputs else { return };
+    note_inputs(inputs.slots(&sqlite_ident(alias)), ctx);
+    for (column, sql) in scope.iter_mut().zip(inputs.expressions(&sqlite_ident(alias))) {
+        column.computed_sql = sql;
+    }
+    collate_computed(scope, ctx);
 }
 
 fn lower_derived_table(
@@ -1017,8 +1114,11 @@ fn lower_derived_table(
     }
     let single = matches!(query.body, SetExpr::Query(_));
     ctx.startup.unread = single;
+    ctx.gives_inputs = ctx.late.is_some() && columns.is_empty();
     let sub = lower_select_with_ctx(query, ctx)?;
-    let (sql, scope) = expose_query(sub, alias, columns, ctx)?;
+    let inputs = ctx.inputs.take();
+    let (sql, mut scope) = expose_query(sub, alias, columns, ctx)?;
+    compute_from_inputs(&mut scope, inputs, alias, ctx);
     if single {
         ctx.startup.name_columns(&scope);
     }
@@ -1611,10 +1711,12 @@ fn lower_table_function(
                 ctx.has_volatile_sysvar |= m.foreign;
                 let subst = inline_arguments(name, &cf.params, args, ctx, outer_scope)?;
                 let rewritten = subst_select(query, &subst);
-                let sub = lower_select_with_ctx(&rewritten, ctx)?;
+                ctx.gives_inputs = ctx.late.is_some();
+                let sub = lower_select_with_ctx(&rewritten, ctx).map_err(|error| m.broken(error, name))?;
+                let inputs = ctx.inputs.take();
                 let names: Vec<String> = sub.columns.iter().map(|c| c.name.clone()).collect();
                 ctx.record_projection(&qual, &names, &sub.projection_semantics);
-                let scope = sub
+                let mut scope: Vec<ScopeColumn> = sub
                     .columns
                     .iter()
                     .map(|c| ScopeColumn {
@@ -1629,6 +1731,7 @@ fn lower_table_function(
                         computed_sql: None,
                     })
                     .collect();
+                compute_from_inputs(&mut scope, inputs, &qual, ctx);
                 let sql = format!("({}) AS {}", sub.sql, sqlite_ident(&qual));
                 return Ok((sql, scope));
             }

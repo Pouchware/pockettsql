@@ -640,6 +640,9 @@ impl Session {
         if let Some(view) = find_module(&self.conn, schema, mname, Some("V"))? {
             self.refresh_view(&view)?;
         }
+        if let Some(function) = find_module(&self.conn, schema, mname, Some("IF"))? {
+            self.refresh_view(&function)?;
+        }
         self.invalidate_db_schema();
         Ok(())
     }

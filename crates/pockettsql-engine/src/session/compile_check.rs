@@ -105,7 +105,7 @@ impl Session {
     /// changed since its creation.
     pub(super) fn check_procedure(&self, definition: &str, procedure: &CreateProcedureStmt, called: &str) -> Result<(), SqlError> {
         self.check_once(definition, &procedure.body, parameter_types(&procedure.params), false, procedure.name.schema_name())
-            .map_err(|error| error.in_module(Some(called.into())))
+            .map_err(|error| error.within_module(&called.into()))
     }
 
     /// Check the body of a module that a statement creates.
@@ -159,6 +159,7 @@ impl Session {
         let (module, body) = match stmt {
             Stmt::CreateProcedure(procedure) => (&procedure.name, &procedure.body),
             Stmt::CreateTrigger(trigger) => (&trigger.name, &trigger.body),
+            Stmt::CreateFunction(CreateFunctionStmt { name, kind: FunctionKind::Scalar { body, .. } | FunctionKind::MultiStatementTable { body, .. }, .. }) => (name, body),
             _ => return Ok(Vec::new()),
         };
         let mut calls = Vec::new();

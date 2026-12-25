@@ -32,6 +32,13 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
+    /// The hidden column that `FETCH` adds to the row for the client.
+    pub const ROW_STATE: &'static str = "ROWSTAT";
+
+    pub fn is_row_state(&self) -> bool {
+        self.hidden && self.name == Self::ROW_STATE
+    }
+
     pub fn new(
         name: impl Into<String>,
         sql_type: SqlType,

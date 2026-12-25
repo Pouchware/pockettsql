@@ -81,6 +81,29 @@ pub(crate) fn is_folded(e: &Expr) -> bool {
     }
 }
 
+/// Whether the server knows the value of a condition or value when it compiles the statement.
+pub fn is_settled(e: &Expr) -> bool {
+    let row = |query: &SelectStmt| query.ctes.is_empty() && query.for_json.is_none() && query.for_xml.is_none()
+        && matches!(&query.body, SetExpr::Query(q) if q.from.is_empty() && q.where_clause.is_none() && q.top.is_none()
+            && q.projection.iter().all(|item| matches!(item, SelectItem::Expr { expr, .. } if is_settled(expr))));
+    match e {
+        Expr::Cast { expr, .. } | Expr::Convert { expr, style: None, .. } | Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => is_settled(expr),
+        Expr::BinaryOp { left, right, .. } => is_settled(left) && is_settled(right),
+        Expr::InList { expr, list, .. } => is_settled(expr) && list.iter().all(is_settled),
+        Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().all(|e| is_settled(e)),
+        Expr::Like { expr, pattern, escape: None, .. } => is_settled(expr) && is_settled(pattern),
+        Expr::Case { operand, when_clauses, else_clause } => operand.as_deref().into_iter()
+            .chain(when_clauses.iter().flat_map(|(w, t)| [w, t])).chain(else_clause.as_deref()).all(is_settled),
+        // The case of a text depends on the collation, which the server reads later.
+        Expr::FunctionCall { name, args, over: None, .. } => name.parts.len() == 1
+            && ["LEN", "ABS", "DATEADD", "ISNULL", "COALESCE", "NULLIF", "IIF"].iter().any(|known| name.table_name().same_name(known))
+            && args.iter().enumerate().all(|(at, arg)| matches!(arg, FunctionArg::Expr(e)
+                if is_settled(e) || (at == 0 && name.table_name().same_name("DATEADD")))),
+        Expr::Subquery(query) | Expr::Exists { subquery: query, .. } => row(query),
+        _ => is_constant(e),
+    }
+}
+
 /// `(SELECT NULL)` and the like, which give every row the same place.
 pub(crate) fn gives_no_order(e: &Expr) -> bool {
     match e {

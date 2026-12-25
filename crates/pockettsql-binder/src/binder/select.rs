@@ -467,12 +467,18 @@ fn lower_select(
     ctx.natural_order = matters && super::natural_order::passes_order(stmt, None);
     let is_distinct = |stmt: &SelectStmt| matches!(&stmt.body, SetExpr::Query(q) if q.distinct);
     ctx.unique_rows = is_distinct(unscanned) && !is_distinct(stmt);
+    let gives_inputs = std::mem::take(&mut ctx.gives_inputs) && rc == 0 && stmt.order_by.is_empty() && stmt.offset.is_none()
+        && stmt.for_json.is_none() && stmt.for_xml.is_none()
+        && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_none() && !q.distinct && q.group_by.is_empty() && q.group_by_sets.is_none() && !totals(q));
+    ctx.takes_sorted = !unscanned.order_by.is_empty()
+        && matches!(&stmt.body, SetExpr::Query(q) if !q.distinct && q.group_by.is_empty() && q.group_by_sets.is_none() && !totals(q));
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
     let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
         && matches!(stmt.body, SetExpr::Query(_));
     ctx.applied = applied;
+    ctx.gives_inputs = gives_inputs;
     let (body_sql, mut columns, top_spec_opt, mut scope_for_order, mut projection_semantics) =
         match &stmt.body {
             SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
@@ -483,6 +489,10 @@ fn lower_select(
         column.user_type = info.user_type;
     }
     ctx.natural_order = false;
+    let mut late = ctx.computed_late.take();
+    if gives_inputs {
+        ctx.inputs = late.take();
+    }
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
 
@@ -704,10 +714,10 @@ fn lower_select(
         let name = if c.name.is_empty() { format!("column_{}", i + 1) } else { sqlite_ident(&c.name) };
         format!("__top.p{i} AS {name}")
     }).collect::<Vec<_>>();
+    let top_columns = || late.as_ref().map_or_else(|| ranked_columns().join(", "), |late| late.list(|at| format!("__top.p{at}")));
     if let Some(TopSpec::Ranked { ref value, percent, ties }) = top_spec_opt
         && stmt.offset.is_none()
     {
-        let out_select_cols = ranked_columns();
         let key = if ties { "__pockettsql_top_rnk" } else { "__pockettsql_top_rn" };
         let limit = if percent {
             format!("tsql_top_limit({value}, __top.__pockettsql_top_tot)")
@@ -722,7 +732,7 @@ fn lower_select(
         };
         let wrapped = format!(
             "SELECT {} FROM ({sql}) AS __top WHERE {filter_sql}{rc_limit}",
-            out_select_cols.join(", ")
+            top_columns()
         );
         return Ok(BoundQuery {
             sql: wrapped,
@@ -752,7 +762,7 @@ fn lower_select(
             if let Some(fetch) = fetch {
                 predicate.push_str(&format!(" AND {rn} - tsql_offset({offset}) <= {count}({fetch})"));
             }
-            sql = format!("SELECT {} FROM ({sql}) AS __top WHERE {predicate} ORDER BY {rn}", ranked_columns().join(", "));
+            sql = format!("SELECT {} FROM ({sql}) AS __top WHERE {predicate} ORDER BY {rn}", top_columns());
             if rc > 0 { sql.push_str(&format!(" LIMIT {rc}")); }
         } else {
             let limit = match (fetch, rc > 0) {
@@ -771,6 +781,12 @@ fn lower_select(
         }
     } else if rc > 0 {
         sql.push_str(&format!(" LIMIT {rc}"));
+    } else if late.is_some() {
+        // The query around it has a limit too, which keeps the two apart.
+        sql.push_str(" LIMIT -1");
+    }
+    if let Some(late) = late.filter(|_| !(rank_page && stmt.offset.is_some())) {
+        sql = late.around(&sql);
     }
 
     Ok(BoundQuery {
@@ -1732,12 +1748,14 @@ fn projected_index(expr: &Expr, cols: &[ColumnMeta]) -> Result<Option<usize>, Sq
 struct RankStage {
     visible: usize,
     width: usize,
+    /// Columns behind the keys that the query around it reads.
+    passed: std::ops::Range<usize>,
     order: Vec<String>,
 }
 
 impl RankStage {
     fn new(visible: usize) -> Self {
-        Self { visible, width: visible, order: Vec::new() }
+        Self { visible, width: visible, passed: 0..0, order: Vec::new() }
     }
 
     fn push(&mut self, index: usize, ty: &SqlType, asc: bool) -> Result<(), SqlError> {
@@ -1771,6 +1789,7 @@ impl RankStage {
         }
         let slots = (0..self.width).map(|i| format!("p{i}")).collect::<Vec<_>>();
         let mut output = slots[..self.visible].to_vec();
+        output.extend_from_slice(&slots[self.passed.clone()]);
         let order = if self.order.is_empty() { String::new() } else {
             format!("ORDER BY {}", self.order.join(", "))
         };
@@ -1877,6 +1896,10 @@ fn lower_group_branch(
 
     let query_outer = ctx.outer_scope.clone();
     // A relation of FROM still needs its own names.
+    let sorts = std::mem::take(&mut ctx.takes_sorted) && !expanded && !unique_rows;
+    let gives_inputs = std::mem::take(&mut ctx.gives_inputs) && !expanded && !unique_rows;
+    let late = (sorts || gives_inputs).then(Vec::new);
+    let outer_late = std::mem::replace(&mut ctx.late, late);
     let force = std::mem::take(&mut ctx.force_column_aliases);
     for tref in &q.from {
         let (part_sql, part_scope) = lower_table_ref(tref, ctx, &query_outer)?;
@@ -1884,6 +1907,7 @@ fn lower_group_branch(
         scope.extend(part_scope);
     }
     ctx.force_column_aliases = force;
+    let late = std::mem::replace(&mut ctx.late, outer_late).unwrap_or_default();
     let block = grouping::Block { query: q, scope: &scope, quoted_identifier: ctx.vars.quoted_identifier() };
     let ungrouped = block.check(keys, expanded, outer_order_by, ctx.outer_widths.len())?;
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
@@ -2127,6 +2151,7 @@ fn lower_group_branch(
     }
 
     let subqueries = ctx.startup.split(relations_end);
+    let select_list = proj_sqls.clone();
     let mut stage = None;
     let same_bytes = !(q.distinct && has_binary(&out_cols));
     if let Some(keys) = rank_keys.filter(|_| ranked || !same_bytes) {
@@ -2173,6 +2198,33 @@ fn lower_group_branch(
     }
 
     let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope)?;
+
+    // A subquery can have other tables with the names that the expression uses.
+    for sql in proj_sqls.iter_mut().filter(|sql| !late.is_empty() && !sql.contains("SELECT")) {
+        for (read, value) in &late {
+            *sql = sql.replace(read, value);
+        }
+    }
+    let computed_late = if (sorts || gives_inputs) && proj_sqls[..out_cols.len()].iter().any(|sql| sql.contains("tsql_")) {
+        super::late::split(q, outer_order_by, &out_cols, &super::late::Place {
+            scope: &scope,
+            outer: &query_outer,
+            known: &ctx.plain_inputs,
+            as_inputs: gives_inputs,
+            packed: gives_inputs && applied.is_some(),
+        }, &mut proj_sqls).map(|mut found| {
+            if let Some(stage) = &mut stage {
+                stage.passed = stage.width..stage.width + found.width;
+                stage.width += found.width;
+            }
+            if let Some(source) = applied.as_ref().filter(|_| !gives_inputs) {
+                found.mark(source, &out_cols);
+            }
+            found
+        })
+    } else {
+        None
+    };
 
     let mut sql = String::from("SELECT ");
     if q.distinct || unique_rows {
@@ -2229,7 +2281,7 @@ fn lower_group_branch(
         groups.push_str(&bh.sql);
     }
     ctx.end_level(mark, &super::startup::Level {
-        query: q, tables: &local_aliases, scope: &expr_scope, from: &from_parts, filter: &filter, projection: &proj_sqls, groups: &groups,
+        query: q, tables: &local_aliases, scope: &expr_scope, from: &from_parts, filter: &filter, projection: &select_list, groups: &groups,
         more: outer_order_by.iter().any(|o| !matches!(o.expr, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) | Expr::Int(_))),
     }, subqueries)?;
 
@@ -2240,6 +2292,8 @@ fn lower_group_branch(
         sql = if ranked { rank.apply(sql, q.top.as_ref())? } else { rank.sorted(&sql, &out_cols) };
         ctx.order_by_consumed = true;
     }
+
+    ctx.computed_late = computed_late;
 
     // Scope for ORDER BY includes output aliases too
     let mut order_scope = scope;

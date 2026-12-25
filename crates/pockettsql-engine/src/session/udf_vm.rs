@@ -157,7 +157,7 @@ pub(super) fn register_scalar_udf_hook(
                 )
                 .map_err(|e| {
                     rusqlite::Error::UserFunctionError(
-                        e.storage_function_text().into(),
+                        e.inside_function().storage_function_text().into(),
                     )
                 })
             })
@@ -200,7 +200,7 @@ pub(super) fn register_scalar_udf_hook(
                 .map(rusqlite::types::Value::Text)
                 .map_err(|e| {
                     rusqlite::Error::UserFunctionError(
-                        e.storage_function_text().into(),
+                        e.inside_function().storage_function_text().into(),
                     )
                 })
             })
@@ -218,7 +218,7 @@ pub(super) fn bind_and_run_udf<'c>(
     return_type: SqlType,
     nestlevel: i32,
     init_table_vars: FunctionTables,
-    body: &[Stmt],
+    body: &pockettsql_parser::StmtList,
     schema: Option<&str>,
 ) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
     if super::inline_budget::must_stop(conn) {
@@ -781,7 +781,7 @@ impl ScalarUdfVm<'_> {
             != 0)
     }
 
-    pub(super) fn exec_stmt_list(&mut self, stmts: &[Stmt]) -> Result<FlowSignal, SqlError> {
+    pub(super) fn exec_stmt_list(&mut self, stmts: &pockettsql_parser::StmtList) -> Result<FlowSignal, SqlError> {
         let mut pc = match self.entering.take() {
             Some(label) => label_place(stmts, &label).inspect(|_| self.entering = Some(label)).unwrap_or_default(),
             None => 0,
@@ -791,10 +791,11 @@ impl ScalarUdfVm<'_> {
                 self.entering = None;
             }
             let changes_rows = matches!(stmts[pc], Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_));
-            let signal = self.exec_stmt(&stmts[pc]).map_err(|e| if changes_rows {
-                e.with_origin(pockettsql_types::error::ErrorOrigin::Dml)
-            } else {
-                e
+            let signal = self.exec_stmt(&stmts[pc]).map_err(|mut e| {
+                if let Some(line) = stmts.line(pc) {
+                    e.locate(line, None);
+                }
+                if changes_rows { e.with_origin(pockettsql_types::error::ErrorOrigin::Dml) } else { e }
             })?;
             match signal {
                 FlowSignal::None => {
@@ -1097,6 +1098,12 @@ impl ScalarUdfVm<'_> {
                 let name = &exec_stmt.proc_name;
                 let schema = name.schema_name().filter(|schema| !schema.is_empty()).unwrap_or("dbo").to_owned();
                 let is_function = pockettsql_catalog::schema::find_module(self.conn, &schema, name.table_name(), Some("FN"))?.is_some();
+                if !is_function && exec_stmt.name_variable.is_none() && !exec_stmt.dynamic
+                    && !["sp_", "xp_"].iter().any(|prefix| name.table_name().name_key().starts_with(prefix))
+                    && pockettsql_catalog::schema::find_module(self.conn, &schema, name.table_name(), None)?.is_none()
+                {
+                    return Err(SqlError::new(2812, 16, 62, format!("Could not find stored procedure '{}'.", name.display())));
+                }
                 if named || !is_function || exec_stmt.name_variable.is_some() {
                     return Err(SqlError::new(557, 16, 2,
                         "Only functions and some extended stored procedures can be executed from within a function."));

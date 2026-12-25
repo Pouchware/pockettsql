@@ -1175,6 +1175,12 @@ impl Session {
                     if e.number == 257 {
                         e.message = e.message.replace("to nvarchar(max) is", "to nvarchar is");
                     }
+                    if e.number == 4121 && !e.in_function {
+                        let name = e.message.split('"').nth(1).unwrap_or_default();
+                        let function = e.message.split('"').nth(3).unwrap_or_default();
+                        return SqlError::new(342, 16, 1, format!(
+                            "Column \"{name}\" is not allowed in this context, and the user-defined function or aggregate \"{function}\" could not be found."));
+                    }
                     e
                 })?;
                 let text = if val.is_null() { String::new() } else { val.to_display_string() };

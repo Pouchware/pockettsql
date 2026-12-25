@@ -191,6 +191,7 @@ impl Session {
         &mut self,
         definition: &str,
         fn_object_id: i64,
+        called: &str,
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
@@ -259,7 +260,7 @@ impl Session {
             cf.name.schema_name(),
         );
         self.runtime.write().proc_id = prev_proc_id;
-        let (sig, _) = run_res?;
+        let (sig, _) = run_res.map_err(|error| error.in_module(Some(called.into())).inside_function())?;
         let ret_val = match sig {
             FlowSignal::Return(Some(v)) => coerce_value(v, &eff_ret_ty)?,
             _ => SqlValue::Null,
@@ -413,9 +414,8 @@ impl Session {
             }
         }
 
-        let saved_local_cursors = std::mem::take(&mut self.cursors);
-        let saved_cursor_vars = std::mem::replace(&mut self.cursor_vars, proc_cursor_vars);
-        self.sync_cursor_status();
+        let cursor_params: Vec<String> = proc_cursor_vars.keys().cloned().collect();
+        let cursors = self.enter_cursor_scope(proc_cursor_vars);
 
         std::mem::swap(&mut self.vars, &mut proc_vars);
         self.hoist_declares(&cp.body);
@@ -441,9 +441,7 @@ impl Session {
         self.runtime.write().proc_id = *self.proc_id_stack.last().unwrap_or(&0);
         self.proc_stack.pop();
         self.nestlevel -= 1;
-        self.cursors = saved_local_cursors;
-        let proc_out_cursor_vars = std::mem::replace(&mut self.cursor_vars, saved_cursor_vars);
-        self.sync_cursor_status();
+        let proc_out_cursor_vars = self.leave_cursor_scope(cursors, &cursor_params);
         self.leave_table_scope(tables);
         std::mem::swap(&mut self.vars, &mut proc_vars);
         self.scope_identity = prev_scope_id;
@@ -1199,11 +1197,13 @@ impl Session {
                 self.hoist_declares(&ct.body);
                 let caller = self.module_name.replace(t.name.as_str().into());
                 let schema = self.module_schema.replace(t.schema_name.as_str().into());
+                let cursors = self.enter_cursor_scope(HashMap::new());
                 // A trigger starts with XACT_ABORT ON whatever its caller set.
                 let result = self.with_module_options(|session| {
                     session.xact_abort = true;
                     session.exec_stmt_list(&ct.body, outputs)
                 });
+                self.leave_cursor_scope(cursors, &[]);
                 self.module_name = caller;
                 self.module_schema = schema;
                 let result = result.map_err(SqlError::leaves_execution_scope);

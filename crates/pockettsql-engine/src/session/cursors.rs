@@ -92,6 +92,14 @@ pub(super) struct CursorState {
     pub(super) is_open: bool,
 }
 
+type CursorVariables = HashMap<String, Option<CursorState>>;
+
+/// The local cursors of the code that calls a module or runs a text.
+pub(super) struct CursorScope {
+    cursors: HashMap<String, CursorState>,
+    variables: CursorVariables,
+}
+
 enum Fetched {
     Row(Vec<SqlValue>),
     /// The row of a keyset was deleted.
@@ -384,6 +392,34 @@ impl Session {
         Ok(FlowSignal::None)
     }
 
+    /// A batch, a module and a text do not see the local cursors of their caller.
+    pub(super) fn enter_cursor_scope(&mut self, variables: CursorVariables) -> CursorScope {
+        let outer = CursorScope {
+            cursors: std::mem::take(&mut self.cursors),
+            variables: std::mem::replace(&mut self.cursor_vars, variables),
+        };
+        if !outer.cursors.is_empty() || !outer.variables.is_empty() {
+            self.sync_cursor_status();
+        }
+        outer
+    }
+
+    /// The end of the scope closes its cursors. The caller gets the variables in `returned`.
+    pub(super) fn leave_cursor_scope(&mut self, outer: CursorScope, returned: &[String]) -> CursorVariables {
+        let changed = [&self.cursors, &outer.cursors].iter().any(|c| !c.is_empty())
+            || [&self.cursor_vars, &outer.variables].iter().any(|v| !v.is_empty());
+        let mut own = std::mem::replace(&mut self.cursor_vars, outer.variables);
+        let closed = std::mem::replace(&mut self.cursors, outer.cursors);
+        let returned: CursorVariables = returned.iter().filter_map(|name| own.remove_entry(name)).collect();
+        if closed.values().chain(own.values().flatten()).any(|cursor| cursor.is_open) {
+            self.forget_cursor_rows();
+        }
+        if changed {
+            self.sync_cursor_status();
+        }
+        returned
+    }
+
     fn forget_cursor_rows(&mut self) {
         self.last_cursor_rows = 0;
         self.runtime.write().cursor_rows = 0;
@@ -501,6 +537,22 @@ impl Session {
         Ok(())
     }
 
+    /// The last column tells the client whether the row still exists.
+    fn send_row(&self, mut columns: Vec<ColumnMeta>, row: Option<Vec<SqlValue>>, outputs: &mut Vec<ExecOutput>) {
+        if !self.feeds_insert {
+            let mut state = ColumnMeta::new(ColumnMeta::ROW_STATE, SqlType::Int, false, false);
+            state.hidden = true;
+            columns.push(state);
+        }
+        let width = columns.len();
+        let rows: Vec<_> = row.into_iter().map(|mut row| { row.truncate(width); row }).collect();
+        let count = rows.len() as u64;
+        outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count, is_select: true });
+        }
+    }
+
     fn fetch_cursor(
         &mut self, orientation: &FetchOrientation, target: (&str, bool, bool), into_vars: &[String],
         outputs: &mut Vec<ExecOutput>,
@@ -510,6 +562,10 @@ impl Session {
                 self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize,
             _ => 0,
         };
+        if let Err(error) = self.find_cursor(target.0, target.1, target.2) {
+            self.fetch_status = -1;
+            return Err(error);
+        }
         let fetched = self.with_cursor(target, |session, cursor| {
             if !cursor.is_open {
                 session.fetch_status = -1;
@@ -520,20 +576,25 @@ impl Session {
                 return Err(error(16924, 1,
                     "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns."));
             }
-            check_orientation(cursor, orientation)?;
+            check_orientation(cursor, orientation).inspect_err(|_| session.fetch_status = -1)?;
             let fetched = session.move_cursor(cursor, orientation, offset)?;
             Ok((fetched, if into_vars.is_empty() { cursor.columns.clone() } else { Vec::new() }))
         })?;
         let (status, values, columns) = match fetched {
             (Fetched::Row(values), columns) => (0, values, columns),
             (Fetched::Missing(values), columns) => (-2, values, columns),
-            (Fetched::End, _) => {
+            (Fetched::End, columns) => {
                 self.fetch_status = -1;
+                if into_vars.is_empty() {
+                    self.send_row(columns, None, outputs);
+                }
                 return Ok(FlowSignal::None);
             }
         };
         if into_vars.is_empty() {
-            outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows: vec![values] }));
+            let mut values = values;
+            values.push(SqlValue::Int(if status == 0 { 1 } else { 2 }));
+            self.send_row(columns, Some(values), outputs);
         } else {
             for (name, value) in into_vars.iter().zip(values) {
                 let key = name.name_key();

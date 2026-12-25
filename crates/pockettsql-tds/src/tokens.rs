@@ -420,6 +420,12 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
         }
         write_b_varchar(buf, &col.name);
     }
+    if cols.last().is_some_and(ColumnMeta::is_row_state) {
+        // Tell the client which column it does not show. The number has one byte.
+        let entries: Vec<_> = cols.iter().zip(1_u32..)
+            .map(|(col, at)| (at as u8, 0, if col.is_row_state() { 0x14 } else { 0 }, None)).collect();
+        encode_colinfo(buf, &entries);
+    }
 }
 
 pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {

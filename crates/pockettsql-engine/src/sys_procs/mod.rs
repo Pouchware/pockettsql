@@ -415,7 +415,18 @@ impl Session {
     }
 
     pub(crate) fn refresh_view(&self, m: &pockettsql_catalog::ModuleMeta) -> Result<(), SqlError> {
+        self.read_columns_again(m).map_err(|error| error.with_line(85).in_module(Some("sys.sp_refreshsqlmodule_internal".into())))
+    }
+
+    fn read_columns_again(&self, m: &pockettsql_catalog::ModuleMeta) -> Result<(), SqlError> {
         let batch = parse_batch(&m.definition)?;
+        if let Some(Stmt::CreateFunction(function)) = batch.statements.first()
+            && let pockettsql_parser::FunctionKind::InlineTable { query } = &function.kind
+        {
+            let columns = pockettsql_binder::binder::validate_inline_function(
+                function, &pockettsql_binder::binder::module_query(query, &function.name, &self.conn, self), &self.conn, self)?;
+            pockettsql_catalog::schema::save_module_columns(&self.conn, m.object_id, &columns)?;
+        }
         if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
             let columns = crate::session::view_columns(cv, bind_select(
                 &pockettsql_binder::binder::module_query(&cv.query, &cv.name, &self.conn, self), &self.conn, self)?.columns);

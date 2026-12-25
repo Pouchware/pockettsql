@@ -1440,11 +1440,7 @@ impl Session {
             let parent_identity = prev_in_batch.then(|| self.scope_identity.take());
             // LOCAL cursor names and cursor variables have batch lifetime.
             // Preserve a nested caller even on RETURN, GOTO and errors.
-            let outer = (!self.cursors.is_empty() || !self.cursor_vars.is_empty()).then(|| {
-                let saved = (std::mem::take(&mut self.cursors), std::mem::take(&mut self.cursor_vars));
-                self.sync_cursor_status();
-                saved
-            });
+            let outer = self.enter_cursor_scope(HashMap::new());
             let tables = prev_in_batch.then(|| self.enter_table_scope());
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
@@ -1460,14 +1456,7 @@ impl Session {
                 None => self.cleanup_table_vars(),
             }
             self.vars = batch_vars;
-            if outer.is_some() || !self.cursors.is_empty() || !self.cursor_vars.is_empty() {
-                if self.cursors.values().chain(self.cursor_vars.values().flatten()).any(|c| c.is_open) {
-                    self.last_cursor_rows = 0;
-                    self.runtime.write().cursor_rows = 0;
-                }
-                (self.cursors, self.cursor_vars) = outer.unwrap_or_default();
-                self.sync_cursor_status();
-            }
+            self.leave_cursor_scope(outer, &[]);
             if let Some(saved) = parent_identity { self.scope_identity = saved; }
             match res {
                 Ok(FlowSignal::Goto(label)) => {

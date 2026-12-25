@@ -16,6 +16,26 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// The definition no longer fits its tables. The error is in the module that names the
+    /// lost object, and the statement hears of the module that it uses itself.
+    pub(crate) fn broken(&self, mut error: SqlError, name: &ObjectName) -> SqlError {
+        if !matches!(error.number, 207 | 208 | 4121 | 8158 | 8159 | 4413) {
+            return error;
+        }
+        let lost = error.message.split(['\'', '"']).nth(if error.number == 4121 { 3 } else { 1 }).unwrap_or_default();
+        let lost = lost.rsplit('.').next().unwrap_or_default().to_owned();
+        let own = self.meta.name.as_str().into();
+        error.locate(line_of(&self.meta.definition, &lost, error.number == 207), Some(&own));
+        let unusable = SqlError::new(4413, 16, 1, format!(
+            "Could not use view or function '{}' because of binding errors.", name.display()));
+        let mut last = &mut error;
+        while last.trailing_info.as_ref().is_some_and(|next| next.number != 4413) {
+            last = last.trailing_info.as_deref_mut().expect("the condition found it");
+        }
+        last.trailing_info = Some(Box::new(unusable));
+        error
+    }
+
     /// Functions with several statements run in the current database.
     pub(crate) fn require_local(&self, name: &ObjectName) -> Result<(), SqlError> {
         if self.foreign {
@@ -24,6 +44,22 @@ impl Module {
         }
         Ok(())
     }
+}
+
+/// The line of the definition on which a name stands for the first time.
+fn line_of(definition: &str, name: &str, is_column: bool) -> i32 {
+    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+    let mut before = "";
+    for (at, line) in (1..).zip(definition.lines()) {
+        for word in line.split(|c| !is_part(c)).filter(|word| !word.is_empty()) {
+            let is_table = before.same_name("FROM") || before.same_name("JOIN");
+            if word.same_name(name) && !(is_column && is_table) {
+                return at;
+            }
+            before = word;
+        }
+    }
+    1
 }
 
 impl BindContext<'_> {
@@ -80,6 +116,11 @@ impl BindContext<'_> {
                 },
                 _ => {}
             }
+        }
+        match &mut definition {
+            Stmt::CreateView(view) if view.columns.is_empty() => self.keep_columns(name, &meta, &mut view.query)?,
+            Stmt::CreateFunction(pockettsql_parser::CreateFunctionStmt { kind: FunctionKind::InlineTable { query }, .. }) => self.keep_columns(name, &meta, query)?,
+            _ => {}
         }
         Ok(Some(Module { meta, definition, foreign }))
     }

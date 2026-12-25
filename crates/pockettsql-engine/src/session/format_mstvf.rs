@@ -1063,6 +1063,18 @@ impl Session {
         has
     }
 
+    /// The columns of a query whose function has failed.
+    pub(super) fn columns_without_functions(&mut self, sel: &SelectStmt) -> Option<Vec<ColumnMeta>> {
+        let before = std::mem::replace(&mut self.skips_functions, true);
+        let columns = self.materialize_mstvfs_in_select(sel).and_then(|(rewritten, temps)| {
+            let bound = bind_select(rewritten.as_ref().unwrap_or(sel), &self.conn, self);
+            self.drop_mstvf_temps(&temps);
+            bound
+        }).map(|bound| bound.columns).ok();
+        self.skips_functions = before;
+        columns.filter(|_| sel.for_json.is_none() && sel.for_xml.is_none())
+    }
+
     pub(super) fn materialize_mstvfs_in_select(
         &mut self,
         sel: &SelectStmt,
@@ -1511,7 +1523,13 @@ impl Session {
                 self.function_depth += 1;
                 let mut discard = Vec::new();
                 let schema = std::mem::replace(&mut self.module_schema, cf.name.schema_name().map(Into::into));
-                let body_res = self.exec_stmt_list(body, &mut discard);
+                let cursors = self.enter_cursor_scope(HashMap::new());
+                let body_res = if self.skips_functions {
+                    Ok(FlowSignal::None)
+                } else {
+                    self.exec_stmt_list(body, &mut discard).map_err(SqlError::inside_function)
+                };
+                self.leave_cursor_scope(cursors, &[]);
                 self.module_schema = schema;
                 self.function_depth -= 1;
                 self.nestlevel -= 1;

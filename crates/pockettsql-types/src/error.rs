@@ -41,6 +41,9 @@ pub struct SqlError {
     pub aborts_batch: bool,
     /// It ended a procedure, trigger or dynamic batch on its way to the caller.
     pub left_scope: bool,
+    /// A statement inside a function failed. For the caller this happens while its own
+    /// statement runs, also for a name that the function cannot find.
+    pub in_function: bool,
     /// XACT_ABORT where the error happened. A module can have another setting than its caller.
     pub xact_abort: Option<bool>,
     pub trailing_info: Option<Box<SqlError>>,
@@ -66,6 +69,16 @@ impl SqlError {
         let mut next = Some(&mut self);
         while let Some(error) = next {
             error.procedure = module.clone();
+            next = error.trailing_info.as_deref_mut();
+        }
+        self
+    }
+
+    /// Name the module of the errors that do not belong to another one.
+    pub fn within_module(mut self, module: &Arc<str>) -> Self {
+        let mut next = Some(&mut self);
+        while let Some(error) = next {
+            error.procedure.get_or_insert_with(|| module.clone());
             next = error.trailing_info.as_deref_mut();
         }
         self
@@ -101,14 +114,19 @@ impl SqlError {
         self
     }
 
+    pub fn inside_function(mut self) -> Self {
+        self.in_function = true;
+        self
+    }
+
     /// Whether the statement failed before it ran. CATCH sees that only from
     /// outside the procedure or batch of the statement.
     pub fn is_local_compile_error(&self) -> bool {
-        !self.left_scope && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow)
+        !self.left_scope && !self.in_function && matches!(self.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection | ErrorOrigin::ExecutedRow)
             // The path of a JSON function is wrong when the statement starts.
             && !(self.number == 8116 && matches!(self.state, 8 | 9))
             && matches!(self.number,
-                102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 402 | 529 | 911 | 1033 | 1038 | 2705 | 2715 | 2744 | 2749
+                102 | 156 | 164 | 174 | 189 | 195 | 205..=209 | 213 | 257 | 342 | 402 | 529 | 911 | 1033 | 1038 | 2705 | 2715 | 2744 | 2749
                 | 4104 | 4121 | 4902 | 8116 | 8117 | 8120 | 8121 | 8147 | 8155 | 8156 | 8168 | 10733)
     }
 
@@ -145,7 +163,8 @@ impl SqlError {
             return self;
         }
         let mut last = self;
-        while last.trailing_info.as_ref().is_some_and(|next| next.severity > 10) {
+        // The name that a view does not find matters more than the view, which follows.
+        while last.trailing_info.as_ref().is_some_and(|next| next.severity > 10 && next.number != 4413) {
             let (line, procedure) = (last.line, last.procedure.take());
             let Some(next) = last.trailing_info.take() else { break };
             last = *next;
@@ -188,16 +207,22 @@ impl SqlError {
         let number = fields.next()?.parse().ok()?;
         let severity = fields.next().and_then(|s| s.parse().ok()).unwrap_or(16);
         let state = fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-        let ended = fields.next() == Some("D");
-        let error = Self::new(number, severity, state, body.trim());
-        Some(if ended { error.with_origin(ErrorOrigin::Dml) } else { error })
+        let marks = fields.next().unwrap_or_default();
+        let mut error = Self::new(number, severity, state, body.trim());
+        error.in_function = marks.contains('F');
+        Some(if marks.contains('D') { error.with_origin(ErrorOrigin::Dml) } else { error })
     }
 
     /// The form that `from_storage_function` reads. It keeps the end of a
     /// statement inside a function.
     pub fn storage_function_text(&self) -> String {
-        let ended = if self.origin == ErrorOrigin::Dml { "_D" } else { "" };
-        format!("TSQL_ERR_{}_{}_{}{ended}:{}", self.number, self.severity, self.state, self.message)
+        let marks = match (self.origin == ErrorOrigin::Dml, self.in_function) {
+            (false, false) => "",
+            (true, false) => "_D",
+            (false, true) => "_F",
+            (true, true) => "_DF",
+        };
+        format!("TSQL_ERR_{}_{}_{}{marks}:{}", self.number, self.severity, self.state, self.message)
     }
 
     pub fn new(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {
@@ -211,6 +236,7 @@ impl SqlError {
             procedure: None,
             aborts_batch: false,
             left_scope: false,
+            in_function: false,
             xact_abort: None,
             trailing_info: None,
         }

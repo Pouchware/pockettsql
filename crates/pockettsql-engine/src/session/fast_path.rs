@@ -49,6 +49,7 @@ impl Session {
                 default_init: vd.default,
                 is_output: vd.is_output,
                 is_table: vd.is_readonly,
+                is_cursor: vd.is_cursor,
             });
         }
         let arc: Arc<[CachedVarDecl]> = Arc::from(vec_decls);
@@ -309,7 +310,11 @@ impl Session {
 
                 let before_bind = self.attachment_epoch.get();
                 let bind_attempt = (|| -> Result<Option<Arc<CompiledSelectPlan>>, SqlError> {
-                    let (sel_rw, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+                    let (sel_rw, mstvf_temps) = match self.materialize_mstvfs_in_select(sel) {
+                        // The ordinary path sends the columns before this error.
+                        Err(error) if error.in_function => return Ok(None),
+                        found => found?,
+                    };
                     if sel_rw.is_some() {
                         self.drop_mstvf_temps(&mstvf_temps);
                         return Ok(None);
@@ -334,7 +339,7 @@ impl Session {
                     }
                     let bound = match bind_select(exec_sel, &self.conn, self) {
                         // The ordinary path names every unknown type.
-                        Err(error) if error.number == 243 => return Ok(None),
+                        Err(error) if error.number == 243 || error.trailing_info.is_some() => return Ok(None),
                         bound => bound?,
                     };
                     if self.attachment_epoch.get() != before_bind
@@ -2036,6 +2041,24 @@ fn is_safe_literal_terminator(b: &[u8], i: usize) -> bool {
     }
 }
 
+/// Whether the value at `i` is compared with another constant, as in `1 = 1`. The server knows
+/// the result before it reads a row, so the statement must keep its literals.
+fn compares_constants(b: &[u8], i: usize) -> bool {
+    let left = b[..i].trim_ascii_end();
+    let end = left.iter().rposition(|c| !matches!(c, b'=' | b'<' | b'>' | b'!')).map_or(0, |at| at + 1);
+    let left = left[..end].trim_ascii_end();
+    match left.last() {
+        Some(b'\'') => true,
+        // The value of a function or a query matters only next to another condition.
+        Some(b')') => b.windows(2).any(|word| word.eq_ignore_ascii_case(b"or")),
+        Some(c) if c.is_ascii_digit() => {
+            let start = left.iter().rposition(|c| !(c.is_ascii_digit() || *c == b'.')).map_or(0, |at| at + 1);
+            !left[..start].last().is_some_and(|c| is_ident_byte(*c) || matches!(c, b']' | b'"'))
+        }
+        _ => false,
+    }
+}
+
 // A literal longer than NVARCHAR(4000) has MAX semantics. Never send
 // it through a bounded assignment on the way to a comparison or a write.
 // UTF-8 byte length is an upper bound on the number of UTF-16 units.
@@ -2156,6 +2179,9 @@ fn try_simple_parameterize<'a>(
         }
 
         if in_where && paren_depth == 0 {
+            if after_cmp && compares_constants(b, i) {
+                return 0;
+            }
             if after_cmp && count < out_args.len() {
                 // 1) Integer literal: `-?\d+`
                 if c.is_ascii_digit()
@@ -2413,6 +2439,9 @@ fn try_simple_parameterize_dml<'a>(
             DmlKind::Delete => in_where && paren_depth == 0,
         };
 
+        if in_where && in_target_zone && expect_lit && compares_constants(b, i) {
+            return 0;
+        }
         if in_target_zone && expect_lit && count < out_args.len() {
             // 1) Integer literal: `-?\d+`
             if c.is_ascii_digit()

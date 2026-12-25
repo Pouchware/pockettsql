@@ -27,7 +27,7 @@ pub(crate) use helpers::{collation_conflict, computes_text, unresolved_collation
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
-pub(crate) use helpers::{lower_method_target, lower_xquery, table_of_column};
+pub(crate) use helpers::{lower_method_target, lower_xquery, table_of_column, is_repeatable};
 pub(crate) use helpers::{fit_integer_literals, widen_branch_type, widen_set_type};
 use helpers::*;
 
@@ -242,6 +242,41 @@ fn operator_name(op: &BinaryOp) -> &'static str {
 /// Give the branches of a conditional the common type where the conversion
 /// depends on the type of the branch. The session decides how text is read as
 /// a date, but not how a date of another branch is.
+/// The branches of a CASE, to find out whether its result can be NULL.
+#[derive(Default)]
+struct Branches {
+    /// The condition if it is constant, whether the value can be NULL, and its type.
+    list: Vec<(Option<bool>, bool, SqlType)>,
+}
+
+impl Branches {
+    fn add(&mut self, condition: Option<bool>, value: &BoundExpr) {
+        self.list.push((condition, value.nullable, value.sql_type.clone()));
+    }
+
+    /// The type of a constant text that the server chooses before the query runs.
+    fn known_type(&self, result: &SqlType) -> Option<SqlType> {
+        let at = self.list.iter().position(|(holds, ..)| *holds != Some(false))?;
+        let (holds, _, ty) = &self.list[at];
+        let known = *holds == Some(true) || at > 0 && at == self.list.len() - 1;
+        (known && matches!((ty, result), (SqlType::VarChar(Some(_)), SqlType::VarChar(Some(_))) | (SqlType::NVarChar(Some(_)), SqlType::NVarChar(Some(_)))))
+            .then(|| ty.clone())
+    }
+
+    /// `converted` tells whether a conversion can fail or lose the value.
+    fn nullable(&self, has_else: bool, result: &SqlType, converted: bool) -> bool {
+        let last = self.list.iter().position(|(holds, ..)| *holds == Some(true));
+        let possible: Vec<_> = self.list[..last.map_or(self.list.len(), |at| at + 1)].iter()
+            .filter(|(holds, ..)| *holds != Some(false)).collect();
+        // The server looks at all branches again if it has to convert a value.
+        let kept = |ty: &SqlType| ty == result || ty.is_string() && result.is_string() || is_binary_value(ty) && is_binary_value(result);
+        if (last.is_some() || has_else) && possible.iter().all(|(_, _, ty)| kept(ty)) {
+            return possible.iter().any(|(_, nullable, _)| *nullable);
+        }
+        converted || !has_else || self.list.iter().any(|(_, nullable, _)| *nullable)
+    }
+}
+
 fn convert_branches(sqls: &mut [String], types: &mut [SqlType]) -> Result<bool, SqlError> {
     let mut ty = SqlType::Null;
     for branch in types.iter() {
@@ -1278,16 +1313,24 @@ fn lower_value(
                         nullable,
                     })
                 }
-                BinaryOp::And => Ok(BoundExpr {
-                    sql: format!("(({}) AND ({}))", l.sql, r.sql),
-                    sql_type: SqlType::Bit,
-                    nullable,
-                }),
-                BinaryOp::Or => Ok(BoundExpr {
-                    sql: format!("(({}) OR ({}))", l.sql, r.sql),
-                    sql_type: SqlType::Bit,
-                    nullable,
-                }),
+                BinaryOp::And | BinaryOp::Or => {
+                    // The server knows constants before it reads a row, and calls functions last.
+                    let calls = |sql: &str| sql.contains("tsql_eval_scalar_udf(");
+                    let settled = crate::binder::is_settled;
+                    let word = if *op == BinaryOp::And { "AND" } else { "OR" };
+                    // The other side is never computed, not even its constants. Its parameters stay.
+                    let decides = |side: &Expr| crate::binder::truth(side) == Some(*op == BinaryOp::Or);
+                    if let Some(known) = if decides(left) { Some(&l.sql) } else { decides(right).then_some(&r.sql) } {
+                        let rest = if ctx.params.is_empty() { "0".into() } else { format!("?{} IS NULL", ctx.params.len()) };
+                        return Ok(BoundExpr { sql: format!("(({known}) {word} ({rest}))"), sql_type: SqlType::Bit, nullable });
+                    }
+                    let (first, last) = if !settled(left) && (settled(right) || calls(&l.sql) && !calls(&r.sql)) {
+                        (r.sql, l.sql)
+                    } else {
+                        (l.sql, r.sql)
+                    };
+                    Ok(BoundExpr { sql: format!("(({first}) {word} ({last}))"), sql_type: SqlType::Bit, nullable })
+                }
             }
         }
         Expr::IsNull { expr, negated } => {
@@ -1309,6 +1352,18 @@ fn lower_value(
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
             check_compared((left, &operands[0].sql_type), (right, &operands[1].sql_type), "equal to")?;
+            let alike = |a: &SqlType, b: &SqlType| std::mem::discriminant(a) == std::mem::discriminant(b)
+                || *a == SqlType::Null || *b == SqlType::Null || a.is_string() && b.is_string()
+                || a.is_integer() && b.is_integer() || a.is_decimal() && b.is_decimal() || is_binary_value(a) && is_binary_value(b);
+            if !alike(&operands[0].sql_type, &operands[1].sql_type) {
+                // Only the comparison knows how to convert one of the values.
+                let equal = lower_expr(&equal(left, right), ctx, scope)?.sql;
+                let [l, r] = operands;
+                let same = format!("COALESCE(({equal}), ({}) IS NULL AND ({}) IS NULL)", l.sql, r.sql);
+                return Ok(BoundExpr {
+                    sql: if *negated { same } else { format!("(NOT {same})") }, sql_type: SqlType::Bit, nullable: false,
+                });
+            }
             normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
@@ -1463,6 +1518,11 @@ fn lower_value(
             subquery,
             negated,
         } => {
+            // The server treats `IN (SELECT 2)` as `IN (2)`, so it can go before a function.
+            if let Some(value @ Expr::Int(_)) = crate::binder::one_value(subquery) {
+                let list = Expr::InList { expr: expr.clone(), list: vec![value.clone()], negated: *negated };
+                return lower_expr(&list, ctx, scope);
+            }
             let lhs = lower_expr(expr, ctx, scope)?;
             let sub = lower_correlated_subquery(subquery, ctx, scope)?;
             let kw = if *negated { "NOT IN" } else { "IN" };
@@ -1679,7 +1739,7 @@ fn lower_value(
                 return Err(null_case_error());
             }
             let mut parts = vec!["CASE".to_string()];
-            let mut nullable = else_clause.is_none();
+            let mut values = Branches::default();
             let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);
             let mut branches = Vec::with_capacity(when_clauses.len() + 1);
             let mut conditions = Vec::with_capacity(when_clauses.len());
@@ -1710,18 +1770,18 @@ fn lower_value(
                     lower_expr(w, ctx, scope)?.sql
                 };
                 let bt = lower_expr(t, ctx, scope)?;
-                nullable |= bt.nullable;
+                values.add(if operand.is_none() { crate::binder::truth(w) } else { None }, &bt);
                 branch_types.push(bt.sql_type);
                 conditions.push(when);
                 branches.push(bt.sql);
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;
-                nullable |= bel.nullable;
+                values.add(None, &bel);
                 branch_types.push(bel.sql_type);
                 branches.push(bel.sql);
             }
-            nullable |= convert_branches(&mut branches, &mut branch_types)?;
+            let converted = convert_branches(&mut branches, &mut branch_types)?;
             for (when, value) in conditions.iter().zip(&branches) {
                 parts.push(format!("WHEN {when} THEN {value}"));
             }
@@ -1729,10 +1789,14 @@ fn lower_value(
                 parts.push(format!("ELSE {value}"));
             }
             parts.push("END".into());
-            let values = when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref());
-            nullable |= fit_integer_literals(values.clone(), &mut branch_types);
-            let result = conditional_result(ctx, parts.join(" "), &branch_types, nullable);
-            helpers::check_common_collation(values, &result.sql_type, "CASE", ctx)?;
+            let list = when_clauses.iter().map(|(_, value)| value).chain(else_clause.as_deref());
+            let fitted = fit_integer_literals(list.clone(), &mut branch_types);
+            let mut result = conditional_result(ctx, parts.join(" "), &branch_types, converted || fitted);
+            result.nullable = values.nullable(else_clause.is_some(), &result.sql_type, result.nullable);
+            if let Some(ty) = values.known_type(&result.sql_type) {
+                result.sql_type = ty;
+            }
+            helpers::check_common_collation(list, &result.sql_type, "CASE", ctx)?;
             Ok(result)
         }
         // Explicit conversion is nullable in SQL Server result metadata.

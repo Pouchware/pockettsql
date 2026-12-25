@@ -279,6 +279,8 @@ fn set_operands<'a>(body: &'a SetExpr, queries: &mut Vec<&'a QuerySpec>, operato
 /// between them.
 struct Opener<'c, 'a> {
     ctx: &'c BindContext<'a>,
+    /// Only `*` of a query matters, not a write.
+    reads: bool,
     /// The target as the statement names it.
     shown: String,
     derived: bool,
@@ -477,18 +479,46 @@ impl Opener<'_, '_> {
 
     fn columns_of(&self, factor: &TableFactor, ctes: &[Cte]) -> Vec<String> {
         match factor {
+            TableFactor::TableFunction { name, .. } if self.reads => ["IF", "TF"].iter()
+                .find_map(|kind| self.ctx.find_named_module(name, Some(kind)).ok().flatten())
+                .and_then(|meta| self.ctx.kept_columns(name, &meta).ok()).unwrap_or_default(),
             TableFactor::Table { name, .. } => {
                 if let Some(at) = cte_position(name, ctes) {
                     return self.query_columns(&ctes[at].query, &ctes[at].columns, &ctes[..at]);
                 }
                 if let Ok((_, columns, _)) = self.ctx.resolve_table_or_view(name) {
-                    return columns.into_iter().map(|c| c.name).collect();
+                    return columns.into_iter().filter(|c| !(self.reads && c.hidden)).map(|c| c.name).collect();
                 }
                 self.view(name).ok().flatten().map(|v| self.query_columns(&v.query, &v.columns, &[])).unwrap_or_default()
             }
             TableFactor::Derived { query, columns, .. } => self.query_columns(query, columns, ctes),
             TableFactor::Values { columns, .. } => columns.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Replace every `*` by its columns. Returns the names of the first query, or None when
+    /// the columns of a relation are not known here.
+    fn write_out(&self, body: &mut SetExpr, ctes: &[Cte]) -> Option<Vec<String>> {
+        match body {
+            SetExpr::Query(q) => {
+                let names = self.relations(&q.from, ctes);
+                if names.iter().any(|(_, _, columns)| columns.is_empty()) {
+                    return None;
+                }
+                let columns = output_columns(q, &[], &names).into_iter().map(|(name, _)| name).collect();
+                q.projection = std::mem::take(&mut q.projection).into_iter().flat_map(|item| expand(item, &names)).collect();
+                Some(columns)
+            }
+            SetExpr::SetOp { left, right, .. } => {
+                let columns = self.write_out(left, ctes)?;
+                self.write_out(right, ctes)?;
+                Some(columns)
+            }
+            SetExpr::Parenthesized(query) => {
+                let ctes = if query.ctes.is_empty() { ctes } else { &query.ctes.clone() };
+                self.write_out(&mut query.body, ctes)
+            }
         }
     }
 
@@ -508,6 +538,71 @@ impl Opener<'_, '_> {
                 SetExpr::Parenthesized(s) => &s.body,
             };
         }
+    }
+}
+
+impl BindContext<'_> {
+    /// The names of the columns that a view or function had when it was created or refreshed.
+    fn kept_columns(&self, name: &ObjectName, meta: &pockettsql_catalog::ModuleMeta) -> Result<Vec<String>, SqlError> {
+        let catalog = self.other_catalog(name).unwrap_or_else(|| "main".into());
+        let failed = |e: rusqlite::Error| SqlError::internal(e.to_string());
+        let mut names = self.conn.prepare_cached(&format!(
+            "SELECT name FROM {}.__sys_columns WHERE object_id = ?1 ORDER BY column_id", sqlite_ident(&catalog))).map_err(failed)?;
+        let names = names.query_map([meta.object_id], |row| row.get(0)).map_err(failed)?.collect::<Result<_, _>>();
+        names.map_err(failed)
+    }
+
+    /// `*` in a view or an inline function gives the columns by place, but only as many as at
+    /// the time of its creation and with the names of that time.
+    pub(super) fn keep_columns(
+        &self, name: &ObjectName, meta: &pockettsql_catalog::ModuleMeta, query: &mut SelectStmt,
+    ) -> Result<(), SqlError> {
+        if !has_wildcard(&query.body) {
+            return Ok(());
+        }
+        let kept = self.kept_columns(name, meta)?;
+        let reader = Opener {
+            ctx: self, reads: true, shown: String::new(), derived: false, through_view: false, joined: false, insert: false,
+            views: Vec::new(), checks: Vec::new(), depth: 0,
+        };
+        let mut body = query.body.clone();
+        let Some(now) = reader.write_out(&mut body, &query.ctes) else { return Ok(()) };
+        if kept.is_empty() || now == kept {
+            return Ok(());
+        }
+        if now.len() < kept.len() {
+            return Err(SqlError::new(4502, 16, 1, format!(
+                "View or function '{}' has more column names specified than columns defined.", name.display())));
+        }
+        limit_columns(&mut body, &kept);
+        query.body = body;
+        Ok(())
+    }
+}
+
+fn has_wildcard(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Query(q) => q.projection.iter().any(|item| matches!(item, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))),
+        SetExpr::SetOp { left, right, .. } => has_wildcard(left) || has_wildcard(right),
+        SetExpr::Parenthesized(query) => has_wildcard(&query.body),
+    }
+}
+
+fn limit_columns(body: &mut SetExpr, names: &[String]) {
+    match body {
+        SetExpr::Query(q) => {
+            q.projection.truncate(names.len());
+            for (item, name) in q.projection.iter_mut().zip(names) {
+                if let SelectItem::Expr { alias, .. } = item {
+                    *alias = Some(name.clone());
+                }
+            }
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            limit_columns(left, names);
+            limit_columns(right, names);
+        }
+        SetExpr::Parenthesized(query) => limit_columns(&mut query.body, names),
     }
 }
 
@@ -587,7 +682,7 @@ fn open(
     let joined = places(from).len() > 1;
     let factor = relation_mut(from, place);
     let derived = !matches!(factor, TableFactor::Table { .. });
-    Opener { ctx, shown: target.display(), derived, through_view: false, joined, insert: false, views: Vec::new(), checks: Vec::new(), depth: 0 }
+    Opener { ctx, reads: false, shown: target.display(), derived, through_view: false, joined, insert: false, views: Vec::new(), checks: Vec::new(), depth: 0 }
         .open(factor, ctes, wanted)
 }
 
@@ -603,7 +698,7 @@ pub fn insert_through(stmt: &InsertStmt, conn: &Connection, vars: &dyn SessionVa
         name: stmt.table.clone(), system_time: None, tablesample: None, hints: Vec::new(), alias: None,
     };
     let opener = || Opener {
-        ctx: &ctx, shown: stmt.table.display(), derived: false, through_view: false, joined: false, insert: true, views: Vec::new(), checks: Vec::new(), depth: 0,
+        ctx: &ctx, reads: false, shown: stmt.table.display(), derived: false, through_view: false, joined: false, insert: true, views: Vec::new(), checks: Vec::new(), depth: 0,
     };
     let reach = |columns: &[String]| opener().open(&mut target(), &mut stmt.ctes.clone(), Some(columns));
     let visible = opener().columns_of(&target(), &stmt.ctes);

@@ -45,7 +45,7 @@ fn queries_look_in_the_schema_of_the_module_first() {
             "SELECT zq.f2(3)", vec![4]),
         ("CREATE FUNCTION zq.f3() RETURNS TABLE AS RETURN SELECT a FROM t1", "SELECT a FROM zq.f3()", vec![1]),
         ("CREATE FUNCTION zq.f4() RETURNS @r TABLE (a int) AS BEGIN INSERT @r SELECT a FROM t2; RETURN END", "SELECT a FROM zq.f4()", vec![5]),
-        ("CREATE PROC zq.p4 AS SELECT a FROM f3(); DECLARE c CURSOR LOCAL FOR SELECT a FROM t2; OPEN c; FETCH c", "EXEC zq.p4", vec![1, 5]),
+        ("CREATE PROC zq.p4 AS SELECT a FROM f3(); DECLARE c CURSOR LOCAL FOR SELECT a FROM t2; OPEN c; FETCH c", "EXEC zq.p4", vec![1, 5, 1]),
         ("CREATE PROC zq.p5 AS INSERT t1 VALUES (3); UPDATE t1 SET a = 4 WHERE a = 3; DELETE t1 WHERE a = 1; MERGE t2 USING t1 ON t1.a = 4 WHEN MATCHED THEN UPDATE SET a = 9;",
             "EXEC zq.p5; SELECT a FROM zq.t1; SELECT a FROM dbo.t1; SELECT a FROM zq.t2", vec![4, 2, 9]),
         ("CREATE TRIGGER zq.tr ON zq.t2 AFTER INSERT AS SELECT a FROM t1", "INSERT zq.t2 VALUES (0)", vec![4]),

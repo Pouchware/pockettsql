@@ -189,6 +189,9 @@ impl Session {
                 error.locate(0, Some(&call.proc_name.display().into())),
             _ => {
                 let Some(line) = line else { return };
+                if matches!(stmt, Stmt::CreateView(_)) && error.trailing_info.as_ref().is_some_and(|next| next.number == 4413) {
+                    error.trailing_info = None;
+                }
                 let created = match stmt {
                     Stmt::CreateProcedure(stmt) => module(&stmt.name),
                     Stmt::CreateFunction(stmt) => module(&stmt.name),
@@ -260,9 +263,12 @@ impl Session {
                 Err(e) => {
                     let mut e = self.place_unknown_type(cur_stmt, self.every_unknown_type(cur_stmt, e));
                     if matches!(cur_stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)) {
-                        e = pockettsql_types::hierarchy::in_write(e);
+                        e = self.in_written_view(cur_stmt, pockettsql_types::hierarchy::in_write(e));
                     }
-                    e.xact_abort.get_or_insert(self.xact_abort);
+                    // The batch ends before the server tells which view it could not use.
+                    if *e.xact_abort.get_or_insert(self.xact_abort) && e.trailing_info.as_ref().is_some_and(|next| next.number == 4413) {
+                        e.trailing_info = None;
+                    }
                     self.locate_error(&mut e, cur_stmt, stmts.line(pc));
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
@@ -363,7 +369,7 @@ impl Session {
             | Stmt::Break | Stmt::Continue => return,
             Stmt::Declare(variables) if variables.iter().all(|v| v.init.is_none()) => return,
             Stmt::Declare(_) | Stmt::SetVar { .. } | Stmt::Return(Some(_)) => 1,
-            Stmt::FetchCursor { .. } => i32::from(self.fetch_status == 0),
+            Stmt::FetchCursor { .. } => i32::from(self.fetch_status != -1),
             _ => 0,
         };
     }
@@ -1561,7 +1567,19 @@ impl Session {
             return self.emit_showplan(&bound.sql, outputs);
         }
         self.maybe_sync_dynamic_sys_views(sel)?;
-        let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+        let (sel_rewritten, mstvf_temps) = match self.materialize_mstvfs_in_select(sel) {
+            Err(error) if error.in_function && sel.body.into_target().is_none() => {
+                // The client knows the columns before the function runs.
+                if let Some(columns) = self.columns_without_functions(sel) {
+                    outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows: Vec::new() }));
+                    if self.try_depth == 0 {
+                        return Err(error.with_origin(pockettsql_types::error::ErrorOrigin::Projection));
+                    }
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
         if let Some(dest) = sel.body.into_target() {
             let result = (|| {
@@ -1613,6 +1631,8 @@ impl Session {
                 planner_cfg,
             ) {
                 Ok(opt) => opt,
+                // The ordinary way sends the columns, and the rows before the one that fails.
+                Err(e) if failed_at_run_time(&e) => None,
                 Err(e) => {
                     self.drop_mstvf_temps(&mstvf_temps);
                     return Err(e);
@@ -2530,7 +2550,8 @@ fn written_name<'a>(name: &'a ObjectName, alias: Option<&'a str>, target: &'a Wr
 /// Whether the statement had started when it failed.
 pub(super) fn failed_at_run_time(error: &SqlError) -> bool {
     use pockettsql_types::error::ErrorOrigin;
-    matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
+    error.in_function
+        || matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
         || matches!(error.number, 220 | 229 | 232 | 235 | 241 | 242 | 244 | 245 | 248 | 281 | 289 | 295 | 296 | 512 | 515 | 517 | 535 | 537
             | 544 | 545 | 550 | 2601 | 2627 | 2628 | 6522 | 8114 | 8115 | 8134 | 8152 | 8169
             | 3623 | 4199 | 8672 | 9400..=9499 | 9809 | 9810 | 9812 | 9818..=9820 | 9828 | 13607..=13609 | 13611..=13613 | 13621..=13625 | 13638)
@@ -2581,8 +2602,27 @@ pub(super) fn skip_foreign_keys(
     Ok(())
 }
 
-/// The result columns of a view, with the names of its column list.
 impl Session {
+    /// The error of a view that a statement writes and that no longer fits its tables.
+    fn in_written_view(&self, stmt: &Stmt, error: SqlError) -> SqlError {
+        let target = match stmt {
+            Stmt::Insert(insert) => &insert.table,
+            Stmt::Update(update) => &update.target,
+            Stmt::Delete(delete) => &delete.target,
+            _ => return error,
+        };
+        if !matches!(error.number, 207 | 208 | 4121) || error.in_function || error.trailing_info.is_some() {
+            return error;
+        }
+        let Ok(batch) = parse_batch(&format!("SELECT * FROM {}", target.display())) else { return error };
+        let Some(Stmt::Select(query)) = batch.statements.first() else { return error };
+        match bind_select(query, &self.conn, self) {
+            Err(broken) if broken.trailing_info.as_ref().is_some_and(|next| next.number == 4413) => broken,
+            _ => error,
+        }
+    }
+
+
     /// The columns of the table that a function returns.
     fn returned_columns(
         &self, columns: &[ColumnDef], constraints: &[TableConstraint],

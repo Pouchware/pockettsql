@@ -59,6 +59,9 @@ jobs:
       - name: Run .NET 10 Compatibility Suite
         working-directory: tests/dotnet-compat
         run: dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal
+      - name: Run EF Core 10 & Dapper Compatibility Suite
+        working-directory: tests/efcore-compat
+        run: dotnet test EfCoreCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal
 
   node-compat:
     needs: rust
@@ -96,7 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.23'
+          go-version-file: tests/go-compat/go.mod
       - name: Build pockettsql-server
         run: cargo build --bin pockettsql-server
       - name: Run Go (go-mssqldb) Suite
@@ -161,6 +164,17 @@ jobs:
         shell: bash
         run: |
           dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --filter FullyQualifiedName~TypedOracleTests 2>&1 | tee ../../typed-oracle.log
+      - name: Compare EF Core 10 & Dapper workloads against live SQL Server
+        if: ${{ !cancelled() && steps.build_oracle_server.outcome == 'success' }}
+        working-directory: tests/efcore-compat
+        env:
+          MSSQL_ORACLE_REQUIRED: '1'
+          MSSQL_ORACLE_TYPED_ADDR: '127.0.0.1,11434'
+          MSSQL_ORACLE_PASSWORD: Oracle!Password2026
+          MSSQL_ORACLE_VERSION: ${{ matrix.version }}
+        shell: bash
+        run: |
+          dotnet test EfCoreCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false 2>&1 | tee ../../efcore-oracle.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -168,6 +182,7 @@ jobs:
           path: |
             oracle.log
             typed-oracle.log
+            efcore-oracle.log
       - name: Cleanup Oracle Container
         if: always()
         run: docker rm -f sql-oracle || true

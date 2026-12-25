@@ -55,6 +55,7 @@ impl Session {
                 SELECT o.name, s.name AS owner, o.type_desc
                 FROM __view_sys_objects o
                 JOIN __sys_schemas s ON s.schema_id = o.schema_id
+                WHERE tsql_can_see_object(o.object_id) = 1
                 ORDER BY o.type_desc, s.name, o.name
                 "#,
             )
@@ -99,12 +100,12 @@ impl Session {
                 SELECT s.name AS owner, t.name AS tbl, 'TABLE' AS tt
                 FROM __sys_tables t
                 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-                WHERE t.is_user_table = 1
+                WHERE t.is_user_table = 1 AND tsql_can_see_object(t.object_id) = 1
                 UNION ALL
                 SELECT s.name AS owner, m.name AS tbl, 'VIEW' AS tt
                 FROM __sys_modules m
                 JOIN __sys_schemas s ON s.schema_id = m.schema_id
-                WHERE m.object_type = 'V'
+                WHERE m.object_type = 'V' AND tsql_can_see_object(m.object_id) = 1
                 ORDER BY tt, owner, tbl
                 "#,
             )

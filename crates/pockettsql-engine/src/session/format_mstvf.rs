@@ -1522,14 +1522,20 @@ impl Session {
                 self.nestlevel += 1;
                 self.function_depth += 1;
                 let mut discard = Vec::new();
-                let schema = self.module_schema.replace(cf.name.schema_name().unwrap_or("dbo").into());
+                let schema = self.module_schema.replace(m.schema_name.as_str().into());
+                let prev_chain = self.ownership_chain_schema.replace(m.schema_name.clone());
                 let cursors = self.enter_cursor_scope(HashMap::new());
                 let body_res = if self.skips_functions {
                     Ok(FlowSignal::None)
                 } else {
-                    self.exec_stmt_list(body, &mut discard).map_err(SqlError::inside_function)
+                    self.enter_module_users(m.object_id, cf.execute_as.as_ref()).and_then(|users| {
+                        let res = self.exec_stmt_list(body, &mut discard).map_err(SqlError::inside_function);
+                        self.leave_module_users(users);
+                        res
+                    })
                 };
                 self.leave_cursor_scope(cursors, &[]);
+                self.ownership_chain_schema = prev_chain;
                 self.module_schema = schema;
                 self.function_depth -= 1;
                 self.nestlevel -= 1;

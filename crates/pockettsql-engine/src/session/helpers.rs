@@ -966,7 +966,17 @@ pub(super) fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger { .. }
             | Stmt::ToggleTrigger { .. }
+            | Stmt::CreateSequence { .. }
             | Stmt::AlterSequence { .. }
+            | Stmt::DropSequence { .. }
+            | Stmt::CreateSynonym { .. }
+            | Stmt::DropSynonym { .. }
+            | Stmt::CreateTypeAlias { .. }
+            | Stmt::CreateTypeTable { .. }
+            | Stmt::DropType { .. }
+            | Stmt::CreateStatistics { .. }
+            | Stmt::DropStatistics { .. }
+            | Stmt::UnsupportedDdl { .. }
             | Stmt::AlterSchemaTransfer { .. }
             | Stmt::AlterUser { .. }
             | Stmt::AlterIndex { .. }

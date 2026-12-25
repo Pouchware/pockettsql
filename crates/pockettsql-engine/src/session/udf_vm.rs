@@ -56,11 +56,13 @@ struct CallResults {
 impl CallResults {
     const MAX_BYTES: usize = 8 << 20;
 
-    fn key(ctx: &rusqlite::functions::Context<'_>) -> Vec<u8> {
+    fn key(ctx: &rusqlite::functions::Context<'_>, user: &str) -> Vec<u8> {
         use rusqlite::types::ValueRef;
         let mut key = Vec::with_capacity(64);
-        // @@NESTLEVEL differs between the depths.
+        // @@NESTLEVEL and active user differ between depths/contexts.
         key.push(SCALAR_UDF_DEPTH.with(std::cell::Cell::get));
+        key.extend(user.len().to_le_bytes());
+        key.extend(user.as_bytes());
         for i in 0..ctx.len() {
             let (tag, bytes): (u8, &[u8]) = match ctx.get_raw(i) {
                 ValueRef::Null => (0, &[]),
@@ -77,12 +79,12 @@ impl CallResults {
     }
 
     fn call(
-        results: &parking_lot::Mutex<Self>, clock: &pockettsql_catalog::functions::SessionClock, ctx: &rusqlite::functions::Context<'_>,
+        results: &parking_lot::Mutex<Self>, clock: &pockettsql_catalog::functions::SessionClock, user: &str, ctx: &rusqlite::functions::Context<'_>,
         run: impl FnOnce() -> rusqlite::Result<rusqlite::types::Value>,
     ) -> rusqlite::Result<rusqlite::types::Value> {
         use rusqlite::types::Value;
         let Some(read_id) = clock.read_id() else { return run() };
-        let key = Self::key(ctx);
+        let key = Self::key(ctx, user);
         {
             let mut results = results.lock();
             if results.read_id != read_id {
@@ -132,7 +134,8 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_scalar_udf requires schema and function name".into(),
                 ));
             }
-            CallResults::call(&results, &clock, ctx, || {
+            let cur_user = rt_scalar.read().current_user_name.clone();
+            CallResults::call(&results, &clock, &cur_user, ctx, || {
                 let _depth_guard = UdfDepthGuard::enter()
                     .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
                 let _clock = clock.enter(false);
@@ -174,7 +177,8 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_mstvf_json requires schema and function name".into(),
                 ));
             }
-            CallResults::call(&table_results, &table_clock, ctx, || {
+            let cur_user = runtime.read().current_user_name.clone();
+            CallResults::call(&table_results, &table_clock, &cur_user, ctx, || {
                 let _depth_guard = UdfDepthGuard::enter()
                     .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
                 let _clock = table_clock.enter(false);
@@ -249,12 +253,27 @@ pub(super) fn bind_and_run_udf<'c>(
         };
         vars.insert(p.name.name_key(), (eff_ty, coerced));
     }
-    let login_name = runtime.read().login_name.clone();
+    let current_user = runtime.read().current_user_name.clone();
+    let user_schema: Option<(Arc<str>, bool)> = if current_user.eq_ignore_ascii_case("dbo") {
+        None
+    } else {
+        conn.query_row(
+            "SELECT p.default_schema_name, EXISTS(SELECT 1 FROM main.__sys_schemas s WHERE s.name = p.default_schema_name)
+             FROM main.__sys_principals p WHERE p.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                AND p.default_schema_name <> 'dbo' COLLATE SQL_Latin1_General_CP1_CI_AS",
+            [&current_user],
+            |row| Ok((row.get::<_, String>(0)?.into(), row.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
     let mut vm = ScalarUdfVm {
         conn,
         session_id,
         runtime,
-        login_name,
+        current_user,
+        user_schema,
         vars,
         table_vars: init_table_vars,
         cursors: HashMap::new(),
@@ -278,7 +297,7 @@ pub(super) fn load_parsed_udf(
     schema: &str,
     fn_name: &str,
     expected_kind: &str,
-) -> Result<(i64, ParsedBatchEntry), SqlError> {
+) -> Result<(i64, String, ParsedBatchEntry), SqlError> {
     let m_opt = find_module(conn, schema, fn_name, Some(expected_kind))?.or_else(|| {
         if !schema.eq_ignore_ascii_case("dbo") {
             find_module(conn, "dbo", fn_name, Some(expected_kind))
@@ -292,13 +311,13 @@ pub(super) fn load_parsed_udf(
         return Err(SqlError::invalid_object(&format!("{schema}.{fn_name}")));
     };
     if let Some(cached) = parse_cache.get(&m.definition) {
-        return Ok((m.object_id, cached));
+        return Ok((m.object_id, m.schema_name, cached));
     }
     let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
     if m.definition.len() <= 8192 {
         parse_cache.insert(&m.definition, entry.clone());
     }
-    Ok((m.object_id, entry))
+    Ok((m.object_id, m.schema_name, entry))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,7 +331,7 @@ pub(super) fn eval_scalar_udf_on_conn(
     raw_args: &[rusqlite::types::Value],
     nestlevel: i32,
 ) -> Result<rusqlite::types::Value, SqlError> {
-    let (oid, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "FN").map_err(|_| {
+    let (oid, mod_schema, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "FN").map_err(|_| {
         SqlError::new(
             4121,
             16,
@@ -343,7 +362,7 @@ pub(super) fn eval_scalar_udf_on_conn(
         nestlevel,
         HashMap::new(),
         body,
-        cf.name.schema_name(),
+        Some(&mod_schema),
     ));
     let (sig, _) = run_res?;
     match sig {
@@ -366,7 +385,7 @@ pub(super) fn eval_mstvf_json_on_conn(
     raw_args: &[rusqlite::types::Value],
     nestlevel: i32,
 ) -> Result<String, SqlError> {
-    let (oid, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "TF")?;
+    let (oid, mod_schema, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "TF")?;
     let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
     else {
         return Err(SqlError::internal(format!(
@@ -381,9 +400,8 @@ pub(super) fn eval_mstvf_json_on_conn(
 
     let ret_key = normalize_tv_name(return_var);
     let database = runtime.read().db_name.clone();
-    let owner = cf.name.schema_name().unwrap_or("dbo");
     let result = FunctionTable::new(
-        &ret_key, columns, constraints, Some((&database, owner, cf.name.table_name())), conn)?;
+        &ret_key, columns, constraints, Some((&database, &mod_schema, cf.name.table_name())), conn)?;
     let init_tvs = FunctionTables::from([(ret_key.clone(), result)]);
 
     let run_res = inside_function(conn, runtime, oid, cf.execute_as.as_ref(), || bind_and_run_udf(
@@ -396,7 +414,7 @@ pub(super) fn eval_mstvf_json_on_conn(
         nestlevel,
         init_tvs,
         body,
-        cf.name.schema_name(),
+        Some(&mod_schema),
     ));
     let (_, mut vm) = run_res?;
 
@@ -448,7 +466,8 @@ pub(super) struct ScalarUdfVm<'c> {
     pub(super) conn: &'c Connection,
     session_id: u64,
     pub(super) runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
-    login_name: String,
+    current_user: String,
+    user_schema: Option<(Arc<str>, bool)>,
     vars: HashMap<String, (SqlType, SqlValue)>,
     pub(super) table_vars: FunctionTables,
     cursors: HashMap<String, (SelectStmt, UdfCursorState)>,
@@ -548,7 +567,11 @@ impl SessionVarsView for ScalarUdfVm<'_> {
     }
 
     fn current_user(&self) -> &str {
-        &self.login_name
+        &self.current_user
+    }
+
+    fn user_schema(&self) -> (&str, bool) {
+        self.user_schema.as_ref().map_or(("dbo", true), |(schema, exists)| (schema, *exists))
     }
 
     fn compat_level(&self) -> i32 {

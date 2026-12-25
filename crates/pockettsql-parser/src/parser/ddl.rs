@@ -426,6 +426,21 @@ impl<'a> Parser<'a> {
         if self.eat_kw("VIEW") {
             return self.parse_view_def(start_tok_idx, write);
         }
+        if !or_alter && (self.eat_kw("DEFAULT") || self.eat_kw("RULE")) {
+            let kind = if self.tokens[self.pos - 1].lexeme.eq_ignore_ascii_case("DEFAULT") {
+                "DEFAULT"
+            } else {
+                "RULE"
+            };
+            let _name = self.parse_object_name()?;
+            self.expect_kw("AS")?;
+            let body_start = self.pos;
+            while !self.is_stmt_end() {
+                self.advance();
+            }
+            self.marks.skipped.push((body_start, self.pos));
+            return Ok(Stmt::UnsupportedDdl { kind });
+        }
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_type_name()?;
             if self.eat_kw("FROM") {

@@ -494,8 +494,9 @@ fn lower_call_body(
             Vec::new()
         };
         // A function that calls itself runs, and stops at the limit of 32 levels.
+        // A function with EXECUTE AS must run under its own security context, never inlined.
         let called = name.display().name_key();
-        if skipped.is_empty() && !ctx.inlined.contains(&called) && values.iter().all(helpers::is_repeatable) {
+        if cf.execute_as.is_none() && skipped.is_empty() && !ctx.inlined.contains(&called) && values.iter().all(helpers::is_repeatable) {
             let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
             let mut types = HashMap::with_capacity(cf.params.len());
             let mut subst = Arguments::new(&values, |column| table_of_column(column, scope, ctx));
@@ -1906,7 +1907,7 @@ fn lower_call_body(
         },
         "OBJECT_DEFINITION" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
-                "(SELECT definition FROM __sys_modules WHERE object_id = ({}) LIMIT 1)",
+                "(SELECT CASE WHEN tsql_can_see_def(object_id) = 1 THEN definition ELSE NULL END FROM __sys_modules WHERE object_id = ({}) AND tsql_can_see_object(object_id) = 1 LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::NVarChar(None),

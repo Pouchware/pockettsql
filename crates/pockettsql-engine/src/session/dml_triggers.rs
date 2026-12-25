@@ -191,6 +191,7 @@ impl Session {
         &mut self,
         definition: &str,
         fn_object_id: i64,
+        fn_schema: &str,
         called: &str,
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
@@ -241,25 +242,26 @@ impl Session {
         }
 
         let (eff_ret_ty, _) = resolve_sql_type_alias(&self.conn, return_type)?;
-        let prev_proc_id = {
-            let mut rt = self.runtime.write();
-            let prev = rt.proc_id;
-            rt.proc_id = fn_object_id;
-            prev
-        };
-        let run_res = bind_and_run_udf(
+        let run_res = super::execution_context::inside_function(
             &self.conn,
-            self.session_id,
             &self.runtime,
-            &cf.params,
-            &final_raw_args,
-            eff_ret_ty.clone(),
-            self.nestlevel + 1,
-            HashMap::new(),
-            body,
-            cf.name.schema_name(),
+            fn_object_id,
+            cf.execute_as.as_ref(),
+            || {
+                bind_and_run_udf(
+                    &self.conn,
+                    self.session_id,
+                    &self.runtime,
+                    &cf.params,
+                    &final_raw_args,
+                    eff_ret_ty.clone(),
+                    self.nestlevel + 1,
+                    HashMap::new(),
+                    body,
+                    Some(fn_schema),
+                )
+            },
         );
-        self.runtime.write().proc_id = prev_proc_id;
         let (sig, _) = run_res.map_err(|error| error.in_module(Some(called.into())).inside_function())?;
         let ret_val = match sig {
             FlowSignal::Return(Some(v)) => coerce_value(v, &eff_ret_ty)?,
@@ -331,6 +333,7 @@ impl Session {
         definition: &str,
         params: &[RpcParam],
         proc_object_id: i64,
+        proc_schema: &str,
         called: &str,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
@@ -423,12 +426,11 @@ impl Session {
         self.proc_stack.push(cp.name.table_name().to_string());
         self.proc_id_stack.push(proc_object_id);
         self.runtime.write().proc_id = proc_object_id;
-        let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
-        let prev_chain = self.ownership_chain_schema.replace(proc_schema);
+        let prev_chain = self.ownership_chain_schema.replace(proc_schema.to_string());
         let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.transaction.depth();
         let caller = self.module_name.replace(called.into());
-        let schema = self.module_schema.replace(cp.name.schema_name().unwrap_or("dbo").into());
+        let schema = self.module_schema.replace(proc_schema.into());
         let exec_res = self.enter_module_users(proc_object_id, cp.execute_as.as_ref()).and_then(|users| {
             let result = self.with_module_options(|session| {
                 session.check_procedure(definition, cp, called)?;

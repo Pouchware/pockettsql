@@ -576,20 +576,51 @@ pub(crate) fn check_object_permission_with_chain(
             SELECT s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ?1
             UNION ALL
             SELECT s.name, m.name FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id WHERE m.object_id = ?1
+            UNION ALL
+            SELECT s.name, sq.name FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id WHERE sq.object_id = ?1
+            UNION ALL
+            SELECT s.name, sy.name FROM __sys_synonyms sy JOIN __sys_schemas s ON s.schema_id = sy.schema_id WHERE sy.object_id = ?1
             LIMIT 1
             "#,
             params![object_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or_else(|_| ("dbo".to_string(), object_id.to_string()));
-    if ownership_chain_schema.is_some_and(|cs| cs.same_name(&schema_name)) {
-        return Ok(());
+    if let Some(cs) = ownership_chain_schema {
+        if cs.same_name(&schema_name) {
+            return Ok(());
+        }
+        let same_owner: bool = conn
+            .query_row(
+                "SELECT (SELECT principal_id FROM __view_sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)
+                      = (SELECT principal_id FROM __view_sys_schemas WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                params![cs, schema_name],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0);
+        if same_owner {
+            return Ok(());
+        }
     }
     let principals = collect_principal_and_roles(conn, user);
     if principals
         .iter()
         .any(|(_, name)| name.eq_ignore_ascii_case("db_owner"))
     {
+        return Ok(());
+    }
+    let owner_pid: Option<i64> = conn
+        .query_row(
+            "SELECT principal_id FROM __view_sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![schema_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if owner_pid.is_some_and(|op| principals.iter().any(|(pid, _)| *pid == op)) {
         return Ok(());
     }
 
@@ -701,6 +732,7 @@ pub(crate) fn check_ddl_permission(
     db_name: &str,
     user: &str,
     required_perm: Option<&str>,
+    target: Option<&ObjectName>,
 ) -> Result<(), SqlError> {
     if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
         return Ok(());
@@ -715,7 +747,7 @@ pub(crate) fn check_ddl_permission(
     for (pid, _) in &principals {
         let has_perm: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND major_id = 0 AND permission_name IN ('CONTROL', 'ALTER', ?2))",
+                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND class_desc = 'DATABASE' AND permission_name IN ('CONTROL', 'ALTER', ?2))",
                 params![pid, perm_needed],
                 |r| r.get(0),
             )
@@ -724,10 +756,30 @@ pub(crate) fn check_ddl_permission(
             return Ok(());
         }
     }
+    if perm_needed == "ALTER"
+        && let Some(obj) = target
+    {
+        let sch = obj.schema_name().unwrap_or("dbo");
+        let name = obj.table_name();
+        let target_oid = find_table(conn, sch, name)
+            .ok()
+            .flatten()
+            .map(|t| t.object_id)
+            .or_else(|| find_module(conn, sch, name, None).ok().flatten().map(|m| m.object_id));
+        if let Some(oid) = target_oid
+            && check_object_permission_with_chain(conn, db_name, user, oid, "ALTER", None).is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let state = match perm_needed {
+        "CREATE PROCEDURE" | "CREATE VIEW" | "CREATE FUNCTION" | "CREATE DEFAULT" | "CREATE RULE" => 18,
+        _ => 1,
+    };
     Err(SqlError::new(
         262,
         14,
-        1,
+        state,
         format!("{perm_needed} permission denied in database '{db_name}'."),
     ))
 }
@@ -740,15 +792,24 @@ pub(crate) fn denied_ddl(stmt: &pockettsql_parser::Stmt) -> Option<SqlError> {
         "Cannot drop the {kind} '{}', because it does not exist or you do not have permission.", name.table_name())));
     let find = |state, name: &ObjectName| Some(SqlError::new(1088, 16, state, format!(
         "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", name.display())));
+    let no_perm = || SqlError::new(15247, 16, 1, "User does not have permission to perform this action.");
     match stmt {
         Stmt::DropTable { name, .. } => drop("table", name),
         Stmt::DropTables { names, .. } => drop("table", names.first()?),
         Stmt::DropView { name, .. } => drop("view", name),
         Stmt::DropProcedure { name, .. } => drop("procedure", name),
         Stmt::DropFunction { name, .. } => drop("function", name),
+        Stmt::DropSchema { name, .. } => Some(SqlError::new(15151, 16, 1, format!(
+            "Cannot drop the schema '{name}', because it does not exist or you do not have permission."))),
+        Stmt::CreateSchema { .. } => Some(no_perm().followed_by(SqlError::new(
+            2759, 16, 0, "CREATE SCHEMA failed due to previous errors."))),
+        Stmt::CreateSequence { .. } => Some(no_perm()),
+        Stmt::CreateTrigger(ct) => Some(SqlError::new(2104, 14, 1, format!(
+            "Cannot create the trigger '{}', because you do not have permission.", ct.name.table_name()))),
         Stmt::TruncateTable { name, .. } => find(7, name),
         Stmt::AlterTable(table) => find(13, &table.name),
         Stmt::CreateIndex(index) => find(12, &index.table),
+        Stmt::CreateStatistics { table, .. } => find(12, table),
         _ => None,
     }
 }

@@ -46,6 +46,8 @@ pub struct Reads<'a> {
     pub wildcards: Vec<bool>,
     /// The types of the database that CAST and CONVERT name.
     pub types: Vec<&'a SqlType>,
+    /// Sequences referenced by NEXT VALUE FOR.
+    pub sequences: Vec<&'a ObjectName>,
 }
 
 /// The tables of one query and the columns that it names. A name that none of
@@ -506,6 +508,7 @@ impl<'a> Relations<'a> {
             CompoundIdent(parts) => self.column(parts.iter().map(|p| p.as_str()).collect()),
             NextValueFor { name, over } => {
                 self.sequences.push((name, over.as_ref(), self.place));
+                self.reads.sequences.push(name);
                 if let Some(w) = over {
                     self.window(w);
                 }

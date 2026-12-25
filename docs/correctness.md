@@ -6337,6 +6337,40 @@ tables had one LSN for each row, so the two cannot be mixed.
 A foreign key with a cascading action and an INSTEAD OF trigger for the same kind of write exclude each other
 (errors 2113 and 1787). `SET NULL` and `SET DEFAULT` count as an UPDATE, also when the parent row is deleted.
 
+## User default schemas, module EXECUTE AS, and metadata visibility
+
+Measured against SQL Server 2022 and recorded as regression suites:
+
+- **User default schemas** (`user_default_schemas.jsonl`, 164 batches, 0 differences): unqualified names in
+  a batch of a user whose default schema is not `dbo` resolve in that default schema first and then in `dbo`,
+  new objects are created in the default schema (raising 2797 if it does not exist), `DECLARE` resolves
+  alias and table types in the default schema, `sp_rename` and `DISABLE TRIGGER` follow the default schema,
+  3-part column qualifiers reject mismatched schemas with 4104, and modules created without a schema bind
+  their body against their catalog schema.
+- **Module `WITH EXECUTE AS`, dynamic SQL scoping, and DDL permissions** (`module_execution_context.jsonl`,
+  189 batches, 0 differences): procedures, scalar/table UDFs, DML triggers, and DDL triggers run under their
+  `WITH EXECUTE AS` principal (`USER`, `SELF`, `OWNER`, `CALLER`), scalar UDFs with `EXECUTE AS` are not
+  inlined, `EXEC('...')` opens its own user scope while `sp_executesql` shares the caller's scope, ownership
+  chaining compares schema owners (`principal_id`), `EXECUTE AS 'guest'` without `CONNECT` raises 916,
+  duplicate `EXECUTE AS` raises 102, and unauthorized DDL raises SQL Server 2022 error numbers/states
+  (262/18 for procedure/view/function/default/rule, 262/1 for table/type/synonym, 2104 for triggers,
+  15247 for sequences and schemas plus 2759 for schemas, 15151 for `DROP SCHEMA`, 1088/12 for statistics).
+  `CREATE DEFAULT` and `CREATE RULE` check permissions first and remain unsupported when authorized.
+- **Metadata visibility** (`metadata_visibility.jsonl`, 1,232 batches across 22 permission states, 1,182 exact
+  matches): restricted principals only see objects, child objects (constraints/triggers via parent), user
+  types, and database principals they own or hold non-denied permissions on; `sys.sql_modules.definition`,
+  `OBJECT_DEFINITION`, `sp_helptext`, and default/check constraint definitions require `VIEW DEFINITION`,
+  `ALTER`, `CONTROL`, schema ownership, or `db_ddladmin`/`db_owner`. The 50 recorded `null` differences are
+  non-visibility engine boundaries: `EXEC sp_help 't'` includes wall-clock `Created_datetime` (11 states),
+  `WHERE object_id > 100` differs because PocketTSQL user table `object_id`s start at 1 while SQL Server
+  assigns high positive IDs plus internal system tables (17 states), and `sp_tables` on SQL Server includes
+  internal Extended Events tables `sys.trace_xe_action_map` and `sys.trace_xe_event_map` (22 states).
+- **System catalog views** (`system_catalog_views.jsonl`, 187 SQL Server 2022 `sys.*` and `INFORMATION_SCHEMA.*`
+  views, 0 differences): column names, order, SQL types, lengths/precisions/scales, and nullability match
+  SQL Server 2022 1:1. Six PocketTSQL compatibility/legacy views (`sys.sp_databases_view`,
+  `sys.sp_tables_view`, `sys.spt_columns_view_managed`, `sys.syspolicy_configuration`,
+  `sys.syspolicy_system_health_state`, `sys.dm_exec_cursors`) remain outside this list for existing tests.
+
 ## Global temporary tables in transactions
 
 A `##` table that a transaction creates or changes belongs to its session until

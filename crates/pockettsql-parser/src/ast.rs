@@ -246,6 +246,7 @@ pub enum Stmt {
         default_database: Option<String>,
     },
     AlterAuthorization {
+        class: Option<String>,
         target: String,
         principal: String,
     },
@@ -636,6 +637,10 @@ pub enum Stmt {
     DropSynonym {
         name: ObjectName,
         if_exists: bool,
+    },
+    /// Legacy CREATE DEFAULT / CREATE RULE syntax, parsed so permissions are checked first.
+    UnsupportedDdl {
+        kind: &'static str,
     },
     TruncateTable {
         name: ObjectName,

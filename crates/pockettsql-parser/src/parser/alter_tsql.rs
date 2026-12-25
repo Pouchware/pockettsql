@@ -288,6 +288,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("AUTHORIZATION") {
             self.expect_kw("ON")?;
+            let mut class = None;
             if (self.check_kw("DATABASE")
                 || self.check_kw("SCHEMA")
                 || self.check_kw("OBJECT")
@@ -302,7 +303,7 @@ impl<'a> Parser<'a> {
                     })
                 )
             {
-                self.advance();
+                class = self.advance().map(|t| t.lexeme.to_ascii_uppercase());
                 if !self.eat_tok(&TokenKind::ColonColon) {
                     self.advance();
                     let _ = self.eat_tok(&TokenKind::Colon);
@@ -311,7 +312,7 @@ impl<'a> Parser<'a> {
             let target = self.parse_object_name()?.display();
             self.expect_kw("TO")?;
             let principal = self.parse_identifier()?;
-            return Ok(Stmt::AlterAuthorization { target, principal });
+            return Ok(Stmt::AlterAuthorization { class, target, principal });
         }
         if self.eat_kw("DATABASE") {
             return self.parse_alter_database();

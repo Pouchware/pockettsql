@@ -1351,7 +1351,7 @@ impl<'a> Parser<'a> {
         if !self.eat_kw("WITH") {
             return Ok(false);
         }
-        let (mut bound, mut native, mut skips_null) = (false, false, false);
+        let (mut bound, mut native, mut skips_null, mut seen_execute_as) = (false, false, false, false);
         loop {
             let name = self.parse_identifier()?;
             let option = name.to_ascii_uppercase();
@@ -1359,6 +1359,10 @@ impl<'a> Parser<'a> {
             native |= option == "NATIVE_COMPILATION";
             match option.as_str() {
                 "EXECUTE" | "EXEC" if kind != "VIEW" => {
+                    if seen_execute_as {
+                        return Err(SqlError::new(102, 15, 1, format!("Incorrect syntax near '{name}'.")));
+                    }
+                    seen_execute_as = true;
                     self.expect_kw("AS")?;
                     self.execute_as = match self.peek().map(|t| &t.kind) {
                         Some(TokenKind::StringLit { value: user, .. }) => Some(ExecuteAs::User(user.clone())),

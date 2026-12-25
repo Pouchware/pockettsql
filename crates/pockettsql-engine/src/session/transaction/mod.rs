@@ -913,9 +913,10 @@ impl Session {
         self.journal_control("SAVE TRANSACTION", Some(name))
     }
 
-    pub(crate) fn sync_runtime_user(&self) {
+    pub(crate) fn sync_runtime_user(&mut self) {
         let cur = self.current_user_name().to_string();
         self.runtime.write().current_user_name = cur;
+        self.user_schema = self.default_schema_of_user().ok().flatten();
     }
 
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated

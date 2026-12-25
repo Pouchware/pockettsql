@@ -67,6 +67,19 @@ impl Session {
         &mut self, module: i64, execute_as: Option<&ExecuteAs>,
     ) -> Result<CallerUsers, SqlError> {
         let user = module_user(&self.conn, module, execute_as)?;
+        if let Some(ref target) = user && target.eq_ignore_ascii_case("guest") {
+            let can_connect: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.__sys_permissions
+                 WHERE grantee_principal_id = 2 AND class_desc = 'DATABASE'
+                   AND permission_name = 'CONNECT' COLLATE SQL_Latin1_General_CP1_CI_AS AND state = 'G')",
+                [], |r| r.get(0),
+            ).unwrap_or(false);
+            if !can_connect {
+                return Err(SqlError::new(916, 14, 4, format!(
+                    "The server principal \"public\" is not able to access the database \"{}\" under the current security context.",
+                    self.current_db())));
+            }
+        }
         let caller = self.current_user_name().to_owned();
         let stack = self.user_stack.clone();
         self.user_stack.extend(user);
@@ -82,7 +95,7 @@ impl Session {
         self.follow_user(&inside);
     }
 
-    fn follow_user(&self, before: &[String]) {
+    fn follow_user(&mut self, before: &[String]) {
         if self.user_stack != before {
             self.sync_runtime_user();
         }

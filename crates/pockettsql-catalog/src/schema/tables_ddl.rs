@@ -65,6 +65,7 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_indexes ADD COLUMN using_xml_index INTEGER NULL",
         "ALTER TABLE __sys_indexes ADD COLUMN xml_index_purpose TEXT NULL",
         "ALTER TABLE __sys_partition_functions ADD COLUMN expression TEXT NULL",
+        "ALTER TABLE __sys_schemas ADD COLUMN principal_id INTEGER NULL",
     ];
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);
@@ -205,19 +206,22 @@ pub(super) fn seed_time_zones(conn: &Connection) -> Result<(), SqlError> {
 
 pub(super) fn seed_principals(conn: &Connection) -> Result<(), SqlError> {
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-    let defaults: &[(i64, &str, &str, &str, &str, i64)] = &[
-        (0, "public", "R", "DATABASE_ROLE", "dbo", 1),
-        (1, "dbo", "S", "SQL_USER", "dbo", 0),
-        (2, "guest", "S", "SQL_USER", "guest", 0),
-        (16384, "db_owner", "R", "DATABASE_ROLE", "dbo", 1),
-        (16385, "db_accessadmin", "R", "DATABASE_ROLE", "dbo", 1),
-        (16386, "db_securityadmin", "R", "DATABASE_ROLE", "dbo", 1),
-        (16387, "db_ddladmin", "R", "DATABASE_ROLE", "dbo", 1),
-        (16389, "db_backupoperator", "R", "DATABASE_ROLE", "dbo", 1),
-        (16390, "db_datareader", "R", "DATABASE_ROLE", "dbo", 1),
-        (16391, "db_datawriter", "R", "DATABASE_ROLE", "dbo", 1),
-        (16392, "db_denydatareader", "R", "DATABASE_ROLE", "dbo", 1),
-        (16393, "db_denydatawriter", "R", "DATABASE_ROLE", "dbo", 1),
+    type DefaultPrincipal = (i64, &'static str, &'static str, &'static str, Option<&'static str>, i64);
+    let defaults: &[DefaultPrincipal] = &[
+        (0, "public", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (1, "dbo", "S", "SQL_USER", Some("dbo"), 0),
+        (2, "guest", "S", "SQL_USER", Some("guest"), 0),
+        (3, "INFORMATION_SCHEMA", "S", "SQL_USER", None, 0),
+        (4, "sys", "S", "SQL_USER", None, 0),
+        (16384, "db_owner", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16385, "db_accessadmin", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16386, "db_securityadmin", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16387, "db_ddladmin", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16389, "db_backupoperator", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16390, "db_datareader", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16391, "db_datawriter", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16392, "db_denydatareader", "R", "DATABASE_ROLE", Some("dbo"), 1),
+        (16393, "db_denydatawriter", "R", "DATABASE_ROLE", Some("dbo"), 1),
     ];
     for (pid, name, ty, desc, def_sch, fixed) in defaults {
         conn.execute(

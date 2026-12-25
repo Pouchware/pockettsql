@@ -161,7 +161,7 @@ impl Session {
         let mut outputs = Vec::new();
         let rpc_res: Result<(), SqlError> = (|| {
             if let Some(definition) = crate::sys_procs::scripts::definition(&name_upper, call.params.len()) {
-                return self.run_user_procedure(definition, &call.params, 0, &call.proc_name, &mut outputs).map_err(|mut error| {
+                return self.run_user_procedure(definition, &call.params, 0, "dbo", &call.proc_name, &mut outputs).map_err(|mut error| {
                     error.locate(0, Some(&call.proc_name.as_str().into()));
                     error
                 });
@@ -954,7 +954,7 @@ impl Session {
                             )
                             .map_err(|error| error.in_module(Some(call.proc_name.as_str().into())))?;
                         }
-                        self.run_user_procedure(&m.definition, &call.params, m.object_id, &call.proc_name, &mut outputs)
+                        self.run_user_procedure(&m.definition, &call.params, m.object_id, &m.schema_name, &call.proc_name, &mut outputs)
                             .map_err(|mut error| {
                                 // What fails before the body belongs to line 0.
                                 error.locate(0, Some(&call.proc_name.as_str().into()));
@@ -989,6 +989,7 @@ impl Session {
                         self.exec_scalar_udf_as_proc(
                             &fn_mod.definition,
                             fn_mod.object_id,
+                            &fn_mod.schema_name,
                             &call.proc_name,
                             &call.params,
                             &mut outputs,
@@ -1273,14 +1274,29 @@ impl Session {
         });
         self.cursor_arguments = if levels == 2 { cursor_arguments } else { Vec::new() };
         self.nestlevel += levels;
-        let rpc_res = self.execute_rpc_into(
-            RpcCall {
-                proc_name,
-                proc_id: None,
-                params: rpc_params,
-            },
-            &mut rpc_outputs,
-        );
+        let rpc_res = if exec_stmt.dynamic {
+            self.enter_module_users(0, None).and_then(|users| {
+                let res = self.execute_rpc_into(
+                    RpcCall {
+                        proc_name,
+                        proc_id: None,
+                        params: rpc_params,
+                    },
+                    &mut rpc_outputs,
+                );
+                self.leave_module_users(users);
+                res
+            })
+        } else {
+            self.execute_rpc_into(
+                RpcCall {
+                    proc_name,
+                    proc_id: None,
+                    params: rpc_params,
+                },
+                &mut rpc_outputs,
+            )
+        };
         self.nestlevel -= levels;
         let returned = if self.transaction.depth() == 0 && self.current_db() != database {
             self.switch_database(&database)

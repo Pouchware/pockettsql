@@ -135,18 +135,53 @@ impl Session {
                 add(self.require(function.object_id, if *rows { "SELECT" } else { "EXECUTE" }, Columns::All));
             }
         }
+        for seq_name in &reads.sequences {
+            if self.is_foreign(seq_name) {
+                continue;
+            }
+            let sch = seq_name.schema_name().unwrap_or("dbo");
+            let seq_oid: Option<i64> = self.conn.query_row(
+                "SELECT sq.object_id FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                 WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                rusqlite::params![sch, seq_name.table_name()],
+                |r| r.get(0),
+            ).optional().map_err(|e| self.map_sqlite_err(e))?;
+            let seq_oid = match seq_oid {
+                Some(id) => Some(id),
+                None if seq_name.schema_name().is_none() && !sch.eq_ignore_ascii_case("dbo") => {
+                    self.conn.query_row(
+                        "SELECT sq.object_id FROM __sys_sequences sq JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                         WHERE s.name = 'dbo' COLLATE SQL_Latin1_General_CP1_CI_AS AND sq.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        rusqlite::params![seq_name.table_name()],
+                        |r| r.get(0),
+                    ).optional().map_err(|e| self.map_sqlite_err(e))?
+                }
+                None => None,
+            };
+            if let Some(oid) = seq_oid {
+                add(self.require(oid, "UPDATE", Columns::All));
+            }
+        }
         denied.map_or(Ok(()), Err)
     }
 
-    /// The table or view behind a name of this database.
+    /// The table, view, or synonym behind a name of this database.
     fn readable_object(&self, name: &ObjectName) -> Result<Option<i64>, SqlError> {
-        let resolved = self.resolve_synonym_obj(name)?;
-        let name = resolved.as_ref().unwrap_or(name);
         let schema = name.schema_name().unwrap_or("dbo");
         if is_temp_or_var_obj(name) || self.is_foreign(name)
             || schema.eq_ignore_ascii_case("sys") || schema.eq_ignore_ascii_case("INFORMATION_SCHEMA")
         {
             return Ok(None);
+        }
+        // Check synonym first: SQL Server checks SELECT on the synonym itself
+        // (and chains ownership to its underlying object).
+        if let Some(sy_oid) = self.conn.query_row(
+            "SELECT sy.object_id FROM __sys_synonyms sy JOIN __sys_schemas s ON s.schema_id = sy.schema_id
+             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND sy.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+            rusqlite::params![schema, name.table_name()],
+            |r| r.get::<_, i64>(0),
+        ).optional().map_err(|e| self.map_sqlite_err(e))? {
+            return Ok(Some(sy_oid));
         }
         if let Some(table) = self.find_table_cached(schema, name.table_name())? {
             return Ok((table.object_id > 0).then_some(table.object_id));

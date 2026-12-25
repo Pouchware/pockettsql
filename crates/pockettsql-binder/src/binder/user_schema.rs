@@ -1,12 +1,36 @@
 //! Names without a schema in a batch of a user whose default schema is not
 //! `dbo`. The server looks for an object in the default schema first and then
 //! in `dbo`, and it creates objects in the default schema.
-use pockettsql_parser::{AlterTableAction, InsertSource, ObjectName, SetExpr, Stmt, TableConstraint};
-use pockettsql_types::SqlError;
+use pockettsql_parser::{AlterTableAction, InsertSource, ObjectName, SetExpr, Stmt, TableConstraint, TriggerScope};
+use pockettsql_types::{SqlError, SqlType};
 use rusqlite::Connection;
 
 use super::module_names::ModuleNames;
 use super::{BindContext, SessionVarsView};
+
+fn resolve_user_type_name(conn: &Connection, schema: &str, name: &mut ObjectName) {
+    if name.parts.len() == 1 && !schema.eq_ignore_ascii_case("dbo") {
+        let tname = name.table_name();
+        let in_schema = pockettsql_catalog::schema::find_alias_type(conn, schema, tname).is_ok_and(|t| t.is_some())
+            || pockettsql_catalog::schema::find_table_type(conn, schema, tname).is_ok_and(|t| t.is_some());
+        if in_schema {
+            name.parts.insert(0, schema.to_owned());
+        }
+    }
+}
+
+fn resolve_user_sql_type(conn: &Connection, schema: &str, ty: &mut SqlType) {
+    if !schema.eq_ignore_ascii_case("dbo")
+        && let SqlType::UserDefined(name) = ty
+        && !name.contains('.')
+    {
+        let in_schema = pockettsql_catalog::schema::find_alias_type(conn, schema, name).is_ok_and(|t| t.is_some())
+            || pockettsql_catalog::schema::find_table_type(conn, schema, name).is_ok_and(|t| t.is_some());
+        if in_schema {
+            **name = format!("{schema}.{name}");
+        }
+    }
+}
 
 /// The statement of a batch with the names that it has for `schema`.
 /// `exists` is false if the user has a default schema that nobody created.
@@ -24,6 +48,34 @@ pub fn user_statement(
     }
     for name in used(&mut stmt) {
         names.sequence(name);
+    }
+    match &mut stmt {
+        Stmt::Declare(items) => {
+            for item in items {
+                if let Some(tt) = &mut item.table_type {
+                    resolve_user_type_name(conn, schema, tt);
+                }
+                resolve_user_sql_type(conn, schema, &mut item.sql_type);
+            }
+        }
+        Stmt::CreateTable(create) => {
+            for col in &mut create.columns {
+                resolve_user_sql_type(conn, schema, &mut col.sql_type);
+            }
+        }
+        Stmt::AlterTable(alter) => {
+            for action in &mut alter.actions {
+                if let AlterTableAction::AddColumn(col) = action {
+                    resolve_user_sql_type(conn, schema, &mut col.sql_type);
+                }
+            }
+        }
+        Stmt::CreateTypeTable { columns, .. } => {
+            for col in columns {
+                resolve_user_sql_type(conn, schema, &mut col.sql_type);
+            }
+        }
+        _ => {}
     }
     if let Stmt::CreateTrigger(trigger) = &mut stmt
         && trigger.name.parts.len() == 1 && let Some(schema) = trigger.table.schema_name().map(str::to_owned)
@@ -74,6 +126,7 @@ fn used(stmt: &mut Stmt) -> Vec<&mut ObjectName> {
         })).collect(),
         Stmt::CreateIndex(create) => vec![&mut create.table],
         Stmt::CreateTrigger(create) => vec![&mut create.table],
+        Stmt::ToggleTrigger { scope: TriggerScope::Table(table), .. } => vec![table],
         Stmt::DropTables { names, .. } => names.iter_mut().collect(),
         Stmt::DropStatistics { targets, .. } => targets.iter_mut().map(|(name, _)| name).collect(),
         Stmt::DropIndex { table: Some(name), .. } | Stmt::AlterIndex { table: name, .. } | Stmt::CreateStatistics { table: name, .. }

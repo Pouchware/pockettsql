@@ -1528,18 +1528,26 @@ impl Session {
                 if let Ok(parsed) = parse_batch(&trig.definition)
                     && let Some(Stmt::CreateTrigger(ct)) = parsed.statements.first()
                 {
-                    for st in &ct.body {
-                        match session.exec_stmt(st, outputs) {
-                            Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
-                            Ok(_) => {}
-                            Err(err) => {
-                                trig_res = Err(err);
+                    let res = session.enter_module_users(trig.object_id, ct.execute_as.as_ref()).and_then(|users| {
+                        let mut inner_res = Ok(());
+                        for st in &ct.body {
+                            match session.exec_stmt(st, outputs) {
+                                Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
+                                Ok(_) => {}
+                                Err(err) => {
+                                    inner_res = Err(err);
+                                    break;
+                                }
+                            }
+                            if session.ddl_trigger_rolled_back {
                                 break;
                             }
                         }
-                        if session.ddl_trigger_rolled_back {
-                            break;
-                        }
+                        session.leave_module_users(users);
+                        inner_res
+                    });
+                    if let Err(err) = res {
+                        trig_res = Err(err);
                     }
                 }
                 if trig_res.is_err() || session.ddl_trigger_rolled_back {

@@ -357,7 +357,7 @@ fn failed_storage_change_keeps_session_on_original_database() {
         assert_eq!(err.number, 33111);
         for db in ["TargetDb", "master"] {
             let state = engine.open_session(db, "sa").unwrap()
-                .execute_batch("SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_name=N'TargetDb'").unwrap();
+                .execute_batch("SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_id=DB_ID(N'TargetDb')").unwrap();
             assert!(
                 state.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
                 if r.rows == vec![vec![SqlValue::Int(1)]])),

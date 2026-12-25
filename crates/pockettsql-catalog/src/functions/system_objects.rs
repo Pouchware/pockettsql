@@ -53,10 +53,14 @@ static SYSTEM: LazyLock<SystemObjects> = LazyLock::new(|| {
             let (ty, name) = field.split_once(':')?;
             Some((number(ty) as usize, name))
         }).collect();
+        let raw_id = number(id);
+        let in_database = place == "d";
+        let final_id = if in_database { raw_id.abs() } else { raw_id };
         objects.push(SystemObject {
-            id: number(id), schema_id: number(schema), kind, parent: number(parent), in_database: place == "d", name, columns,
+            id: final_id, schema_id: number(schema), kind, parent: number(parent), in_database, name, columns,
         });
     }
+    objects.sort_by_key(|o| o.id);
     let names = objects.iter().enumerate().map(|(i, o)| ((o.schema_id, o.name.to_ascii_lowercase()), i)).collect();
     SystemObjects { types, objects, names }
 });

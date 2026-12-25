@@ -112,11 +112,21 @@ fn find_object(
         (format!("COLLATE SQL_Latin1_General_CP1_CI_AS IN (COALESCE(sch, ?{default_schema}), COALESCE(sch, 'dbo'))"),
             format!("ORDER BY s.name = {own} DESC"))
     };
-    let find = |id: &str, source: &str, alias: &str, kind: &str| format!(
-        "(SELECT {alias}.{id} FROM {at}{source} {alias} JOIN {at}__sys_schemas s ON s.schema_id = {alias}.schema_id
-           WHERE {alias}.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
-             AND s.name {schema}
-             AND (kind IS NULL OR {kind} = kind COLLATE NOCASE) {order} LIMIT 1)");
+    let vis = if at.is_empty() { " AND tsql_can_see_object(" } else { "" };
+    let find = |id: &str, source: &str, alias: &str, kind: &str| {
+        let vis_cond = if at.is_empty() {
+            format!(" AND tsql_can_see_object({alias}.{id}) = 1")
+        } else {
+            String::new()
+        };
+        format!(
+            "(SELECT {alias}.{id} FROM {at}{source} {alias} JOIN {at}__sys_schemas s ON s.schema_id = {alias}.schema_id
+               WHERE {alias}.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
+                 AND s.name {schema}
+                 AND (kind IS NULL OR {kind} = kind COLLATE NOCASE){vis_cond} {order} LIMIT 1)"
+        )
+    };
+    let _ = vis;
     // Evaluate arguments once, outside the catalog aliases. The lookup
     // must never capture an outer column named t.name or m.name.
     let sql = format!("(WITH __pql_oid_arg AS MATERIALIZED (
@@ -236,11 +246,14 @@ pub(super) fn object_name(schema: bool, args: &[FunctionArg], arg_sqls: &[String
     let id = &arg_sqls[0];
     // The argument can hold a column of the outer query, so no alias here may
     // have a name that a user would choose.
-    let find = |at: &str, source: &str| if schema {
-        format!("(SELECT __pql_s.name FROM {at}{source} __pql_o JOIN {at}__sys_schemas __pql_s ON __pql_s.schema_id = __pql_o.schema_id
-            WHERE __pql_o.object_id = ({id}) LIMIT 1)")
-    } else {
-        format!("(SELECT __pql_o.name FROM {at}{source} __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1)")
+    let find = |at: &str, source: &str| {
+        let vis = if at.is_empty() { " AND tsql_can_see_object(__pql_o.object_id) = 1" } else { "" };
+        if schema {
+            format!("(SELECT __pql_s.name FROM {at}{source} __pql_o JOIN {at}__sys_schemas __pql_s ON __pql_s.schema_id = __pql_o.schema_id
+                WHERE __pql_o.object_id = ({id}){vis} LIMIT 1)")
+        } else {
+            format!("(SELECT __pql_o.name FROM {at}{source} __pql_o WHERE __pql_o.object_id = ({id}){vis} LIMIT 1)")
+        }
     };
     let name = |at: &str| format!("COALESCE({}, {}, {}, {}({id}))",
         find(at, "__sys_tables"), find(at, "__sys_modules"), find(at, "__view_sys_objects"),

@@ -118,9 +118,20 @@ impl Session {
         for s in stmts {
             match s {
                 Stmt::Declare(decls) => {
+                    let user_sch = self.user_schema.as_ref().map(|(s, _)| s.as_ref());
                     for d in decls {
                         if let Some(tt_obj) = &d.table_type {
-                            if let Some(base_ty) = resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten() {
+                            let resolved = if tt_obj.parts.len() == 1
+                                && let Some(sch) = user_sch
+                                && !sch.eq_ignore_ascii_case("dbo")
+                            {
+                                let qual = ObjectName::from(vec![sch.to_owned(), tt_obj.table_name().to_owned()]);
+                                resolve_alias_obj_on_conn(&self.conn, &qual).ok().flatten()
+                                    .or_else(|| resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten())
+                            } else {
+                                resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten()
+                            };
+                            if let Some(base_ty) = resolved {
                                 self.vars
                                     .entry(d.name.name_key())
                                     .or_insert_with(|| (base_ty, SqlValue::Null));
@@ -394,7 +405,7 @@ impl Session {
         Ok(())
     }
 
-    fn default_schema_of_user(&self) -> Result<Option<(Arc<str>, bool)>, SqlError> {
+    pub(super) fn default_schema_of_user(&self) -> Result<Option<(Arc<str>, bool)>, SqlError> {
         let Some(user) = self.user_stack.last() else { return Ok(None) };
         self.conn.prepare_cached(
             "SELECT p.default_schema_name, EXISTS(SELECT 1 FROM main.__sys_schemas s WHERE s.name = p.default_schema_name)
@@ -665,8 +676,6 @@ impl Session {
             self.refuse_new_object(database, stmt)?;
         }
         self.validate_catalog_scope(stmt)?;
-        self.check_object_names(stmt)?;
-        self.check_new_module(stmt)?;
         // Everybody can create and change temporary objects, also global ones.
         let is_temporary = is_local_temp || match stmt {
             Stmt::CreateTable(table) => is_temp_or_var_obj(&table.name),
@@ -685,15 +694,35 @@ impl Session {
                 Stmt::CreateFunction(_) => Some("CREATE FUNCTION"),
                 Stmt::CreateSchema { .. } => Some("CREATE SCHEMA"),
                 Stmt::CreateSynonym { .. } => Some("CREATE SYNONYM"),
+                Stmt::CreateTypeAlias { .. } | Stmt::CreateTypeTable { .. } => Some("CREATE TYPE"),
+                Stmt::CreateSequence { .. } => Some("CREATE SEQUENCE"),
+                Stmt::UnsupportedDdl { kind: "DEFAULT" } => Some("CREATE DEFAULT"),
+                Stmt::UnsupportedDdl { kind: "RULE" } => Some("CREATE RULE"),
                 _ => Some("ALTER"),
+            };
+            let ddl_target = match stmt {
+                Stmt::AlterTable(t) => Some(&t.name),
+                Stmt::DropTable { name, .. }
+                | Stmt::TruncateTable { name, .. }
+                | Stmt::DropView { name, .. }
+                | Stmt::DropProcedure { name, .. }
+                | Stmt::DropFunction { name, .. } => Some(name),
+                Stmt::DropTables { names, .. } => names.first(),
+                Stmt::CreateIndex(i) => Some(&i.table),
+                Stmt::AlterIndex { table, .. } | Stmt::CreateStatistics { table, .. } => Some(table),
+                Stmt::DropIndex { table, .. } => table.as_ref(),
+                _ => None,
             };
             crate::security::check_ddl_permission(
                 &self.conn,
                 &self.current_db(),
                 self.current_user_name(),
                 req_perm,
+                ddl_target,
             ).map_err(|e| crate::security::denied_ddl(stmt).unwrap_or(e))?;
         }
+        self.check_object_names(stmt)?;
+        self.check_new_module(stmt)?;
         {
             let depth = self.transaction.depth();
             let mut runtime = self.runtime.write();
@@ -1269,7 +1298,26 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterAuthorization { .. } => {
+            Stmt::AlterAuthorization { class, target, principal } => {
+                if class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("SCHEMA")) {
+                    let pid: Option<i64> = self.conn.query_row(
+                        "SELECT principal_id FROM __sys_principals WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![principal],
+                        |r| r.get(0),
+                    ).optional().map_err(|e| self.map_sqlite_err(e))?;
+                    let Some(pid) = pid else {
+                        return Err(SqlError::new(15151, 16, 1, format!(
+                            "Cannot find the user '{principal}', because it does not exist or you do not have permission.")));
+                    };
+                    let changed = self.conn.execute(
+                        "UPDATE __sys_schemas SET principal_id = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![pid, target],
+                    ).map_err(|e| self.map_sqlite_err(e))?;
+                    if changed == 0 {
+                        return Err(SqlError::new(15151, 16, 1, format!(
+                            "Cannot find the schema '{target}', because it does not exist or you do not have permission.")));
+                    }
+                }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }

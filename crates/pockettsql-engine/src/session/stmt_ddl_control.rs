@@ -774,6 +774,7 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
+            Stmt::UnsupportedDdl { kind } => Err(SqlError::internal(format!("CREATE {kind} is not supported."))),
             Stmt::DropSynonym { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 drop_synonym(&self.conn, schema, name.table_name(), *if_exists)?;

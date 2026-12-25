@@ -175,6 +175,80 @@ fn instead_of_triggers_and_cascading_keys() {
 }
 
 #[test]
+fn user_default_schemas() {
+    replay(include_str!("recorded/user_default_schemas.jsonl"));
+}
+
+#[test]
+fn module_execution_context() {
+    replay(include_str!("recorded/module_execution_context.jsonl"));
+}
+
+#[test]
+fn metadata_visibility() {
+    replay(include_str!("recorded/metadata_visibility.jsonl"));
+}
+
+fn format_col_spec(col: &pockettsql_types::ColumnMeta) -> String {
+    use pockettsql_types::SqlType;
+    let bang = if col.nullable { "" } else { "!" };
+    let spec = match &col.sql_type {
+        SqlType::Int => "int(4,10,255)".into(),
+        SqlType::BigInt => "bigint(8,19,255)".into(),
+        SqlType::SmallInt => "smallint(2,5,255)".into(),
+        SqlType::TinyInt => "tinyint(1,3,255)".into(),
+        SqlType::Bit => "bit(1,255,255)".into(),
+        SqlType::Float => "float(8,15,255)".into(),
+        SqlType::Real => "real(4,7,255)".into(),
+        SqlType::DateTime => "datetime(8,23,3)".into(),
+        SqlType::DateTimeOffset(s) => format!("datetimeoffset(10,255,{s})"),
+        SqlType::Decimal { precision, scale } => format!("decimal(17,{precision},{scale})"),
+        SqlType::UniqueIdentifier => "uniqueidentifier(16,255,255)".into(),
+        SqlType::SqlVariant => "sql_variant(8009,255,255)".into(),
+        SqlType::Image => "image(2147483647,255,255)".into(),
+        SqlType::NVarChar(None) => "nvarchar(2147483647,255,255)".into(),
+        SqlType::NVarChar(Some(n)) => format!("nvarchar({n},255,255)"),
+        SqlType::VarChar(None) => "varchar(2147483647,255,255)".into(),
+        SqlType::VarChar(Some(n)) => format!("varchar({n},255,255)"),
+        SqlType::NChar(n) => format!("nchar({n},255,255)"),
+        SqlType::Char(n) => format!("char({n},255,255)"),
+        SqlType::VarBinary(None) => "varbinary(2147483647,255,255)".into(),
+        SqlType::VarBinary(Some(n)) => format!("varbinary({n},255,255)"),
+        SqlType::Binary(n) => format!("binary({n},255,255)"),
+        other => format!("{other:?}"),
+    };
+    format!("{}:{spec}{bang}", col.name)
+}
+
+#[test]
+fn system_catalog_views() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    engine.open_session("master", "sa").unwrap().execute_batch("CREATE DATABASE gold_1").unwrap();
+    let mut session = engine.open_session("gold_1", "sa").unwrap();
+    let mut wrong = Vec::new();
+    for line in include_str!("recorded/system_catalog_views.jsonl").lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        let sql = entry[0].as_str().unwrap();
+        let expected: Vec<&str> = entry[1].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        match session.execute_batch(sql) {
+            Ok(outputs) => {
+                let cols = outputs.into_iter().find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r.columns.iter().map(format_col_spec).collect::<Vec<_>>()),
+                    _ => None,
+                });
+                let found = cols.unwrap_or_default();
+                let found_refs: Vec<&str> = found.iter().map(String::as_str).collect();
+                if found_refs != expected {
+                    wrong.push(format!("{sql}\n  server {expected:?}\n  here   {found_refs:?}"));
+                }
+            }
+            Err(err) => wrong.push(format!("{sql}\n  error: {err}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{} view mismatches\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
 fn constants_of_two_types() {
     replay(include_str!("recorded/constant_values.jsonl"));
 }

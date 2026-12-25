@@ -937,6 +937,14 @@ fn lower_value(
             } else {
                 None
             };
+            if parts.len() >= 3
+                && let Some(q) = qual
+                && let Some((_, meta)) = ctx.table_aliases.iter().rev().find(|(tq, _)| tq.same_name(q))
+                && !meta.schema_name.same_name(&parts[parts.len() - 3])
+            {
+                return Err(SqlError::new(4104, 16, 1,
+                    format!("The multi-part identifier \"{}\" could not be bound.", parts.join("."))));
+            }
             // The error names every part.
             let found = resolve_scope_col(qual, col_name, scope, ctx).map_err(|e| match e.number {
                 4104 if parts.len() > 2 => SqlError::new(4104, 16, 1,

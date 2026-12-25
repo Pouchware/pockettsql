@@ -135,7 +135,8 @@ impl Session {
         let failed = |e| self.map_sqlite_err(e);
         let mut stmt = self.conn.prepare(
             "SELECT s.name, t.name, c.name, c.system_type_id, COALESCE(d.name, tp.name, 'nvarchar'), c.max_length,
-                    c.precision, c.scale, c.is_nullable, c.default_definition,
+                    c.precision, c.scale, c.is_nullable,
+                    CASE WHEN tsql_can_see_def(c.object_id) = 1 THEN c.default_definition ELSE NULL END,
                     ROW_NUMBER() OVER (PARTITION BY c.object_id ORDER BY c.column_id), c.is_computed, c.is_identity
              FROM __sys_columns c
              JOIN (SELECT object_id, name, schema_id FROM __sys_tables WHERE is_user_table = 1
@@ -144,6 +145,7 @@ impl Session {
              LEFT JOIN __sys_types tp ON (tp.system_type_id = c.system_type_id OR c.system_type_id = 240)
                   AND tp.user_type_id = CASE WHEN c.user_type_id < 257 THEN c.user_type_id ELSE c.system_type_id END
              LEFT JOIN __sys_alias_types d ON d.user_type_id = c.user_type_id
+             WHERE tsql_can_see_object(t.object_id) = 1
              ORDER BY s.name, t.name, c.column_id").map_err(failed)?;
         let mut found = stmt.query([]).map_err(failed)?;
         let mut sources = Vec::new();
@@ -228,7 +230,11 @@ impl Session {
             ]);
         }
         columns.push(col("SS_DATA_TYPE", SqlType::TinyInt, true));
+        let count = rows.len() as u64;
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count, is_select: true });
+        }
         Ok(())
     }
 }

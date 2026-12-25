@@ -1,6 +1,6 @@
 DROP VIEW IF EXISTS __view_sys_schemas;
 CREATE VIEW __view_sys_schemas AS
-SELECT name, schema_id, CASE WHEN schema_id IN (3, 4) THEN schema_id ELSE 1 END AS principal_id FROM __sys_schemas
+SELECT name, schema_id, COALESCE(principal_id, CASE WHEN schema_id IN (3, 4) THEN schema_id ELSE 1 END) AS principal_id FROM __sys_schemas
 UNION ALL
 SELECT b.column1, b.column2, b.column2 FROM (VALUES
     ('guest', 2), ('db_owner', 16384), ('db_accessadmin', 16385), ('db_securityadmin', 16386), ('db_ddladmin', 16387),
@@ -10,6 +10,8 @@ WHERE NOT EXISTS (SELECT 1 FROM __sys_schemas o WHERE o.name = b.column1 COLLATE
 
 DROP VIEW IF EXISTS __view_sys_tables;
 CREATE VIEW __view_sys_tables AS
+SELECT *, CAST(NULL AS INTEGER) AS "history_retention_period", CAST(NULL AS INTEGER) AS "history_retention_period_unit", CAST(NULL AS TEXT) AS "history_retention_period_unit_desc", 0 AS "is_node", 0 AS "is_edge", CAST(NULL AS INTEGER) AS "data_retention_period", CAST(NULL AS INTEGER) AS "data_retention_period_unit", CAST(NULL AS TEXT) AS "data_retention_period_unit_desc", 0 AS "ledger_type", 'NON_LEDGER_TABLE' AS "ledger_type_desc", CAST(NULL AS INTEGER) AS "ledger_view_id", 0 AS "is_dropped_ledger_table"
+FROM (
 SELECT
     t.name AS name,
     t.object_id AS object_id,
@@ -50,7 +52,8 @@ SELECT
     0 AS is_external
 FROM __sys_tables t
 LEFT JOIN __sys_temporal_tables v ON v.enabled = 1 AND (v.object_id = t.object_id OR v.history_object_id = t.object_id)
-WHERE t.is_user_table = 1;
+WHERE t.is_user_table = 1 AND tsql_can_see_object(t.object_id) = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_objects;
 CREATE VIEW __view_sys_objects AS
@@ -248,7 +251,11 @@ SELECT
     c.is_hidden AS is_hidden,
     CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
     CAST(NULL AS INTEGER) AS graph_type,
-    CAST(NULL AS TEXT) AS graph_type_desc
+    CAST(NULL AS TEXT) AS graph_type_desc,
+    0 AS is_data_deletion_filter_column,
+    CAST(NULL AS INTEGER) AS ledger_view_column_type,
+    CAST(NULL AS TEXT) AS ledger_view_column_type_desc,
+    0 AS is_dropped_ledger_column
 FROM __sys_columns c;
 
 DROP VIEW IF EXISTS __view_sys_types;
@@ -272,6 +279,7 @@ SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS 
        at.is_nullable AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
 FROM __sys_alias_types at
+WHERE tsql_can_see_type(at.user_type_id, at.schema_id, 1) = 1
 UNION ALL
 SELECT tt.name AS name, 243 AS system_type_id, tt.type_table_object_id AS user_type_id,
        tt.schema_id AS schema_id, NULL AS principal_id,
@@ -279,10 +287,13 @@ SELECT tt.name AS name, 243 AS system_type_id, tt.type_table_object_id AS user_t
        NULL AS collation_name,
        0 AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
        0 AS default_object_id, 0 AS rule_object_id, 1 AS is_table_type
-FROM __sys_table_types tt;
+FROM __sys_table_types tt
+WHERE tsql_can_see_type(tt.type_table_object_id, tt.schema_id, 1) = 1;
 
 DROP VIEW IF EXISTS __view_sys_indexes;
 CREATE VIEW __view_sys_indexes AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_ignored_in_optimization", CAST(NULL AS INTEGER) AS "compression_delay", CAST(NULL AS INTEGER) AS "suppress_dup_key_messages", CAST(NULL AS INTEGER) AS "optimize_for_sequential_key"
+FROM (
 SELECT object_id, name, index_id,
        COALESCE(kind, CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END) AS type,
        CASE WHEN kind = 3 THEN 'XML' WHEN kind = 4 THEN 'SPATIAL' ELSE
@@ -303,16 +314,20 @@ SELECT object_id, name, index_id,
        COALESCE(tsql_filter, filter_definition) AS filter_definition,
        0 AS auto_created
 FROM __sys_indexes
+WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT t.object_id, NULL, 0, 0, 'HEAP', 0, COALESCE(t.partition_scheme + 65600, 1), 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, NULL, 0
 FROM __sys_tables t
-WHERE t.is_user_table=1 AND NOT EXISTS (
+WHERE t.is_user_table=1 AND tsql_can_see_object(t.object_id) = 1 AND NOT EXISTS (
     SELECT 1 FROM __sys_indexes i WHERE i.object_id=t.object_id
         AND COALESCE(i.is_clustered,i.is_primary_key)=1
+)
 );
 
 DROP VIEW IF EXISTS __view_sys_stats;
 CREATE VIEW __view_sys_stats AS
+SELECT *, CAST(NULL AS INTEGER) AS "auto_drop"
+FROM (
 SELECT object_id, name, index_id AS stats_id,
        0 AS auto_created, 0 AS user_created, 0 AS no_recompute,
        has_filter, COALESCE(tsql_filter, filter_definition) AS filter_definition,
@@ -325,7 +340,8 @@ SELECT object_id, name, stats_id,
        0 AS has_filter, CAST(NULL AS TEXT) AS filter_definition,
        0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
        0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
-FROM __sys_user_stats;
+FROM __sys_user_stats
+);
 
 DROP VIEW IF EXISTS __view_sys_foreign_keys;
 CREATE VIEW __view_sys_foreign_keys AS
@@ -352,10 +368,13 @@ SELECT f.name AS name,
        CASE f.update_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET_NULL' WHEN 3 THEN 'SET_DEFAULT' ELSE 'NO_ACTION' END AS update_referential_action_desc,
        EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=f.name AND g.parent_object_id=f.parent_object_id) AS is_system_named
 FROM __sys_fks f
-LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id;
+LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id
+WHERE tsql_can_see_object(f.parent_object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_databases;
 CREATE VIEW __view_sys_databases AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_data_retention_enabled", CAST(NULL AS INTEGER) AS "is_change_feed_enabled"
+FROM (
 SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
        create_date, CASE WHEN tsql_db_option(name, 'state', 0) <> 6 THEN collation_name END AS collation_name,
        compatibility_level, X'01' AS owner_sid,
@@ -406,7 +425,8 @@ SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
        0 AS is_result_set_caching_on, tsql_db_option(name, 'is_accelerated_database_recovery_on', 0) AS is_accelerated_database_recovery_on,
        0 AS is_tempdb_spill_to_remote_store, 0 AS is_stale_page_detection_on,
        1 AS is_memory_optimized_enabled, 0 AS is_ledger_on
-FROM __sys_databases_cache;
+FROM __sys_databases_cache
+);
 
 DROP VIEW IF EXISTS __view_sys_syslanguages;
 CREATE VIEW __view_sys_syslanguages AS
@@ -464,7 +484,7 @@ SELECT
     'BASE TABLE' AS TABLE_TYPE
 FROM __sys_tables t
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-WHERE t.is_user_table = 1
+WHERE t.is_user_table = 1 AND tsql_can_see_object(t.object_id) = 1
 UNION ALL
 SELECT
     tsql_db_name() AS TABLE_CATALOG,
@@ -473,7 +493,7 @@ SELECT
     'VIEW' AS TABLE_TYPE
 FROM __sys_modules m
 JOIN __sys_schemas s ON s.schema_id = m.schema_id
-WHERE m.object_type = 'V';
+WHERE m.object_type = 'V' AND tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_column_types;
 CREATE VIEW __view_column_types AS
@@ -484,7 +504,7 @@ SELECT
     t.name AS TABLE_NAME,
     c.name AS COLUMN_NAME,
     c.column_id AS ORDINAL_POSITION,
-    c.default_definition AS COLUMN_DEFAULT,
+    CASE WHEN tsql_can_see_def(c.object_id) = 1 THEN c.default_definition ELSE NULL END AS COLUMN_DEFAULT,
     CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE,
     CASE c.system_type_id
         WHEN 56 THEN 'int'
@@ -587,7 +607,8 @@ JOIN (SELECT object_id, name, schema_id, 'U' AS object_type FROM __sys_tables
       UNION ALL SELECT object_id, name, schema_id, object_type FROM __sys_modules) t ON t.object_id = c.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
 LEFT JOIN __sys_alias_types d ON d.user_type_id = c.user_type_id
-LEFT JOIN __sys_schemas sd ON sd.schema_id = d.schema_id;
+LEFT JOIN __sys_schemas sd ON sd.schema_id = d.schema_id
+WHERE tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_columns;
 CREATE VIEW __view_info_columns AS
@@ -596,6 +617,8 @@ FROM __view_column_types WHERE object_type IN ('U', 'V');
 
 DROP VIEW IF EXISTS __view_sys_index_columns;
 CREATE VIEW __view_sys_index_columns AS
+SELECT *, 0 AS "column_store_order_ordinal"
+FROM (
 SELECT object_id, index_id, index_column_id, column_id, key_ordinal,
        COALESCE((SELECT i.partition_column = c.column_id FROM __sys_indexes i
                  WHERE i.object_id = c.object_id AND i.index_id = c.index_id), 0) AS partition_ordinal,
@@ -621,7 +644,8 @@ UNION ALL
 SELECT t.object_id, 0, 1, t.partition_column, 0, 1, 0, 0
 FROM __sys_tables t
 WHERE t.partition_column IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1);
+  AND NOT EXISTS (SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1)
+);
 
 DROP VIEW IF EXISTS __view_sys_foreign_key_columns;
 CREATE VIEW __view_sys_foreign_key_columns AS
@@ -645,11 +669,11 @@ SELECT
     0 AS is_published,
     0 AS is_schema_published,
     c.column_id AS parent_column_id,
-    c.default_definition AS definition,
+    CASE WHEN tsql_can_see_def(c.object_id) = 1 THEN c.default_definition ELSE NULL END AS definition,
     (c.default_constraint_name IS NULL OR EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=c.default_constraint_name AND g.parent_object_id=c.object_id)) AS is_system_named
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
-WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL;
+WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL AND tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_procedures;
 CREATE VIEW __view_sys_procedures AS
@@ -660,7 +684,7 @@ SELECT m.name AS name, m.object_id AS object_id, CAST(NULL AS INTEGER) AS princi
        0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
        0 AS is_auto_executed, 0 AS is_execution_replicated,
        0 AS is_repl_serializable_only, 0 AS skips_repl_constraints
-FROM __sys_modules m WHERE m.object_type = 'P';
+FROM __sys_modules m WHERE m.object_type = 'P' AND tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_views;
 CREATE VIEW __view_sys_views AS
@@ -675,7 +699,7 @@ SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
        CASE WHEN UPPER(COALESCE(m.definition, '')) LIKE '%WITH CHECK OPTION%' THEN 1 ELSE 0 END AS with_check_option,
        0 AS is_date_correlation_view, 0 AS is_tracked_by_cdc, 0 AS has_snapshot,
        0 AS ledger_view_type, 'NON_LEDGER_VIEW' AS ledger_view_type_desc, 0 AS is_dropped_ledger_view
-FROM __sys_modules m WHERE m.object_type = 'V';
+FROM __sys_modules m WHERE m.object_type = 'V' AND tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_sequences;
 CREATE VIEW __view_sys_sequences AS
@@ -707,12 +731,13 @@ SELECT
     coalesce(tsql_sequence(n.name, s.name, 'exhausted'), 0) AS is_exhausted,
     CASE WHEN tsql_sequence(n.name, s.name, 'last') IS NOT NULL THEN tsql_variant_pack(s.spec, tsql_sequence(n.name, s.name, 'last')) END AS last_used_value
 FROM (SELECT *, CASE system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT' WHEN 106 THEN 'DECIMAL(' || precision || ',0)' WHEN 108 THEN 'NUMERIC(' || precision || ',0)' ELSE 'BIGINT' END AS spec FROM __sys_sequences) s
-JOIN __sys_schemas n ON n.schema_id = s.schema_id;
+JOIN __sys_schemas n ON n.schema_id = s.schema_id
+WHERE tsql_can_see_object(s.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_sql_modules;
 CREATE VIEW __view_sys_sql_modules AS
 SELECT object_id,
-       definition,
+       CASE WHEN tsql_can_see_def(object_id) = 1 THEN definition ELSE NULL END AS definition,
        1 AS uses_ansi_nulls,
        1 AS uses_quoted_identifier,
        tsql_module_option(definition, 'SCHEMABINDING') AS is_schema_bound,
@@ -723,7 +748,8 @@ SELECT object_id,
        0 AS uses_native_compilation,
        0 AS inline_type,
        0 AS is_inlineable
-FROM __sys_modules;
+FROM __sys_modules
+WHERE tsql_can_see_object(object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_syscomments;
 CREATE VIEW __view_sys_syscomments AS
@@ -737,8 +763,9 @@ SELECT
     0 AS language,
     0 AS encrypted,
     0 AS compressed,
-    m.definition AS text
-FROM __sys_modules m;
+    CASE WHEN tsql_can_see_def(m.object_id) = 1 THEN m.definition ELSE NULL END AS text
+FROM __sys_modules m
+WHERE tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_sysobjects;
 CREATE VIEW __view_sys_sysobjects AS
@@ -772,6 +799,8 @@ FROM __view_sys_shown_objects o;
 
 DROP VIEW IF EXISTS __view_sys_database_principals;
 CREATE VIEW __view_sys_database_principals AS
+SELECT *, CAST(NULL AS TEXT) AS "tenant_id"
+FROM (
 SELECT name, principal_id, type, type_desc, default_schema_name, create_date,
        create_date AS modify_date,
        CAST(1 AS INTEGER) AS owning_principal_id,
@@ -780,7 +809,9 @@ SELECT name, principal_id, type, type_desc, default_schema_name, create_date,
        1 AS authentication_type, 'INSTANCE' AS authentication_type_desc,
        'us_english' AS default_language_name, 1033 AS default_language_lcid,
        0 AS allow_encrypted_value_modifications
-FROM __sys_principals;
+FROM __sys_principals
+WHERE tsql_can_see_principal(principal_id) = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_database_role_members;
 CREATE VIEW __view_sys_database_role_members AS
@@ -809,42 +840,67 @@ FROM (SELECT class_desc, major_id, 0 AS minor_id, grantee_principal_id, permissi
 
 DROP VIEW IF EXISTS __view_sys_security_policies;
 CREATE VIEW __view_sys_security_policies AS
-SELECT name, object_id, schema_id, is_enabled FROM __sys_security_policies;
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id", 0 AS "parent_object_id", CAST(NULL AS TEXT) AS "type", CAST(NULL AS TEXT) AS "type_desc", '1900-01-01 00:00:00.000' AS "create_date", '1900-01-01 00:00:00.000' AS "modify_date", 0 AS "is_ms_shipped", 0 AS "is_not_for_replication", CAST(NULL AS INTEGER) AS "uses_database_collation", 0 AS "is_schema_bound"
+FROM (
+SELECT name, object_id, schema_id, is_enabled FROM __sys_security_policies
+);
 
 DROP VIEW IF EXISTS __view_sys_security_predicates;
 CREATE VIEW __view_sys_security_predicates AS
+SELECT *, CAST(NULL AS INTEGER) AS "operation", CAST(NULL AS TEXT) AS "operation_desc"
+FROM (
 SELECT object_id, 1 AS security_predicate_id, target_object_id,
        predicate_func AS predicate_definition, 0 AS predicate_type,
        'FILTER' AS predicate_type_desc
-FROM __sys_security_policies;
+FROM __sys_security_policies
+);
 
 DROP VIEW IF EXISTS __view_sys_masked_columns;
 CREATE VIEW __view_sys_masked_columns AS
-SELECT object_id, column_id, name, 1 AS is_masked, masking_function
-FROM __sys_columns
-WHERE masking_function IS NOT NULL;
+SELECT vc.object_id, vc.name, vc.column_id, vc.system_type_id, vc.user_type_id, vc.max_length, vc.precision, vc.scale,
+       vc.collation_name, vc.is_nullable, vc.is_ansi_padded, vc.is_rowguidcol, vc.is_identity, vc.is_filestream,
+       vc.is_replicated, vc.is_non_sql_subscribed, vc.is_merge_published, vc.is_dts_replicated, vc.is_xml_document,
+       vc.xml_collection_id, vc.default_object_id, vc.rule_object_id,
+       CAST(NULL AS TEXT) AS definition, 1 AS uses_database_collation, 0 AS is_persisted,
+       vc.is_computed, vc.is_sparse, vc.is_column_set, vc.generated_always_type, vc.generated_always_type_desc,
+       vc.encryption_type, vc.encryption_type_desc, vc.encryption_algorithm_name, vc.column_encryption_key_id,
+       vc.column_encryption_key_database_name, vc.is_hidden, vc.is_masked, c.masking_function,
+       vc.graph_type, vc.graph_type_desc, vc.is_data_deletion_filter_column, vc.ledger_view_column_type,
+       vc.ledger_view_column_type_desc, vc.is_dropped_ledger_column
+FROM __view_sys_columns vc
+JOIN __sys_columns c ON c.object_id = vc.object_id AND c.column_id = vc.column_id
+WHERE c.masking_function IS NOT NULL AND tsql_can_see_object(vc.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_configurations;
 CREATE VIEW __view_sys_configurations AS
-SELECT 101 AS configuration_id, 'recovery interval (min)' AS name, 0 AS value,
-       0 AS minimum, 32767 AS maximum, 0 AS value_in_use,
+SELECT 101 AS configuration_id, 'recovery interval (min)' AS name,
+       tsql_variant_pack('INT', 0) AS value,
+       tsql_variant_pack('INT', 0) AS minimum,
+       tsql_variant_pack('INT', 32767) AS maximum,
+       tsql_variant_pack('INT', 0) AS value_in_use,
        'Maximum recovery interval in minutes' AS description,
        1 AS is_dynamic, 1 AS is_advanced
 UNION ALL
-SELECT 1543, 'max server memory (MB)', 2147483647,
-       128, 2147483647, 2147483647,
+SELECT 1543, 'max server memory (MB)',
+       tsql_variant_pack('INT', 2147483647),
+       tsql_variant_pack('INT', 128),
+       tsql_variant_pack('INT', 2147483647),
+       tsql_variant_pack('INT', 2147483647),
        'Maximum size of server memory (MB)',
        1, 1;
 
 DROP VIEW IF EXISTS __view_sys_filegroups;
 CREATE VIEW __view_sys_filegroups AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_system", CAST(NULL AS TEXT) AS "filegroup_guid", CAST(NULL AS INTEGER) AS "log_filegroup_id", CAST(NULL AS INTEGER) AS "is_read_only", CAST(NULL AS INTEGER) AS "is_autogrow_all_files"
+FROM (
 SELECT 'PRIMARY' AS name, 1 AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default
 UNION ALL
 SELECT fg_name, 1 + ROW_NUMBER() OVER (ORDER BY LOWER(fg_name)) AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 0 AS is_default
 FROM (SELECT MIN(fg_name) AS fg_name FROM (
         SELECT filegroup AS fg_name FROM __sys_tables WHERE LOWER(filegroup) != 'primary'
         UNION ALL SELECT value FROM json_each(tsql_filegroups()))
-    GROUP BY LOWER(fg_name));
+    GROUP BY LOWER(fg_name))
+);
 
 DROP VIEW IF EXISTS __view_sys_sql_logins;
 CREATE VIEW __view_sys_sql_logins AS
@@ -870,7 +926,7 @@ SELECT
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
+WHERE (i.is_primary_key = 1 OR i.is_unique_constraint = 1) AND tsql_can_see_object(t.object_id) = 1
 UNION ALL
 SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
@@ -885,11 +941,13 @@ SELECT
 FROM __sys_fks f
 JOIN __sys_tables t ON t.object_id = f.parent_object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE tsql_can_see_object(t.object_id) = 1
 UNION ALL
 SELECT tsql_db_name(), s.name, k.name, tsql_db_name(), s.name, t.name, 'CHECK', 'NO', 'NO'
 FROM __sys_check_constraints k
 JOIN __sys_tables t ON t.object_id = k.parent_object_id
-JOIN __sys_schemas s ON s.schema_id = t.schema_id;
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE tsql_can_see_object(t.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_key_column_usage;
 CREATE VIEW __view_info_key_column_usage AS
@@ -907,7 +965,7 @@ JOIN __sys_indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id
 JOIN __sys_tables t ON t.object_id = ic.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
 JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
+WHERE (i.is_primary_key = 1 OR i.is_unique_constraint = 1) AND tsql_can_see_object(t.object_id) = 1
 UNION ALL
 SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
@@ -922,7 +980,8 @@ FROM __sys_fk_columns fc
 JOIN __sys_fks f ON f.object_id = fc.constraint_object_id
 JOIN __sys_tables t ON t.object_id = fc.parent_object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-JOIN __sys_columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id;
+JOIN __sys_columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id
+WHERE tsql_can_see_object(t.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_constraint_column_usage;
 CREATE VIEW __view_info_constraint_column_usage AS
@@ -935,7 +994,8 @@ FROM __sys_check_constraints k
 JOIN __sys_tables t ON t.object_id = k.parent_object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
 JOIN __sys_columns c ON c.object_id = t.object_id
-    AND instr(LOWER(k.tsql_definition), '[' || LOWER(REPLACE(c.name, ']', ']]')) || ']') > 0;
+    AND instr(LOWER(k.tsql_definition), '[' || LOWER(REPLACE(c.name, ']', ']]')) || ']') > 0
+WHERE tsql_can_see_object(t.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_routine_types;
 CREATE VIEW __view_routine_types AS
@@ -1014,7 +1074,7 @@ SELECT
     CAST(NULL AS INTEGER) AS MAXIMUM_CARDINALITY,
     CAST(NULL AS TEXT) AS DTD_IDENTIFIER,
     'SQL' AS ROUTINE_BODY,
-    SUBSTR(m.definition, 1, 4000) AS ROUTINE_DEFINITION,
+    CASE WHEN tsql_can_see_def(m.object_id) = 1 THEN SUBSTR(m.definition, 1, 4000) ELSE NULL END AS ROUTINE_DEFINITION,
     CAST(NULL AS TEXT) AS EXTERNAL_NAME,
     CAST(NULL AS TEXT) AS EXTERNAL_LANGUAGE,
     CAST(NULL AS TEXT) AS PARAMETER_STYLE,
@@ -1031,7 +1091,7 @@ SELECT
 FROM __sys_modules m
 JOIN __sys_schemas s ON s.schema_id = m.schema_id
 LEFT JOIN __view_routine_types r ON m.object_type = 'FN' AND r.object_id = m.object_id AND r.parameter_id = 0
-WHERE m.object_type IN ('P', 'FN', 'IF', 'TF');
+WHERE m.object_type IN ('P', 'FN', 'IF', 'TF') AND tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_views;
 CREATE VIEW __view_info_views AS
@@ -1039,12 +1099,12 @@ SELECT
     tsql_db_name() AS TABLE_CATALOG,
     s.name AS TABLE_SCHEMA,
     m.name AS TABLE_NAME,
-    SUBSTR(m.definition, 1, 4000) AS VIEW_DEFINITION,
+    CASE WHEN tsql_can_see_def(m.object_id) = 1 THEN SUBSTR(m.definition, 1, 4000) ELSE NULL END AS VIEW_DEFINITION,
     'NONE' AS CHECK_OPTION,
     'NO' AS IS_UPDATABLE
 FROM __sys_modules m
 JOIN __sys_schemas s ON s.schema_id = m.schema_id
-WHERE m.object_type = 'V';
+WHERE m.object_type = 'V' AND tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_referential_constraints;
 CREATE VIEW __view_info_referential_constraints AS
@@ -1063,7 +1123,8 @@ JOIN __sys_tables tp ON tp.object_id = f.parent_object_id
 JOIN __sys_schemas sp ON sp.schema_id = tp.schema_id
 JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id
 JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id
-LEFT JOIN __sys_indexes ri ON ri.object_id = tr.object_id AND ri.index_id = f.key_index_id;
+LEFT JOIN __sys_indexes ri ON ri.object_id = tr.object_id AND ri.index_id = f.key_index_id
+WHERE tsql_can_see_object(f.parent_object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_check_constraints;
 CREATE VIEW __view_info_check_constraints AS
@@ -1071,10 +1132,11 @@ SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
     s.name AS CONSTRAINT_SCHEMA,
     cc.name AS CONSTRAINT_NAME,
-    COALESCE(cc.tsql_definition, cc.definition) AS CHECK_CLAUSE
+    CASE WHEN tsql_can_see_def(cc.parent_object_id) = 1 THEN COALESCE(cc.tsql_definition, cc.definition) ELSE NULL END AS CHECK_CLAUSE
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id
-JOIN __sys_schemas s ON s.schema_id = t.schema_id;
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE tsql_can_see_object(cc.parent_object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_parameters;
 CREATE VIEW __view_info_parameters AS
@@ -1110,7 +1172,8 @@ SELECT
     CAST(NULL AS TEXT) AS SCOPE_NAME
 FROM __view_routine_types r
 JOIN __sys_modules m ON m.object_id = r.object_id
-JOIN __sys_schemas s ON s.schema_id = m.schema_id;
+JOIN __sys_schemas s ON s.schema_id = m.schema_id
+WHERE tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_info_domains;
 CREATE VIEW __view_info_domains AS
@@ -1171,6 +1234,7 @@ SELECT
     CAST(NULL AS TEXT) AS DOMAIN_DEFAULT
 FROM __sys_alias_types at
 JOIN __sys_schemas s ON s.schema_id = at.schema_id
+WHERE tsql_can_see_type(at.user_type_id, at.schema_id, 1) = 1
 UNION ALL
 SELECT
     tsql_db_name() AS DOMAIN_CATALOG,
@@ -1179,10 +1243,13 @@ SELECT
     'table type' AS DATA_TYPE,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 FROM __sys_table_types tt
-JOIN __sys_schemas s ON s.schema_id = tt.schema_id;
+JOIN __sys_schemas s ON s.schema_id = tt.schema_id
+WHERE tsql_can_see_type(tt.type_table_object_id, tt.schema_id, 1) = 1;
 
 DROP VIEW IF EXISTS __view_sys_key_constraints;
 CREATE VIEW __view_sys_key_constraints AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_enforced"
+FROM (
 SELECT
     i.name AS name,
     (500000000 + i.object_id * 100 + i.index_id) AS object_id,
@@ -1200,7 +1267,8 @@ SELECT
     EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=i.name AND g.parent_object_id=i.object_id) AS is_system_named
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
-WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1;
+WHERE (i.is_primary_key = 1 OR i.is_unique_constraint = 1) AND tsql_can_see_object(i.object_id) = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_check_constraints;
 CREATE VIEW __view_sys_check_constraints AS
@@ -1221,16 +1289,20 @@ SELECT
     0 AS is_not_for_replication,
     cc.is_not_trusted AS is_not_trusted,
     cc.parent_column_id AS parent_column_id,
-    COALESCE(cc.tsql_definition, cc.definition) AS definition,
+    CASE WHEN tsql_can_see_def(cc.parent_object_id) = 1 THEN COALESCE(cc.tsql_definition, cc.definition) ELSE NULL END AS definition,
     1 AS uses_database_collation,
     EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=cc.name AND g.parent_object_id=cc.parent_object_id) AS is_system_named
 FROM __sys_check_constraints cc
-JOIN __sys_tables t ON t.object_id = cc.parent_object_id;
+JOIN __sys_tables t ON t.object_id = cc.parent_object_id
+WHERE tsql_can_see_object(cc.parent_object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_partition_functions;
 CREATE VIEW __view_sys_partition_functions AS
+SELECT *, 0 AS "is_system", '1900-01-01 00:00:00.000' AS "create_date", '1900-01-01 00:00:00.000' AS "modify_date"
+FROM (
 SELECT name, function_id, 'R' AS type, 'RANGE' AS type_desc, fanout, boundary_value_on_right
-FROM __sys_partition_functions;
+FROM __sys_partition_functions
+);
 
 DROP VIEW IF EXISTS __view_sys_partition_range_values;
 CREATE VIEW __view_sys_partition_range_values AS
@@ -1239,8 +1311,11 @@ FROM __sys_partition_range_values;
 
 DROP VIEW IF EXISTS __view_sys_partition_schemes;
 CREATE VIEW __view_sys_partition_schemes AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_default", CAST(NULL AS INTEGER) AS "is_system"
+FROM (
 SELECT name, data_space_id + 65600 AS data_space_id, 'PS' AS type, 'PARTITION_SCHEME' AS type_desc, function_id
-FROM __sys_partition_schemes;
+FROM __sys_partition_schemes
+);
 
 DROP VIEW IF EXISTS __view_sys_triggers;
 CREATE VIEW __view_sys_triggers AS
@@ -1261,7 +1336,8 @@ SELECT
     0 AS is_not_for_replication,
     tr.is_instead_of AS is_instead_of_trigger
 FROM __sys_triggers tr
-JOIN __sys_modules m ON m.object_id = tr.object_id;
+JOIN __sys_modules m ON m.object_id = tr.object_id
+WHERE tsql_can_see_object(m.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_trigger_events;
 CREATE VIEW __view_sys_trigger_events AS
@@ -1289,10 +1365,13 @@ SELECT object_id, name, parameter_id, system_type_id, COALESCE(user_type_id, sys
        NULL AS encryption_type, NULL AS encryption_type_desc,
        NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
        NULL AS column_encryption_key_database_name
-FROM __sys_parameters;
+FROM __sys_parameters
+WHERE tsql_can_see_object(object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_identity_columns;
 CREATE VIEW __view_sys_identity_columns AS
+SELECT *, CAST(NULL AS INTEGER) AS "graph_type", CAST(NULL AS TEXT) AS "graph_type_desc", CAST(NULL AS INTEGER) AS "is_data_deletion_filter_column", CAST(NULL AS INTEGER) AS "ledger_view_column_type", CAST(NULL AS TEXT) AS "ledger_view_column_type_desc", CAST(NULL AS INTEGER) AS "is_dropped_ledger_column"
+FROM (
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, COALESCE(c.user_type_id, c.system_type_id) AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
@@ -1308,16 +1387,32 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.column_encryption_key_id AS column_encryption_key_id,
        CAST(NULL AS TEXT) AS column_encryption_key_database_name,
        0 AS is_hidden, CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
-       c.identity_seed AS seed_value, c.identity_increment AS increment_value,
-       NULLIF(CASE WHEN i.identity_oid IS NOT NULL THEN i.last_value ELSE
+       tsql_variant_pack(
+           CASE c.system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT'
+               WHEN 106 THEN 'DECIMAL(' || c.precision || ',0)' WHEN 108 THEN 'NUMERIC(' || c.precision || ',0)' ELSE 'BIGINT' END,
+           c.identity_seed) AS seed_value,
+       tsql_variant_pack(
+           CASE c.system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT'
+               WHEN 106 THEN 'DECIMAL(' || c.precision || ',0)' WHEN 108 THEN 'NUMERIC(' || c.precision || ',0)' ELSE 'BIGINT' END,
+           c.identity_increment) AS increment_value,
+       CASE WHEN NULLIF(CASE WHEN i.identity_oid IS NOT NULL THEN i.last_value ELSE
           (SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id) END,
-          (SELECT st.seq FROM sqlite_sequence st WHERE st.name = '#start' || c.object_id)) AS last_value,
+          (SELECT st.seq FROM sqlite_sequence st WHERE st.name = '#start' || c.object_id)) IS NOT NULL
+       THEN tsql_variant_pack(
+           CASE c.system_type_id WHEN 48 THEN 'TINYINT' WHEN 52 THEN 'SMALLINT' WHEN 56 THEN 'INT'
+               WHEN 106 THEN 'DECIMAL(' || c.precision || ',0)' WHEN 108 THEN 'NUMERIC(' || c.precision || ',0)' ELSE 'BIGINT' END,
+           NULLIF(CASE WHEN i.identity_oid IS NOT NULL THEN i.last_value ELSE
+              (SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id) END,
+              (SELECT st.seq FROM sqlite_sequence st WHERE st.name = '#start' || c.object_id))) END AS last_value,
        0 AS is_not_for_replication
 FROM __sys_columns c LEFT JOIN (SELECT object_id AS identity_oid,last_value FROM __sys_identity_state) i ON i.identity_oid=c.object_id
-WHERE c.is_identity = 1;
+WHERE c.is_identity = 1 AND tsql_can_see_object(c.object_id) = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_computed_columns;
 CREATE VIEW __view_sys_computed_columns AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_data_deletion_filter_column", CAST(NULL AS INTEGER) AS "ledger_view_column_type", CAST(NULL AS TEXT) AS "ledger_view_column_type_desc", CAST(NULL AS INTEGER) AS "is_dropped_ledger_column"
+FROM (
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, COALESCE(c.user_type_id, c.system_type_id) AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
@@ -1338,7 +1433,8 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        (SELECT x.hidden = 3 FROM pragma_table_xinfo(t.physical_name) AS x
         WHERE x.name = c.name COLLATE NOCASE) AS is_persisted
 FROM __sys_columns c JOIN __sys_tables t ON t.object_id=c.object_id
-WHERE c.is_computed = 1;
+WHERE c.is_computed = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_table_types;
 CREATE VIEW __view_sys_table_types AS
@@ -1358,7 +1454,8 @@ SELECT name, object_id, CAST(NULL AS INTEGER) AS principal_id,
        ('SN' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SYNONYM' AS type_desc,
        create_date, modify_date, 0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
        base_object_name
-FROM __sys_synonyms;
+FROM __sys_synonyms
+WHERE tsql_can_see_object(object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_extended_properties;
 CREATE VIEW __view_sys_extended_properties AS
@@ -1435,6 +1532,8 @@ FROM numbered;
 
 DROP VIEW IF EXISTS __view_sys_allocation_units;
 CREATE VIEW __view_sys_allocation_units AS
+SELECT *, CAST(NULL AS INTEGER) AS "data_space_id"
+FROM (
 SELECT
     p.partition_id AS allocation_unit_id,
     1 AS type,
@@ -1443,10 +1542,13 @@ SELECT
     0 AS total_pages,
     0 AS used_pages,
     0 AS data_pages
-FROM __view_sys_partitions p;
+FROM __view_sys_partitions p
+);
 
 DROP VIEW IF EXISTS __view_sys_database_files;
 CREATE VIEW __view_sys_database_files AS
+SELECT *, 0 AS "is_persistent_log_buffer"
+FROM (
 SELECT 1 AS file_id, CAST(NULL AS TEXT) AS file_guid, 0 AS type, 'ROWS' AS type_desc,
        1 AS data_space_id, tsql_db_name() AS name, (tsql_db_name() || '.db') AS physical_name,
        0 AS state, 'ONLINE' AS state_desc, 1024 AS size, -1 AS max_size, 128 AS growth,
@@ -1467,10 +1569,13 @@ SELECT 2 AS file_id, CAST(NULL AS TEXT) AS file_guid, 1 AS type, 'LOG' AS type_d
        CAST(NULL AS TEXT) AS differential_base_lsn, CAST(NULL AS TEXT) AS differential_base_guid,
        CAST(NULL AS TEXT) AS differential_base_time, CAST(NULL AS TEXT) AS redo_start_lsn,
        CAST(NULL AS TEXT) AS redo_start_fork_guid, CAST(NULL AS TEXT) AS redo_target_lsn,
-       CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn;
+       CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn
+);
 
 DROP VIEW IF EXISTS __view_sys_master_files;
 CREATE VIEW __view_sys_master_files AS
+SELECT *, 0 AS "is_persistent_log_buffer"
+FROM (
 SELECT d.database_id AS database_id, 1 AS file_id, CAST(NULL AS TEXT) AS file_guid,
        0 AS type, 'ROWS' AS type_desc, 1 AS data_space_id,
        d.name AS name, (d.name || '.db') AS physical_name, 0 AS state, 'ONLINE' AS state_desc,
@@ -1483,10 +1588,13 @@ SELECT d.database_id AS database_id, 1 AS file_id, CAST(NULL AS TEXT) AS file_gu
        CAST(NULL AS TEXT) AS redo_start_fork_guid, CAST(NULL AS TEXT) AS redo_target_lsn,
        CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn,
        CAST(NULL AS INTEGER) AS credential_id
-FROM __sys_databases_cache d;
+FROM __sys_databases_cache d
+);
 
 DROP VIEW IF EXISTS __view_sys_server_principals;
 CREATE VIEW __view_sys_server_principals AS
+SELECT *, CAST(NULL AS TEXT) AS "tenant_id"
+FROM (
 SELECT
     name,
     principal_id,
@@ -1501,7 +1609,8 @@ SELECT
     CAST(NULL AS INTEGER) AS credential_id,
     CAST(1 AS INTEGER) AS owning_principal_id,
     is_fixed_role
-FROM __sys_server_principals_cache;
+FROM __sys_server_principals_cache
+);
 
 DROP VIEW IF EXISTS __view_sys_servers;
 CREATE VIEW __view_sys_servers AS
@@ -1633,32 +1742,50 @@ FROM __sys_indexes;
 
 DROP VIEW IF EXISTS __view_sys_fulltext_catalogs;
 CREATE VIEW __view_sys_fulltext_catalogs AS
-SELECT fulltext_catalog_id, name, is_default FROM __sys_fulltext_catalogs;
+SELECT *, CAST(NULL AS TEXT) AS "path", 0 AS "is_accent_sensitivity_on", CAST(NULL AS INTEGER) AS "data_space_id", CAST(NULL AS INTEGER) AS "file_id", CAST(NULL AS INTEGER) AS "principal_id", 0 AS "is_importing"
+FROM (
+SELECT fulltext_catalog_id, name, is_default FROM __sys_fulltext_catalogs
+);
 
 DROP VIEW IF EXISTS __view_sys_spt_tablecollations_view;
 
 DROP VIEW IF EXISTS __view_sys_fulltext_indexes;
 CREATE VIEW __view_sys_fulltext_indexes AS
-SELECT object_id, unique_index_id, fulltext_catalog_id, is_enabled FROM __sys_fulltext_indexes;
+SELECT *, CAST(NULL AS TEXT) AS "change_tracking_state", CAST(NULL AS TEXT) AS "change_tracking_state_desc", 0 AS "has_crawl_completed", '' AS "crawl_type", CAST(NULL AS TEXT) AS "crawl_type_desc", CAST(NULL AS TEXT) AS "crawl_start_date", CAST(NULL AS TEXT) AS "crawl_end_date", CAST(NULL AS BLOB) AS "incremental_timestamp", CAST(NULL AS INTEGER) AS "stoplist_id", CAST(NULL AS INTEGER) AS "property_list_id", 0 AS "data_space_id"
+FROM (
+SELECT object_id, unique_index_id, fulltext_catalog_id, is_enabled FROM __sys_fulltext_indexes
+);
 
 DROP VIEW IF EXISTS __view_sys_service_message_types;
 CREATE VIEW __view_sys_service_message_types AS
-SELECT message_type_id, name, validation FROM __sys_service_message_types;
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id", CAST(NULL AS TEXT) AS "validation_desc", CAST(NULL AS INTEGER) AS "xml_collection_id"
+FROM (
+SELECT message_type_id, name, validation FROM __sys_service_message_types
+);
 
 DROP VIEW IF EXISTS __view_sys_service_contracts;
 CREATE VIEW __view_sys_service_contracts AS
-SELECT service_contract_id, name FROM __sys_service_contracts;
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id"
+FROM (
+SELECT service_contract_id, name FROM __sys_service_contracts
+);
 
 DROP VIEW IF EXISTS __view_sys_service_queues;
 CREATE VIEW __view_sys_service_queues AS
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id", '1900-01-01 00:00:00.000' AS "create_date", '1900-01-01 00:00:00.000' AS "modify_date", 0 AS "is_ms_shipped", 0 AS "is_published", 0 AS "is_schema_published", CAST(NULL AS INTEGER) AS "max_readers", CAST(NULL AS TEXT) AS "activation_procedure", CAST(NULL AS INTEGER) AS "execute_as_principal_id", 0 AS "is_activation_enabled", 0 AS "is_retention_enabled", CAST(NULL AS INTEGER) AS "is_poison_message_handling_enabled"
+FROM (
 SELECT name, object_id, schema_id, 0 AS parent_object_id,
        ('SQ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SERVICE_QUEUE' AS type_desc,
        is_receive_enabled, is_enqueue_enabled
-FROM __sys_service_queues;
+FROM __sys_service_queues
+);
 
 DROP VIEW IF EXISTS __view_sys_services;
 CREATE VIEW __view_sys_services AS
-SELECT service_id, name, service_queue_id FROM __sys_services;
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id"
+FROM (
+SELECT service_id, name, service_queue_id FROM __sys_services
+);
 
 DROP VIEW IF EXISTS __view_sys_time_zone_info;
 CREATE VIEW __view_sys_time_zone_info AS
@@ -1680,8 +1807,11 @@ FROM __sys_ct_tables;
 DROP VIEW IF EXISTS __view_cdc_change_tables;
 DROP VIEW IF EXISTS __view_sys_dm_database_encryption_keys;
 CREATE VIEW __view_sys_dm_database_encryption_keys AS
+SELECT *, CAST(NULL AS TEXT) AS "regenerate_date", CAST(NULL AS TEXT) AS "modify_date", CAST(NULL AS TEXT) AS "set_date", CAST(NULL AS TEXT) AS "opened_date", CAST(NULL AS BLOB) AS "encryptor_thumbprint", CAST(NULL AS TEXT) AS "encryptor_type", CAST(NULL AS REAL) AS "percent_complete", CAST(NULL AS TEXT) AS "encryption_state_desc", CAST(NULL AS INTEGER) AS "encryption_scan_state", CAST(NULL AS TEXT) AS "encryption_scan_state_desc", CAST(NULL AS TEXT) AS "encryption_scan_modify_date"
+FROM (
 SELECT database_id, database_name, encryption_state, key_algorithm, key_length, encryptor_name, create_date
-FROM __sys_tde_keys;
+FROM __sys_tde_keys
+);
 
 DROP VIEW IF EXISTS __view_sys_certificates;
 CREATE VIEW __view_sys_certificates AS
@@ -1715,21 +1845,30 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_symmetric_keys;
 CREATE VIEW __view_sys_symmetric_keys AS
+SELECT *, CAST(NULL AS INTEGER) AS "principal_id", '1900-01-01 00:00:00.000' AS "modify_date", NULL AS "key_thumbprint", CAST(NULL AS TEXT) AS "provider_type", CAST(NULL AS TEXT) AS "cryptographic_provider_guid", NULL AS "cryptographic_provider_algid"
+FROM (
 SELECT id AS symmetric_key_id, '##MS_DatabaseMasterKey##' AS name, 256 AS key_length, 'AES_256' AS key_algorithm, create_date, X'00000000000000000000000000000000' AS key_guid, 'AES_256' AS algorithm_desc
 FROM __sys_master_keys
 UNION ALL
 SELECT symmetric_key_id + 100 AS symmetric_key_id, name, key_length, key_algorithm, create_date, key_guid, key_algorithm AS algorithm_desc
-FROM __sys_symmetric_keys;
+FROM __sys_symmetric_keys
+);
 
 DROP VIEW IF EXISTS __view_sys_column_master_keys;
 CREATE VIEW __view_sys_column_master_keys AS
+SELECT *, '1900-01-01 00:00:00.000' AS "modify_date", 0 AS "allow_enclave_computations", CAST(NULL AS BLOB) AS "signature"
+FROM (
 SELECT column_master_key_id, name, key_store_provider_name, key_path, create_date
-FROM __sys_column_master_keys;
+FROM __sys_column_master_keys
+);
 
 DROP VIEW IF EXISTS __view_sys_column_encryption_keys;
 CREATE VIEW __view_sys_column_encryption_keys AS
+SELECT *, '1900-01-01 00:00:00.000' AS "modify_date"
+FROM (
 SELECT column_encryption_key_id, name, create_date
-FROM __sys_column_encryption_keys;
+FROM __sys_column_encryption_keys
+);
 
 DROP VIEW IF EXISTS __view_sys_column_encryption_key_values;
 CREATE VIEW __view_sys_column_encryption_key_values AS
@@ -1738,23 +1877,35 @@ FROM __sys_column_encryption_key_values;
 
 DROP VIEW IF EXISTS __view_sys_query_store_query_text;
 CREATE VIEW __view_sys_query_store_query_text AS
+SELECT *, CAST(NULL AS BLOB) AS "statement_sql_handle", 0 AS "is_part_of_encrypted_module", 0 AS "has_restricted_text"
+FROM (
 SELECT query_text_id, query_sql_text
-FROM __sys_query_store_query_text;
+FROM __sys_query_store_query_text
+);
 
 DROP VIEW IF EXISTS __view_sys_query_store_query;
 CREATE VIEW __view_sys_query_store_query AS
+SELECT *, 0 AS "context_settings_id", CAST(NULL AS BLOB) AS "batch_sql_handle", X'' AS "query_hash", 0 AS "is_internal_query", 0 AS "query_parameterization_type", CAST(NULL AS TEXT) AS "query_parameterization_type_desc", '1900-01-01 00:00:00.0000000 +00:00' AS "initial_compile_start_time", CAST(NULL AS TEXT) AS "last_compile_start_time", CAST(NULL AS BLOB) AS "last_compile_batch_sql_handle", CAST(NULL AS INTEGER) AS "last_compile_batch_offset_start", CAST(NULL AS INTEGER) AS "last_compile_batch_offset_end", CAST(NULL AS REAL) AS "avg_compile_duration", CAST(NULL AS INTEGER) AS "last_compile_duration", CAST(NULL AS REAL) AS "avg_bind_duration", CAST(NULL AS INTEGER) AS "last_bind_duration", CAST(NULL AS REAL) AS "avg_bind_cpu_time", CAST(NULL AS INTEGER) AS "last_bind_cpu_time", CAST(NULL AS REAL) AS "avg_optimize_duration", CAST(NULL AS INTEGER) AS "last_optimize_duration", CAST(NULL AS REAL) AS "avg_optimize_cpu_time", CAST(NULL AS INTEGER) AS "last_optimize_cpu_time", CAST(NULL AS REAL) AS "avg_compile_memory_kb", CAST(NULL AS INTEGER) AS "last_compile_memory_kb", CAST(NULL AS INTEGER) AS "max_compile_memory_kb", CAST(NULL AS INTEGER) AS "is_clouddb_internal_query"
+FROM (
 SELECT query_id, query_text_id, object_id, count_compiles, last_execution_time
-FROM __sys_query_store_query;
+FROM __sys_query_store_query
+);
 
 DROP VIEW IF EXISTS __view_sys_query_store_plan;
 CREATE VIEW __view_sys_query_store_plan AS
+SELECT *, CAST(NULL AS INTEGER) AS "plan_group_id", CAST(NULL AS TEXT) AS "engine_version", 0 AS "compatibility_level", X'' AS "query_plan_hash", 0 AS "is_online_index_plan", 0 AS "is_trivial_plan", 0 AS "is_parallel_plan", 0 AS "is_natively_compiled", 0 AS "force_failure_count", 0 AS "last_force_failure_reason", CAST(NULL AS TEXT) AS "last_force_failure_reason_desc", CAST(NULL AS INTEGER) AS "count_compiles", '1900-01-01 00:00:00.0000000 +00:00' AS "initial_compile_start_time", CAST(NULL AS TEXT) AS "last_compile_start_time", CAST(NULL AS REAL) AS "avg_compile_duration", CAST(NULL AS INTEGER) AS "last_compile_duration", 0 AS "plan_forcing_type", CAST(NULL AS TEXT) AS "plan_forcing_type_desc", 0 AS "has_compile_replay_script", 0 AS "is_optimized_plan_forcing_disabled", 0 AS "plan_type", CAST(NULL AS TEXT) AS "plan_type_desc"
+FROM (
 SELECT plan_id, query_id, query_plan, is_forced_plan, last_execution_time
-FROM __sys_query_store_plan;
+FROM __sys_query_store_plan
+);
 
 DROP VIEW IF EXISTS __view_sys_query_store_runtime_stats;
 CREATE VIEW __view_sys_query_store_runtime_stats AS
+SELECT *, 0 AS "runtime_stats_interval_id", 0 AS "execution_type", CAST(NULL AS TEXT) AS "execution_type_desc", '1900-01-01 00:00:00.0000000 +00:00' AS "first_execution_time", 0 AS "min_duration", 0 AS "max_duration", CAST(NULL AS REAL) AS "stdev_duration", CAST(NULL AS REAL) AS "avg_cpu_time", 0 AS "last_cpu_time", 0 AS "min_cpu_time", 0 AS "max_cpu_time", CAST(NULL AS REAL) AS "stdev_cpu_time", 0 AS "last_logical_io_reads", 0 AS "min_logical_io_reads", 0 AS "max_logical_io_reads", CAST(NULL AS REAL) AS "stdev_logical_io_reads", CAST(NULL AS REAL) AS "avg_logical_io_writes", 0 AS "last_logical_io_writes", 0 AS "min_logical_io_writes", 0 AS "max_logical_io_writes", CAST(NULL AS REAL) AS "stdev_logical_io_writes", CAST(NULL AS REAL) AS "avg_physical_io_reads", 0 AS "last_physical_io_reads", 0 AS "min_physical_io_reads", 0 AS "max_physical_io_reads", CAST(NULL AS REAL) AS "stdev_physical_io_reads", CAST(NULL AS REAL) AS "avg_clr_time", 0 AS "last_clr_time", 0 AS "min_clr_time", 0 AS "max_clr_time", CAST(NULL AS REAL) AS "stdev_clr_time", CAST(NULL AS REAL) AS "avg_dop", 0 AS "last_dop", 0 AS "min_dop", 0 AS "max_dop", CAST(NULL AS REAL) AS "stdev_dop", CAST(NULL AS REAL) AS "avg_query_max_used_memory", 0 AS "last_query_max_used_memory", 0 AS "min_query_max_used_memory", 0 AS "max_query_max_used_memory", CAST(NULL AS REAL) AS "stdev_query_max_used_memory", CAST(NULL AS REAL) AS "avg_rowcount", 0 AS "last_rowcount", 0 AS "min_rowcount", 0 AS "max_rowcount", CAST(NULL AS REAL) AS "stdev_rowcount", CAST(NULL AS REAL) AS "avg_num_physical_io_reads", CAST(NULL AS INTEGER) AS "last_num_physical_io_reads", CAST(NULL AS INTEGER) AS "min_num_physical_io_reads", CAST(NULL AS INTEGER) AS "max_num_physical_io_reads", CAST(NULL AS REAL) AS "stdev_num_physical_io_reads", CAST(NULL AS REAL) AS "avg_log_bytes_used", CAST(NULL AS INTEGER) AS "last_log_bytes_used", CAST(NULL AS INTEGER) AS "min_log_bytes_used", CAST(NULL AS INTEGER) AS "max_log_bytes_used", CAST(NULL AS REAL) AS "stdev_log_bytes_used", CAST(NULL AS REAL) AS "avg_tempdb_space_used", CAST(NULL AS INTEGER) AS "last_tempdb_space_used", CAST(NULL AS INTEGER) AS "min_tempdb_space_used", CAST(NULL AS INTEGER) AS "max_tempdb_space_used", CAST(NULL AS REAL) AS "stdev_tempdb_space_used", CAST(NULL AS REAL) AS "avg_page_server_io_reads", CAST(NULL AS INTEGER) AS "last_page_server_io_reads", CAST(NULL AS INTEGER) AS "min_page_server_io_reads", CAST(NULL AS INTEGER) AS "max_page_server_io_reads", CAST(NULL AS REAL) AS "stdev_page_server_io_reads", 0 AS "replica_group_id"
+FROM (
 SELECT runtime_stats_id, plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time
-FROM __sys_query_store_runtime_stats;
+FROM __sys_query_store_runtime_stats
+);
 
 DROP VIEW IF EXISTS __view_sys_sql_dependencies;
 CREATE VIEW __view_sys_sql_dependencies AS
@@ -1880,6 +2031,8 @@ FROM __sys_principals;
 
 DROP VIEW IF EXISTS __view_sys_syslogins;
 CREATE VIEW __view_sys_syslogins AS
+SELECT *, CAST(NULL AS INTEGER) AS "##MS_ServerStateReader##", CAST(NULL AS INTEGER) AS "##MS_ServerStateManager##", CAST(NULL AS INTEGER) AS "##MS_DefinitionReader##", CAST(NULL AS INTEGER) AS "##MS_DatabaseConnector##", CAST(NULL AS INTEGER) AS "##MS_DatabaseManager##", CAST(NULL AS INTEGER) AS "##MS_LoginManager##", CAST(NULL AS INTEGER) AS "##MS_SecurityDefinitionReader##", CAST(NULL AS INTEGER) AS "##MS_PermissionDefinitionReader##", CAST(NULL AS INTEGER) AS "##MS_ServerSecurityStateReader##", CAST(NULL AS INTEGER) AS "##MS_ServerPermissionStateReader##"
+FROM (
 SELECT sid, 0 AS status, create_date AS createdate, create_date AS updatedate,
        name, dbname, 'us_english' AS language,
        CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS sysadmin,
@@ -1894,7 +2047,8 @@ SELECT sid, 0 AS status, create_date AS createdate, create_date AS updatedate,
        create_date AS accdate, 0 AS totcpu, 0 AS totio, 0 AS spacelimit,
        0 AS timelimit, 0 AS resultlimit, CAST(NULL AS TEXT) AS password,
        0 AS denylogin, 1 AS hasaccess, 0 AS isntname, 0 AS isntgroup, 0 AS isntuser
-FROM __sys_syslogins_cache;
+FROM __sys_syslogins_cache
+);
 
 DROP VIEW IF EXISTS __view_sys_sysmembers;
 CREATE VIEW __view_sys_sysmembers AS
@@ -1927,7 +2081,8 @@ SELECT object_id, name, parameter_id, system_type_id, COALESCE(user_type_id, sys
        NULL AS encryption_type, NULL AS encryption_type_desc,
        NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
        NULL AS column_encryption_key_database_name
-FROM __sys_parameters;
+FROM __sys_parameters
+WHERE tsql_can_see_object(object_id) = 1;
 
 -- What the user sees. The names above have only the objects of the user.
 DROP VIEW IF EXISTS __view_sys_system_objects;
@@ -1945,7 +2100,7 @@ FROM tsql_system_objects o WHERE o.in_database = 0;
 
 DROP VIEW IF EXISTS __view_sys_shown_objects;
 CREATE VIEW __view_sys_shown_objects AS
-SELECT * FROM __view_sys_objects
+SELECT * FROM __view_sys_objects WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
        o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
@@ -1956,11 +2111,11 @@ SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS princi
            WHEN 'FS' THEN 'CLR_SCALAR_FUNCTION' WHEN 'PC' THEN 'CLR_STORED_PROCEDURE' END AS type_desc,
        '2022-10-08 06:32:00.000' AS create_date, '2022-10-08 06:32:00.000' AS modify_date,
        1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published
-FROM tsql_system_objects o WHERE o.in_database = 1;
+FROM tsql_system_objects o WHERE o.in_database = 1 AND tsql_can_see_object(o.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_all_objects;
 CREATE VIEW __view_sys_all_objects AS
-SELECT * FROM __view_sys_objects
+SELECT * FROM __view_sys_objects WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
        o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
@@ -1971,25 +2126,25 @@ SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS princi
            WHEN 'FS' THEN 'CLR_SCALAR_FUNCTION' WHEN 'PC' THEN 'CLR_STORED_PROCEDURE' END AS type_desc,
        '2022-10-08 06:32:00.000' AS create_date, '2022-10-08 06:32:00.000' AS modify_date,
        1 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published
-FROM tsql_system_objects o;
+FROM tsql_system_objects o WHERE o.in_database = 0 OR tsql_can_see_object(o.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_shown_columns;
 CREATE VIEW __view_sys_shown_columns AS
-SELECT * FROM __view_sys_columns
+SELECT * FROM __view_sys_columns WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
-FROM tsql_system_columns c WHERE c.in_database = 1;
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
+FROM tsql_system_columns c WHERE c.in_database = 1 AND tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_all_columns;
 CREATE VIEW __view_sys_all_columns AS
-SELECT * FROM __view_sys_columns
+SELECT * FROM __view_sys_columns WHERE tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
-FROM tsql_system_columns c;
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
+FROM tsql_system_columns c WHERE c.in_database = 0 OR tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_system_columns;
 CREATE VIEW __view_sys_system_columns AS
@@ -1997,7 +2152,7 @@ SELECT * FROM __view_sys_columns WHERE 0
 UNION ALL
 SELECT c.object_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale,
        c.collation_name, c.is_nullable, c.is_ansi_padded, 0, c.is_identity, c.is_computed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL
+       'NOT_APPLICABLE', NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, 0
 FROM tsql_system_columns c WHERE c.in_database = 0;
 
 DROP VIEW IF EXISTS __view_sys_spt_values;
@@ -2024,12 +2179,15 @@ SELECT * FROM __view_sys_system_views;
 
 DROP VIEW IF EXISTS __view_sys_system_sql_modules;
 CREATE VIEW __view_sys_system_sql_modules AS
+SELECT *, 0 AS "inline_type", 0 AS "is_inlineable"
+FROM (
 SELECT object_id, definition, 1 AS uses_ansi_nulls, 1 AS uses_quoted_identifier,
        1 AS is_schema_bound, 1 AS uses_database_collation, 0 AS is_recompiled,
        0 AS null_on_null_input, CAST(NULL AS INTEGER) AS execute_as_principal_id,
        0 AS uses_native_compilation
 FROM __sys_modules
-WHERE object_id < 0;
+WHERE object_id < 0
+);
 
 DROP VIEW IF EXISTS __view_sys_xml_schema_collections;
 CREATE VIEW __view_sys_xml_schema_collections AS
@@ -2093,9 +2251,12 @@ LEFT JOIN __sys_table_stats ts ON ts.object_id = p.object_id;
 
 DROP VIEW IF EXISTS __view_sys_dm_hadr_database_replica_states;
 CREATE VIEW __view_sys_dm_hadr_database_replica_states AS
+SELECT *, '00000000-0000-0000-0000-000000000000' AS "group_id", '00000000-0000-0000-0000-000000000000' AS "replica_id", '00000000-0000-0000-0000-000000000000' AS "group_database_id", CAST(NULL AS INTEGER) AS "is_commit_participant", CAST(NULL AS INTEGER) AS "database_state", CAST(NULL AS TEXT) AS "database_state_desc", CAST(NULL AS INTEGER) AS "is_suspended", CAST(NULL AS INTEGER) AS "suspend_reason", CAST(NULL AS TEXT) AS "suspend_reason_desc", CAST(NULL AS TEXT) AS "recovery_lsn", CAST(NULL AS TEXT) AS "truncation_lsn", CAST(NULL AS TEXT) AS "last_sent_lsn", CAST(NULL AS TEXT) AS "last_sent_time", CAST(NULL AS TEXT) AS "last_received_lsn", CAST(NULL AS TEXT) AS "last_received_time", CAST(NULL AS TEXT) AS "last_hardened_lsn", CAST(NULL AS TEXT) AS "last_hardened_time", CAST(NULL AS TEXT) AS "last_redone_lsn", CAST(NULL AS TEXT) AS "last_redone_time", CAST(NULL AS INTEGER) AS "log_send_queue_size", CAST(NULL AS INTEGER) AS "log_send_rate", CAST(NULL AS INTEGER) AS "redo_queue_size", CAST(NULL AS INTEGER) AS "redo_rate", CAST(NULL AS INTEGER) AS "filestream_send_rate", CAST(NULL AS TEXT) AS "end_of_log_lsn", CAST(NULL AS TEXT) AS "last_commit_lsn", CAST(NULL AS TEXT) AS "last_commit_time", CAST(NULL AS INTEGER) AS "low_water_mark_for_ghosts", CAST(NULL AS INTEGER) AS "secondary_lag_seconds", CAST(NULL AS TEXT) AS "quorum_commit_lsn", CAST(NULL AS TEXT) AS "quorum_commit_time", CAST(NULL AS INTEGER) AS "is_internal"
+FROM (
 SELECT database_id, is_local, synchronization_state, synchronization_state_desc,
        synchronization_health, synchronization_health_desc, is_primary_replica
-FROM __sys_dm_hadr_replica_states_cache;
+FROM __sys_dm_hadr_replica_states_cache
+);
 
 DROP VIEW IF EXISTS __view_info_table_privileges;
 CREATE VIEW __view_info_table_privileges AS
@@ -2200,6 +2361,8 @@ JOIN __sys_schemas st ON st.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_asymmetric_keys;
 CREATE VIEW __view_sys_asymmetric_keys AS
+SELECT *, CAST(NULL AS BLOB) AS "sid", CAST(NULL AS TEXT) AS "string_sid", CAST(NULL AS TEXT) AS "attested_by", CAST(NULL AS TEXT) AS "provider_type", CAST(NULL AS TEXT) AS "cryptographic_provider_guid", NULL AS "cryptographic_provider_algid"
+FROM (
 SELECT
     name,
     1 AS principal_id,
@@ -2212,7 +2375,8 @@ SELECT
     key_length,
     public_key,
     create_date
-FROM __sys_asymmetric_keys;
+FROM __sys_asymmetric_keys
+);
 
 DROP VIEW IF EXISTS __view_sys_credentials;
 CREATE VIEW __view_sys_credentials AS
@@ -2237,11 +2401,14 @@ FROM __view_sys_triggers;
 
 DROP VIEW IF EXISTS __view_sys_hash_indexes;
 CREATE VIEW __view_sys_hash_indexes AS
+SELECT *, CAST(NULL AS INTEGER) AS "is_hypothetical", CAST(NULL AS INTEGER) AS "is_ignored_in_optimization", CAST(NULL AS INTEGER) AS "allow_row_locks", CAST(NULL AS INTEGER) AS "allow_page_locks", CAST(NULL AS INTEGER) AS "has_filter", CAST(NULL AS TEXT) AS "filter_definition", CAST(NULL AS INTEGER) AS "auto_created"
+FROM (
 SELECT object_id, name, index_id, 7 AS type, 'NONCLUSTERED HASH' AS type_desc,
        is_unique, 1 AS data_space_id, 0 AS ignore_dup_key,
        is_primary_key, is_unique_constraint, 0 AS fill_factor,
        0 AS is_padded, is_disabled, 1024 AS bucket_count
-FROM __sys_indexes WHERE 0 = 1;
+FROM __sys_indexes WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_linked_logins;
 CREATE VIEW __view_sys_linked_logins AS
@@ -2264,11 +2431,14 @@ FROM __sys_partition_functions pf;
 
 DROP VIEW IF EXISTS __view_sys_plan_guides;
 CREATE VIEW __view_sys_plan_guides AS
+SELECT *, CAST(NULL AS INTEGER) AS "scope_object_id"
+FROM (
 SELECT 0 AS plan_guide_id, '' AS name, CAST(NULL AS TEXT) AS create_date,
        CAST(NULL AS TEXT) AS modify_date, 0 AS is_disabled, '' AS query_text,
        0 AS scope_type, '' AS scope_type_desc, 0 AS scope_type_id,
        '' AS scope_batch, '' AS parameters, '' AS hints
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_spatial_reference_systems;
 CREATE VIEW __view_sys_spatial_reference_systems AS
@@ -2278,20 +2448,26 @@ FROM tsql_spatial_reference_systems;
 
 DROP VIEW IF EXISTS __view_sys_spatial_indexes;
 CREATE VIEW __view_sys_spatial_indexes AS
+SELECT *, CAST(NULL AS INTEGER) AS "ignore_dup_key", CAST(NULL AS INTEGER) AS "is_primary_key", CAST(NULL AS INTEGER) AS "is_unique_constraint", 0 AS "fill_factor", CAST(NULL AS INTEGER) AS "is_padded", CAST(NULL AS INTEGER) AS "is_disabled", CAST(NULL AS INTEGER) AS "is_hypothetical", CAST(NULL AS INTEGER) AS "is_ignored_in_optimization", CAST(NULL AS INTEGER) AS "allow_row_locks", CAST(NULL AS INTEGER) AS "allow_page_locks", 0 AS "has_filter", CAST(NULL AS TEXT) AS "filter_definition", CAST(NULL AS INTEGER) AS "auto_created"
+FROM (
 SELECT object_id, name, index_id, 4 AS type, 'SPATIAL' AS type_desc,
        0 AS is_unique, 1 AS data_space_id, 2 AS spatial_index_type,
        'GEOMETRY_GRID' AS spatial_index_type_desc, 'GEOMETRY_GRID' AS tessellation_scheme
 FROM __sys_indexes
-WHERE kind = 4;
+WHERE kind = 4
+);
 
 DROP VIEW IF EXISTS __view_sys_spatial_index_tessellations;
 CREATE VIEW __view_sys_spatial_index_tessellations AS
+SELECT *, CAST(NULL AS INTEGER) AS "level_1_grid", CAST(NULL AS TEXT) AS "level_1_grid_desc", CAST(NULL AS INTEGER) AS "level_2_grid", CAST(NULL AS TEXT) AS "level_2_grid_desc", CAST(NULL AS INTEGER) AS "level_3_grid", CAST(NULL AS TEXT) AS "level_3_grid_desc", CAST(NULL AS INTEGER) AS "level_4_grid", CAST(NULL AS TEXT) AS "level_4_grid_desc"
+FROM (
 SELECT object_id, index_id, 'GEOMETRY_GRID' AS tessellation_scheme,
        0.0 AS bounding_box_xmin, 0.0 AS bounding_box_ymin,
        100.0 AS bounding_box_xmax, 100.0 AS bounding_box_ymax,
        16 AS cells_per_object
 FROM __sys_indexes
-WHERE kind = 4;
+WHERE kind = 4
+);
 
 DROP VIEW IF EXISTS __view_sys_xml_indexes;
 CREATE VIEW __view_sys_xml_indexes AS
@@ -2309,6 +2485,8 @@ FROM __sys_indexes WHERE kind = 3;
 
 DROP VIEW IF EXISTS __view_sys_syscolumns;
 CREATE VIEW __view_sys_syscolumns AS
+SELECT *, CAST(NULL AS INTEGER) AS "bitpos", CAST(NULL AS INTEGER) AS "reserved"
+FROM (
 SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
        0 AS typestat, c.user_type_id AS xusertype, c.max_length AS length,
        c.precision AS xprec, c.scale AS xscale, c.column_id AS colid,
@@ -2324,7 +2502,8 @@ SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
        c.is_computed AS iscomputed, 0 AS isoutparam,
        c.collation_name AS collation,
        CAST(NULL AS INTEGER) AS tdscollation
-FROM __view_sys_shown_columns c;
+FROM __view_sys_shown_columns c
+);
 
 DROP VIEW IF EXISTS __view_sys_sysforeignkeys;
 CREATE VIEW __view_sys_sysforeignkeys AS
@@ -2411,18 +2590,24 @@ WHERE LOWER(name) = LOWER(tsql_user_name()) OR is_fixed_role = 1;
 
 DROP VIEW IF EXISTS __view_sys_availability_groups;
 CREATE VIEW __view_sys_availability_groups AS
+SELECT *, CAST(NULL AS TEXT) AS "resource_id", CAST(NULL AS TEXT) AS "resource_group_id", CAST(NULL AS INTEGER) AS "version", CAST(NULL AS INTEGER) AS "basic_features", CAST(NULL AS INTEGER) AS "dtc_support", CAST(NULL AS INTEGER) AS "db_failover", CAST(NULL AS INTEGER) AS "is_distributed", CAST(NULL AS INTEGER) AS "cluster_type", CAST(NULL AS TEXT) AS "cluster_type_desc", CAST(NULL AS INTEGER) AS "required_synchronized_secondaries_to_commit", CAST(NULL AS INTEGER) AS "sequence_number", CAST(NULL AS INTEGER) AS "is_contained"
+FROM (
 SELECT CAST(NULL AS BLOB) AS group_id, CAST(NULL AS TEXT) AS name,
        0 AS failure_condition_level, 30000 AS health_check_timeout,
        2 AS automated_backup_preference, 'SECONDARY' AS automated_backup_preference_desc
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_availability_replicas;
 CREATE VIEW __view_sys_availability_replicas AS
+SELECT *, CAST(NULL AS BLOB) AS "owner_sid", CAST(NULL AS TEXT) AS "endpoint_url", CAST(NULL AS INTEGER) AS "session_timeout", CAST(NULL AS INTEGER) AS "primary_role_allow_connections", CAST(NULL AS TEXT) AS "primary_role_allow_connections_desc", CAST(NULL AS INTEGER) AS "secondary_role_allow_connections", CAST(NULL AS TEXT) AS "secondary_role_allow_connections_desc", CAST(NULL AS TEXT) AS "create_date", CAST(NULL AS TEXT) AS "modify_date", CAST(NULL AS INTEGER) AS "backup_priority", CAST(NULL AS TEXT) AS "read_only_routing_url", CAST(NULL AS INTEGER) AS "seeding_mode", CAST(NULL AS TEXT) AS "seeding_mode_desc", CAST(NULL AS TEXT) AS "read_write_routing_url"
+FROM (
 SELECT CAST(NULL AS BLOB) AS replica_id, CAST(NULL AS BLOB) AS group_id,
        0 AS replica_metadata_id, CAST(NULL AS TEXT) AS replica_server_name,
        0 AS availability_mode, 'ASYNCHRONOUS_COMMIT' AS availability_mode_desc,
        1 AS failover_mode, 'MANUAL' AS failover_mode_desc
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_database_mirroring;
 CREATE VIEW __view_sys_database_mirroring AS
@@ -2451,10 +2636,13 @@ FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_database_recovery_status;
 CREATE VIEW __view_sys_database_recovery_status AS
+SELECT *, CAST(NULL AS TEXT) AS "first_recovery_fork_guid"
+FROM (
 SELECT database_id, CAST(NULL AS BLOB) AS database_guid,
        CAST(NULL AS BLOB) AS family_guid, 0 AS last_log_backup_lsn,
        CAST(NULL AS BLOB) AS recovery_fork_guid, 0 AS fork_point_lsn
-FROM __sys_databases_cache;
+FROM __sys_databases_cache
+);
 
 DROP VIEW IF EXISTS __view_sys_destination_data_spaces;
 CREATE VIEW __view_sys_destination_data_spaces AS
@@ -2537,11 +2725,14 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_selective_xml_index_paths;
 CREATE VIEW __view_sys_selective_xml_index_paths AS
+SELECT *, CAST(NULL AS INTEGER) AS "system_type_id", CAST(NULL AS INTEGER) AS "user_type_id", CAST(NULL AS INTEGER) AS "max_length", CAST(NULL AS INTEGER) AS "precision", CAST(NULL AS INTEGER) AS "scale", CAST(NULL AS TEXT) AS "collation_name", CAST(NULL AS INTEGER) AS "is_singleton"
+FROM (
 SELECT 0 AS object_id, 0 AS index_id, 0 AS path_id, '' AS path, '' AS name,
        0 AS path_type, '' AS path_type_desc, 0 AS xml_component_id,
        '' AS xquery_type_description, 0 AS is_xquery_type_inferred,
        0 AS xquery_max_length, 0 AS is_xquery_max_length_inferred, 0 AS is_node
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_sp_databases_view;
 CREATE VIEW __view_sys_sp_databases_view AS
@@ -2695,11 +2886,14 @@ WHERE 0 = 1;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_procedure_stats;
 CREATE VIEW __view_sys_dm_exec_procedure_stats AS
+SELECT *, 0 AS "last_worker_time", 0 AS "min_worker_time", 0 AS "max_worker_time", 0 AS "total_physical_reads", 0 AS "last_physical_reads", 0 AS "min_physical_reads", 0 AS "max_physical_reads", 0 AS "total_logical_writes", 0 AS "last_logical_writes", 0 AS "min_logical_writes", 0 AS "max_logical_writes", 0 AS "total_logical_reads", 0 AS "last_logical_reads", 0 AS "min_logical_reads", 0 AS "max_logical_reads", 0 AS "last_elapsed_time", 0 AS "min_elapsed_time", 0 AS "max_elapsed_time", CAST(NULL AS INTEGER) AS "total_spills", CAST(NULL AS INTEGER) AS "last_spills", CAST(NULL AS INTEGER) AS "min_spills", CAST(NULL AS INTEGER) AS "max_spills", 0 AS "total_num_physical_reads", 0 AS "last_num_physical_reads", 0 AS "min_num_physical_reads", 0 AS "max_num_physical_reads", 0 AS "total_page_server_reads", 0 AS "last_page_server_reads", 0 AS "min_page_server_reads", 0 AS "max_page_server_reads", 0 AS "total_num_page_server_reads", 0 AS "last_num_page_server_reads", 0 AS "min_num_page_server_reads", 0 AS "max_num_page_server_reads"
+FROM (
 SELECT 1 AS database_id, object_id, 'P ' AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
        CAST(X'00' AS BLOB) AS sql_handle, CAST(X'00' AS BLOB) AS plan_handle,
        CURRENT_TIMESTAMP AS cached_time, CURRENT_TIMESTAMP AS last_execution_time,
        0 AS execution_count, 0 AS total_worker_time, 0 AS total_elapsed_time
-FROM __sys_modules WHERE type = 'P';
+FROM __sys_modules WHERE type = 'P'
+);
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_cached_plans;
 CREATE VIEW __view_sys_dm_exec_cached_plans AS
@@ -2731,11 +2925,14 @@ SELECT tsql_spid() AS session_id, tsql_current_transaction_id() AS transaction_i
 
 DROP VIEW IF EXISTS __view_sys_dm_tran_database_transactions;
 CREATE VIEW __view_sys_dm_tran_database_transactions AS
+SELECT *, 0 AS "database_transaction_status", 0 AS "database_transaction_status2", 0 AS "database_transaction_replicate_record_count", 0 AS "database_transaction_log_bytes_reserved", 0 AS "database_transaction_log_bytes_used_system", 0 AS "database_transaction_log_bytes_reserved_system", CAST(NULL AS TEXT) AS "database_transaction_begin_lsn", CAST(NULL AS TEXT) AS "database_transaction_last_lsn", CAST(NULL AS TEXT) AS "database_transaction_most_recent_savepoint_lsn", CAST(NULL AS TEXT) AS "database_transaction_commit_lsn", CAST(NULL AS TEXT) AS "database_transaction_last_rollback_lsn", CAST(NULL AS TEXT) AS "database_transaction_next_undo_lsn"
+FROM (
 SELECT tsql_current_transaction_id() AS transaction_id,
        COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
        CURRENT_TIMESTAMP AS database_transaction_begin_time, 1 AS database_transaction_type,
        4 AS database_transaction_state, 0 AS database_transaction_log_record_count,
-       0 AS database_transaction_log_bytes_used;
+       0 AS database_transaction_log_bytes_used
+);
 
 DROP VIEW IF EXISTS __view_sys_dm_tran_current_transaction;
 CREATE VIEW __view_sys_dm_tran_current_transaction AS
@@ -2755,11 +2952,14 @@ SELECT 'SQLServer:SQL Statistics' AS object_name, 'Batch Requests/sec' AS counte
 
 DROP VIEW IF EXISTS __view_sys_dm_db_file_space_usage;
 CREATE VIEW __view_sys_dm_db_file_space_usage AS
+SELECT *, CAST(NULL AS INTEGER) AS "modified_extent_page_count"
+FROM (
 SELECT COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
        1 AS file_id, 1 AS filegroup_id, 1024 AS total_page_count, 128 AS allocated_extent_page_count,
        896 AS unallocated_extent_page_count, 0 AS version_store_reserved_page_count,
        128 AS user_object_reserved_page_count, 0 AS internal_object_reserved_page_count,
-       0 AS mixed_extent_page_count;
+       0 AS mixed_extent_page_count
+);
 
 DROP VIEW IF EXISTS __view_sys_openkeys;
 CREATE VIEW __view_sys_openkeys AS
@@ -2817,28 +3017,37 @@ FROM __sys_fks;
 
 DROP VIEW IF EXISTS __view_sys_sysdepends;
 CREATE VIEW __view_sys_sysdepends AS
+SELECT *, CAST(NULL AS INTEGER) AS "number", 0 AS "deptype"
+FROM (
 SELECT 0 AS id, 0 AS depid, 0 AS depnumber, 0 AS depdbid, 0 AS depsiteid,
        0 AS status, 0 AS selall, 0 AS resultobj, 0 AS readobj
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_sysservers;
 CREATE VIEW __view_sys_sysservers AS
+SELECT *, CAST(NULL AS INTEGER) AS "nonsqlsub"
+FROM (
 SELECT 0 AS srvid, 1089 AS srvstatus, 'pockettsql' AS srvname, 'SQL Server' AS srvproduct,
        'SQLNCLI' AS providername, 'pockettsql' AS datasource, '' AS location,
        '' AS providerstring, CURRENT_TIMESTAMP AS schemadate, 0 AS topologyx, 0 AS topologyy,
        '' AS catalog, 'pockettsql' AS srvcollation, 0 AS connecttimeout, 0 AS querytimeout,
        'pockettsql' AS srvnetname, 1 AS isremote, 1 AS rpc, 0 AS pub, 0 AS sub, 0 AS dist,
        0 AS dpub, 1 AS rpcout, 1 AS dataaccess, 0 AS collationcompatible, 0 AS system,
-       1 AS useremotecollation, 0 AS lazyschemavalidation, '' AS collation;
+       1 AS useremotecollation, 0 AS lazyschemavalidation, '' AS collation
+);
 
 DROP VIEW IF EXISTS __view_sys_syslockinfo;
 CREATE VIEW __view_sys_syslockinfo AS
+SELECT *, 0 AS "req_cryrefcnt"
+FROM (
 SELECT CAST(X'00' AS BLOB) AS rsc_text, CAST(X'00' AS BLOB) AS rsc_bin, 0 AS rsc_valblk,
        1 AS rsc_dbid, 0 AS rsc_indid, 0 AS rsc_objid, 0 AS rsc_type, 0 AS rsc_flag,
        0 AS req_mode, 0 AS req_status, 0 AS req_refcnt, 0 AS req_crypterrefcnt,
        0 AS req_lifetime, tsql_spid() AS req_spid, 0 AS req_ecid, 0 AS req_ownertype,
        0 AS req_transactionID, 0 AS req_transactionUOW
-WHERE 0 = 1;
+WHERE 0 = 1
+);
 
 DROP VIEW IF EXISTS __view_sys_dm_db_session_space_usage;
 CREATE VIEW __view_sys_dm_db_session_space_usage AS

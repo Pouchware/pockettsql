@@ -62,7 +62,30 @@ impl Session {
         }
         let name = pockettsql_parser::parse_object_name(&written).map_err(|_| error(15253, 11, 1, Line(117, 120),
             format!("Syntax error parsing SQL identifier '{written}'.")))?;
-        let Some(target) = self.rename_target(&name, class.as_deref())? else {
+        let target = self.rename_target(&name, class.as_deref())?;
+        let target = if let Some(t) = target {
+            if !self.is_current_principal_sysadmin() {
+                let target_oid = match &t {
+                    Target::Table(m) | Target::Column(m, _) | Target::Index(m, _) | Target::Constraint(m, _, _) => Some(m.object_id),
+                    Target::Row { catalog, id, .. } if *catalog != "__sys_alias_types" => Some(*id),
+                    _ => None,
+                };
+                let allowed = match target_oid {
+                    Some(oid) => crate::security::check_object_permission_with_chain(
+                        &self.conn, &self.current_db(), self.current_user_name(), oid, "ALTER", None,
+                    ).is_ok(),
+                    None => crate::security::check_ddl_permission(
+                        &self.conn, &self.current_db(), self.current_user_name(), Some("ALTER"), None,
+                    ).is_ok(),
+                };
+                if allowed { Some(t) } else { None }
+            } else {
+                Some(t)
+            }
+        } else {
+            None
+        };
+        let Some(target) = target else {
             return Err(match class.as_deref() {
                 None => error(15225, 11, 1, Line(485, 637), format!(
                     "No item by the name of '{written}' could be found in the current database '{}', given that @itemtype was input as '(null)'.",
@@ -145,25 +168,44 @@ impl Session {
 
     fn rename_target(&self, name: &ObjectName, class: Option<&str>) -> Result<Option<Target>, SqlError> {
         let own = |database: Option<&str>| database.is_none_or(|d| d.same_name(&self.current_db()));
-        if matches!(class, None | Some("OBJECT")) && own(name.db_name())
-            && let Some(target) = self.rename_object(name.schema_name().unwrap_or("dbo"), name.table_name())?
-        {
-            return Ok(Some(target));
+        let default_schema = self.user_schema.as_ref().map_or("dbo", |(s, _)| s.as_ref());
+        if matches!(class, None | Some("OBJECT")) && own(name.db_name()) {
+            let primary = name.schema_name().unwrap_or(default_schema);
+            if let Some(target) = self.rename_object(primary, name.table_name())? {
+                return Ok(Some(target));
+            }
+            if name.schema_name().is_none() && !primary.eq_ignore_ascii_case("dbo")
+                && let Some(target) = self.rename_object("dbo", name.table_name())?
+            {
+                return Ok(Some(target));
+            }
         }
         if class == Some("USERDATATYPE") {
-            return self.rename_row("__sys_alias_types", "user_type_id", name.schema_name().unwrap_or("dbo"), name.table_name());
+            let primary = name.schema_name().unwrap_or(default_schema);
+            if let Some(target) = self.rename_row("__sys_alias_types", "user_type_id", primary, name.table_name())? {
+                return Ok(Some(target));
+            }
+            if name.schema_name().is_none() && !primary.eq_ignore_ascii_case("dbo") {
+                return self.rename_row("__sys_alias_types", "user_type_id", "dbo", name.table_name());
+            }
+            return Ok(None);
         }
         if matches!(class, Some("OBJECT" | "STATISTICS")) {
             return Ok(None);
         }
         let parts: Vec<&str> = name.parts.iter().map(|p| p.as_str()).collect();
-        let (schema, table, item) = match parts.as_slice() {
-            [table, item] => ("dbo", *table, *item),
-            [schema, table, item] => (*schema, *table, *item),
-            [database, schema, table, item] if own(Some(database)) => (*schema, *table, *item),
+        let (schema, fallback_dbo, table, item) = match parts.as_slice() {
+            [table, item] => (default_schema, !default_schema.eq_ignore_ascii_case("dbo"), *table, *item),
+            [schema, table, item] => (*schema, false, *table, *item),
+            [database, schema, table, item] if own(Some(database)) => (*schema, false, *table, *item),
             _ => return Ok(None),
         };
-        let Some(meta) = find_table(&self.conn, schema, table)? else { return Ok(None) };
+        let meta = match find_table(&self.conn, schema, table)? {
+            Some(m) => Some(m),
+            None if fallback_dbo => find_table(&self.conn, "dbo", table)?,
+            None => None,
+        };
+        let Some(meta) = meta else { return Ok(None) };
         if class != Some("INDEX") && let Some(column) = meta.columns.iter().find(|c| c.name.same_name(item)) {
             let column = column.name.clone();
             return Ok(Some(Target::Column(meta, column)));

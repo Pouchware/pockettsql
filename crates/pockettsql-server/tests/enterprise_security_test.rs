@@ -247,7 +247,7 @@ async fn tde_aes256_gcm_backup_and_restore_e2e() {
 
     let dm_resp = exec_sql(
         &mut sa,
-        "SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_name = N'AppSec';",
+        "SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID(N'AppSec');",
     )
     .await;
     assert_eq!(parse_single_int_rows(&dm_resp, false), vec![3]);

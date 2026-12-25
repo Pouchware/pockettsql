@@ -772,12 +772,18 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("WITHOUT") {
                 self.expect_kw("LOGIN")?;
             }
-            while self.eat_kw("WITH") {
+            let mut default_schema = None;
+            if self.eat_kw("WITH") {
                 while !self.is_stmt_end() {
-                    self.advance();
+                    if self.eat_kw("DEFAULT_SCHEMA") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        default_schema = Some(self.parse_identifier()?);
+                    } else {
+                        self.advance();
+                    }
                 }
             }
-            return Ok(Stmt::CreateUser { name, login });
+            return Ok(Stmt::CreateUser { name, login, default_schema });
         }
         if !or_alter && self.eat_kw("APPLICATION") {
             self.expect_kw("ROLE")?;
@@ -2101,6 +2107,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::CreateProcedure(CreateProcedureStmt {
             name,
             write,
+            execute_as: self.execute_as.take(),
             params,
             body,
             raw_sql,
@@ -2160,7 +2167,10 @@ impl<'a> Parser<'a> {
         let mut null_on_null_input = false;
         let kind = if self.eat_kw("TABLE") {
             self.module_options("FUNCTION")?;
-            self.expect_kw("AS")?;
+            if self.execute_as.is_some() {
+                return Err(invalid_module_option("FUNCTION", 1));
+            }
+            self.eat_kw("AS");
         self.body.start = Some(self.pos);
             self.expect_kw("RETURN")?;
             let query = if self.eat_tok(&TokenKind::LParen) {
@@ -2219,6 +2229,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::CreateFunction(CreateFunctionStmt {
             name,
             write,
+            execute_as: self.execute_as.take(),
             params,
             kind,
             null_on_null_input,
@@ -2331,6 +2342,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::CreateTrigger(CreateTriggerStmt {
             name,
             write,
+            execute_as: self.execute_as.take(),
             table,
             scope,
             events,

@@ -7,6 +7,10 @@ use pockettsql_types::{ExecOutput, SqlError};
 
 fn message(kind: &str, e: &SqlError, lines: &mut Vec<String>) {
     lines.push(format!("{kind} {}/{}/{} {}", e.number, e.severity, e.state, e.message));
+    // A connection sends this summary after the error.
+    if let Some(summary) = e.constraint_summary() {
+        message(kind, &summary, lines);
+    }
     if let Some(next) = &e.trailing_info {
         message(if next.severity > 10 { "ERR" } else { "INFO" }, next, lines);
     }
@@ -153,6 +157,21 @@ fn views_over_missing_or_changed_tables() {
 #[test]
 fn conditions_known_before_the_statement_runs() {
     replay(include_str!("recorded/constant_conditions.jsonl"));
+}
+
+#[test]
+fn writes_that_read_a_computed_column() {
+    replay(include_str!("recorded/computed_columns.jsonl"));
+}
+
+#[test]
+fn change_data_capture() {
+    replay(include_str!("recorded/change_data_capture.jsonl"));
+}
+
+#[test]
+fn instead_of_triggers_and_cascading_keys() {
+    replay(include_str!("recorded/cascading_triggers.jsonl"));
 }
 
 #[test]

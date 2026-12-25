@@ -10,47 +10,107 @@ use std::sync::Mutex;
 
 /// The versions of the schemas, and the tables with an index or a trigger that
 /// uses a column of this name. An empty name stands for any table.
-type Known = HashMap<String, ((i64, i64), Vec<String>)>;
+type Known = HashMap<(String, String), ((i64, i64), Uses)>;
+
+#[derive(Clone)]
+struct Uses {
+    used: Vec<String>,
+    /// The tables that have the column. Empty if they are not known.
+    tables: Vec<String>,
+}
 
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     let known = Mutex::new(Known::new());
     // The result is the same for all rows of a statement, and its argument is constant.
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    conn.create_scalar_function("tsql_is_read", 1, flags, move |ctx| {
-        let column: String = ctx.get(0)?;
-        let name = sqlite_ident(&column);
-        // SAFETY: the connection is used only during the call.
-        let conn = unsafe { ctx.get_connection()? };
-        let Some(writes) = only_written(&conn, &name) else { return Ok(true) };
-        let written = |table: &String| table.is_empty() || holds(&writes, sqlite_ident(table).as_bytes());
-        let version = |schema| conn.pragma_query_value(Some(schema), "schema_version", |r| r.get::<_, i64>(0));
-        let versions = (version("main")?, version("temp")?);
-        let mut known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((at, used)) = known.get(&column) && *at == versions {
-            return Ok(used.iter().any(written));
+    // Older databases do not name the table.
+    let known = std::sync::Arc::new(known);
+    for args in [1, 2] {
+        let known = known.clone();
+        conn.create_scalar_function("tsql_is_read", args, flags, move |ctx| {
+            let column: String = ctx.get(0)?;
+            let table: String = if ctx.len() > 1 { ctx.get(1)? } else { String::new() };
+            let name = sqlite_ident(&column);
+            // SAFETY: the connection is used only during the call.
+            let conn = unsafe { ctx.get_connection()? };
+            let version = |schema| conn.pragma_query_value(Some(schema), "schema_version", |r| r.get::<_, i64>(0));
+            let versions = (version("main")?, version("temp")?);
+            let mut known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (column, table);
+            let uses = match known.get(&key) {
+                Some((at, uses)) if *at == versions => uses.clone(),
+                _ => {
+                    let uses = Uses { used: users(&conn, &key.0, &name)?, tables: if key.1.is_empty() { Vec::new() } else { tables(&conn, &key.0, &key.1)? } };
+                    known.insert(key, (versions, uses.clone()));
+                    uses
+                }
+            };
+            drop(known);
+            let Some(writes) = only_written(&conn, &name, &uses.tables) else { return Ok(true) };
+            Ok(uses.used.iter().any(|table| table.is_empty() || holds(&writes, sqlite_ident(table).as_bytes())))
+        })?;
+    }
+    Ok(())
+}
+
+/// The present names of the tables that were created as `table` with the column.
+fn tables(conn: &Connection, column: &str, table: &str) -> rusqlite::Result<Vec<String>> {
+    // An attached database can have the table too.
+    let schemas: Vec<String> = conn.prepare("SELECT name FROM pragma_database_list")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut found = Vec::new();
+    for schema in schemas {
+        let sql = format!("SELECT name FROM {}.sqlite_schema WHERE type = 'table' AND instr(sql, ?1) > 0", sqlite_ident(&schema));
+        for name in conn.prepare(&sql)?.query_map([call(column, table)], |r| r.get::<_, String>(0))? {
+            found.push(name?);
         }
-        let used = users(&conn, &column, &name)?;
-        let read = used.iter().any(written);
-        known.insert(column, (versions, used));
-        Ok(read)
-    })
+    }
+    Ok(found)
+}
+
+fn call(column: &str, table: &str) -> String {
+    format!("tsql_is_read('{}', '{}')", column.replace('\'', "''"), table.replace('\'', "''"))
 }
 
 /// The expression of a column that is not stored.
-pub fn unstored_expression(column: &str, sql: &str) -> String {
+pub fn unstored_expression(table: &str, column: &str, sql: &str) -> String {
     // Only the functions can fail.
     if !sql.contains("tsql_") {
         return sql.to_owned();
     }
-    format!("CASE WHEN tsql_is_read('{}') THEN ({sql}) END", column.replace('\'', "''"))
+    format!("CASE WHEN {} THEN ({sql}) END", call(column, table))
 }
 
 fn holds(sql: &[u8], text: &[u8]) -> bool {
     sql.windows(text.len()).any(|part| part.eq_ignore_ascii_case(text))
 }
 
+/// Whether `sql` has `name` as a word, with or without quotes.
+fn names(sql: &[u8], name: &[u8]) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii());
+    sql.windows(name.len()).enumerate().any(|(at, part)| part.eq_ignore_ascii_case(name)
+        && !word(at.checked_sub(1).and_then(|at| sql.get(at))) && !word(sql.get(at + name.len())))
+}
+
+/// Whether the statement can read the column of one of the tables. The binder
+/// writes `"a"."d"` after `"t" AS "a"`, so the column of another table is known.
+fn reads_column(sql: &[u8], column: &[u8], tables: &[String]) -> bool {
+    if tables.is_empty() {
+        return holds(sql, column);
+    }
+    sql.windows(column.len()).enumerate().filter(|(_, part)| part.eq_ignore_ascii_case(column)).any(|(at, _)| {
+        let before = &sql[..at];
+        if before.ends_with(b" AS ") {
+            return false;
+        }
+        let Some(before) = before.strip_suffix(b"\".") else { return true };
+        let Some(start) = before.iter().rposition(|b| *b == b'"') else { return true };
+        let alias = [b" AS ", &before[start..], b"\""].concat();
+        !holds(sql, &alias) || tables.iter().any(|table| holds(sql, &[sqlite_ident(table).as_bytes(), &alias].concat()))
+    })
+}
+
 /// The text of the writes that run, if no statement that runs names the column.
-fn only_written(conn: &Connection, name: &str) -> Option<Vec<u8>> {
+fn only_written(conn: &Connection, name: &str, tables: &[String]) -> Option<Vec<u8>> {
     let mut writes = Vec::new();
     let mut stmt = std::ptr::null_mut();
     loop {
@@ -67,7 +127,9 @@ fn only_written(conn: &Connection, name: &str) -> Option<Vec<u8>> {
             }
             (CStr::from_ptr(sql).to_bytes(), ffi::sqlite3_stmt_readonly(stmt) != 0)
         };
-        if holds(sql, name.as_bytes()) || holds(sql, b"SELECT *") || holds(sql, b".*") {
+        // Another table can have a column with this name.
+        let reads_table = tables.is_empty() || tables.iter().any(|table| names(sql, table.replace('"', "\"\"").as_bytes()));
+        if reads_table && (reads_column(sql, name.as_bytes(), tables) || holds(sql, b"SELECT *") || holds(sql, b".*")) {
             return None;
         }
         if !reads {

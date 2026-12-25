@@ -92,7 +92,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("durability", TINYINT, true), ("durability_desc", NV60, true),
             ("is_memory_optimized", BIT, true), ("temporal_type", TINYINT, true),
             ("temporal_type_desc", NV60, true), ("history_table_id", INT, true),
-            ("is_remote_data_archive_enabled", BIT, true), ("is_external", BIT, true),
+            ("is_remote_data_archive_enabled", BIT, true), ("is_external", BIT, false),
         ])),
         ("SYS", "OBJECTS" | "ALL_OBJECTS" | "SYSTEM_OBJECTS") => Some(all_of(view(match n_upper.as_str() {
             "OBJECTS" => "__view_sys_shown_objects",
@@ -775,11 +775,6 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("object_id", INT, false), ("is_track_columns_updated_on", BIT, false),
             ("min_valid_version", BIGINT, true), ("begin_version", BIGINT, true),
             ("cleanup_version", BIGINT, true),
-        ])),
-        ("CDC", "CHANGE_TABLES") => Some(view("__view_cdc_change_tables", &[
-            ("object_id", INT, false), ("source_object_id", INT, false), ("capture_instance", NV128, false),
-            ("create_date", DT, false), ("supports_net_changes", BIT, false), ("role_name", NV128, true),
-            ("start_lsn", SqlType::Binary(10), false),
         ])),
         ("SYS", "DM_DATABASE_ENCRYPTION_KEYS") => Some(view("__view_sys_dm_database_encryption_keys", &[
             ("database_id", INT, false), ("database_name", NV128, false), ("encryption_state", INT, false),

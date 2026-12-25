@@ -30,7 +30,7 @@ fn other_database(database: &str, ctx: &mut BindContext<'_>) -> Option<String> {
 /// without a schema is a system type or a type of the default schema.
 fn find_type(name: &str, value: &str, ctx: &mut BindContext<'_>) -> String {
     ctx.mark_storage_statement();
-    let default_schema = ctx.push_param(SqlValue::String(ctx.default_schema.to_owned()));
+    let default_schema = ctx.push_param(SqlValue::String(ctx.vars.user_schema().0.to_owned()));
     format!("(WITH __pql_type_arg AS MATERIALIZED (SELECT ({name}) AS raw_name),
         __pql_type_parts AS MATERIALIZED (
             SELECT tsql_parsename(raw_name, 1) AS obj, tsql_parsename(raw_name, 2) AS sch,
@@ -98,7 +98,7 @@ fn find_object(
         Some(kind) => lower_expr(kind, ctx, scope)?.sql,
         None => "NULL".to_owned(),
     };
-    let default_schema = ctx.push_param(SqlValue::String(ctx.default_schema.to_owned()));
+    let default_schema = ctx.push_param(SqlValue::String(ctx.vars.user_schema().0.to_owned()));
     let (at, in_database) = match other {
         Some((prefix, database)) => {
             let database = ctx.push_param(SqlValue::String(database));
@@ -106,11 +106,17 @@ fn find_object(
         }
         None => (String::new(), "(db IS NULL OR db = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS)".to_owned()),
     };
+    let own = format!("COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS");
+    // A name without a schema can also stand for an object of dbo.
+    let (schema, order) = if ctx.vars.user_schema().0.same_name("dbo") { (format!("= {own}"), String::new()) } else {
+        (format!("COLLATE SQL_Latin1_General_CP1_CI_AS IN (COALESCE(sch, ?{default_schema}), COALESCE(sch, 'dbo'))"),
+            format!("ORDER BY s.name = {own} DESC"))
+    };
     let find = |id: &str, source: &str, alias: &str, kind: &str| format!(
         "(SELECT {alias}.{id} FROM {at}{source} {alias} JOIN {at}__sys_schemas s ON s.schema_id = {alias}.schema_id
            WHERE {alias}.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
-             AND s.name = COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS
-             AND (kind IS NULL OR {kind} = kind COLLATE NOCASE) LIMIT 1)");
+             AND s.name {schema}
+             AND (kind IS NULL OR {kind} = kind COLLATE NOCASE) {order} LIMIT 1)");
     // Evaluate arguments once, outside the catalog aliases. The lookup
     // must never capture an outer column named t.name or m.name.
     let sql = format!("(WITH __pql_oid_arg AS MATERIALIZED (
@@ -279,7 +285,7 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     ] {
         add(name, is(kinds));
     }
-    add("ISMSSHIPPED", "id < 0".into());
+    add("ISMSSHIPPED", "id < 0 OR EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = id)".into());
     for name in ["ISSYSTEMTABLE", "ISDEFAULT", "ISRULE"] {
         add(name, "0".into());
     }

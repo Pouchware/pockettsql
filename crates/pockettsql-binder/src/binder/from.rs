@@ -88,7 +88,6 @@ pub(super) fn lower_table_ref(
                         continue;
                     }
                     if !is_value_rowset(&fn_upper)
-                        && !fn_upper.starts_with("FN_CDC_")
                         && fn_upper != "OPENXML"
                         && fn_upper != "FN_LISTEXTENDEDPROPERTY"
                         && fn_upper != "FN_HELPCOLLATIONS"
@@ -627,7 +626,7 @@ pub fn function_arguments(name: &ObjectName, params: &[ProcParam], args: &[Expr]
 }
 
 /// The arguments of an inline function in place of its parameters.
-fn inline_arguments(
+pub(crate) fn inline_arguments(
     name: &ObjectName, params: &[ProcParam], args: &[Expr], ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
 ) -> Result<Arguments, SqlError> {
     let args = function_arguments(name, params, args, 3)?;
@@ -1566,45 +1565,6 @@ fn lower_table_function(
                     )),
                 });
             }
-            Ok((sql, scope))
-        }
-        s if s.starts_with("FN_CDC_GET_ALL_CHANGES_") => {
-            if args.len() < 3 {
-                return Err(SqlError::invalid_syntax(format!("{} requires (from_lsn, to_lsn, row_filter_option).", name.display())));
-            }
-            let ci = &name.table_name()["FN_CDC_GET_ALL_CHANGES_".len()..];
-            let (ct_phys, _) = pockettsql_catalog::lookup_cdc_capture_instance(ctx.conn, ci)?
-                .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
-            let ct_meta = ctx
-                .find_table_cached("cdc", &format!("{ci}_CT"))?
-                .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
-            let from_be = lower_expr(&args[0], ctx, outer_scope)?;
-            let to_be = lower_expr(&args[1], ctx, outer_scope)?;
-            let opt_be = lower_expr(&args[2], ctx, outer_scope)?;
-            let q_ident = sqlite_ident(&qual);
-            let ct_ident = sqlite_ident(&ct_phys);
-            let sql = format!(
-                "(SELECT * FROM {ct_ident} \
-                  WHERE \"__$start_lsn\" >= ({}) AND \"__$start_lsn\" <= ({}) \
-                    AND (LOWER(COALESCE({}, 'all')) = 'all update old' OR \"__$operation\" != 3) \
-                  ORDER BY rowid ASC) AS {q_ident}",
-                from_be.sql, to_be.sql, opt_be.sql
-            );
-            let scope = ct_meta
-                .columns
-                .iter()
-                .map(|c| ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: false,
-                    hidden: false,
-                    rowguid: false,
-                    computed_sql: None,
-                })
-                .collect();
             Ok((sql, scope))
         }
         "FN_LISTEXTENDEDPROPERTY"

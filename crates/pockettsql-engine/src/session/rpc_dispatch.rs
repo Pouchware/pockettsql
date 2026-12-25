@@ -517,7 +517,7 @@ impl Session {
                     let grp = find_param(&call.params, "grpname", 2)
                         .filter(|p| !p.value.is_null())
                         .map(|p| p.value.to_display_string());
-                    crate::security::exec_create_user(&self.conn, &name_in_db, Some(&login))?;
+                    crate::security::exec_create_user(&self.conn, &name_in_db, Some(&login), None)?;
                     if let Some(role) = grp {
                         crate::security::exec_alter_role(&self.conn, &role, true, &name_in_db)?;
                     }
@@ -791,89 +791,7 @@ impl Session {
                 "SP_HELP_JOB" | "DBO.SP_HELP_JOB" | "MSDB.DBO.SP_HELP_JOB" => {
                     self.run_sp_help_job(&call.params, &mut outputs)?;
                 }
-                "SP_CDC_ENABLE_DB" | "SYS.SP_CDC_ENABLE_DB" | "DBO.SP_CDC_ENABLE_DB" => {
-                    pockettsql_catalog::cdc_enable_db(&self.conn)?;
-                    self.invalidate_db_schema();
-                }
-                "SP_CDC_DISABLE_DB" | "SYS.SP_CDC_DISABLE_DB" | "DBO.SP_CDC_DISABLE_DB" => {
-                    pockettsql_catalog::cdc_disable_db(&self.conn)?;
-                    self.invalidate_db_schema();
-                }
-                "SP_CDC_SCAN" | "SYS.SP_CDC_SCAN" | "DBO.SP_CDC_SCAN" => {}
-                "SP_CDC_ENABLE_TABLE"
-                | "SYS.SP_CDC_ENABLE_TABLE"
-                | "DBO.SP_CDC_ENABLE_TABLE" => {
-                    let schema = find_param(&call.params, "source_schema", 0)
-                        .map(|p| p.value.to_display_string())
-                        .unwrap_or_else(|| "dbo".into());
-                    let table = find_param(&call.params, "source_name", 1)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_cdc_enable_table requires @source_name."))?
-                        .value
-                        .to_display_string();
-                    let role = find_param(&call.params, "role_name", 2)
-                        .map(|p| {
-                            if p.value.is_null() {
-                                String::new()
-                            } else {
-                                p.value.to_display_string()
-                            }
-                        })
-                        .unwrap_or_default();
-                    let capture_instance = find_param(&call.params, "capture_instance", 3)
-                        .and_then(|p| {
-                            if p.value.is_null() {
-                                None
-                            } else {
-                                Some(p.value.to_display_string())
-                            }
-                        });
-                    let supports_net_changes = find_param(&call.params, "supports_net_changes", 4)
-                        .and_then(|p| p.value.as_i64().ok().flatten())
-                        .map(|v| v != 0)
-                        .unwrap_or(false);
-                    pockettsql_catalog::cdc_enable_table(
-                        &self.conn,
-                        &schema,
-                        &table,
-                        &role,
-                        capture_instance.as_deref(),
-                        supports_net_changes,
-                    )?;
-                    self.invalidate_db_schema();
-                }
-                "SP_CDC_DISABLE_TABLE"
-                | "SYS.SP_CDC_DISABLE_TABLE"
-                | "DBO.SP_CDC_DISABLE_TABLE" => {
-                    let schema = find_param(&call.params, "source_schema", 0)
-                        .map(|p| p.value.to_display_string())
-                        .unwrap_or_else(|| "dbo".into());
-                    let table = find_param(&call.params, "source_name", 1)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_cdc_disable_table requires @source_name."))?
-                        .value
-                        .to_display_string();
-                    let ci = find_param(&call.params, "capture_instance", 2)
-                        .map(|p| p.value.to_display_string())
-                        .unwrap_or_else(|| format!("{schema}_{table}"));
-                    pockettsql_catalog::cdc_disable_table(&self.conn, &schema, &table, &ci)?;
-                    self.invalidate_db_schema();
-                }
-                "SP_CDC_CHANGE_JOB"
-                | "SYS.SP_CDC_CHANGE_JOB"
-                | "DBO.SP_CDC_CHANGE_JOB" => {
-                    if let Some(ret_mins) = find_param(&call.params, "retention", 1)
-                        .and_then(|p| p.value.as_i64().ok().flatten())
-                    {
-                        pockettsql_catalog::cdc_set_retention_minutes(&self.conn, ret_mins)?;
-                    }
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms);
-                }
-                "SP_CDC_CLEANUP_CHANGE_TABLE"
-                | "SYS.SP_CDC_CLEANUP_CHANGE_TABLE"
-                | "DBO.SP_CDC_CLEANUP_CHANGE_TABLE" => {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms)?;
-                }
+                name if name.contains("SP_CDC_") && self.run_capture_procedure(name, &call.params, &mut outputs)? => {}
                 "SP_UPDATESTATS" | "DBO.SP_UPDATESTATS" | "SYS.SP_UPDATESTATS" => {
                     self.run_sp_updatestats(&call.params, &mut outputs)?;
                 }
@@ -1455,7 +1373,7 @@ impl Session {
             outputs.extend(rpc_outputs);
             if e.number == 266 {
                 assign_return(self, (levels > 0).then_some(SqlValue::Int(266)))?;
-            } else if (15000..16000).contains(&e.number) && !super::stmt_dispatch::runs_statements(exec_stmt) {
+            } else if super::stmt_dispatch::raised_by_procedure(e.number) && !super::stmt_dispatch::runs_statements(exec_stmt) {
                 assign_return(self, Some(SqlValue::Int(1)))?;
             } else if self.ends_scope_only(&e) {
                 // A text that ended early returns the error. A procedure leaves the variable alone.

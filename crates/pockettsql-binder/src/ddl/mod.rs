@@ -18,6 +18,7 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 
 mod alter_index;
+pub mod capture;
 mod column_properties;
 pub use column_properties::check_column_properties;
 mod constraint_names;
@@ -1048,7 +1049,7 @@ fn build_column_sql_with_scope_named(
         let (storage, expr_sql) = match col.persisted {
             true => ("STORED", expr_sql),
             false if is_pk => ("VIRTUAL", expr_sql),
-            false => ("VIRTUAL", pockettsql_catalog::functions::computed::unstored_expression(&col.name, &expr_sql)),
+            false => ("VIRTUAL", pockettsql_catalog::functions::computed::unstored_expression(table_name_opt.unwrap_or_default(), &col.name, &expr_sql)),
         };
         let mut col_sql = format!(
             "{} {sqlite_ty} GENERATED ALWAYS AS ({expr_sql}) {storage}",
@@ -1403,6 +1404,7 @@ fn drop_table_inner(
             "Could not drop object '{}' because it is referenced by a FOREIGN KEY constraint.", name.display()
         )));
     }
+    capture::before_drop(conn, &meta, &name.display())?;
     conn.execute_batch(&format!("DROP TABLE {}", sqlite_table_ref(&meta.physical_name)))
         .map_err(|e| SqlError::internal(e.to_string()))?;
     for sql in [

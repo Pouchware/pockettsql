@@ -89,7 +89,9 @@ impl Session {
             _ => None,
         };
         let bound = match &target {
-            Target::Column(meta, column) => self.schema_bound(meta, Some(column))?,
+            Target::Column(meta, column) => self.schema_bound(meta, Some(column))?
+                || pockettsql_catalog::change_capture::captures(&self.conn, Some(meta.object_id))?.iter()
+                    .any(|capture| capture.columns.iter().any(|c| c.name.same_name(column))),
             Target::Table(meta) => self.schema_bound(meta, None)?,
             Target::Row { catalog: "__sys_modules", id, .. } => {
                 let (schema, name): (String, String) = self.conn.query_row(

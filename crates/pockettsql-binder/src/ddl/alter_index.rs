@@ -127,7 +127,7 @@ impl pockettsql_catalog::schema::TableCopy for DefaultBackfill<'_> {
     }
 }
 
-fn alter_table_inner(
+pub(super) fn alter_table_inner(
     conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32, history: bool,
 ) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
@@ -147,6 +147,7 @@ fn alter_table_inner(
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
     system_versioning::remove_triggers(conn, &meta)?;
+    pockettsql_catalog::change_capture::suspend(conn, meta.object_id)?;
     if !stmt.actions.iter().any(|a| matches!(a, AlterTableAction::AddPeriod { .. }))
         && stmt.actions.iter().any(|a| matches!(a, AlterTableAction::AddColumn(c) if system_versioning::declared_end(c).is_some()))
     {
@@ -549,6 +550,9 @@ fn alter_table_inner(
                 if matches!(kind.as_str(), "PK" | "UQ") {
                     pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname).map_err(could_not_drop)?;
                 }
+                if matches!(kind.as_str(), "PK" | "UQ") {
+                    capture::require_free_index(conn, &meta, cname, true)?;
+                }
                 if kind == "PK" && pockettsql_catalog::change_tracking::is_tracked(conn, meta.object_id)? {
                     return Err(could_not_drop(SqlError::new(3735, 16, 1, format!(concat!(
                         "The primary key constraint '{}' on table '{}' cannot be dropped because change tracking is enabled on the table. ",
@@ -690,6 +694,7 @@ fn alter_table_inner(
     }
     let meta = reload(conn, stmt)?;
     pockettsql_catalog::change_tracking::refresh_table_change_tracking(conn, &meta)?;
+    capture::after_alter(conn, stmt, &meta, database, compatibility)?;
     system_versioning::install_triggers(conn, &meta)
 }
 
@@ -704,7 +709,7 @@ fn mirror_action(
         AlterTableAction::AddColumn(col) if col.default.is_some() => Some(col.name.clone()),
         _ => None,
     };
-    let stmt = AlterTableStmt { name, actions: vec![action] };
+    let stmt = AlterTableStmt { name, actions: vec![action], text: String::new() };
     alter_table_inner(conn, &stmt, database, compatibility, true)?;
     // The default fills the rows but does not stay on the history table.
     if let Some(column) = added {
@@ -1366,6 +1371,7 @@ pub(super) fn drop_index_inner(
 ) -> Result<(), SqlError> {
     use rusqlite::OptionalExtension;
     if record_catalog {
+        capture::require_free_index(conn, meta, name, false)?;
         let shown = |used: &str, state| SqlError::new(3723, 16, state, format!(
             "An explicit DROP INDEX is not allowed on index '{}.{}.{name}'. It is being used for {used} constraint enforcement.",
             meta.schema_name, meta.table_name));

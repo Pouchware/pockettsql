@@ -40,6 +40,9 @@ impl Session {
     }
 
     pub(super) fn commit_storage(&mut self, boundary: Boundary) -> Result<(), SqlError> {
+        if !matches!(boundary, Boundary::Retention) {
+            self.flush_captures()?;
+        }
         let publication = self.tx_resources.archive.take();
         let commit = || {
             match boundary {

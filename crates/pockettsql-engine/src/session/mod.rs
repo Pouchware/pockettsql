@@ -51,6 +51,7 @@ use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
 mod inline_budget;
 mod shared_writer;
+mod capture;
 mod cascades;
 mod catalog_scope;
 mod database_options;
@@ -76,6 +77,7 @@ mod row_images;
 mod row_writes;
 mod schema_binding;
 mod replay;
+mod execution_context;
 mod execution_mode;
 pub mod mars;
 mod compile_check;
@@ -422,6 +424,7 @@ pub struct Session {
     fetch_status: i32,
     proc_id_stack: Vec<i64>,
     pub(crate) user_stack: Vec<String>,
+    module_users: execution_context::ModuleUsers,
     is_sysadmin_login: bool,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
@@ -490,6 +493,8 @@ pub struct Session {
     module_name: Option<Arc<str>>,
     /// The schema of the running module. Its queries look for names there first.
     module_schema: Option<Arc<str>>,
+    /// The default schema of the user, if it is not `dbo`, and whether it exists.
+    user_schema: Option<(Arc<str>, bool)>,
     last_catch_procedure: Option<String>,
     active_trigger_stack: Vec<(i64, bool)>,
     ownership_chain_schema: Option<String>,
@@ -998,6 +1003,7 @@ impl Session {
             fetch_status: 0,
             proc_id_stack: Vec::new(),
             user_stack: Vec::new(),
+            module_users: Default::default(),
             is_sysadmin_login,
             metrics,
             parse_cache,
@@ -1061,6 +1067,7 @@ impl Session {
             proc_stack: Vec::new(),
             module_name: None,
             module_schema: None,
+            user_schema: None,
             last_catch_procedure: None,
             active_trigger_stack: Vec::new(),
             ownership_chain_schema: None,
@@ -1992,6 +1999,10 @@ impl SessionVarsView for Session {
 
     fn current_user(&self) -> &str {
         self.current_user_name()
+    }
+
+    fn user_schema(&self) -> (&str, bool) {
+        self.user_schema.as_ref().map_or(("dbo", true), |(schema, exists)| (schema, *exists))
     }
 
     fn has_unmask(&self) -> bool {

@@ -152,6 +152,9 @@ impl Session {
             return result;
         }
         let result = result.and_then(|()| {
+            if outer {
+                self.flush_captures()?;
+            }
             self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" })
                 .map_err(|e| self.map_sqlite_err(e))
         });

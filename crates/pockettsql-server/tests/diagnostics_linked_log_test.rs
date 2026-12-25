@@ -294,7 +294,8 @@ fn backup_log_restore_norecovery_stopat_and_ct_cdc_retention_e2e() {
          EXEC sys.sp_cdc_enable_db;
          EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'Tracked', @role_name = NULL;
          EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 1;
-         INSERT INTO dbo.Tracked VALUES (10, N'old');",
+         INSERT INTO dbo.Tracked VALUES (10, N'old');
+         INSERT INTO dbo.Tracked VALUES (11, N'newer');",
     )
     .unwrap();
 

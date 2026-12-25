@@ -384,6 +384,9 @@ fn lower_call_body(
     if fn_upper == "IDENTITY" && let [FunctionArg::Expr(Expr::Cast { sql_type, .. }), _, _] = args {
         return Ok(BoundExpr { sql: "NULL".into(), sql_type: sql_type.clone(), nullable: false });
     }
+    if fn_upper.starts_with("FN_CDC_") && let Some(bound) = super::change_capture::lower(name, args, ctx, scope)? {
+        return Ok(bound);
+    }
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
             FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,
@@ -1619,16 +1622,6 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "FN_CDC_GET_MIN_LSN" => {
-            let ci_sql = arg_sqls.first().map(String::as_str).unwrap_or("''");
-            BoundExpr {
-                sql: format!(
-                    "COALESCE((SELECT start_lsn FROM __sys_cdc_tables WHERE capture_instance = ({ci_sql}) COLLATE SQL_Latin1_General_CP1_CI_AS), tsql_cdc_lsn(0))"
-                ),
-                sql_type: SqlType::Binary(10),
-                nullable: false,
-            }
-        }
         "UPPER" | "LOWER" => {
             let collation = match args.first() {
                 Some(FunctionArg::Expr(e)) => projected_collation(e, ctx),
@@ -2393,10 +2386,11 @@ fn lower_call_body(
         }
         "SCHEMA_ID" => {
             if arg_sqls.is_empty() {
+                let schema = ctx.push_param(SqlValue::String(ctx.vars.user_schema().0.to_owned()));
                 BoundExpr {
-                    sql: "1".into(),
+                    sql: format!("(SELECT schema_id FROM __sys_schemas WHERE name = ?{schema} COLLATE SQL_Latin1_General_CP1_CI_AS)"),
                     sql_type: SqlType::Int,
-                    nullable: false,
+                    nullable: true,
                 }
             } else {
                 BoundExpr {
@@ -2411,10 +2405,12 @@ fn lower_call_body(
         }
         "SCHEMA_NAME" => {
             if arg_sqls.is_empty() {
+                let (schema, exists) = ctx.vars.user_schema();
+                let schema = if exists { SqlValue::String(schema.to_owned()) } else { SqlValue::Null };
                 BoundExpr {
-                    sql: "'dbo'".into(),
+                    sql: format!("?{}", ctx.push_param(schema)),
                     sql_type: SqlType::NVarChar(Some(128)),
-                    nullable: false,
+                    nullable: true,
                 }
             } else {
                 BoundExpr {
@@ -2793,7 +2789,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("CHAR", 0, false, "tsql_char", SqlType::Char(1), true),
         ("NCHAR", 0, false, "tsql_nchar", SqlType::NChar(1), true),
         ("CHANGE_TRACKING_CURRENT_VERSION", 0, true, pockettsql_catalog::change_tracking::VISIBLE_VERSION, SqlType::BigInt, true),
-        ("FN_CDC_GET_MAX_LSN", 0, true, "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))", SqlType::Binary(10), false),
         ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("SQRT", 0, false, "tsql_sqrt", SqlType::Float, true),

@@ -1,4 +1,5 @@
 use pockettsql_types::collation::Name;
+use super::execution_context::inside_function;
 use super::fast_path::builtin_static_sys_var;
 use super::format_mstvf::*;
 use super::function_tables::{FunctionTable, FunctionTables, ROW_INDEX};
@@ -332,13 +333,7 @@ pub(super) fn eval_scalar_udf_on_conn(
     };
 
     let (eff_ret_ty, _) = resolve_sql_type_alias(conn, return_type)?;
-    let prev_proc_id = {
-        let mut rt = runtime.write();
-        let prev = rt.proc_id;
-        rt.proc_id = oid;
-        prev
-    };
-    let run_res = bind_and_run_udf(
+    let run_res = inside_function(conn, runtime, oid, cf.execute_as.as_ref(), || bind_and_run_udf(
         conn,
         session_id,
         runtime,
@@ -349,8 +344,7 @@ pub(super) fn eval_scalar_udf_on_conn(
         HashMap::new(),
         body,
         cf.name.schema_name(),
-    );
-    runtime.write().proc_id = prev_proc_id;
+    ));
     let (sig, _) = run_res?;
     match sig {
         FlowSignal::Return(Some(v)) => {
@@ -392,13 +386,7 @@ pub(super) fn eval_mstvf_json_on_conn(
         &ret_key, columns, constraints, Some((&database, owner, cf.name.table_name())), conn)?;
     let init_tvs = FunctionTables::from([(ret_key.clone(), result)]);
 
-    let prev_proc_id = {
-        let mut rt = runtime.write();
-        let prev = rt.proc_id;
-        rt.proc_id = oid;
-        prev
-    };
-    let run_res = bind_and_run_udf(
+    let run_res = inside_function(conn, runtime, oid, cf.execute_as.as_ref(), || bind_and_run_udf(
         conn,
         session_id,
         runtime,
@@ -409,8 +397,7 @@ pub(super) fn eval_mstvf_json_on_conn(
         init_tvs,
         body,
         cf.name.schema_name(),
-    );
-    runtime.write().proc_id = prev_proc_id;
+    ));
     let (_, mut vm) = run_res?;
 
     let rows = vm.table_vars.remove(&ret_key).map(|t| t.rows).unwrap_or_default();

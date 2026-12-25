@@ -144,6 +144,18 @@ fn check_actions(
         return Err(failed(1762, format!(
             "Cannot create the foreign key \"{}\" with the SET DEFAULT referential action, because one or more referencing not-nullable columns lack a default constraint.", key.name)));
     }
+    // SET NULL and SET DEFAULT update the row, also for a delete.
+    let deletes = key.target.on_delete == Some(ReferentialAction::Cascade);
+    let updates = key.target.on_update.is_some_and(|action| action != ReferentialAction::NoAction)
+        || has(ReferentialAction::SetNull) || has(ReferentialAction::SetDefault);
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_triggers WHERE parent_object_id = ?1 AND is_instead_of = 1 AND (?2 AND on_delete OR ?3 AND on_update))",
+        rusqlite::params![child.object_id, deletes, updates], |row| row.get::<_, bool>(0)).map_err(|e| SqlError::internal(e.to_string()))?
+    {
+        return Err(failed(1787, format!(
+            "Cannot define foreign key constraint '{}' with cascaded DELETE or UPDATE on table '{}' because the table has an INSTEAD OF DELETE or UPDATE TRIGGER defined on it.",
+            key.name, child.table_name)));
+    }
     // The server follows deletes and updates separately.
     for (action, column) in actions.into_iter().zip(["delete_referential_action", "update_referential_action"]) {
         if action.is_none_or(|a| a == ReferentialAction::NoAction) {

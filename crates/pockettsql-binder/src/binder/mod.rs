@@ -28,7 +28,7 @@ pub use cursor::{CursorShape, CursorSource, cursor_shape};
 mod describe;
 mod dml;
 mod change_tracking;
-mod from;
+pub(crate) mod from;
 pub(crate) use from::one_value;
 pub use from::{function_arguments, is_value_rowset};
 pub(crate) mod group_windows;
@@ -36,9 +36,11 @@ mod indexed_views;
 mod late;
 mod management_functions;
 mod module_names;
+mod user_schema;
 mod natural_order;
 pub use natural_order::ScanIndex;
 pub use module_names::{Home, module_query, module_statement, moved_statement, statement_home};
+pub use user_schema::user_statement;
 pub use indexed_views::IndexedView;
 pub(crate) mod grouping;
 pub(crate) use grouping::{has_aggregate, is_aggregate, written_columns};
@@ -109,6 +111,10 @@ pub trait SessionVarsView {
     }
     fn current_user(&self) -> &str {
         "dbo"
+    }
+    /// The default schema of the current user, and whether it exists.
+    fn user_schema(&self) -> (&str, bool) {
+        ("dbo", true)
     }
     fn has_unmask(&self) -> bool {
         true

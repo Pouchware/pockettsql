@@ -25,6 +25,10 @@ mod table_hints;
 use table_hints::HintedTable;
 pub use recovery::batch_errors;
 
+fn invalid_module_option(kind: &str, state: u8) -> SqlError {
+    SqlError::new(487, 16, state, format!("An invalid option was specified for the statement \"CREATE/ALTER {kind}\"."))
+}
+
 /// Parse a dynamic SQL signature with the same direction and type syntax
 /// as a procedure. Never interpret it as a batch of local declarations.
 pub fn parse_parameter_list(input: &str) -> Result<Vec<ProcParam>, SqlError> {
@@ -157,6 +161,8 @@ struct Parser<'a> {
     /// The last statement called a procedure without EXECUTE.
     called: bool,
     /// The module whose definition is being parsed.
+    /// EXECUTE AS of the module that is being read.
+    execute_as: Option<ExecuteAs>,
     module: Option<Arc<str>>,
     parse_only: Option<bool>,
     /// How many CASE expressions, and functions that stand for one, are open.
@@ -189,6 +195,7 @@ impl<'a> Parser<'a> {
             found: Default::default(),
             called: false,
             module: None,
+            execute_as: None,
             parse_only: None,
             open_cases: 0,
             column_indexes: Vec::new(),
@@ -1353,8 +1360,16 @@ impl<'a> Parser<'a> {
             match option.as_str() {
                 "EXECUTE" | "EXEC" if kind != "VIEW" => {
                     self.expect_kw("AS")?;
-                    self.advance(); // CALLER | SELF | OWNER | 'user' | N'user'
+                    self.execute_as = match self.peek().map(|t| &t.kind) {
+                        Some(TokenKind::StringLit { value: user, .. }) => Some(ExecuteAs::User(user.clone())),
+                        Some(TokenKind::Ident(word)) if word.eq_ignore_ascii_case("SELF") => Some(ExecuteAs::Creator),
+                        Some(TokenKind::Ident(word)) if word.eq_ignore_ascii_case("OWNER") => Some(ExecuteAs::Owner),
+                        Some(TokenKind::Ident(word)) if word.eq_ignore_ascii_case("CALLER") => None,
+                        _ => return Err(self.unexpected()),
+                    };
+                    self.advance();
                 }
+                "EXECUTE" | "EXEC" => return Err(invalid_module_option(kind, 2)),
                 "RETURNS" if kind == "FUNCTION" => {
                     skips_null = true;
                     self.expect_kw("NULL")?;
@@ -1378,8 +1393,7 @@ impl<'a> Parser<'a> {
                 "SCHEMABINDING" | "NATIVE_COMPILATION" => {}
                 "VIEW_METADATA" if kind == "VIEW" => {}
                 "VIEW_METADATA" | "RECOMPILE" if kind != "FUNCTION" => {
-                    return Err(SqlError::new(487, 16, 1, format!(
-                        "An invalid option was specified for the statement \"CREATE/ALTER {kind}\".")));
+                    return Err(invalid_module_option(kind, 1));
                 }
                 _ => return Err(SqlError::new(195, 15, 1, format!("'{name}' is not a recognized option."))),
             }

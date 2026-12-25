@@ -4,6 +4,7 @@ use pockettsql_catalog::storage_wait::StorageWait;
 use pockettsql_types::collation::Name;
 use pockettsql_parser::CreateTriggerStmt;
 use super::dml_triggers::is_fk_drop_error;
+use super::execution_context::save_module_principal;
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::row_writes::{WriteTarget, sole_delete, sole_update};
@@ -38,6 +39,11 @@ fn runs_a_module(stmt: &Stmt) -> bool {
         Stmt::Insert(insert) => matches!(&insert.source, pockettsql_parser::InsertSource::Exec(call) if runs_statements(call)),
         _ => false,
     }
+}
+
+/// Whether system procedures report this error with RAISERROR.
+pub(super) fn raised_by_procedure(number: i32) -> bool {
+    (15000..16000).contains(&number) || (22900..23000).contains(&number)
 }
 
 /// How often a statement outside of a transaction runs again after a deadlock.
@@ -299,7 +305,7 @@ impl Session {
                             self.rowcount = 0;
                         }
                         // A system procedure goes on after its own error, and its RETURN sets both.
-                        if matches!(cur_stmt, Stmt::Exec(call) if !runs_statements(call)) && (15000..16000).contains(&e.number) {
+                        if matches!(cur_stmt, Stmt::Exec(call) if !runs_statements(call)) && raised_by_procedure(e.number) {
                             self.last_error = 0;
                             self.rowcount = 1;
                         }
@@ -388,6 +394,16 @@ impl Session {
         Ok(())
     }
 
+    fn default_schema_of_user(&self) -> Result<Option<(Arc<str>, bool)>, SqlError> {
+        let Some(user) = self.user_stack.last() else { return Ok(None) };
+        self.conn.prepare_cached(
+            "SELECT p.default_schema_name, EXISTS(SELECT 1 FROM main.__sys_schemas s WHERE s.name = p.default_schema_name)
+             FROM main.__sys_principals p WHERE p.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                AND p.default_schema_name <> 'dbo' COLLATE SQL_Latin1_General_CP1_CI_AS",
+        ).and_then(|mut stmt| stmt.query_row([user], |row| Ok((row.get::<_, String>(0)?.into(), row.get(1)?))).optional())
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
     pub(super) fn schema_key(&self, name: &ObjectName) -> LockKey {
         LockKey::schema(name.db_name().unwrap_or(&self.current_db_cached),
             name.schema_name().unwrap_or("dbo"), name.table_name())
@@ -399,12 +415,22 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         pockettsql_types::stack::check()?;
-        let own = module_statement(stmt, self.module_schema.as_deref(), &self.conn, self);
+        if !self.user_stack.is_empty() || self.user_schema.is_some() {
+            self.user_schema = self.default_schema_of_user()?;
+        }
+        let own = match &self.user_schema {
+            Some((schema, exists)) if self.module_schema.is_none() =>
+                Some(pockettsql_binder::binder::user_statement(stmt, schema, *exists, &self.conn, self)?),
+            _ => module_statement(stmt, self.module_schema.as_deref(), &self.conn, self),
+        };
         let stmt = own.as_ref().unwrap_or(stmt);
         let result = match self.home_of(stmt)? {
             Some(database) => self.exec_in_database(&database, stmt, outputs),
             None => self.exec_stmt_or_wait(stmt, outputs),
         };
+        if self.transaction.depth() == 0 && self.conn.is_autocommit() {
+            self.flush_late_captures()?;
+        }
         if self.transaction.depth() == 0 && self.instance.has_unsaved_sequences() {
             self.release_read_snapshot();
             self.instance.save_sequences(&self.current_db(), &self.conn);
@@ -531,6 +557,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         use super::execution_mode::Dispatch;
+        self.runtime.read().capture.begin();
         let _reads = self.runtime.read().clock.attempt(matches!(stmt, Stmt::Select(select) if select.body.into_target().is_none()));
         if let Some(trace) = &mut self.transaction_trace {
             trace.position = trace.base + outputs.len();
@@ -1388,6 +1415,7 @@ impl Session {
             }
             Stmt::CreateProcedure(cp) => {
                 let schema = cp.name.schema_name().unwrap_or("dbo");
+                let principal = self.module_principal(cp.execute_as.as_ref())?;
                 self.run_with_ddl_trigger(
                     "CREATE_PROCEDURE",
                     schema,
@@ -1404,6 +1432,7 @@ impl Session {
                             &cp.raw_sql,
                             cp.write.replaces(),
                         )?;
+                        save_module_principal(&s.conn, oid, principal)?;
                         let pmeta = params_to_catalog_meta(&s.conn, &cp.params, None);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
                         Ok(())
@@ -1445,6 +1474,7 @@ impl Session {
                 }
                 let bound = self.bind_to_schema(stmt)?;
                 let schema = cf.name.schema_name().unwrap_or("dbo");
+                let principal = self.module_principal(cf.execute_as.as_ref())?;
                 let obj_ty = match &cf.kind {
                     FunctionKind::Scalar { .. } => "FN",
                     FunctionKind::InlineTable { .. } => "IF",
@@ -1466,6 +1496,7 @@ impl Session {
                             &cf.raw_sql,
                             cf.write.replaces(),
                         )?;
+                        save_module_principal(&s.conn, oid, principal)?;
                         let ret_ty = match &cf.kind {
                             FunctionKind::Scalar { return_type, .. } => Some(return_type),
                             _ => None,
@@ -1811,6 +1842,7 @@ impl Session {
                 filter: upd.where_clause.as_ref(), top: upd.top.as_ref(), hints: &upd.hints,
             })?;
         }
+        self.announce_write(local, |s, table| s.update_mode(table, upd))?;
         let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
         let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
@@ -1906,6 +1938,18 @@ impl Session {
     /// A table has one INSTEAD OF trigger for each kind of write.
     fn check_single_instead_of(&self, trigger: &CreateTriggerStmt, schema: &str, table: i64) -> Result<(), SqlError> {
         let own = find_module(&self.conn, schema, trigger.name.table_name(), Some("TR"))?.map_or(0, |m| m.object_id);
+        let writes = |event| trigger.events.contains(&event);
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1
+                AND (?2 AND delete_referential_action = 1 OR ?3 AND (delete_referential_action > 1 OR update_referential_action <> 0)))",
+            params![table, writes(TriggerEvent::Delete), writes(TriggerEvent::Update)], |row| row.get::<_, bool>(0),
+        ).map_err(|e| SqlError::internal(e.to_string()))? {
+            let mut error = SqlError::new(2113, 16, 1, format!(
+                "Cannot {} INSTEAD OF DELETE or INSTEAD OF UPDATE TRIGGER '{}' on table '{}'. This is  because the table has a FOREIGN KEY with cascading DELETE or UPDATE.",
+                if own == 0 { "create" } else { "alter" }, trigger.name.table_name(), trigger.table.table_name()));
+            error.aborts_batch = true;
+            return Err(error);
+        }
         let taken: (bool, bool, bool) = self.conn.query_row(
             "SELECT COALESCE(MAX(on_insert), 0), COALESCE(MAX(on_update), 0), COALESCE(MAX(on_delete), 0) FROM __sys_triggers \
              WHERE parent_object_id = ?1 AND is_instead_of = 1 AND object_id <> ?2",
@@ -1925,6 +1969,7 @@ impl Session {
 
     fn exec_create_trigger_stmt(&mut self, ct: &CreateTriggerStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         let schema = ct.name.schema_name().unwrap_or("dbo");
+        let principal = self.module_principal(ct.execute_as.as_ref())?;
         match &ct.scope {
             TriggerScope::Database => {
                 self.run_with_ddl_trigger(
@@ -1935,7 +1980,7 @@ impl Session {
                     &ct.raw_sql,
                     outputs,
                     |s| {
-                        upsert_trigger_with_scope(
+                        let oid = upsert_trigger_with_scope(
                             &s.conn,
                             schema,
                             ct.name.table_name(),
@@ -1949,7 +1994,7 @@ impl Session {
                             &ct.raw_sql,
                             ct.write.replaces(),
                         )?;
-                        Ok(())
+                        save_module_principal(&s.conn, oid, principal)
                     },
                 )?;
             }
@@ -2043,7 +2088,7 @@ impl Session {
                         if ct.is_instead_of {
                             s.check_single_instead_of(ct, schema, parent_oid)?;
                         }
-                        upsert_trigger_with_scope(
+                        let oid = upsert_trigger_with_scope(
                             &s.conn,
                             schema,
                             ct.name.table_name(),
@@ -2057,7 +2102,7 @@ impl Session {
                             &ct.raw_sql,
                             ct.write.replaces(),
                         )?;
-                        Ok(())
+                        save_module_principal(&s.conn, oid, principal)
                     },
                 )?;
             }

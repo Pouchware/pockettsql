@@ -1883,7 +1883,11 @@ impl Session {
             Some(oid) if oid > 0 && !self.finds_bad_row => !self.triggers_for_table_cached(oid)?.is_empty() || self.cascade_fires_triggers(oid)?,
             _ => false,
         };
-        if !multi_step && !has_triggers {
+        let captured = || match self.current_dml_target_oid {
+            Some(oid) if oid > 0 => pockettsql_catalog::change_capture::is_captured(&self.conn, oid),
+            _ => Ok(false),
+        };
+        if !multi_step && !has_triggers && !captured()? {
             return execute(self, outputs);
         }
         // A trigger can itself issue BEGIN and COMMIT. Make the outer

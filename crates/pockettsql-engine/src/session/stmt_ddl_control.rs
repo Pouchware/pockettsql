@@ -62,6 +62,7 @@ impl Session {
                 self.current_dml_verb = "MERGE";
                 self.current_dml_target_oid = target_oid;
                 let skips = std::mem::replace(&mut self.runtime.write().ignore_duplicates, false);
+                self.announce_write(Some(&target), |s, table| s.merge_mode(table, m))?;
                 let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
                     session.with_view_checks(&target, checks, &checked, out,
                         |s, out| crate::merge::execute_merge(s, m, &target, planned.as_ref(), out))
@@ -403,13 +404,13 @@ impl Session {
                 self.exec_drop_queue(name)?;
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateUser { name, login } => {
+            Stmt::CreateUser { name, login, default_schema } => {
                 crate::security::check_access_admin(
                     &self.conn,
                     self.current_user_name(),
                     self.is_current_principal_sysadmin(),
                 )?;
-                crate::security::exec_create_user(&self.conn, name, login.as_deref())?;
+                crate::security::exec_create_user(&self.conn, name, login.as_deref(), default_schema.as_deref())?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -571,6 +572,7 @@ impl Session {
             }
             Stmt::ExecuteAsUser(user) => {
                 if user.is_empty() {
+                    self.execute_as_caller();
                     outputs.push(ExecOutput::Done);
                     return Ok(FlowSignal::None);
                 }
@@ -606,8 +608,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Revert => {
-                self.user_stack.pop();
-                self.sync_runtime_user();
+                self.revert_user();
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -805,6 +806,10 @@ impl Session {
                     return Err(SqlError::new(13545, 16, 1, format!(
                         "Truncate failed on table '{}' because it is not a supported operation on system-versioned tables.",
                         tm.full_name(&self.current_db()))));
+                }
+                if pockettsql_catalog::change_capture::is_captured(&self.conn, tm.object_id)? {
+                    return Err(SqlError::new(4711, 16, 1, format!(
+                        "Cannot truncate table '{}' because it is published for replication or enabled for Change Data Capture.", name.display())));
                 }
                 let fk_ref: Option<i64> = self
                     .conn
@@ -1128,7 +1133,7 @@ impl Session {
             Stmt::Exec(exec_stmt) => {
                 self.run_exec_stmt(exec_stmt, outputs).map_err(|error| {
                     // System procedures report most of their errors with RAISERROR.
-                    let raised = !super::stmt_dispatch::runs_statements(exec_stmt) && (15000..16000).contains(&error.number)
+                    let raised = !super::stmt_dispatch::runs_statements(exec_stmt) && super::stmt_dispatch::raised_by_procedure(error.number)
                         && !matches!(error.number, 15023 | 15135 | 15151 | 15217 | 15233);
                     let error = error.leaves_execution_scope();
                     if raised { error.with_origin(ErrorOrigin::RaiseError) } else { error }

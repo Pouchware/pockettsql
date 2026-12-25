@@ -412,6 +412,7 @@ impl<'a> Parser<'a> {
                 max_readers,
             });
         }
+        let start = self.pos.saturating_sub(1);
         self.expect_kw("TABLE")?;
         let name = self.parse_object_name()?;
         let mut actions = Vec::new();
@@ -684,7 +685,8 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.unexpected());
         }
-        Ok(Stmt::AlterTable(AlterTableStmt { name, actions }))
+        let text = self.input[self.tokens[start].span.start..self.tokens[self.pos - 1].span.end].to_owned();
+        Ok(Stmt::AlterTable(AlterTableStmt { name, actions, text }))
     }
 
     // ---- Procedural ----

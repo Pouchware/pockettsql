@@ -20,7 +20,7 @@ SELECT
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped,
+    EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = t.object_id) AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published,
     0 AS lob_data_space_id,
@@ -35,7 +35,7 @@ SELECT
     0 AS has_unchecked_assembly_data,
     0 AS text_in_row_limit,
     0 AS large_value_types_out_of_row,
-    0 AS is_tracked_by_cdc,
+    EXISTS(SELECT 1 FROM __sys_captures k WHERE k.source_object_id = t.object_id) AS is_tracked_by_cdc,
     0 AS lock_escalation,
     'TABLE' AS lock_escalation_desc,
     0 AS is_filetable,
@@ -64,7 +64,7 @@ SELECT
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped,
+    EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = t.object_id) AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published
 FROM __sys_tables t
@@ -93,7 +93,7 @@ SELECT
     END AS type_desc,
     m.create_date AS create_date,
     m.modify_date AS modify_date,
-    0 AS is_ms_shipped,
+    EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = m.object_id) AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published
 FROM __sys_modules m
@@ -141,7 +141,7 @@ SELECT
     CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY_KEY_CONSTRAINT' ELSE 'UNIQUE_CONSTRAINT' END AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped,
+    EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = i.object_id) AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published
 FROM __sys_indexes i
@@ -158,7 +158,7 @@ SELECT
     'DEFAULT_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped,
+    EXISTS(SELECT 1 FROM __sys_shipped p WHERE p.object_id = c.object_id) AS is_ms_shipped,
     0 AS is_published,
     0 AS is_schema_published
 FROM __sys_columns c
@@ -387,7 +387,7 @@ SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
        0 AS is_merge_published, 0 AS is_distributor, 0 AS is_sync_with_backup,
        NULL AS service_broker_guid, tsql_db_option(name, 'is_broker_enabled', lower(name) NOT IN ('master', 'model')) AS is_broker_enabled,
        0 AS log_reuse_wait, 'NOTHING' AS log_reuse_wait_desc,
-       tsql_db_option(name, 'is_date_correlation_on', 0) AS is_date_correlation_on, 0 AS is_cdc_enabled,
+       tsql_db_option(name, 'is_date_correlation_on', 0) AS is_date_correlation_on, tsql_db_option(name, 'is_cdc_enabled', 0) AS is_cdc_enabled,
        tsql_db_option(name, 'is_encrypted', 0) AS is_encrypted, tsql_db_option(name, 'is_honor_broker_priority_on', 0) AS is_honor_broker_priority_on,
        NULL AS replica_id, NULL AS group_database_id, NULL AS resource_pool_id,
        NULL AS default_language_lcid, NULL AS default_language_name,
@@ -719,7 +719,7 @@ SELECT object_id,
        0 AS uses_database_collation,
        0 AS is_recompiled,
        (object_type = 'FN' AND tsql_module_option(definition, 'RETURNS')) AS null_on_null_input,
-       NULL AS execute_as_principal_id,
+       execute_as AS execute_as_principal_id,
        0 AS uses_native_compilation,
        0 AS inline_type,
        0 AS is_inlineable
@@ -1678,10 +1678,6 @@ SELECT object_id, track_columns_updated AS is_track_columns_updated_on, min_vali
 FROM __sys_ct_tables;
 
 DROP VIEW IF EXISTS __view_cdc_change_tables;
-CREATE VIEW __view_cdc_change_tables AS
-SELECT ct_object_id AS object_id, source_object_id, capture_instance, '2026-01-01 00:00:00' AS create_date, supports_net_changes, role_name, start_lsn
-FROM __sys_cdc_tables;
-
 DROP VIEW IF EXISTS __view_sys_dm_database_encryption_keys;
 CREATE VIEW __view_sys_dm_database_encryption_keys AS
 SELECT database_id, database_name, encryption_state, key_algorithm, key_length, encryptor_name, create_date

@@ -6112,7 +6112,11 @@ without `TOP` the rows before that one come before the error. The binder
 (`binder/late.rs`) puts such expressions in a query around the sorted one. This
 holds for `WITH TIES`, `PERCENT`, views, derived tables, inline functions,
 `INSERT ... SELECT` and cursors. A key that is computed, `DISTINCT` and `GROUP
-BY` compute the expression for every row. About 410 recorded answers cover
+BY` compute the expression for every row, and so does `FULL JOIN`. Another outer
+join computes it only for rows with a match. Unread aggregate columns in an APPLY
+(such as `SELECT b.id FROM b OUTER APPLY (SELECT MAX(10/x) z FROM a WHERE
+a.id=b.id) q`) keep aggregate row cardinality without evaluating the unread
+expression. About 750 recorded answers cover
 these rules (`late_columns.jsonl`).
 
 These differences are left, and need an expression that fails for some row:
@@ -6121,8 +6125,18 @@ These differences are left, and need an expression that fails for some row:
   expects. For a table with 5 rows and one zero, `SELECT TOP 2 i, 1/n FROM a
   WHERE k<99 ORDER BY n DESC` gives rows, and the same query with `k<9`, `i>0`
   or without `TOP` gives 8134. Here the expression always waits.
-- An APPLY with `FROM` or `UNION ALL` computes its columns before the order
-  here. In the server this depends on the plan of the join.
+- An APPLY with `UNION ALL`, `TOP`, `DISTINCT` or an aggregate computes its columns
+  before the order here.
+- `OUTER APPLY (SELECT TOP 1 10/x z FROM a WHERE a.id=b.id ORDER BY a.id)`, and also
+  `MAX(10/x)`, give the error for a row that the outer `TOP` leaves out. The server
+  gives none, but with `DISTINCT` in the APPLY it gives the error also for a row that
+  `WHERE` leaves out.
+- `TOP 2 ... LEFT JOIN (SELECT id, dbo.s(x) z FROM a)` gives the error of a row that
+  is not returned on the server, and with `10/x` in place of the function it does
+  not. PocketTSQL returns the rows in both cases.
+- `CROSS APPLY` with `WHERE b.id<>2 ORDER BY b.id DESC` gives the error of the row
+  that `WHERE` leaves out. With `OUTER APPLY` the server does not.
+- An error can come before or after the rows that precede it.
 - `COUNT(*)` of a CTE, a derived table with DISTINCT, and an inline function
   with TOP that takes a column of an outer query compute all their columns.
 
@@ -6134,6 +6148,11 @@ column for each row that it writes, so its expression first asks
 reads the column fails before it runs; on the server it fails at the query
 that reads it, after the column names. An index that only has the column in
 `INCLUDE` does not check its values here. `CHECK` on such a column gives 1764.
+A statement can also read a column of that name of another table. If it reads the
+column of the table that it writes, the value of the new row is computed too:
+`INSERT p(i,s) SELECT 0,d FROM p WHERE i=2` with `d AS 1/i` gives 8134 here and one
+row on the server. The same is true for a `MERGE` whose source has a column with
+the name of such a column of the target.
 
 ## hierarchyid
 
@@ -6285,6 +6304,39 @@ Measured with about 510 answers: `CHANGETABLE(CHANGES)` and
 its version when it commits. The cleanup task does not run, so
 `CHANGE_RETENTION` never removes a change.
 
+## Change data capture
+
+The rules come from 643 recorded answers of the server. `change_data_capture.jsonl` keeps them as a test.
+
+The server has an agent that reads the transaction log some seconds after a COMMIT. PocketTSQL has no log
+of that kind. The COMMIT itself writes the change tables, so `sp_cdc_scan` has nothing to do. The
+differences that follow from this:
+
+- The rows are in `cdc.X_CT` at once. `sys.fn_cdc_get_max_lsn()` has a value right after
+  `sp_cdc_enable_db`. The server gives NULL until the first scan.
+- `cdc.lsn_time_mapping` has a row for each captured transaction and for each new capture instance.
+- `DROP TABLE` of a source table removes its capture instances. The server keeps them until the next scan:
+  `DROP TABLE t SELECT capture_instance FROM cdc.change_tables` still shows `dbo_t`, and after
+  `EXEC sys.sp_cdc_scan` it does not.
+- Error 22022 (`SQLServerAgent is not currently running`) does not occur. The procedures that start and stop
+  jobs do nothing.
+- LSN values are small counters. Their order and their neighbours follow the server. Their distances do not.
+- The internal procedures `cdc.sp_batchinsert_*`, `cdc.sp_ins_*` and the database trigger
+  `tr_MScdc_ddl_event` do not exist.
+
+One transaction has one `__$start_lsn`, and one changed row has one `__$seqval`. An UPDATE that changes a
+key writes a delete and an insert when it can reach more than one row. The server decides this in the query
+plan. PocketTSQL looks at the conditions: an UPDATE with a constant for each column of a unique key writes
+one row. The order of rows of an UPDATE with a join follows the plan too:
+`UPDATE x SET v=y.n FROM t x JOIN (VALUES(66,5),(6,6)) y(k,n) ON x.k=y.k` logs key 66 before key 6 on the
+server and key 6 before key 66 here.
+
+A database file of an older version keeps its change tables as `X_CT_old`, and the capture is off. The old
+tables had one LSN for each row, so the two cannot be mixed.
+
+A foreign key with a cascading action and an INSTEAD OF trigger for the same kind of write exclude each other
+(errors 2113 and 1787). `SET NULL` and `SET DEFAULT` count as an UPDATE, also when the parent row is deleted.
+
 ## Global temporary tables in transactions
 
 A `##` table that a transaction creates or changes belongs to its session until
@@ -6338,24 +6390,3 @@ Constants of two types follow the rules of a comparison: `'1' IN (1)` and
 condition is known has the nullability of the chosen value (including exact
 decimal comparisons such as `CASE WHEN 1 IN (1.0) THEN 1 ELSE n END`). If that
 value must be converted, all values count. Measured with 203 batches; all match.
-
-## Columns computed after the rows are sorted
-
-`SELECT TOP 1 id, 10/x FROM t ORDER BY id` computes `10/x` only for the row that
-it returns. This is also true for a column of a derived table, a view, an inline
-function or an APPLY. An outer join computes such a column only for rows with a
-match. Unread aggregate columns in an APPLY (such as `SELECT b.id FROM b OUTER
-APPLY (SELECT MAX(10/x) z FROM a WHERE a.id=b.id) q`) keep aggregate row
-cardinality without evaluating the unread expression. Measured with 755 answers.
-The remaining differences depend on the plan:
-
-- `OUTER APPLY (SELECT TOP 1 10/x z FROM a WHERE a.id=b.id ORDER BY a.id)`, and also
-  `MAX(10/x)`, give the error for a row that the outer `TOP` leaves out. The server
-  gives none, but with `DISTINCT` in the APPLY it gives the error also for a row that
-  `WHERE` leaves out.
-- `TOP 2 ... LEFT JOIN (SELECT id, dbo.s(x) z FROM a)` gives the error of a row that
-  is not returned on the server, and with `10/x` in place of the function it does
-  not. PocketTSQL returns the rows in both cases.
-- `CROSS APPLY` with `WHERE b.id<>2 ORDER BY b.id DESC` gives the error of the row
-  that `WHERE` leaves out. With `OUTER APPLY` the server does not.
-- An error can come before or after the rows that precede it.

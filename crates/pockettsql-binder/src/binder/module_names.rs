@@ -275,7 +275,7 @@ pub fn module_query<'q>(
 }
 
 /// Give the names in a module the parts that they need outside of it.
-struct ModuleNames<'a> {
+pub(super) struct ModuleNames<'a> {
     ctx: &'a BindContext<'a>,
     database: Option<&'a str>,
     /// The schema of the module.
@@ -283,7 +283,12 @@ struct ModuleNames<'a> {
     ctes: Vec<String>,
 }
 
-impl ModuleNames<'_> {
+impl<'a> ModuleNames<'a> {
+    /// The names of a batch for the schema of a user.
+    pub(super) fn of_schema(ctx: &'a BindContext<'a>, schema: &'a str) -> Self {
+        Self { ctx, database: None, schema, ctes: Vec::new() }
+    }
+
     /// Whether the schema of the module, if it is not `dbo`, has this object.
     fn owns(&self, name: &str) -> bool {
         if self.schema.same_name("dbo") {
@@ -326,7 +331,7 @@ impl ModuleNames<'_> {
         self.function(name);
     }
 
-    fn sequence(&self, name: &mut ObjectName) {
+    pub(super) fn sequence(&self, name: &mut ObjectName) {
         if name.parts.len() == 1 && !self.schema.same_name("dbo") && self.ctx.has_sequence(self.schema, name.table_name()) {
             name.parts.insert(0, self.schema.to_owned());
         }
@@ -518,7 +523,7 @@ impl ModuleNames<'_> {
         }
     }
 
-    fn statement(&mut self, stmt: &mut Stmt) {
+    pub(super) fn statement(&mut self, stmt: &mut Stmt) {
         match stmt {
             Stmt::Select(query) => self.select(query),
             Stmt::Print(e) | Stmt::Return(Some(e)) | Stmt::SetVar { value: e, .. }

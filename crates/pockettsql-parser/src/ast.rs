@@ -446,6 +446,7 @@ pub enum Stmt {
     CreateUser {
         name: String,
         login: Option<String>,
+        default_schema: Option<String>,
     },
     DropUser {
         name: String,
@@ -1031,6 +1032,7 @@ pub enum SetOp {
 pub struct CreateProcedureStmt {
     pub name: ObjectName,
     pub write: ModuleWrite,
+    pub execute_as: Option<ExecuteAs>,
     pub params: Vec<ProcParam>,
     pub body: StmtList,
     pub raw_sql: String,
@@ -1061,6 +1063,7 @@ pub struct CreateViewStmt {
 pub struct CreateFunctionStmt {
     pub name: ObjectName,
     pub write: ModuleWrite,
+    pub execute_as: Option<ExecuteAs>,
     pub params: Vec<ProcParam>,
     pub kind: FunctionKind,
     /// RETURNS NULL ON NULL INPUT: a NULL argument gives NULL without a call.
@@ -1100,10 +1103,20 @@ pub enum AlterIndexAction {
     Set,
 }
 
+/// The user that runs a module in place of its caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteAs {
+    /// The user that created the module.
+    Creator,
+    Owner,
+    User(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTriggerStmt {
     pub name: ObjectName,
     pub write: ModuleWrite,
+    pub execute_as: Option<ExecuteAs>,
     pub table: ObjectName,
     pub scope: TriggerScope,
     pub events: Vec<TriggerEvent>,
@@ -1625,6 +1638,8 @@ impl InlineIndex {
 pub struct AlterTableStmt {
     pub name: ObjectName,
     pub actions: Vec<AlterTableAction>,
+    /// The statement as it is written.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

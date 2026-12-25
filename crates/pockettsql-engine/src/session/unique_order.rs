@@ -35,8 +35,8 @@ pub(crate) struct Parking {
     tracked: Vec<String>,
     /// The history table, and its last row before the rows were parked.
     history: Option<(String, i64)>,
-    /// The tables of change data capture with their last rows before and after.
-    captures: Vec<(String, i64, i64)>,
+    /// The last rows of the log of change data capture, before and after.
+    logged: Option<(i64, i64)>,
 }
 
 fn last_row(conn: &Connection, table: &str) -> Result<i64, SqlError> {
@@ -54,20 +54,17 @@ impl Parking {
             let last = last_row(conn, &link.history_physical_name)?;
             parking.history = Some((link.history_physical_name, last));
         }
-        let captures: Vec<String> = conn.prepare("SELECT ct_table_phys FROM main.__sys_cdc_tables WHERE source_object_id = ?1")
-            .and_then(|mut stmt| stmt.query_map([table.object_id], |r| r.get(0))?.collect())
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        for name in captures {
-            let last = last_row(conn, &name)?;
-            parking.captures.push((name, last, last));
+        if pockettsql_catalog::change_capture::is_captured(conn, table.object_id)? {
+            let last = pockettsql_catalog::change_capture::last_logged(conn, table.object_id)?;
+            parking.logged = Some((last, last));
         }
         Ok(parking)
     }
 
     fn after(&mut self, conn: &Connection, table: &TableMeta) -> Result<(), SqlError> {
         self.tracked = pockettsql_catalog::change_tracking::take_new_keys(conn, table.object_id, self.changes)?;
-        for (name, _, last) in &mut self.captures {
-            *last = last_row(conn, name)?;
+        if let Some((_, last)) = &mut self.logged {
+            *last = pockettsql_catalog::change_capture::last_logged(conn, table.object_id)?;
         }
         Ok(())
     }
@@ -91,19 +88,8 @@ impl Parking {
         if let Some((name, last)) = &self.history {
             conn.execute(&format!("DELETE FROM {} AS r WHERE rowid > ?1 AND ({parked})", sqlite_ident(name)), [last]).map_err(fail)?;
         }
-        for (name, first, last) in &self.captures {
-            let target = sqlite_ident(name);
-            let list = conn.prepare("SELECT name FROM pragma_table_info(?1) WHERE name NOT GLOB '__$*'")
-                .and_then(|mut stmt| stmt.query_map([name], |r| Ok(sqlite_ident(&r.get::<_, String>(0)?)))?.collect::<Result<Vec<_>, _>>())
-                .map_err(fail)?.join(", ");
-            let same = self.columns.iter().chain(&self.row_key)
-                .map(|name| format!("p.{0} IS r.{0}", sqlite_ident(name))).collect::<Vec<_>>().join(" AND ");
-            // The row before the parked values has the real ones.
-            conn.execute(&format!(
-                "UPDATE {target} AS r SET ({list}) = (SELECT {list} FROM {target} o WHERE o.rowid =
-                    (SELECT p.rowid - 1 FROM {target} p WHERE p.rowid > ?1 AND p.rowid <= ?2 AND p.\"__$operation\" = 4 AND {same}))
-                 WHERE rowid > ?2 AND \"__$operation\" = 3 AND ({parked})"), [first, last]).map_err(fail)?;
-            conn.execute(&format!("DELETE FROM {target} WHERE rowid > ?1 AND rowid <= ?2"), [first, last]).map_err(fail)?;
+        if let Some((first, last)) = self.logged {
+            pockettsql_catalog::change_capture::join_writes(conn, table, first, last)?;
         }
         Ok(())
     }

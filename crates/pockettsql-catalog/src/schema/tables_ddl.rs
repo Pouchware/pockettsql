@@ -38,6 +38,7 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
         "ALTER TABLE __sys_triggers ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_triggers ADD COLUMN parent_class INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE __sys_triggers ADD COLUMN ddl_events TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE __sys_modules ADD COLUMN execute_as INTEGER NULL",
         "ALTER TABLE __sys_fks ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_check_constraints ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE __sys_check_constraints ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",

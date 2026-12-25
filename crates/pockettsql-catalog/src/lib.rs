@@ -3,7 +3,7 @@ pub mod aes_vfs;
 pub mod mem_vfs;
 pub mod applock;
 pub mod broker;
-pub mod cdc_ct;
+pub mod change_capture;
 pub mod change_tracking;
 pub mod fts;
 pub mod functions;
@@ -22,11 +22,7 @@ pub mod xml;
 
 pub use applock::{AppLockRegistry, LockOwner};
 pub use broker::BrokerRegistry;
-pub use cdc_ct::{
-    cdc_disable_db, cdc_disable_table, cdc_enable_db, cdc_enable_table,
-    cdc_set_retention_minutes,
-    encode_lsn, lookup_cdc_capture_instance, prune_expired_retention,
-};
+pub use change_capture::{encode_lsn, prune_expired_retention};
 pub use change_tracking::set_database_change_tracking_options;
 pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{

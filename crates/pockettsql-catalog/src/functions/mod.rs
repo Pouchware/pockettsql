@@ -112,6 +112,8 @@ pub struct SessionRuntimeInfo {
     pub local_net_address: String,
     pub local_tcp_port: i32,
     pub current_tx_id: i64,
+    /// The statement for change data capture.
+    pub capture: Arc<crate::change_capture::CaptureStatement>,
     /// WITH CHANGE_TRACKING_CONTEXT of this statement and of the next one.
     pub change_context: Option<Vec<u8>>,
     pub next_change_context: Option<Vec<u8>>,
@@ -212,6 +214,7 @@ impl Default for SessionRuntimeInfo {
             local_net_address: "127.0.0.1".into(),
             local_tcp_port: 1433,
             current_tx_id: 100,
+            capture: Arc::default(),
             change_context: None,
             next_change_context: None,
             ansi_nulls: true,
@@ -327,7 +330,8 @@ pub fn register_sqlite_extensions(
     crypto_agg::register_batch3_udfs(conn, Arc::clone(&runtime))?;
     series::register(conn)?;
     system_objects::register(conn)?;
-    crate::cdc_ct::register_ct_cdc_functions(conn)?;
+    let changes = Arc::clone(&runtime.read().capture);
+    crate::change_capture::register_functions(conn, changes)?;
 
     Ok(())
 }
@@ -519,7 +523,7 @@ pub(crate) fn tsql_udf_err(
 
 
 
-pub(super) fn reg_det<F, T>(
+pub(crate) fn reg_det<F, T>(
     conn: &Connection,
     name: &str,
     n_arg: i32,
@@ -621,7 +625,7 @@ pub fn generated_expression(conn: &Connection, sql: &str, row_column: Option<&st
     Ok(out)
 }
 
-pub(super) fn reg_fn<F, T>(
+pub(crate) fn reg_fn<F, T>(
     conn: &Connection,
     name: &str,
     n_arg: i32,

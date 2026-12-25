@@ -16,6 +16,7 @@ use crate::subst::{Arguments, subst_expr};
 
 mod argument_types;
 mod arity;
+mod change_capture;
 mod functions;
 mod helpers;
 mod object_names;

@@ -34,20 +34,21 @@ pub(crate) fn exec_create_user(
     conn: &Connection,
     name: &str,
     login: Option<&str>,
+    default_schema: Option<&str>,
 ) -> Result<(), SqlError> {
     if find_principal_id(conn, name, None)?.is_some() {
         return Err(SqlError::new(
             15023,
             16,
-            1,
+            6,
             format!("User, group, or role '{name}' already exists in the current database."),
         ));
     }
     let pid = next_principal_id(conn)?;
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     conn.execute(
-        "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role, login_name) VALUES (?1, ?2, 'S', 'SQL_USER', 'dbo', ?3, 0, ?4)",
-        params![pid, name, now, login],
+        "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role, login_name) VALUES (?1, ?2, 'S', 'SQL_USER', COALESCE(?5, 'dbo'), ?3, 0, ?4)",
+        params![pid, name, now, login, default_schema],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute(
@@ -71,10 +72,16 @@ pub(crate) fn exec_drop_user(
         return Err(SqlError::new(
             15151,
             16,
-            1,
+            6,
             format!("Cannot drop the user '{name}', because it does not exist or you do not have permission."),
         ));
     };
+    let runs_module: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM __sys_modules WHERE execute_as = ?1)", [pid], |r| r.get(0))
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    if runs_module {
+        return Err(SqlError::new(15136, 16, 1,
+            "The database principal is set as the execution context of one or more procedures, functions, or event notifications and cannot be dropped."));
+    }
     conn.execute(
         "DELETE FROM __sys_role_members WHERE member_principal_id = ?1",
         params![pid],
@@ -128,6 +135,9 @@ pub(crate) fn exec_alter_user(
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
     }
+    if default_schema == Some(None) {
+        return Err(SqlError::new(102, 16, 1, "Incorrect syntax near 'default_schema'."));
+    }
     if let Some(ds_opt) = default_schema {
         conn.execute(
             "UPDATE __sys_principals SET default_schema_name = ?1 WHERE principal_id = ?2",
@@ -143,7 +153,7 @@ pub(crate) fn exec_create_role(conn: &Connection, name: &str) -> Result<(), SqlE
         return Err(SqlError::new(
             15023,
             16,
-            1,
+            8,
             format!("User, group, or role '{name}' already exists in the current database."),
         ));
     }

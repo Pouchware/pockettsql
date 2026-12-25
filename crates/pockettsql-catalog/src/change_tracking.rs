@@ -214,6 +214,52 @@ pub fn forget_table_change_tracking(conn: &Connection, object_id: i64) -> Result
     Ok(())
 }
 
+/// Deletes the changes that are older than the retention of the database.
+pub(crate) fn delete_expired(conn: &Connection, now_utc_ms: i64) -> Result<usize, SqlError> {
+    let mut ct_deleted = 0usize;
+
+    let ct_cfg: Option<(i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT enabled, COALESCE(retention_minutes, COALESCE(retention_hours, 48) * 60), COALESCE(auto_cleanup, 1), current_version FROM __sys_ct_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    if let Some((enabled, ret_mins, auto_cleanup, cur_ver)) = ct_cfg
+        && enabled != 0
+        && auto_cleanup != 0
+    {
+        let cutoff_ms = now_utc_ms - ret_mins.saturating_mul(60_000);
+        let max_pruned_ver: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(change_version) FROM __sys_ct_changes WHERE created_at_utc_ms > 0 AND created_at_utc_ms < ?1",
+                params![cutoff_ms],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        ct_deleted = conn
+            .execute(
+                "DELETE FROM __sys_ct_changes WHERE created_at_utc_ms > 0 AND created_at_utc_ms < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(pruned_ver) = max_pruned_ver {
+            let new_min = (pruned_ver + 1).min(cur_ver);
+            let _ = conn.execute(
+                "UPDATE __sys_ct_state SET min_valid_version = MAX(min_valid_version, ?1) WHERE id = 1",
+                params![new_min],
+            );
+            let _ = conn.execute(
+                "UPDATE __sys_ct_tables SET min_valid_version = MAX(min_valid_version, ?1)",
+                params![new_min],
+            );
+        }
+    }
+    Ok(ct_deleted)
+}
+
 /// Older versions gave each row its own version. Such a table starts again,
 /// and its clients see from the minimum version that they need all rows.
 pub(crate) fn upgrade(conn: &Connection) -> Result<(), SqlError> {

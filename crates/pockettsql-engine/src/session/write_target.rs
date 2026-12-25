@@ -14,7 +14,7 @@ impl Session {
             self.conn.prepare_cached(
                 "SELECT physical_name, COALESCE(filegroup, 'PRIMARY'),
                     EXISTS(SELECT 1 FROM main.__sys_ct_tables WHERE object_id=?1)
-                    OR EXISTS(SELECT 1 FROM main.__sys_cdc_tables WHERE source_object_id=?1)
+                    OR EXISTS(SELECT 1 FROM main.__sys_captures WHERE source_object_id=?1)
                     OR EXISTS(SELECT 1 FROM main.__sys_columns
                               WHERE object_id=?1 AND column_encryption_key_id IS NOT NULL)
                     OR EXISTS(SELECT 1 FROM main.__sys_check_constraints

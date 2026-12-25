@@ -1522,7 +1522,7 @@ impl Session {
                 self.nestlevel += 1;
                 self.function_depth += 1;
                 let mut discard = Vec::new();
-                let schema = std::mem::replace(&mut self.module_schema, cf.name.schema_name().map(Into::into));
+                let schema = self.module_schema.replace(cf.name.schema_name().unwrap_or("dbo").into());
                 let cursors = self.enter_cursor_scope(HashMap::new());
                 let body_res = if self.skips_functions {
                     Ok(FlowSignal::None)

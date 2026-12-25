@@ -247,6 +247,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         rowversion::upgrade(conn)?;
         timestamps::upgrade(conn)?;
         crate::change_tracking::upgrade(conn)?;
+        crate::change_capture::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;

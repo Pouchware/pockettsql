@@ -316,7 +316,12 @@ impl Session {
         for (i, stmt) in statements.iter().enumerate() {
             let start = errors.len();
             let schema = self.compiled.borrow().as_ref().and_then(|c| c.schema.clone());
-            let own = pockettsql_binder::binder::module_statement(stmt, schema.as_deref(), &self.conn, self);
+            let own = match &self.user_schema {
+                // An error comes when the statement runs.
+                Some((name, exists)) if schema.is_none() =>
+                    pockettsql_binder::binder::user_statement(stmt, name, *exists, &self.conn, self).ok(),
+                _ => pockettsql_binder::binder::module_statement(stmt, schema.as_deref(), &self.conn, self),
+            };
             let stmt = own.as_ref().unwrap_or(stmt);
             let same_database = match stmt {
                 Stmt::UseDatabase { .. } => return false,

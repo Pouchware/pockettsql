@@ -428,10 +428,14 @@ impl Session {
         let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.transaction.depth();
         let caller = self.module_name.replace(called.into());
-        let schema = std::mem::replace(&mut self.module_schema, cp.name.schema_name().map(Arc::from));
-        let exec_res = self.with_module_options(|session| {
-            session.check_procedure(definition, cp, called)?;
-            session.exec_stmt_list(&cp.body, outputs)
+        let schema = self.module_schema.replace(cp.name.schema_name().unwrap_or("dbo").into());
+        let exec_res = self.enter_module_users(proc_object_id, cp.execute_as.as_ref()).and_then(|users| {
+            let result = self.with_module_options(|session| {
+                session.check_procedure(definition, cp, called)?;
+                session.exec_stmt_list(&cp.body, outputs)
+            });
+            self.leave_module_users(users);
+            result
         });
         let severity = self.ended_severity;
         self.ownership_chain_schema = prev_chain;
@@ -1204,11 +1208,17 @@ impl Session {
                 let caller = self.module_name.replace(t.name.as_str().into());
                 let schema = self.module_schema.replace(t.schema_name.as_str().into());
                 let cursors = self.enter_cursor_scope(HashMap::new());
+                let chain = self.ownership_chain_schema.replace(t.schema_name.clone());
                 // A trigger starts with XACT_ABORT ON whatever its caller set.
-                let result = self.with_module_options(|session| {
-                    session.xact_abort = true;
-                    session.exec_stmt_list(&ct.body, outputs)
+                let result = self.enter_module_users(t.object_id, ct.execute_as.as_ref()).and_then(|users| {
+                    let result = self.with_module_options(|session| {
+                        session.xact_abort = true;
+                        session.exec_stmt_list(&ct.body, outputs)
+                    });
+                    self.leave_module_users(users);
+                    result
                 });
+                self.ownership_chain_schema = chain;
                 self.leave_cursor_scope(cursors, &[]);
                 self.module_name = caller;
                 self.module_schema = schema;

@@ -448,6 +448,30 @@ CREATE TABLE IF NOT EXISTS __sys_cdc_tables (
     supports_net_changes INTEGER NOT NULL DEFAULT 0
 );
 
+-- The capture instances. object_id is the change table, and columns are its columns in JSON.
+CREATE TABLE IF NOT EXISTS __sys_captures (
+    object_id INTEGER PRIMARY KEY,
+    source_object_id INTEGER NOT NULL,
+    capture_instance TEXT NOT NULL,
+    index_name TEXT NULL,
+    columns TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_cdc_jobs (
+    job_type TEXT PRIMARY KEY,
+    maxtrans INTEGER NOT NULL,
+    maxscans INTEGER NOT NULL,
+    continuous INTEGER NOT NULL,
+    pollinginterval INTEGER NOT NULL,
+    retention INTEGER NOT NULL,
+    threshold INTEGER NOT NULL
+);
+
+-- The tables, functions and keys that a system procedure created.
+CREATE TABLE IF NOT EXISTS __sys_shipped (
+    object_id INTEGER PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS __sys_backup_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     backup_ts_utc_ms INTEGER NOT NULL DEFAULT 0

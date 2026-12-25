@@ -71,7 +71,39 @@ public sealed class CrashRecoveryTests
         }
         finally
         {
-            directory.Delete(recursive:true);
+            DeleteDirectoryWithRetry(directory);
+        }
+    }
+
+    private static void DeleteDirectoryWithRetry(DirectoryInfo directory)
+    {
+        for (var attempt = 0; attempt < 25; attempt++)
+        {
+            try
+            {
+                if (!directory.Exists)
+                {
+                    return;
+                }
+                directory.Delete(recursive: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
+        try
+        {
+            if (directory.Exists)
+            {
+                directory.Delete(recursive: true);
+            }
+        }
+        catch
+        {
+            // Best effort: Windows NTFS/Defender may still be releasing handles
+            // briefly after the child server is terminated via TerminateProcess.
         }
     }
 }

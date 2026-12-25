@@ -21,7 +21,7 @@ use rusqlite::types::{Type, Value, ValueRef};
 use sha2::{Digest, Sha256, Sha512};
 use uuid::Uuid;
 
-pub use clock::{ClockScope, SessionClock};
+pub use clock::{changing_values, note_changing_value, ClockScope, ReadScope, SessionClock};
 
 
 mod bits;

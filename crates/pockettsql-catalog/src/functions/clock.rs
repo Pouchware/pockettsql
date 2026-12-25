@@ -3,6 +3,21 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 
+thread_local! {
+    static CHANGING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Called when a value is read that can differ between two rows, such as the
+/// time or a random number.
+pub fn note_changing_value() {
+    CHANGING.with(|count| count.set(count.get() + 1));
+}
+
+/// How often this thread has read such a value.
+pub fn changing_values() -> u64 {
+    CHANGING.with(std::cell::Cell::get)
+}
+
 /// No statement holds the clock, so every reading is new.
 const RUNNING: i64 = 0;
 /// A statement holds the clock but has not read it yet.
@@ -16,7 +31,21 @@ pub struct SessionClock {
     /// Identifies the statement that runs, and the last number given.
     id: AtomicU64,
     last_id: AtomicU64,
+    /// Identifies the attempt of a statement that only reads, or is zero.
+    reads: AtomicU64,
     transaction: AtomicI64,
+}
+
+/// Restores `reads` of the enclosing statement.
+pub struct ReadScope {
+    clock: Arc<SessionClock>,
+    previous: u64,
+}
+
+impl Drop for ReadScope {
+    fn drop(&mut self) {
+        self.clock.reads.store(self.previous, Ordering::Relaxed);
+    }
 }
 
 /// Restores the reading of the enclosing statement.
@@ -34,6 +63,7 @@ impl Drop for ClockScope {
 }
 
 fn wall() -> i64 {
+    note_changing_value();
     // datetime2 counts units of 100 ns.
     Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX) / 100 * 100
 }
@@ -50,6 +80,17 @@ impl SessionClock {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         ClockScope { previous: self.statement.swap(next, Ordering::Relaxed),
             previous_id: self.id.swap(id, Ordering::Relaxed), clock: Arc::clone(self) }
+    }
+
+    /// Tell functions whether the same arguments give the same result until
+    /// the scope ends.
+    pub fn attempt(self: &Arc<Self>, only_reads: bool) -> ReadScope {
+        let id = if only_reads { self.last_id.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+        ReadScope { previous: self.reads.swap(id, Ordering::Relaxed), clock: Arc::clone(self) }
+    }
+
+    pub fn read_id(&self) -> Option<u64> {
+        Some(self.reads.load(Ordering::Relaxed)).filter(|id| *id != 0)
     }
 
     /// Differs between two executions, also of the same text.

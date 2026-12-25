@@ -518,6 +518,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         use super::execution_mode::Dispatch;
+        let _reads = self.runtime.read().clock.attempt(matches!(stmt, Stmt::Select(select) if select.body.into_target().is_none()));
         if let Some(trace) = &mut self.transaction_trace {
             trace.position = trace.base + outputs.len();
         }

@@ -88,6 +88,7 @@ pub(super) fn register_string_and_convert_udfs(
 ) -> rusqlite::Result<()> {
     // 3. GUID
     reg_fn(conn, "tsql_newid", 0, |_ctx| {
+        super::note_changing_value();
         Ok(Uuid::new_v4().as_bytes().to_vec())
     })?;
     for (name, inverse) in [("tsql_guid_key", false), ("tsql_guid_value", true)] {

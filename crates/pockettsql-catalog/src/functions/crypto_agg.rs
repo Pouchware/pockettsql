@@ -713,6 +713,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as i64 % 2_147_483_561 + 1),
     ));
     reg_fn(conn, "tsql_rand", -1, move |ctx| {
+        super::note_changing_value();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if !ctx.is_empty() {
             let seed = match ctx.get_raw(0) {

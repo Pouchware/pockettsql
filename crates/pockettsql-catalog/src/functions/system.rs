@@ -415,6 +415,7 @@ pub(super) fn register_system_udfs(
             .ok_or_else(|| tsql_udf_err(1225, 16, 3, "An invalid application lock mode was passed to applock_test."))
     })?;
     reg_fn(conn, "tsql_crypt_gen_random", -1, |ctx| {
+        super::note_changing_value();
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -689,6 +690,7 @@ pub(super) fn register_system_udfs(
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         let mut nonce_bytes = [0u8; 12];
+        super::note_changing_value();
         getrandom::fill(&mut nonce_bytes).map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         let nonce = (&nonce_bytes).into();
         let ct = cipher

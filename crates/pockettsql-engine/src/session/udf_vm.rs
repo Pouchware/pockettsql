@@ -42,6 +42,73 @@ impl Drop for UdfDepthGuard {
     }
 }
 
+/// Results of the functions that the running SELECT has called. All its rows
+/// read the same data, so equal arguments give the same result, unless the
+/// function reads the time or a random number.
+#[derive(Default)]
+struct CallResults {
+    read_id: u64,
+    bytes: usize,
+    results: HashMap<Vec<u8>, rusqlite::types::Value>,
+}
+
+impl CallResults {
+    const MAX_BYTES: usize = 8 << 20;
+
+    fn key(ctx: &rusqlite::functions::Context<'_>) -> Vec<u8> {
+        use rusqlite::types::ValueRef;
+        let mut key = Vec::with_capacity(64);
+        // @@NESTLEVEL differs between the depths.
+        key.push(SCALAR_UDF_DEPTH.with(std::cell::Cell::get));
+        for i in 0..ctx.len() {
+            let (tag, bytes): (u8, &[u8]) = match ctx.get_raw(i) {
+                ValueRef::Null => (0, &[]),
+                ValueRef::Integer(n) => { key.push(1); key.extend(n.to_le_bytes()); continue }
+                ValueRef::Real(n) => { key.push(2); key.extend(n.to_bits().to_le_bytes()); continue }
+                ValueRef::Text(text) => (3, text),
+                ValueRef::Blob(blob) => (4, blob),
+            };
+            key.push(tag);
+            key.extend(bytes.len().to_le_bytes());
+            key.extend(bytes);
+        }
+        key
+    }
+
+    fn call(
+        results: &parking_lot::Mutex<Self>, clock: &pockettsql_catalog::functions::SessionClock, ctx: &rusqlite::functions::Context<'_>,
+        run: impl FnOnce() -> rusqlite::Result<rusqlite::types::Value>,
+    ) -> rusqlite::Result<rusqlite::types::Value> {
+        use rusqlite::types::Value;
+        let Some(read_id) = clock.read_id() else { return run() };
+        let key = Self::key(ctx);
+        {
+            let mut results = results.lock();
+            if results.read_id != read_id {
+                *results = Self { read_id, ..Self::default() };
+            } else if let Some(value) = results.results.get(&key) {
+                return Ok(value.clone());
+            }
+        }
+        let changing = pockettsql_catalog::functions::changing_values();
+        // The function can call others, so the lock is free while it runs.
+        let value = run()?;
+        if pockettsql_catalog::functions::changing_values() == changing {
+            let size = 64 + key.len() + match &value {
+                Value::Text(text) => text.len(),
+                Value::Blob(blob) => blob.len(),
+                _ => 0,
+            };
+            let mut results = results.lock();
+            if results.read_id == read_id && results.bytes + size <= Self::MAX_BYTES {
+                results.bytes += size;
+                results.results.insert(key, value.clone());
+            }
+        }
+        Ok(value)
+    }
+}
+
 pub(super) fn register_scalar_udf_hook(
     conn: &Connection,
     session_id: u64,
@@ -52,6 +119,8 @@ pub(super) fn register_scalar_udf_hook(
     let table_clock = Arc::clone(&clock);
     let rt_scalar = Arc::clone(&runtime);
     let pc_scalar = parse_cache.clone();
+    let results = parking_lot::Mutex::new(CallResults::default());
+    let table_results = parking_lot::Mutex::new(CallResults::default());
     let _ = pockettsql_catalog::functions::reg_volatile(
         conn,
         "tsql_eval_scalar_udf",
@@ -62,33 +131,35 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_scalar_udf requires schema and function name".into(),
                 ));
             }
-            let _depth_guard = UdfDepthGuard::enter()
-                .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
-            let _clock = clock.enter(false);
-            let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
-            let schema: String = ctx.get(0)?;
-            let fn_name: String = ctx.get(1)?;
-            let mut raw_args = Vec::with_capacity(ctx.len() - 2);
-            for i in 2..ctx.len() {
-                raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
-            }
-            // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
-            // thread for the duration of this synchronous SQLite scalar UDF callback.
-            let conn_ref = unsafe { ctx.get_connection()? };
-            eval_scalar_udf_on_conn(
-                &conn_ref,
-                session_id,
-                &rt_scalar,
-                &pc_scalar,
-                &schema,
-                &fn_name,
-                &raw_args,
-                depth,
-            )
-            .map_err(|e| {
-                rusqlite::Error::UserFunctionError(
-                    e.storage_function_text().into(),
+            CallResults::call(&results, &clock, ctx, || {
+                let _depth_guard = UdfDepthGuard::enter()
+                    .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+                let _clock = clock.enter(false);
+                let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
+                let schema: String = ctx.get(0)?;
+                let fn_name: String = ctx.get(1)?;
+                let mut raw_args = Vec::with_capacity(ctx.len() - 2);
+                for i in 2..ctx.len() {
+                    raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
+                }
+                // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
+                // thread for the duration of this synchronous SQLite scalar UDF callback.
+                let conn_ref = unsafe { ctx.get_connection()? };
+                eval_scalar_udf_on_conn(
+                    &conn_ref,
+                    session_id,
+                    &rt_scalar,
+                    &pc_scalar,
+                    &schema,
+                    &fn_name,
+                    &raw_args,
+                    depth,
                 )
+                .map_err(|e| {
+                    rusqlite::Error::UserFunctionError(
+                        e.storage_function_text().into(),
+                    )
+                })
             })
         },
     );
@@ -102,34 +173,36 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_mstvf_json requires schema and function name".into(),
                 ));
             }
-            let _depth_guard = UdfDepthGuard::enter()
-                .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
-            let _clock = table_clock.enter(false);
-            let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
-            let schema: String = ctx.get(0)?;
-            let fn_name: String = ctx.get(1)?;
-            let mut raw_args = Vec::with_capacity(ctx.len() - 2);
-            for i in 2..ctx.len() {
-                raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
-            }
-            // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
-            // thread for the duration of this synchronous SQLite scalar UDF callback.
-            let conn_ref = unsafe { ctx.get_connection()? };
-            eval_mstvf_json_on_conn(
-                &conn_ref,
-                session_id,
-                &runtime,
-                &parse_cache,
-                &schema,
-                &fn_name,
-                &raw_args,
-                depth,
-            )
-            .map(rusqlite::types::Value::Text)
-            .map_err(|e| {
-                rusqlite::Error::UserFunctionError(
-                    e.storage_function_text().into(),
+            CallResults::call(&table_results, &table_clock, ctx, || {
+                let _depth_guard = UdfDepthGuard::enter()
+                    .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+                let _clock = table_clock.enter(false);
+                let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
+                let schema: String = ctx.get(0)?;
+                let fn_name: String = ctx.get(1)?;
+                let mut raw_args = Vec::with_capacity(ctx.len() - 2);
+                for i in 2..ctx.len() {
+                    raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
+                }
+                // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
+                // thread for the duration of this synchronous SQLite scalar UDF callback.
+                let conn_ref = unsafe { ctx.get_connection()? };
+                eval_mstvf_json_on_conn(
+                    &conn_ref,
+                    session_id,
+                    &runtime,
+                    &parse_cache,
+                    &schema,
+                    &fn_name,
+                    &raw_args,
+                    depth,
                 )
+                .map(rusqlite::types::Value::Text)
+                .map_err(|e| {
+                    rusqlite::Error::UserFunctionError(
+                        e.storage_function_text().into(),
+                    )
+                })
             })
         },
     );

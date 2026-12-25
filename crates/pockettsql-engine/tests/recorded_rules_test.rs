@@ -1822,3 +1822,39 @@ fn a_bad_row_comes_before_a_missing_row_of_the_same_table() {
     assert!(failure("INSERT p SELECT id,x,r FROM s ORDER BY n").contains("\"ckp\""));
     assert!(failure("INSERT p SELECT id,x,r FROM s WHERE x<100").contains("\"fk\""));
 }
+
+#[test]
+fn a_select_calls_a_function_once_for_the_same_arguments() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE t(id int PRIMARY KEY, x int) INSERT t SELECT value, value%3 FROM GENERATE_SERIES(1,300)",
+        "CREATE FUNCTION f(@p int) RETURNS int AS BEGIN DECLARE @i int=0, @s int=0 WHILE @i<2000 BEGIN SET @i+=1 SET @s+=@p END RETURN @s+(SELECT MAX(id) FROM t WHERE x=@p) END",
+        "CREATE FUNCTION g(@p int) RETURNS @r TABLE(v int) AS BEGIN INSERT @r SELECT MAX(id) FROM t WHERE x=@p RETURN END",
+    ] {
+        run(&mut s, sql);
+    }
+    let sum = "SELECT SUM(dbo.f(x)) FROM t";
+    assert_eq!(run(&mut s, sum), "689700");
+    // A cached result does not outlive its statement.
+    run(&mut s, "UPDATE t SET id=1000 WHERE id=300");
+    assert_eq!(run(&mut s, sum), "759700");
+    let rows = "SELECT DISTINCT t.x, g.v, dbo.f(t.x) FROM t CROSS APPLY g(t.x) g ORDER BY 1";
+    assert_eq!(run(&mut s, rows), "0 1000 1000;1 298 2298;2 299 4299");
+    assert_eq!(run(&mut s, &format!("DELETE t WHERE id=1000 {rows}")), "0 297 297;1 298 2298;2 299 4299");
+    // Writes see their own rule, and nothing is kept for them.
+    run(&mut s, "UPDATE t SET x=dbo.f(x) WHERE id<4");
+    assert_eq!(run(&mut s, "SELECT x FROM t WHERE id<4 ORDER BY id"), "2298;4299;297");
+}
+
+#[test]
+fn a_function_that_reads_a_random_number_runs_for_each_row() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE t(id int PRIMARY KEY) INSERT t SELECT value FROM GENERATE_SERIES(1,50)",
+        "CREATE VIEW w AS SELECT NEWID() n",
+        "CREATE FUNCTION r(@p int) RETURNS uniqueidentifier AS BEGIN DECLARE @n uniqueidentifier SELECT @n=n FROM w RETURN @n END",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(run(&mut s, "SELECT COUNT(DISTINCT dbo.r(1)) FROM t"), "50");
+}

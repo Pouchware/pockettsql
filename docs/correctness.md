@@ -6077,3 +6077,11 @@ Measured on SQL Server 2022 (set q128).
   sends the error only, and none if the function is never called.
 - A group of texts that differ only in case shows one of them. Which one can
   change from run to run in PocketTSQL, and SQL Server does not define it.
+
+## Functions that a SELECT calls often
+
+A SELECT calls a scalar or multi-statement function once for the same
+arguments and keeps up to 8 MB of results until it ends. The results are the
+same, because all rows read the same data. A function that reads the time,
+NEWID, RAND or CRYPT_GEN_RANDOM, also through a view, runs for each row.
+Writes keep nothing.

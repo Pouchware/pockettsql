@@ -575,17 +575,67 @@ pub fn may_have_constants(select: &SelectStmt) -> bool {
 enum Literal {
     Null,
     Int(i128),
+    Decimal(i128, u8),
     Text { value: String, national: bool },
+}
+
+fn parse_exact_decimal(text: &str) -> Option<(i128, u8)> {
+    let trimmed = text.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.contains(['e', 'E']) {
+        return None;
+    }
+    let (neg, rest) = match trimmed.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = u8::try_from(frac_part.len()).ok()?;
+    let combined = format!("{int_part}{frac_part}");
+    let magnitude = combined.parse::<i128>().ok()?;
+    Some((if neg { magnitude.checked_neg()? } else { magnitude }, scale))
+}
+
+fn compare_decimals(a: i128, sa: u8, b: i128, sb: u8) -> Option<std::cmp::Ordering> {
+    if sa == sb {
+        return Some(a.cmp(&b));
+    }
+    if sa < sb {
+        let factor = 10i128.checked_pow(u32::from(sb - sa))?;
+        Some(a.checked_mul(factor)?.cmp(&b))
+    } else {
+        let factor = 10i128.checked_pow(u32::from(sa - sb))?;
+        Some(a.cmp(&b.checked_mul(factor)?))
+    }
 }
 
 /// How two constants compare. None if one is NULL, or if that is only known at run time.
 fn compare(a: &Literal, b: &Literal) -> Option<std::cmp::Ordering> {
-    use Literal::{Int, Text};
+    use Literal::{Decimal, Int, Text};
     match (a, b) {
         (Int(a), Int(b)) => Some(a.cmp(b)),
+        (Int(a), Decimal(b, sb)) => compare_decimals(*a, 0, *b, *sb),
+        (Decimal(a, sa), Int(b)) => compare_decimals(*a, *sa, *b, 0),
+        (Decimal(a, sa), Decimal(b, sb)) => compare_decimals(*a, *sa, *b, *sb),
         // The type of the number decides.
         (Int(a), Text { value, .. }) => Some(a.cmp(&whole(value)?)),
         (Text { value, .. }, Int(b)) => Some(whole(value)?.cmp(b)),
+        (Decimal(a, sa), Text { value, .. }) => {
+            let (b, sb) = parse_exact_decimal(value)?;
+            compare_decimals(*a, *sa, b, sb)
+        }
+        (Text { value, .. }, Decimal(b, sb)) => {
+            let (a, sa) = parse_exact_decimal(value)?;
+            compare_decimals(a, sa, *b, *sb)
+        }
         (Text { value: a, national: x }, Text { value: b, national: y }) =>
             Some(pockettsql_types::collation::Collation::of_database().with_national(*x || *y).compare(a, b)),
         _ => None,
@@ -604,8 +654,42 @@ fn literal(e: &Expr) -> Option<Literal> {
     match e {
         Expr::Null => Some(Literal::Null),
         Expr::Int(n) => n.parse().ok().map(Literal::Int),
+        Expr::Float(n) => parse_exact_decimal(n).map(|(v, sc)| Literal::Decimal(v, sc)),
         Expr::String { value, is_unicode } => Some(Literal::Text { value: value.clone(), national: *is_unicode }),
-        Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr } => int(expr).map(|n| Literal::Int(-n)),
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr } => match literal(expr)? {
+            Literal::Int(n) => n.checked_neg().map(Literal::Int),
+            Literal::Decimal(v, sc) => v.checked_neg().map(|v| Literal::Decimal(v, sc)),
+            _ => None,
+        },
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Plus, expr } => match literal(expr)? {
+            v @ (Literal::Int(_) | Literal::Decimal(_, _)) => Some(v),
+            _ => None,
+        },
+        Expr::Cast { expr, sql_type, is_try: false }
+        | Expr::Convert { expr, sql_type, style: None, is_try: false } => match (literal(expr)?, sql_type) {
+            (Literal::Null, _) => Some(Literal::Null),
+            (Literal::Int(n), SqlType::TinyInt) if (0..=255).contains(&n) => Some(Literal::Int(n)),
+            (Literal::Int(n), SqlType::SmallInt) if (i128::from(i16::MIN)..=i128::from(i16::MAX)).contains(&n) => Some(Literal::Int(n)),
+            (Literal::Int(n), SqlType::Int) if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&n) => Some(Literal::Int(n)),
+            (Literal::Int(n), SqlType::BigInt) if (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&n) => Some(Literal::Int(n)),
+            (Literal::Text { value, .. }, SqlType::TinyInt) => {
+                let n = value.trim_matches(' ').parse::<u8>().ok()?;
+                Some(Literal::Int(i128::from(n)))
+            }
+            (Literal::Text { value, .. }, SqlType::SmallInt) => {
+                let n = value.trim_matches(' ').parse::<i16>().ok()?;
+                Some(Literal::Int(i128::from(n)))
+            }
+            (Literal::Text { value, .. }, SqlType::Int) => {
+                let n = value.trim_matches(' ').parse::<i32>().ok()?;
+                Some(Literal::Int(i128::from(n)))
+            }
+            (Literal::Text { value, .. }, SqlType::BigInt) => {
+                let n = value.trim_matches(' ').parse::<i64>().ok()?;
+                Some(Literal::Int(i128::from(n)))
+            }
+            _ => None,
+        },
         Expr::BinaryOp { op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), left, right } => {
             let (a, b) = (int(left)?, int(right)?);
             match op {
@@ -644,7 +728,10 @@ pub fn truth(e: &Expr) -> Option<bool> {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (a, b) => Some(a? && b?),
         },
-        Expr::BinaryOp { op: BinaryOp::Or, left, right } => Some(truth(left)? || truth(right)?),
+        Expr::BinaryOp { op: BinaryOp::Or, left, right } => match (truth(left), truth(right)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => Some(a? || b?),
+        },
         Expr::BinaryOp { op, left, right } => {
             let is_comparison = matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge);
             if !is_comparison { return None }

@@ -538,11 +538,13 @@ impl Session {
     }
 
     /// The last column tells the client whether the row still exists.
-    fn send_row(&self, mut columns: Vec<ColumnMeta>, row: Option<Vec<SqlValue>>, outputs: &mut Vec<ExecOutput>) {
+    fn send_row(&mut self, mut columns: Vec<ColumnMeta>, row: Option<Vec<SqlValue>>, outputs: &mut Vec<ExecOutput>) {
         if !self.feeds_insert {
             let mut state = ColumnMeta::new(ColumnMeta::ROW_STATE, SqlType::Int, false, false);
             state.hidden = true;
             columns.push(state);
+        } else {
+            self.fetch_result_indices.push(outputs.len());
         }
         let width = columns.len();
         let rows: Vec<_> = row.into_iter().map(|mut row| { row.truncate(width); row }).collect();

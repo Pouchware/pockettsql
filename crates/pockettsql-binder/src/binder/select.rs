@@ -1832,6 +1832,92 @@ fn lower_top(
     Ok(top_spec)
 }
 
+/// Collect all invalid-column (207) errors in a query in SQL Server clause order
+/// (WHERE before SELECT projection). Only called on the 207 error path so valid
+/// queries keep identical parameter numbering and startup expressions.
+fn collect_query_207s(
+    q: &QuerySpec,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+    fallback: SqlError,
+) -> SqlError {
+    fn walk_expr(expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn], out: &mut Vec<SqlError>) {
+        match expr {
+            Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => {
+                if let Err(e) = crate::expr::lower_expr(expr, ctx, scope)
+                    && e.number == 207
+                {
+                    out.push(e);
+                }
+            }
+            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                walk_expr(left, ctx, scope, out);
+                walk_expr(right, ctx, scope, out);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Convert { expr, .. }
+            | Expr::Collate { expr, .. } => walk_expr(expr, ctx, scope, out),
+            Expr::Case { operand, when_clauses, else_clause } => {
+                if let Some(op) = operand {
+                    walk_expr(op, ctx, scope, out);
+                }
+                for (w, t) in when_clauses {
+                    walk_expr(w, ctx, scope, out);
+                    walk_expr(t, ctx, scope, out);
+                }
+                if let Some(el) = else_clause {
+                    walk_expr(el, ctx, scope, out);
+                }
+            }
+            Expr::InList { expr, list, .. } => {
+                walk_expr(expr, ctx, scope, out);
+                for item in list {
+                    walk_expr(item, ctx, scope, out);
+                }
+            }
+            Expr::Between { expr, low, high, .. } => {
+                walk_expr(expr, ctx, scope, out);
+                walk_expr(low, ctx, scope, out);
+                walk_expr(high, ctx, scope, out);
+            }
+            Expr::Like { expr, pattern, escape, .. } => {
+                walk_expr(expr, ctx, scope, out);
+                walk_expr(pattern, ctx, scope, out);
+                if let Some(esc) = escape {
+                    walk_expr(esc, ctx, scope, out);
+                }
+            }
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    if let FunctionArg::Expr(e) = arg {
+                        walk_expr(e, ctx, scope, out);
+                    }
+                }
+            }
+            _ => {
+                if let Err(e) = crate::expr::lower_expr(expr, ctx, scope)
+                    && e.number == 207
+                {
+                    out.push(e);
+                }
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    if let Some(w) = &q.where_clause {
+        walk_expr(w, ctx, scope, &mut errors);
+    }
+    for item in &q.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            walk_expr(expr, ctx, scope, &mut errors);
+        }
+    }
+    errors.into_iter().reduce(SqlError::followed_by).unwrap_or(fallback)
+}
+
 /// Whether only an aggregate in the select list gives the query its one row.
 fn totals(q: &QuerySpec) -> bool {
     q.group_by.is_empty() && (q.having.is_some() || q.projection.iter().any(|item|
@@ -1841,7 +1927,7 @@ fn totals(q: &QuerySpec) -> bool {
 /// The select list of an APPLY, with marks around the columns that do not
 /// order the rows. See [`super::unread`].
 fn unread_columns(
-    source: &str, q: &QuerySpec, order_by: &[OrderByExpr], list: &[String], columns: &[ColumnMeta],
+    source: &str, q: &QuerySpec, order_by: &[OrderByExpr], list: &[String], columns: &[ColumnMeta], aggregate: bool,
 ) -> Vec<String> {
     let orders = |at: usize, column: &ColumnMeta| order_by.iter().any(|o| match &o.expr {
         Expr::Ident(name) | Expr::QuotedIdent(name) | Expr::String { value: name, .. } => column.name.same_name(name),
@@ -1856,7 +1942,14 @@ fn unread_columns(
         let name = if column.name.is_empty() { format!("column_{}", at + 1) } else { column.name.clone() };
         let named = format!(" AS {}", sqlite_ident(&name));
         match item.strip_suffix(&named) {
-            Some(value) => format!("{}{named}", super::unread::value(source, at, value)),
+            Some(value) => {
+                let wrapped = if aggregate {
+                    super::unread::aggregate_value(source, at, value)
+                } else {
+                    super::unread::value(source, at, value)
+                };
+                format!("{wrapped}{named}")
+            }
             None => item.clone(),
         }
     }).collect()
@@ -2054,7 +2147,11 @@ fn lower_group_branch(
             }
             SelectItem::Expr { expr, alias } => {
                 ctx.last_subquery = ProjectionSemantics::default();
-                let (value, is_identity) = crate::expr::lower_projection(expr, ctx, &expr_scope)?;
+                let (value, is_identity) = match crate::expr::lower_projection(expr, ctx, &expr_scope) {
+                    Ok(v) => v,
+                    Err(e) if e.number == 207 => return Err(collect_query_207s(q, ctx, &expr_scope, e)),
+                    Err(e) => return Err(e),
+                };
                 let mut be = value.with_key_collation();
                 // Without a declared collation SQLite compares literal projections
                 // bytewise during duplicate elimination and set membership.
@@ -2236,8 +2333,8 @@ fn lower_group_branch(
     if q.distinct && same_bytes {
         sql.push_str("DISTINCT ");
     }
-    match applied.filter(|_| !totals(q)) {
-        Some(source) => sql.push_str(&unread_columns(&source, q, outer_order_by, &proj_sqls, &out_cols).join(", ")),
+    match applied {
+        Some(source) => sql.push_str(&unread_columns(&source, q, outer_order_by, &proj_sqls, &out_cols, totals(q)).join(", ")),
         None => sql.push_str(&proj_sqls.join(", ")),
     }
 
@@ -2253,7 +2350,11 @@ fn lower_group_branch(
     let rls_conds = collect_rls_predicates(&rls_aliases, &expr_scope, ctx)?;
     let mut where_parts = Vec::new();
     if let Some(w) = &q.where_clause {
-        let bw = lower_in(Clause::Where, w, ctx, &expr_scope)?;
+        let bw = match lower_in(Clause::Where, w, ctx, &expr_scope) {
+            Ok(b) => b,
+            Err(e) if e.number == 207 => return Err(collect_query_207s(q, ctx, &expr_scope, e)),
+            Err(e) => return Err(e),
+        };
         where_parts.push(bw.sql);
     }
     where_parts.extend(rls_conds);

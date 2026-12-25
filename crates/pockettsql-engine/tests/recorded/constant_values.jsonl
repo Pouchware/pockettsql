@@ -31,7 +31,7 @@
 ["SELECT a FROM t WHERE 1 IN (1.0)", ["ROW 1", "ROW 2", "DONE 2"]]
 ["SELECT a FROM t WHERE a=1 OR 1 IN (1.0)", ["ROW 1", "ROW 2", "DONE 2"]]
 ["SELECT a FROM t WHERE a=1 AND 1 IN (1.0)", ["ROW 1", "DONE 1"]]
-["SELECT CASE WHEN 1 IN (1.0) THEN 1 ELSE 0 END, CASE WHEN 1 IN (1.0) THEN 1 ELSE n END FROM t", null]
+["SELECT CASE WHEN 1 IN (1.0) THEN 1 ELSE 0 END, CASE WHEN 1 IN (1.0) THEN 1 ELSE n END FROM t", ["ROW 1 | 1", "ROW 1 | 1", "DONE 2"]]
 ["SELECT a FROM t WHERE 'a ' = 'a'", ["ROW 1", "ROW 2", "DONE 2"]]
 ["SELECT a FROM t WHERE a=1 OR 'a ' = 'a'", ["ROW 1", "ROW 2", "DONE 2"]]
 ["SELECT a FROM t WHERE a=1 AND 'a ' = 'a'", ["ROW 1", "DONE 1"]]

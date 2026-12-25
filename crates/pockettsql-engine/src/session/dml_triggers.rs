@@ -829,11 +829,13 @@ impl Session {
             let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
                 |s| {
                     s.feeds_insert = true;
+                    s.fetch_result_indices.clear();
                     let result = s.run_exec_stmt(exec_stmt, &mut proc_outputs);
                     s.feeds_insert = false;
                     s.source_failed = result.is_err();
                     result
                 });
+            let fetch_indices = std::mem::take(&mut self.fetch_result_indices);
             // The caller sees the messages before the row count.
             outputs.extend(proc_outputs.iter()
                 .filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))).cloned());
@@ -846,17 +848,21 @@ impl Session {
             }
             let mut batches = Vec::new();
             let mut total = 0usize;
-            for output in proc_outputs {
+            for (idx, output) in proc_outputs.into_iter().enumerate() {
                 let (ExecOutput::ResultSet(rs) | ExecOutput::Unfinished(rs)) = output else { continue; };
                 if rs.rows.iter().any(|row| row.len() != rs.columns.len()) {
                     return Err(SqlError::internal("INSERT EXEC received inconsistent result metadata."));
                 }
+                let from_fetch = fetch_indices.contains(&idx);
                 // Bind each result independently, even an empty one. Later result
                 // sets may have the same width but different conversion rules.
                 let target = pockettsql_binder::binder::bind_row_insert(
                     &ins.table, &ins.columns, &rs.columns, &self.conn, self)
-                    .map_err(|e| {
+                    .map_err(|mut e| {
                         if !matches!(e.number, 213 | 257) { return e }
+                        if e.number == 213 && from_fetch {
+                            e.state = 9;
+                        }
                         // The statement has run already, so TRY catches the error.
                         self.rowcount = 0;
                         e.leaves_execution_scope().with_origin(pockettsql_types::error::ErrorOrigin::ExecutedRow)

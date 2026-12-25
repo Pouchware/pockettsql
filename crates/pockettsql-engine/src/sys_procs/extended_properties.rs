@@ -24,15 +24,64 @@ impl Session {
             Change::Update => "sp_updateextendedproperty",
             Change::Drop => "sp_dropextendedproperty",
         };
+        let max_params = if change == Change::Drop { 7 } else { 8 };
+        if params.len() > max_params {
+            return Err(SqlError::new(
+                8144,
+                16,
+                2,
+                format!("Procedure or function {procedure} has too many arguments specified."),
+            ));
+        }
+        let name_param = find_param(params, "name", 0);
+        let Some(name_param) = name_param else {
+            return Err(SqlError::new(
+                201,
+                16,
+                4,
+                format!(
+                    "Procedure or function '{procedure}' expects parameter '@name', which was not supplied."
+                ),
+            ));
+        };
+        let valid_names: &[&str] = if change == Change::Drop {
+            &["name", "level0type", "level0name", "level1type", "level1name", "level2type", "level2name"]
+        } else {
+            &["name", "value", "level0type", "level0name", "level1type", "level1name", "level2type", "level2name"]
+        };
+        for p in params {
+            if let Some(pname) = p.name.as_deref() {
+                let stripped = pname.trim_start_matches('@');
+                if !valid_names.iter().any(|v| v.eq_ignore_ascii_case(stripped)) {
+                    return Err(SqlError::new(
+                        8145,
+                        16,
+                        1,
+                        format!("@{stripped} is not a parameter for procedure {procedure}."),
+                    ));
+                }
+            }
+        }
         let invalid = |severity, state, procedure: &str| SqlError::new(15600, severity, state, format!(
             "An invalid parameter or option was specified for procedure '{procedure}'."));
         let value = find_param(params, "value", 1).filter(|_| change != Change::Drop);
         if let Some(value) = value {
             pockettsql_types::variant::validate_source(&value.sql_type, false)?;
         }
-        let Some(name) = s_opt(find_param(params, "name", 0)).filter(|name| !name.is_empty()) else {
-            // The server spells the name of the procedure this way.
-            return Err(invalid(15, 1, if change == Change::Drop { "sp_dropeextendedproperty" } else { procedure }));
+        let raw_name = s_opt(Some(name_param));
+        let proc_name_for_invalid = if change == Change::Drop { "sp_dropeextendedproperty" } else { procedure };
+        let name = match raw_name {
+            None => {
+                // The server spells the name of the procedure this way.
+                return Err(invalid(15, 1, proc_name_for_invalid));
+            }
+            Some(s) if s.is_empty() => {
+                return Err(
+                    SqlError::new(15004, 16, 1, "Name cannot be NULL.")
+                        .followed_by(invalid(15, 1, proc_name_for_invalid)),
+                );
+            }
+            Some(s) => s,
         };
         let first = if change == Change::Drop { 1 } else { 2 };
         let levels = [0, 1, 2].map(|number| named(params, number, first + 2 * number));

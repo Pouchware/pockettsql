@@ -77,6 +77,8 @@ pub struct Batch {
     pub variables: crate::Variables,
     /// The last SET PARSEONLY. It applies to the whole batch.
     pub parse_only: Option<bool>,
+    /// Database qualifiers ignored on temporary objects during batch compilation (INFO 2701).
+    pub ignored_databases: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +168,12 @@ pub struct DatabaseOption {
 pub enum FilegroupChange {
     Add(String),
     Remove(String),
+    Modify { name: String, default: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    Remove(String),
     Modify(String),
 }
 
@@ -204,6 +212,7 @@ pub enum Stmt {
         options: Vec<DatabaseOption>,
         rename: Option<String>,
         filegroup: Option<FilegroupChange>,
+        file: Option<FileChange>,
         /// WITH ROLLBACK or NO_WAIT.
         terminates: bool,
     },

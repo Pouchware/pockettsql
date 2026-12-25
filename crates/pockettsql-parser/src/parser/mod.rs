@@ -29,7 +29,7 @@ pub use recovery::batch_errors;
 /// as a procedure. Never interpret it as a batch of local declarations.
 pub fn parse_parameter_list(input: &str) -> Result<Vec<ProcParam>, SqlError> {
     let mut parser = Parser::new(input, tokenize(input)?);
-    let declarations = parser.parse_formal_parameters()?;
+    let declarations = parser.parse_formal_parameters_inner(true)?;
     parser.skip_semicolons();
     if !parser.is_eof() {
         return Err(parser.unexpected());
@@ -117,7 +117,12 @@ pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
         let parsed = p.parse_stmt_list(false);
         p.finish(parsed)
     }.map_err(|error| error.in_module(p.module.clone()))?;
-    Ok(Batch { statements: stmts, variables: Variables::collect(&p.tokens, 0, &p.marks, p.module), parse_only: p.parse_only })
+    Ok(Batch {
+        statements: stmts,
+        variables: Variables::collect(&p.tokens, 0, &p.marks, p.module),
+        parse_only: p.parse_only,
+        ignored_databases: p.ignored_databases,
+    })
 }
 
 type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
@@ -382,6 +387,7 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             self.batch_start = before;
             self.batch_list = true;
+            self.ignored_databases.clear();
             let parsed = self.parse_stmt_list(true);
             let stmts = self.finish(parsed)?;
             if stmts.is_empty() && self.pos == before && !self.is_eof() && !self.check_kw("GO") {
@@ -389,7 +395,12 @@ impl<'a> Parser<'a> {
             }
             if !stmts.is_empty() {
                 let variables = Variables::collect(&self.tokens[..self.pos], before, &self.marks, self.module.take());
-                batches.push(Batch { statements: stmts, variables, parse_only: self.parse_only.take() });
+                batches.push(Batch {
+                    statements: stmts,
+                    variables,
+                    parse_only: self.parse_only.take(),
+                    ignored_databases: std::mem::take(&mut self.ignored_databases),
+                });
             }
             if self.check_kw("GO") {
                 self.advance();
@@ -482,19 +493,12 @@ impl<'a> Parser<'a> {
         }
         let outer = std::mem::take(&mut self.sequences_used);
         let line = self.current_line();
-        let ignored = std::mem::take(&mut self.ignored_databases);
-        let mut stmt = self.parse_stmt_kind()?;
+        let stmt = self.parse_stmt_kind()?;
         self.refuse_nested_write(&stmt)?;
         if self.sequences_used {
             stmt.check_sequence_use().map_err(|error| error.with_line(line))?;
         }
         self.sequences_used |= outer;
-        let ignored = std::mem::replace(&mut self.ignored_databases, ignored);
-        if !ignored.is_empty() {
-            let mut both = StmtList::single(Stmt::IgnoredDatabases(ignored), line);
-            both.push(stmt, line);
-            stmt = Stmt::BeginEnd(both);
-        }
         Ok(stmt)
     }
 
@@ -532,7 +536,10 @@ impl<'a> Parser<'a> {
             }
             Place::Element => self.parse_stmt_kind(),
             Place::First => {
-                let stmt = self.parse_stmt_kind()?;
+                let saved_ignored = std::mem::take(&mut self.ignored_databases);
+                let res = self.parse_stmt_kind();
+                self.ignored_databases = saved_ignored;
+                let stmt = res?;
                 if matches!(stmt, Stmt::CreateView(_) | Stmt::CreateFunction(_) | Stmt::CreateSchema { .. }) {
                     self.skip_semicolons();
                     if !self.is_eof() && !self.check_kw("GO") {

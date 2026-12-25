@@ -6254,15 +6254,14 @@ writes to a read-only database. The recorded answers are in
   reports error 319 for `WITH`. PocketTSQL reports only the next error, 156.
 - `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR`: the server reads `SELECT` as a
   part of the name and gives 102. PocketTSQL starts a new statement there.
-- A database is one file of SQLite. `MODIFY FILE`, `ADD FILE`, `REMOVE FILE`
-  and changes of filegroups are accepted without an effect, so errors 5050,
-  5009, 5041 and 1036 of wrong file names do not come.
+- A database is one file of SQLite. `MODIFY FILEGROUP ... DEFAULT` on an empty
+  filegroup, `REMOVE FILE` / `MODIFY FILE` for unknown logical file names, and
+  `ADD FILE` without `FILENAME` report errors 5050, 5009, 5041 and 1036 as on
+  the server; valid multi-file layouts have no separate physical files.
 - `SINGLE_USER` is stored and shown, but it does not end or refuse other
   sessions. The server gives them error 924. This rule is not implemented.
 - `SELECT` in a snapshot transaction of a database without this option gives
   3952. The server sends the names of the columns before the error.
-- A statement that follows the caught error 2714 of `SELECT ... INTO` has a row
-  count of 0 on the server.
 
 ## Extended properties
 
@@ -6270,8 +6269,6 @@ Measured with 356 answers for all levels and value types. Differences:
 
 - `OBJECT_NAME(major_id)` for a property of a schema or a principal reads a
   number of another kind. The result depends on the object numbers.
-- Without arguments, or with too many, `sp_addextendedproperty` gives 15600.
-  The server gives 201 or 8144, and 15004 for an empty name.
 
 ## Binary keys and foreign keys
 
@@ -6295,10 +6292,11 @@ A `##` table that a transaction creates or changes belongs to its session until
 before the transaction and does not wait. Two sessions at the same time were not
 compared with the server.
 Names such as `tempdb..#t` and `other.dbo.#t` name the temporary table, with
-message 2701 as on the server. Differences in 163 recorded answers:
+compile-time message 2701 sent before the batch's statements run, as on the
+server. Differences in 163 recorded answers:
 
-- The server sends message 2701 while it compiles the batch, so before the
-  results of all statements. PocketTSQL sends it with its statement.
+- Deferred resolution of a temporary table that does not yet exist at batch
+  compile time can send an extra copy of message 2701 on the server.
 - `CREATE TABLE tempdb.dbo.t` inside a transaction of another database gives
   error 50000. One transaction writes to one SQLite database. Outside of a
   transaction it works.
@@ -6306,24 +6304,26 @@ message 2701 as on the server. Differences in 163 recorded answers:
 ## Views and functions over a changed table
 
 A view or an inline function whose table or column is gone gives the error of its
-own text, with its name and line, and then error 4413. With `XACT_ABORT ON` the
+own text, with its name and line, and then error 4413. Multiple missing columns
+in one query are reported in SQL Server clause order (`WHERE` before `SELECT`),
+with each error located at its line inside the module. With `XACT_ABORT ON` the
 server stops after the first error, and 4413 does not come. `SELECT *` in a view
 keeps the columns that the table had when the view was created, by their place.
 After `DROP COLUMN` the view gives error 4502 if the table has fewer columns, and
 `sp_refreshview` or `sp_refreshsqlmodule` reads the columns again. Differences in
 495 recorded answers:
 
-- The server sends error 207 once for each place that names the missing column.
-  PocketTSQL sends it once, and the line in `CATCH` is that of the first place.
+- Scalar UDF inlining pre-pass errors before `COLS` (same as `function_errors`).
 - Object ids have other values.
 
 ## Conditions that are known before a statement runs
 
 `WHERE 1=0 AND 1/x=1` gives no error, because a side that decides the result
 replaces the other one. This is also true for `OR`, `ON`, `HAVING`, `CASE`,
-`EXISTS (SELECT 1)` and functions such as `LEN('a')`, but not for `UPPER` or
-`GETDATE()`. A name that does not exist gives its error also in a side that
-nothing evaluates.
+`EXISTS (SELECT 1)`, constant `CAST`/`CONVERT` and functions such as `LEN('a')`,
+but not for `UPPER` or `GETDATE()`. A name that does not exist gives its error
+also in a side that nothing evaluates, and invalid 3-part alias column references
+(such as `u.t.k`) are rejected with error 207.
 
 A user function in a condition runs after the other parts of `AND` and `OR`,
 wherever it stands. For some conditions the server runs it first. With
@@ -6332,18 +6332,22 @@ wherever it stands. For some conditions the server runs it first. With
 `dbo.h(a)=1 AND k=2` does not. PocketTSQL returns the rows in all of them. The
 order comes from the cost that the server gives to each part of its plan.
 
-Constants of two types follow the rules of a comparison: `'1' IN (1)` is true, and `'a'='A'` follows
-the collation of the database. `IS DISTINCT FROM` converts its values as `=` does. A `CASE` or `IIF`
-whose condition is known has the nullability of the chosen value. If that value must be converted, all
-values count. Measured with 203 batches. One differs: for `CASE WHEN 1 IN (1.0) THEN 1 ELSE n END` the
-server says that the column is not nullable.
+Constants of two types follow the rules of a comparison: `'1' IN (1)` and
+`1 IN (1.0)` are true, and `'a'='A'` follows the collation of the database.
+`IS DISTINCT FROM` converts its values as `=` does. A `CASE` or `IIF` whose
+condition is known has the nullability of the chosen value (including exact
+decimal comparisons such as `CASE WHEN 1 IN (1.0) THEN 1 ELSE n END`). If that
+value must be converted, all values count. Measured with 203 batches; all match.
 
 ## Columns computed after the rows are sorted
 
 `SELECT TOP 1 id, 10/x FROM t ORDER BY id` computes `10/x` only for the row that
 it returns. This is also true for a column of a derived table, a view, an inline
 function or an APPLY. An outer join computes such a column only for rows with a
-match. Measured with 755 answers. The remaining differences depend on the plan:
+match. Unread aggregate columns in an APPLY (such as `SELECT b.id FROM b OUTER
+APPLY (SELECT MAX(10/x) z FROM a WHERE a.id=b.id) q`) keep aggregate row
+cardinality without evaluating the unread expression. Measured with 755 answers.
+The remaining differences depend on the plan:
 
 - `OUTER APPLY (SELECT TOP 1 10/x z FROM a WHERE a.id=b.id ORDER BY a.id)`, and also
   `MAX(10/x)`, give the error for a row that the outer `TOP` leaves out. The server

@@ -27,7 +27,22 @@ fn without_numbers(line: &str) -> String {
             rest = after;
         }
     }
-    (out + rest).replace("gold_1", "gold_N")
+    let stage1 = (out + rest).replace("gold_1", "gold_N");
+    // Table variable names in tempdb carry a random 8-hex-digit suffix (`tempdb.dbo.#BAA573FE`).
+    let mut out2 = String::with_capacity(stage1.len());
+    let mut rest2 = stage1.as_str();
+    while let Some(at) = rest2.find("tempdb.dbo.#") {
+        let (before, after) = rest2.split_at(at + "tempdb.dbo.#".len());
+        out2.push_str(before);
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b)).count();
+        if digits == 8 {
+            out2.push('X');
+            rest2 = &after[digits..];
+        } else {
+            rest2 = after;
+        }
+    }
+    out2 + rest2
 }
 
 fn answer(s: &mut Session, sql: &str) -> Vec<String> {
@@ -160,4 +175,21 @@ fn constants_in_a_case_sensitive_database() {
         });
         assert_eq!(found, Some(rows), "{condition}");
     }
+}
+
+#[test]
+fn constant_in_list_decimal_preserves_not_null() {
+    let engine = pockettsql_engine::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch("CREATE TABLE t(n int NULL); INSERT t VALUES(NULL),(2)").unwrap();
+    let out = session
+        .execute_batch("SELECT CASE WHEN 1 IN (1.0) THEN 1 ELSE 0 END, CASE WHEN 1 IN (1.0) THEN 1 ELSE n END FROM t")
+        .unwrap();
+    let rs = out.iter().find_map(|o| match o {
+        pockettsql_types::ExecOutput::ResultSet(set) => Some(set),
+        _ => None,
+    }).expect("expected result set");
+    assert_eq!(rs.columns.len(), 2);
+    assert!(!rs.columns[0].nullable, "col 0 must be NOT NULL");
+    assert!(!rs.columns[1].nullable, "col 1 (CASE WHEN 1 IN (1.0) THEN 1 ELSE n END) must be NOT NULL");
 }

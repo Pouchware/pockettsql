@@ -53,7 +53,8 @@ func TestStampSchedules(t *testing.T) {
 				stamp uint64
 			}
 			type state [4]row
-			var live, base, mark state
+			var live, base state
+			var marks []state
 			var high uint64
 			readStamp := func(b []byte) uint64 {
 				t.Helper()
@@ -106,7 +107,7 @@ func TestStampSchedules(t *testing.T) {
 					t.Fatalf("step %d count %d error %v", step, i, rows.Err())
 				}
 			}
-			active, saved := false, false
+			active := false
 			for step = 1; step <= 120; step++ {
 				switch action := rng.Intn(10); {
 				case !active && action < 4:
@@ -116,17 +117,19 @@ func TestStampSchedules(t *testing.T) {
 				case active && action == 0:
 					exec("ROLLBACK TRAN")
 					live = base
-					active, saved = false, false
+					active = false
+					marks = marks[:0]
 				case active && action == 1:
 					exec("COMMIT TRAN")
-					active, saved = false, false
+					active = false
+					marks = marks[:0]
 				case active && action == 2:
 					exec("SAVE TRAN part")
-					mark = live
-					saved = true
-				case saved && action == 3:
+					marks = append(marks, live)
+				case len(marks) > 0 && action == 3:
 					exec("ROLLBACK TRAN part")
-					live = mark
+					live = marks[len(marks)-1]
+					marks = marks[:len(marks)-1]
 				case action == 4:
 					if err := conn.Close(); err != nil {
 						t.Fatal(err)
@@ -134,7 +137,8 @@ func TestStampSchedules(t *testing.T) {
 					connect()
 					if active {
 						live = base
-						active, saved = false, false
+						active = false
+						marks = marks[:0]
 					}
 				default:
 					write(rng.Intn(len(live)), rng.Intn(5), false)

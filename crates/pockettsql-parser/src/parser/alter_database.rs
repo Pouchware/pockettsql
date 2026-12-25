@@ -1,6 +1,6 @@
 //! ALTER DATABASE and ALTER DATABASE SCOPED CONFIGURATION.
 use super::*;
-use crate::ast::{DatabaseOption, FilegroupChange};
+use crate::ast::{DatabaseOption, FileChange, FilegroupChange};
 
 /// The options that take ON or OFF, and their columns of `sys.databases`.
 const SWITCHES: &[(&str, &str)] = &[
@@ -106,6 +106,7 @@ impl Parser<'_> {
             options: Vec::new(),
             rename: None,
             filegroup: None,
+            file: None,
             terminates: false,
         };
         if self.eat_kw("COLLATE") {
@@ -138,23 +139,82 @@ impl Parser<'_> {
             let verb = self.pos;
             self.pos += 2;
             let group = self.parse_new_name()?;
+            let mut default = false;
+            if self.tokens[verb].lexeme.eq_ignore_ascii_case("MODIFY") {
+                let scan_start = self.pos;
+                self.skip_file_options();
+                default = self.tokens[scan_start..self.pos].iter().any(|t| t.lexeme.eq_ignore_ascii_case("DEFAULT"));
+            } else {
+                self.skip_file_options();
+            }
             let new = match self.tokens[verb].lexeme.to_ascii_uppercase().as_str() {
                 "ADD" => FilegroupChange::Add(group),
                 "REMOVE" => FilegroupChange::Remove(group),
-                _ => FilegroupChange::Modify(group),
+                _ => FilegroupChange::Modify { name: group, default },
             };
             if let Stmt::AlterDatabase { filegroup, .. } = &mut change { *filegroup = Some(new) }
-            self.skip_file_options();
         } else if ["ADD", "REMOVE", "MODIFY"].iter().any(|verb| self.check_kw(verb))
             && (self.check_kw_at(1, "FILE") || self.check_kw_at(1, "LOG"))
         {
+            let verb = self.tokens[self.pos].lexeme.to_ascii_uppercase();
             self.pos += 2;
-            self.skip_file_options();
+            if self.check_kw("FILE") {
+                self.advance();
+            }
+            let file_change = match verb.as_str() {
+                "REMOVE" => {
+                    let target = self.parse_new_name()?;
+                    self.skip_file_options();
+                    Some(FileChange::Remove(target))
+                }
+                "MODIFY" => {
+                    let spec_start = self.pos;
+                    self.skip_file_options();
+                    let found_name = Self::extract_file_spec_option(&self.tokens[spec_start..self.pos], "NAME");
+                    found_name.map(FileChange::Modify)
+                }
+                "ADD" => {
+                    let spec_start = self.pos;
+                    let line = self.current_line();
+                    self.skip_file_options();
+                    if Self::extract_file_spec_option(&self.tokens[spec_start..self.pos], "FILENAME").is_none() {
+                        return Err(SqlError::new(
+                            1036,
+                            15,
+                            1,
+                            "File option FILENAME is required in this CREATE/ALTER DATABASE statement.",
+                        ).with_line(line));
+                    }
+                    None
+                }
+                _ => {
+                    self.skip_file_options();
+                    None
+                }
+            };
+            if let Stmt::AlterDatabase { file, .. } = &mut change { *file = file_change }
         } else {
             if self.check_kw("MODIFY") && self.tokens.len() > self.pos + 1 { self.advance(); }
             return Err(self.unexpected());
         }
         Ok(change)
+    }
+
+    /// Extract `OPTION = value` from a parenthesized file specification token slice.
+    fn extract_file_spec_option(tokens: &[Token], key: &str) -> Option<String> {
+        let mut i = 0;
+        while i + 2 < tokens.len() {
+            if tokens[i].lexeme.eq_ignore_ascii_case(key) && tokens[i + 1].kind == TokenKind::Eq {
+                let val = &tokens[i + 2];
+                return Some(match &val.kind {
+                    TokenKind::StringLit { value, .. } => value.clone(),
+                    TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => s.clone(),
+                    _ => val.lexeme.clone(),
+                });
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Files have no counterpart here.

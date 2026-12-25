@@ -22,10 +22,33 @@ impl Module {
         if !matches!(error.number, 207 | 208 | 4121 | 8158 | 8159 | 4413) {
             return error;
         }
-        let lost = error.message.split(['\'', '"']).nth(if error.number == 4121 { 3 } else { 1 }).unwrap_or_default();
-        let lost = lost.rsplit('.').next().unwrap_or_default().to_owned();
-        let own = self.meta.name.as_str().into();
-        error.locate(line_of(&self.meta.definition, &lost, error.number == 207), Some(&own));
+        let own: std::sync::Arc<str> = self.meta.name.as_str().into();
+        let mut used_after_where: Vec<String> = Vec::new();
+        {
+            let mut cur = Some(&mut error);
+            while let Some(err) = cur {
+                if err.line < 0 {
+                    let lost = err.message.split(['\'', '"']).nth(if err.number == 4121 { 3 } else { 1 }).unwrap_or_default();
+                    let lost = lost.rsplit('.').next().unwrap_or_default().to_owned();
+                    let line = if err.number == 207 {
+                        let key = lost.name_key();
+                        if !used_after_where.contains(&key)
+                            && let Some(where_line) = line_of_after_where(&self.meta.definition, &lost)
+                        {
+                            used_after_where.push(key);
+                            where_line
+                        } else {
+                            line_of(&self.meta.definition, &lost, true)
+                        }
+                    } else {
+                        line_of(&self.meta.definition, &lost, false)
+                    };
+                    err.line = line;
+                    err.procedure = Some(std::sync::Arc::clone(&own));
+                }
+                cur = err.trailing_info.as_deref_mut();
+            }
+        }
         let unusable = SqlError::new(4413, 16, 1, format!(
             "Could not use view or function '{}' because of binding errors.", name.display()));
         let mut last = &mut error;
@@ -44,6 +67,27 @@ impl Module {
         }
         Ok(())
     }
+}
+
+/// The line of the definition on which `name` stands after a `WHERE` keyword.
+fn line_of_after_where(definition: &str, name: &str) -> Option<i32> {
+    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+    let mut in_where = false;
+    let mut before = "";
+    for (at, line) in (1..).zip(definition.lines()) {
+        for word in line.split(|c| !is_part(c)).filter(|word| !word.is_empty()) {
+            if word.same_name("WHERE") {
+                in_where = true;
+            } else if in_where {
+                let is_table = before.same_name("FROM") || before.same_name("JOIN");
+                if word.same_name(name) && !is_table {
+                    return Some(at);
+                }
+            }
+            before = word;
+        }
+    }
+    None
 }
 
 /// The line of the definition on which a name stands for the first time.

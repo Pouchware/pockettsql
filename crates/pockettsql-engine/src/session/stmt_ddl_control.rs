@@ -2327,7 +2327,18 @@ impl Session {
                     .followed_by(SqlError::new(3013, 16, 1, "BACKUP DATABASE is terminating abnormally.")))
             }
             Stmt::BackupDatabase { name, disk_path } => {
-                self.instance.backup_database(name, disk_path)?;
+                self.instance.backup_database(name, disk_path).map_err(|mut err| {
+                    if err.number == 911 {
+                        err.state = 11;
+                        return err.followed_by(SqlError::new(
+                            3013,
+                            16,
+                            1,
+                            "BACKUP DATABASE is terminating abnormally.",
+                        ));
+                    }
+                    err
+                })?;
                 outputs.push(ExecOutput::message(format!(
                     "Processed database '{name}' backup to '{disk_path}'."
                 )));

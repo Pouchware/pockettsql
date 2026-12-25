@@ -1447,6 +1447,13 @@ impl Session {
             self.hoist_declares(&batch.statements);
             let parsing = self.parseonly;
             self.parseonly = batch.parse_only.unwrap_or(parsing);
+            if !self.parseonly && !batch.ignored_databases.is_empty() {
+                outputs.extend(batch.ignored_databases.iter().map(|name| {
+                    ExecOutput::info(2701, 0, 99, format!(
+                        "Database name '{name}' ignored, referencing object in tempdb."
+                    ))
+                }));
+            }
             let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress, sources.as_deref());
             if prev_in_batch {
                 self.parseonly = parsing;

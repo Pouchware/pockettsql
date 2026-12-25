@@ -356,6 +356,8 @@ pub struct Session {
     trigger_depth: u8,
     /// An INSERT takes the rows of the procedure that runs.
     feeds_insert: bool,
+    /// Indices into the active INSERT EXEC output list that came from a cursor FETCH.
+    fetch_result_indices: Vec<usize>,
     /// Table functions give no rows, because only the columns are wanted.
     skips_functions: bool,
     /// The module of INSERT … EXEC failed, before the INSERT had a row.
@@ -953,6 +955,7 @@ impl Session {
             known_texts: RefCell::default(),
             trigger_depth: 0,
             feeds_insert: false,
+            fetch_result_indices: Vec::new(),
             skips_functions: false,
             source_failed: false,
             entering: None,

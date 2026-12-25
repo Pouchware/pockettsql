@@ -1495,8 +1495,21 @@ impl Session {
         let stmt_sql = stmt_param.value.to_display_string();
 
         let signature = params.get(1).filter(|p| !p.value.is_null()).map(|p| p.value.to_display_string());
-        let declared = signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            .map(|s| self.parse_pdef_shared(s)).transpose()?;
+        let declared = match signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| self.parse_pdef_shared(s)).transpose()
+        {
+            Ok(d) => d,
+            Err(err) if err.number == 10725 => {
+                if let Ok(parsed) = self.parse_dynamic_text(&stmt_sql, std::iter::empty())
+                    && let [batch] = parsed.batches.as_slice()
+                    && let Err(var_err) = batch.variables.check_with_tables(std::iter::empty())
+                {
+                    return Err(err.followed_by(var_err));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let names = || declared.iter().flat_map(|list| list.iter().map(|d| (d.orig_name.as_ref(), d.is_table)));
         let parsed = self.parse_dynamic_text(&stmt_sql, names())?;
         if let [batch] = parsed.batches.as_slice() {
@@ -1699,6 +1712,13 @@ impl Session {
                 session.hoist_declares(&b.statements);
                 let parsing = session.parseonly;
                 session.parseonly = b.parse_only.unwrap_or(parsing);
+                if !session.parseonly && !b.ignored_databases.is_empty() {
+                    outputs.extend(b.ignored_databases.iter().map(|name| {
+                        ExecOutput::info(2701, 0, 99, format!(
+                            "Database name '{name}' ignored, referencing object in tempdb."
+                        ))
+                    }));
+                }
                 last_res = session.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
                 session.parseonly = parsing;
                 if last_res.is_err() {

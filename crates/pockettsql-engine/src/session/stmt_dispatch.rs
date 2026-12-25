@@ -179,7 +179,7 @@ impl Session {
     }
 
     /// The innermost statement that fails gives the error its line.
-    fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>) {
+    fn locate_error(&self, error: &mut SqlError, stmt: &Stmt, line: Option<i32>, single_stmt: bool) {
         self.mark_wrong_kind(error);
         self.adapt_to_version(error);
         let module = |name: &ObjectName| Some(Arc::from(name.table_name()));
@@ -187,6 +187,9 @@ impl Session {
             // Binding the arguments happens before the first line.
             Stmt::Exec(call) if error.origin == pockettsql_types::error::ErrorOrigin::ParameterBinding =>
                 error.locate(0, Some(&call.proc_name.display().into())),
+            // A single-statement dynamic FETCH whose cursor does not exist reports line 0 on SQL Server.
+            Stmt::FetchCursor { .. } if error.number == 16916 && self.nestlevel > 0 && self.module_name.is_none() && single_stmt =>
+                error.locate(0, None),
             _ => {
                 let Some(line) = line else { return };
                 if matches!(stmt, Stmt::CreateView(_)) && error.trailing_info.as_ref().is_some_and(|next| next.number == 4413) {
@@ -251,10 +254,11 @@ impl Session {
             if self.nocount && outputs.len() > first_output && matches!(outputs.last(), Some(ExecOutput::ResultSet(_))) {
                 outputs.push(ExecOutput::Uncounted);
             }
+            let single_stmt = stmts.len() == 1;
             for output in outputs.iter_mut().skip(first_output) {
                 match output {
-                    ExecOutput::Error(error) => self.locate_error(error, cur_stmt, stmts.line(pc)),
-                    ExecOutput::Message(message) => self.locate_error(message, cur_stmt, stmts.line(pc)),
+                    ExecOutput::Error(error) => self.locate_error(error, cur_stmt, stmts.line(pc), single_stmt),
+                    ExecOutput::Message(message) => self.locate_error(message, cur_stmt, stmts.line(pc), single_stmt),
                     _ => {}
                 }
             }
@@ -269,7 +273,7 @@ impl Session {
                     if *e.xact_abort.get_or_insert(self.xact_abort) && e.trailing_info.as_ref().is_some_and(|next| next.number == 4413) {
                         e.trailing_info = None;
                     }
-                    self.locate_error(&mut e, cur_stmt, stmts.line(pc));
+                    self.locate_error(&mut e, cur_stmt, stmts.line(pc), single_stmt);
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
                         cur_stmt,
@@ -279,7 +283,7 @@ impl Session {
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
                     // TRY hides the error, but not the end of the statement.
-                    if is_dml && self.try_depth > 0 && !self.nocount && (matches!(e.number, 217 | 547 | 3906 | 3930) || failed_at_run_time(&e))
+                    if is_dml && self.try_depth > 0 && !self.nocount && (matches!(e.number, 217 | 547 | 3906 | 3930) || (e.number == 2714 && e.state == 6) || failed_at_run_time(&e))
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                     } else if self.try_depth > 0 && !self.nocount && matches!(cur_stmt, Stmt::Select(_))

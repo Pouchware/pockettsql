@@ -904,6 +904,33 @@ fn lower_value(
                     nullable: false,
                 });
             }
+            // In a 3-part identifier `a.b.c`, if `a` matches a table/alias in scope
+            // (and is not a schema prefix for `b`), SQL Server resolves `a.b` as a
+            // CLR column and reports 207 for `b` if it does not exist.
+            if parts.len() == 3 {
+                let first = parts[0].as_str();
+                let second = parts[1].as_str();
+                if let Ok(target) = resolve_scope_col(Some(first), second, scope, ctx)
+                    && target.sql_type.is_clr()
+                {
+                    let column = BoundExpr { sql: target.sql_ref(), sql_type: target.sql_type, nullable: target.nullable };
+                    return helpers::lower_property(column, col_name);
+                }
+                let first_is_table_qual = scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|q| q.same_name(first)));
+                let first_is_schema = first.same_name("dbo")
+                    || ctx.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM __sys_schemas WHERE name = ?1 COLLATE NOCASE)",
+                        [first],
+                        |r| r.get::<_, bool>(0),
+                    ).unwrap_or(false);
+                if first_is_table_qual && !first_is_schema {
+                    return Err(SqlError::invalid_column(second));
+                }
+                if !first_is_schema {
+                    return Err(SqlError::new(4104, 16, 1,
+                        format!("The multi-part identifier \"{}\" could not be bound.", parts.join("."))));
+                }
+            }
             let qual = if parts.len() >= 2 {
                 Some(parts[parts.len() - 2].as_str())
             } else {

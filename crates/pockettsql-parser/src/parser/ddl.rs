@@ -1990,6 +1990,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_formal_parameters(&mut self) -> Result<Vec<ProcParam>, SqlError> {
+        self.parse_formal_parameters_inner(false)
+    }
+
+    pub(super) fn parse_formal_parameters_inner(&mut self, is_dynamic_params: bool) -> Result<Vec<ProcParam>, SqlError> {
         let mut params = Vec::new();
         loop {
             let Some(Token { kind: TokenKind::Var(pname), .. }) = self.peek() else {
@@ -2003,7 +2007,16 @@ impl<'a> Parser<'a> {
             let (sql_type, table_type) = if self.eat_kw("CURSOR") {
                 is_cursor = true;
                 self.body.variables += 1;
-                if !(self.check_kw("VARYING") && (self.check_kw_at(1, "OUTPUT") || self.check_kw_at(1, "OUT"))) {
+                if is_dynamic_params {
+                    if self.check_kw("VARYING") || self.check_kw_at(1, "VARYING") {
+                        return Err(SqlError::new(
+                            10725,
+                            15,
+                            1,
+                            "Cannot use the VARYING option in a DECLARE, CREATE AGGREGATE or CREATE FUNCTION statement.",
+                        ).with_line(self.current_line()));
+                    }
+                } else if !(self.check_kw("VARYING") && (self.check_kw_at(1, "OUTPUT") || self.check_kw_at(1, "OUT"))) {
                     self.note(self.pos, SqlError::new(1051, 15, 2,
                         "Cursor parameters in a stored procedure must be declared with OUTPUT and VARYING options, and they must be specified in the order CURSOR VARYING OUTPUT."));
                     if self.check_kw_at(1, "VARYING") {

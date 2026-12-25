@@ -1,6 +1,6 @@
 //! ALTER DATABASE, and the writes that a read-only database refuses.
 use super::*;
-use pockettsql_parser::ast::{DatabaseOption, FilegroupChange, InsertSource};
+use pockettsql_parser::ast::{DatabaseOption, FileChange, FilegroupChange, InsertSource};
 
 fn failed(error: SqlError) -> SqlError {
     error.followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed."))
@@ -276,7 +276,7 @@ impl Session {
     }
 
     pub(super) fn change_database_options(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
-        let Stmt::AlterDatabase { options, rename, filegroup, change_tracking, change_tracking_retention_minutes, .. } = stmt else { return Ok(()) };
+        let Stmt::AlterDatabase { options, rename, filegroup, file, change_tracking, change_tracking_retention_minutes, .. } = stmt else { return Ok(()) };
         let database = self.instance.resolve_database_name(database)?.ok_or_else(|| SqlError::database_not_found(database))?;
         let own = database.same_name(&self.current_db());
         if options.iter().any(|option| option.column == "state" && option.value == "6") && own {
@@ -309,11 +309,41 @@ impl Session {
         if let Some(change) = filegroup {
             self.change_filegroup(&database, change, outputs)?;
         }
+        if let Some(change) = file {
+            self.change_file(&database, change)?;
+        }
+        Ok(())
+    }
+
+    fn change_file(&self, database: &str, change: &FileChange) -> Result<(), SqlError> {
+        let log_name = format!("{database}_log");
+        match change {
+            FileChange::Remove(name) => {
+                if !name.same_name(database) && !name.same_name(&log_name) {
+                    return Err(SqlError::new(
+                        5009,
+                        16,
+                        9,
+                        "One or more files listed in the statement could not be found or could not be initialized.",
+                    ));
+                }
+            }
+            FileChange::Modify(name) => {
+                if !name.same_name(database) && !name.same_name(&log_name) {
+                    return Err(SqlError::new(
+                        5041,
+                        16,
+                        1,
+                        format!("MODIFY FILE failed. File '{name}' does not exist."),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     fn change_filegroup(&mut self, database: &str, change: &FilegroupChange, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
-        let (FilegroupChange::Add(name) | FilegroupChange::Remove(name) | FilegroupChange::Modify(name)) = change;
+        let (FilegroupChange::Add(name) | FilegroupChange::Remove(name) | FilegroupChange::Modify { name, .. }) = change;
         let options = Arc::clone(&self.instance.database_options);
         let exists = name.same_name("PRIMARY") || options.filegroups(database).iter().any(|group| group.same_name(name))
             || database.same_name(&self.current_db()) && self.conn.query_row(
@@ -333,8 +363,16 @@ impl Session {
                 }
                 outputs.push(ExecOutput::info(5044, 0, 1, format!("The filegroup '{name}' has been removed.")));
             }
-            FilegroupChange::Modify(_) if !exists => return missing(2),
-            FilegroupChange::Modify(_) => {}
+            FilegroupChange::Modify { .. } if !exists => return missing(2),
+            FilegroupChange::Modify { default: true, .. } if !name.same_name("PRIMARY") => {
+                return Err(SqlError::new(
+                    5050,
+                    16,
+                    1,
+                    format!("Cannot change the properties of empty filegroup '{name}'. The filegroup must contain at least one file."),
+                ));
+            }
+            FilegroupChange::Modify { .. } => {}
         }
         Ok(())
     }

@@ -5,6 +5,8 @@ use std::ops::Range;
 
 /// Comments around the value of a column. SQLite ignores one that stays.
 const OPEN: &str = "/*\u{e001}";
+/// Like `OPEN`, but an unread aggregate column must stay an aggregate (`MAX(NULL)`).
+const OPEN_AGG: &str = "/*\u{e003}";
 const CLOSE: &str = "/*\u{e002}*/";
 /// What a pair of `json_object` holds.
 const PACK: &str = "tsql_apply_pack(";
@@ -21,10 +23,19 @@ pub(super) fn pair(source: &str, at: usize, value: &str) -> String {
 
 /// The value that column `at` of `source` takes from a query.
 pub(super) fn value(source: &str, at: usize, value: &str) -> String {
-    if source.contains("*/") || source.contains(['\u{e001}', '\u{e002}']) {
+    if source.contains("*/") || source.contains(['\u{e001}', '\u{e002}', '\u{e003}']) {
         return value.to_owned();
     }
     format!("{OPEN}{source}.\"value\", '$.c{at}'*/{value}{CLOSE}")
+}
+
+/// Like [`value`], for an aggregate-only query where dropping the aggregate
+/// would change row cardinality on empty inputs.
+pub(super) fn aggregate_value(source: &str, at: usize, value: &str) -> String {
+    if source.contains("*/") || source.contains(['\u{e001}', '\u{e002}', '\u{e003}']) {
+        return value.to_owned();
+    }
+    format!("{OPEN_AGG}{source}.\"value\", '$.c{at}'*/{value}{CLOSE}")
 }
 
 struct Column {
@@ -32,21 +43,24 @@ struct Column {
     whole: Range<usize>,
     value: Range<usize>,
     reading: String,
+    aggregate: bool,
 }
 
 fn columns(sql: &str) -> Option<Vec<Column>> {
     let (mut open, mut found) = (Vec::new(), Vec::new());
     let mut at = 0;
     while let Some(next) = sql[at..].find("/*").map(|i| at + i) {
-        if sql[next..].starts_with(OPEN) {
-            let name = next + OPEN.len();
+        if sql[next..].starts_with(OPEN) || sql[next..].starts_with(OPEN_AGG) {
+            let aggregate = sql[next..].starts_with(OPEN_AGG);
+            let marker_len = if aggregate { OPEN_AGG.len() } else { OPEN.len() };
+            let name = next + marker_len;
             let end = name + sql[name..].find("*/")?;
-            open.push((next, end + 2, format!("{})", &sql[name..end])));
+            open.push((next, end + 2, format!("{})", &sql[name..end]), aggregate));
             at = end + 2;
         } else if sql[next..].starts_with(CLOSE) {
-            let (start, value, reading) = open.pop()?;
+            let (start, value, reading, aggregate) = open.pop()?;
             at = next + CLOSE.len();
-            found.push(Column { whole: start..at, value: value..next, reading });
+            found.push(Column { whole: start..at, value: value..next, reading, aggregate });
         } else {
             at = next + 2;
         }
@@ -57,10 +71,10 @@ fn columns(sql: &str) -> Option<Vec<Column>> {
 /// Leave out the columns that the finished statement does not read.
 pub(super) fn leave_out(mut sql: String) -> String {
     // A column can be read only by one that goes.
-    while sql.contains(OPEN) {
+    while sql.contains(OPEN) || sql.contains(OPEN_AGG) {
         let Some(columns) = columns(&sql) else { return sql };
-        let mut unread: Vec<Range<usize>> = columns.iter()
-            .filter(|c| !sql.contains(&c.reading)).map(|c| c.whole.clone()).collect();
+        let mut unread: Vec<(Range<usize>, bool)> = columns.iter()
+            .filter(|c| !sql.contains(&c.reading)).map(|c| (c.whole.clone(), c.aggregate)).collect();
         if unread.is_empty() {
             let mut marks: Vec<Range<usize>> = columns.iter()
                 .flat_map(|c| [c.whole.start..c.value.start, c.value.end..c.whole.end]).collect();
@@ -69,15 +83,16 @@ pub(super) fn leave_out(mut sql: String) -> String {
             return sql;
         }
         // The outer one of two nested columns comes first and takes the other along.
-        unread.sort_by_key(|r| r.start);
-        let mut kept: Vec<Range<usize>> = Vec::with_capacity(unread.len());
-        for range in unread {
-            if kept.last().is_none_or(|last| range.start >= last.end) { kept.push(range) }
+        unread.sort_by_key(|(r, _)| r.start);
+        let mut kept: Vec<(Range<usize>, bool)> = Vec::with_capacity(unread.len());
+        for (range, agg) in unread {
+            if kept.last().is_none_or(|(last, _)| range.start >= last.end) { kept.push((range, agg)) }
         }
-        for range in kept.into_iter().rev() {
+        for (range, agg) in kept.into_iter().rev() {
             let packed = sql[range.clone()].split_once("*/").is_some_and(|(_, value)| value.starts_with(PACK));
             // `tsql_apply_unpack` refuses this text, so a mistake here is not silent.
-            sql.replace_range(range, if packed { "'!'" } else { "NULL" });
+            let replacement = if packed { "'!'" } else if agg { "MAX(NULL)" } else { "NULL" };
+            sql.replace_range(range, replacement);
         }
     }
     sql
@@ -85,7 +100,7 @@ pub(super) fn leave_out(mut sql: String) -> String {
 
 /// As `leave_out`, before anything else of the statement takes a parameter.
 pub(super) fn leave_out_of_write(sql: String, ctx: &mut super::BindContext<'_>) -> String {
-    if !sql.contains(OPEN) {
+    if !sql.contains(OPEN) && !sql.contains(OPEN_AGG) {
         return sql;
     }
     let sql = leave_out(sql);

@@ -11,7 +11,11 @@ cargo build --bin pockettsql-server --bin pockettsql-migrate
 # .NET 10 (SqlClient, TDS 8.0, Always Encrypted, Dapper, EF Core 10 + IMigrator, Raft HA)
 (cd tests/dotnet-compat && dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal)
 
-# Node.js (mssql / tedious)
+# .NET 10 Real-World ORM & Migration Compatibility Suite (EF Core 10, Dapper, Scaffolding, Triggers, Temporal, Disk Restart)
+# Set MSSQL_ORACLE_TYPED_ADDR / MSSQL_ORACLE_PASSWORD / MSSQL_ORACLE_VERSION=2022 / MSSQL_ORACLE_REQUIRED=1 to compare side-by-side against live SQL Server 2022.
+(cd tests/efcore-compat && dotnet test EfCoreCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal)
+
+# Node.js (mssql / tedious + Prisma, Drizzle, Knex, TypeORM ORM patterns)
 (cd tests/node-compat && pnpm install && node --test)
 
 # Go (go-mssqldb)

@@ -10,6 +10,9 @@ node_modules/
 tests/dotnet-compat/bin/
 tests/dotnet-compat/obj/
 tests/dotnet-compat/TestResults/
+tests/efcore-compat/bin/
+tests/efcore-compat/obj/
+tests/efcore-compat/TestResults/
 
 /examples/*/bin/
 /examples/*/obj/

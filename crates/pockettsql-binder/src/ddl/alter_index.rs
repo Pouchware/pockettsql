@@ -1068,6 +1068,7 @@ fn create_index_inner(
                 "Could not create index '{}' on table '{}'. Only XML Index can be created on XML column '{}'.",
                 stmt.name, stmt.table.display(), key.name)));
         }
+        check_spatial_key(key, &stmt.table.display())?;
         if !keys::is_key_type(&key.sql_type) {
             return Err(SqlError::new(1919, 16, 1, format!(
                 "Column '{}' in table '{}' is of a type that is invalid for use as a key column in an index.",
@@ -1215,6 +1216,14 @@ fn create_index_inner(
     Ok(())
 }
 
+fn check_spatial_key(column: &pockettsql_catalog::ColumnCatalogMeta, table: &str) -> Result<(), SqlError> {
+    if !matches!(column.sql_type, SqlType::Geometry | SqlType::Geography) {
+        return Ok(());
+    }
+    Err(SqlError::new(1978, 16, 1, format!(
+        "Column '{}' in table '{table}' is of a type that is invalid for use as a key column in an index or statistics.", column.name)))
+}
+
 pub fn execute_create_statistics(
     conn: &Connection,
     name: &str,
@@ -1238,6 +1247,9 @@ pub fn execute_create_statistics(
     }
     if let Some(column) = columns.iter().find(|c| !meta.columns.iter().any(|m| m.name.same_name(c))) {
         return Err(SqlError::missing_key_column(column));
+    }
+    for column in meta.columns.iter().filter(|m| columns.iter().any(|c| m.name.same_name(c))) {
+        check_spatial_key(column, &table.display())?;
     }
     determinism::check_indexed(conn, &meta, name, columns.iter().map(String::as_str))?;
 

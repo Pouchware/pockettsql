@@ -641,6 +641,7 @@ impl SetList {
             }
         }
         for (name, expr) in &stmt.assignments {
+            check_changed_property(expr, column(name).as_ref())?;
             let meta = resolve(name)?;
             nullable.set(false);
             let value = match list.shared.get(&meta.name.name_key()) {
@@ -704,6 +705,20 @@ impl SetList {
             source: source.to_vec(),
             visible: None,
         })
+    }
+}
+
+/// `SET a.b = 1` changes a property of a column with a CLR type. Any other
+/// name before the column names nothing.
+fn check_changed_property(value: &Expr, column: Option<&ColumnCatalogMeta>) -> Result<(), SqlError> {
+    let Expr::FunctionCall { name, args, .. } = value else { return Ok(()) };
+    match args.as_slice() {
+        [FunctionArg::Expr(Expr::Ident(target)), FunctionArg::Expr(Expr::String { value: property, .. }), ..]
+            if name.table_name() == ".SET" && !column.is_some_and(|c| c.sql_type.is_clr()) =>
+        {
+            Err(SqlError::new(4104, 16, 1, format!("The multi-part identifier \"{target}.{property}\" could not be bound.")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1067,7 +1082,7 @@ fn lower_output_clause(
                 ctx.output_object = previous;
                 let be = result?;
                 let cname = alias.clone().unwrap_or_else(|| match expr {
-                    Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),
+                    Expr::CompoundIdent(p) if !crate::expr::is_property(&be.sql) => p.last().cloned().unwrap_or_default(),
                     Expr::Ident(s) => s.clone(),
                     _ => String::new(),
                 });

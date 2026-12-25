@@ -1980,6 +1980,77 @@ fn a_node_has_the_bytes_and_the_errors_of_the_server() {
 }
 
 #[test]
+fn geometry_and_geography_have_the_bytes_and_the_errors_of_the_server() {
+    let mut s = session();
+    assert_eq!(run(&mut s, "SELECT CAST('POINT(1 2)' AS geometry), CAST('POINT(1 2)' AS geography), CAST('LINESTRING(0 0,1 1)' AS geometry)"),
+        "0x00000000010C000000000000F03F0000000000000040 0xE6100000010C0000000000000040000000000000F03F \
+         0x00000000011400000000000000000000000000000000000000000000F03F000000000000F03F");
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('point( 0.00001 1.50 null 7)').ToString() SELECT geometry::Parse('POINT(1 2 3 4)').STAsText()"),
+        "POINT (1E-05 1.5 NULL 7);POINT (1 2)");
+    for text in ["", " ", "x", "POINT(1,2)", "POINT(1 2", "POINT EMPTYx", "LINESTRING(1 1)", "POLYGON(())", "POLYGON((0 0,1 1,2 2))", "TRIANGLE((0 0,1 0,1 1,0 0))"] {
+        for ty in ["geometry", "geography"] {
+            assert_eq!(run(&mut s, &format!("SELECT CAST('{text}' AS {ty}) SELECT 1")), "E6522.1;1", "{ty} {text}");
+            assert_eq!(run(&mut s, &format!("SELECT TRY_CAST('{text}' AS {ty})")), "NULL", "{ty} {text}");
+        }
+    }
+    assert_eq!(run(&mut s, "SELECT CAST('POINT(1 91)' AS geography)"), "E6522.1");
+    run(&mut s, "CREATE TABLE t(id int PRIMARY KEY, g geometry) INSERT t VALUES(1,'POINT(1 2)'),(2,NULL),(3,'LINESTRING(0 0,1 1)')");
+    assert_eq!(run(&mut s, "BEGIN TRAN INSERT t VALUES(4,'POINT(1)') SELECT @@TRANCOUNT, COUNT(*) FROM t ROLLBACK"), "E6522.1;1 3");
+    // An invalid figure is a value, and its measures are errors.
+    assert_eq!(run(&mut s, "DECLARE @g geometry='POLYGON((0 0,1 1,0 1,1 0,0 0))' SELECT @g.STIsValid(), @g.STSrid, @g.IsValidDetailed()"),
+        "0 0 24404: Not valid because polygon ring (1) intersects itself or some other ring.");
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('POLYGON((0 0,1 1,0 1,1 0,0 0))').STArea()"), "E6522.1");
+    assert_eq!(run(&mut s, "DECLARE @g geometry='POLYGON((0 0,4 0,4 4,2 0,0 4,0 0))' SELECT @g.STIsValid()"), "0");
+    for (sql, error) in [
+        ("SELECT id FROM t ORDER BY g", "E249.1"), ("SELECT COUNT(*) FROM t GROUP BY g", "E249.1"), ("SELECT DISTINCT g FROM t", "E421.1"),
+        ("SELECT g FROM t UNION SELECT g FROM t", "E5335.1"), ("SELECT id FROM t WHERE g='POINT(1 2)'", "E403.1"), ("CREATE INDEX i ON t(g)", "E1978.1"),
+        ("CREATE STATISTICS i ON t(g)", "E1978.1"), ("SELECT COUNT(DISTINCT g) FROM t", "E8117.2"), ("SELECT g FROM t FOR XML AUTO", "E6865.1"),
+        ("SELECT g FROM t FOR JSON AUTO", "E13604.1"), ("SELECT g.stx FROM t", "E6592.3"), ("SELECT g.STLength(1) FROM t", "E174.1"),
+        ("SELECT g.Foo() FROM t", "E6506.10"), ("CREATE SPATIAL INDEX i ON t(id)", "E12002.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+}
+
+#[test]
+fn spatial_methods_return_the_values_of_the_server() {
+    let mut s = session();
+    let two = "DECLARE @a geometry='POLYGON((0 0,4 0,4 4,0 4,0 0))', @b geometry='POLYGON((2 2,6 2,6 6,2 6,2 2))' ";
+    assert_eq!(run(&mut s, &format!("{two}SELECT @a.STIntersects(@b), @a.STTouches(@b), @a.STOverlaps(@b), @a.STArea(), @a.STDistance('POINT(7 8)')")), "1 0 1 16 5");
+    assert_eq!(run(&mut s, &format!("{two}SELECT @a.STUnion(@b).ToString()")), "POLYGON ((0 0, 4 0, 4 2, 6 2, 6 6, 2 6, 2 4, 0 4, 0 0))");
+    // Areas that touch in a point stay apart, and an area takes in its points.
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('POLYGON((2 2,6 2,6 6,2 6,2 2))').STUnion('POLYGON((1 1,2 1,2 2,1 2,1 1))').ToString()"),
+        "MULTIPOLYGON (((2 2, 6 2, 6 6, 2 6, 2 2)), ((1 1, 2 1, 2 2, 1 2, 1 1)))");
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('POINT(1 1)').STUnion('POLYGON((0 0,4 0,4 4,0 4,0 0))').ToString()"), "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))");
+    assert_eq!(run(&mut s, "SELECT geography::Parse('POINT(1 1)').STUnion('POLYGON((2 2,6 2,6 6,2 6,2 2))').ToString()"),
+        "GEOMETRYCOLLECTION (POINT (1 1), POLYGON ((2 6, 2 2, 6 2, 6 6, 2 6)))");
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('LINESTRING(0 0,4 4)').STCrosses('MULTIPOINT((1 1),(9 9))')"), "0");
+    assert_eq!(run(&mut s, "SELECT geometry::Parse('CIRCULARSTRING(0 0,1 1,2 0)').STConvexHull().ToString()"),
+        "CURVEPOLYGON (COMPOUNDCURVE (CIRCULARSTRING (2 0, 1 1, 0 0), (0 0, 2 0)))");
+    // The server gives 156899.5679650511 meters.
+    assert_eq!(run(&mut s, "SELECT ROUND(geography::Parse('LINESTRING(0 0,1 1)').STLength(), 2)"), "156899.57");
+    assert_eq!(run(&mut s, "SELECT authority_name, unit_of_measure FROM sys.spatial_reference_systems WHERE spatial_reference_id=4326 SELECT COUNT(*) FROM sys.spatial_reference_systems"), "EPSG metre;393");
+}
+
+#[test]
+fn set_changes_the_reference_system_of_a_spatial_value() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE t(id int PRIMARY KEY, g geometry) INSERT t VALUES(1,'POINT(1 2)'),(2,NULL),(3,'POINT(3 3)')");
+    assert_eq!(run(&mut s, "DECLARE @g geometry='POINT(1 2)' SET @g.STSrid='4322' SET @g.STSrid+=1 SELECT @g.STSrid, @g.ToString()"), "4323 POINT (1 2)");
+    assert_eq!(run(&mut s, "UPDATE t SET g.STSrid=4326 WHERE id<>2 SELECT id, g.STSrid FROM t ORDER BY id"), "1 4326;2 NULL;3 4326");
+    assert_eq!(run(&mut s, "UPDATE x SET g.STSrid=id FROM t x WHERE id=1 SELECT g.STSrid FROM t WHERE id=1"), "1");
+    for (sql, error) in [
+        ("UPDATE t SET g.STSrid=1", "E5302.1"), ("UPDATE t SET g.STSrid=NULL WHERE id=1", "E6522.1"), ("UPDATE t SET g.STX=1", "E6595.1"),
+        ("UPDATE t SET g.stsrid=1", "E6592.3"), ("UPDATE t SET id.STSrid=1", "E4104.1"), ("UPDATE t SET g.STSrid=1, g=NULL", "E264.1"),
+        ("DECLARE @g geometry SET @g.STSrid=1", "E5302.1"), ("DECLARE @i int SET @i.STSrid=1", "E258.1"),
+        ("DECLARE @g geometry='POINT(1 2)' SET @g.ToString()", "E6201.1"),
+    ] {
+        assert_eq!(run(&mut s, sql), error, "{sql}");
+    }
+    assert_eq!(run(&mut s, "DECLARE @g geometry='POINT(1 2)' SET @g.STSrid=-5 SELECT @g.STSrid"), "E6522.1;0");
+}
+
+#[test]
 fn a_write_does_not_compute_a_column_that_nothing_reads() {
     let mut s = session();
     run(&mut s, "CREATE TABLE q(i int, d AS 10/i)");

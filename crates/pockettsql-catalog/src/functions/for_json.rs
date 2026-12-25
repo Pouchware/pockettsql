@@ -9,6 +9,9 @@ use std::collections::HashSet;
 pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), SqlError> {
     let mut schema = Row::default();
     for col in columns {
+        if !auto && col.name.is_empty() {
+            return Err(unnamed_column());
+        }
         if matches!(
             col.sql_type,
             SqlType::Geography | SqlType::Geometry
@@ -17,14 +20,11 @@ pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), Sql
                 13604,
                 16,
                 1,
-                "FOR JSON cannot serialize CLR objects.",
+                "FOR JSON cannot serialize CLR objects. Cast CLR types explicitly into one of the supported types in FOR JSON queries.",
             ));
         }
         if auto {
             continue;
-        }
-        if col.name.is_empty() {
-            return Err(unnamed_column());
         }
         if col.name.split('.').any(str::is_empty) {
             return Err(SqlError::new(

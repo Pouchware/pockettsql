@@ -75,6 +75,12 @@ static SPT_VALUES: LazyLock<Vec<SptValue>> = LazyLock::new(|| {
     listed.chain((0..2048).map(|n| ("P", n, Some(n / 8 + 1), Some(1 << (n % 8)), Some(0), None))).collect()
 });
 
+/// id, authority, id of the authority, unit, meters in a unit, and text.
+static REFERENCE_SYSTEMS: LazyLock<Vec<[&'static str; 6]>> = LazyLock::new(|| {
+    include_str!("../schema/spatial_reference_systems.txt").lines()
+        .filter_map(|line| line.splitn(6, '|').collect::<Vec<_>>().try_into().ok()).collect()
+});
+
 const DBO: i64 = 1;
 const INFORMATION_SCHEMA: i64 = 3;
 const SYS: i64 = 4;
@@ -106,6 +112,7 @@ pub(super) fn register(conn: &Connection) -> Result<()> {
     conn.create_module(c"tsql_system_objects", &MODULE, Some(Kind::Objects))?;
     conn.create_module(c"tsql_system_columns", &MODULE, Some(Kind::Columns))?;
     conn.create_module(c"tsql_spt_values", &MODULE, Some(Kind::SptValues))?;
+    conn.create_module(c"tsql_spatial_reference_systems", &MODULE, Some(Kind::ReferenceSystems))?;
     // (schema, name, type or NULL)
     reg_det(conn, "tsql_system_object_id", 3, |ctx| {
         let text = |i| match ctx.get_raw(i) {
@@ -136,6 +143,7 @@ enum Kind {
     Objects,
     Columns,
     SptValues,
+    ReferenceSystems,
 }
 
 #[repr(C)]
@@ -164,13 +172,15 @@ unsafe impl VTab for Listing {
                 system_type_id INTEGER, user_type_id INTEGER, max_length INTEGER, precision INTEGER, scale INTEGER,
                 collation_name TEXT, is_nullable INTEGER, is_ansi_padded INTEGER, is_identity INTEGER, is_computed INTEGER)",
             Kind::SptValues => c"CREATE TABLE x(type TEXT, number INTEGER, low INTEGER, high INTEGER, status INTEGER, name TEXT)",
+            Kind::ReferenceSystems => c"CREATE TABLE x(spatial_reference_id INTEGER, authority_name TEXT,
+                authorized_spatial_reference_id INTEGER, unit_of_measure TEXT, unit_conversion_factor REAL, well_known_text TEXT)",
         };
         Ok((Cow::Borrowed(shape), Self { base: ffi::sqlite3_vtab::default(), kind }))
     }
 
     /// Only the lookup of one object by its id is faster than a scan.
     fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
-        let by_id = self.kind != Kind::SptValues;
+        let by_id = matches!(self.kind, Kind::Objects | Kind::Columns);
         let found = info.constraints().position(|constraint| by_id && constraint.is_usable() && constraint.column() == 0
             && constraint.operator() == IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ);
         if let Some(at) = found {
@@ -181,6 +191,7 @@ unsafe impl VTab for Listing {
             (Some(_), Kind::Columns) => 8,
             (Some(_), _) => 1,
             (None, Kind::Columns) => 12_000,
+            (None, Kind::ReferenceSystems) => 400,
             (None, _) => 2_600,
         };
         info.set_estimated_cost(rows as f64);
@@ -218,7 +229,11 @@ impl ListingCursor {
 unsafe impl VTabCursor for ListingCursor {
     fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
         (self.at, self.column, self.row) = (0, 0, 1);
-        self.end = if self.kind == Kind::SptValues { SPT_VALUES.len() } else { SYSTEM.objects.len() };
+        self.end = match self.kind {
+            Kind::SptValues => SPT_VALUES.len(),
+            Kind::ReferenceSystems => REFERENCE_SYSTEMS.len(),
+            Kind::Objects | Kind::Columns => SYSTEM.objects.len(),
+        };
         if idx_num == 1 {
             // SQLite checks the condition again, so any other type can scan.
             match args.iter().next() {
@@ -250,6 +265,14 @@ unsafe impl VTabCursor for ListingCursor {
     }
 
     fn column(&self, ctx: &mut Context, column: c_int) -> Result<()> {
+        if self.kind == Kind::ReferenceSystems {
+            let text = REFERENCE_SYSTEMS[self.at][column as usize];
+            return match column {
+                0 | 2 => ctx.set_result(number(text)),
+                4 => ctx.set_result(text.parse::<f64>().unwrap_or(1.0)),
+                _ => ctx.set_result(text),
+            };
+        }
         if self.kind == Kind::SptValues {
             let (kind, number, low, high, status, name) = &SPT_VALUES[self.at];
             return match column {

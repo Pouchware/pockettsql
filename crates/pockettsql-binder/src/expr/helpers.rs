@@ -1,4 +1,5 @@
 use pockettsql_types::collation::Name;
+use pockettsql_types::spatial::{is_geography, methods};
 use super::*;
 
 pub(super) fn is_known_type_method(up: &str) -> bool {
@@ -169,220 +170,17 @@ pub(super) fn lower_method_call(
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);
     }
+    if let Some(geography) = is_geography(&target_be.sql_type) {
+        return lower_spatial_method(geography, target_be, method, arg_be);
+    }
     if target_be.sql_type == SqlType::HierarchyId {
         node_arguments(method, &mut arg_be)?;
     }
 
     match m_up.as_str() {
-        "TOSTRING" => {
-            let (fn_name, length) = if matches!(target_be.sql_type, SqlType::Geometry | SqlType::Geography) {
-                ("tsql_spatial_as_text", None)
-            } else {
-                ("tsql_hid_to_string", Some(4000))
-            };
-            Ok(BoundExpr {
-                sql: format!("{fn_name}({})", target_be.sql),
-                sql_type: SqlType::NVarChar(length),
-                nullable: true,
-            })
-        }
-        "STDISTANCE" if !arg_be.is_empty() => {
-            let is_geog = i32::from(matches!(target_be.sql_type, SqlType::Geography));
-            Ok(BoundExpr {
-                sql: format!(
-                    "tsql_spatial_distance({}, {}, {is_geog})",
-                    target_be.sql, arg_be[0].sql
-                ),
-                sql_type: SqlType::Float,
-                nullable: true,
-            })
-        }
-        "STLENGTH" => {
-            let is_geog = i32::from(matches!(target_be.sql_type, SqlType::Geography));
-            Ok(BoundExpr {
-                sql: format!("tsql_spatial_length({}, {is_geog})", target_be.sql),
-                sql_type: SqlType::Float,
-                nullable: true,
-            })
-        }
-        "STAREA" => {
-            let is_geog = i32::from(matches!(target_be.sql_type, SqlType::Geography));
-            Ok(BoundExpr {
-                sql: format!("tsql_spatial_area({}, {is_geog})", target_be.sql),
-                sql_type: SqlType::Float,
-                nullable: true,
-            })
-        }
-        "STCONTAINS" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_contains({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STINTERSECTS" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_intersects({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STWITHIN" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_within({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STBUFFER" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_buffer({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STCENTROID" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_centroid({})", target_be.sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STENVELOPE" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_envelope({})", target_be.sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STDIMENSION" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_dimension({})", target_be.sql),
-            sql_type: SqlType::Int,
-            nullable: true,
-        }),
-        "STGEOMETRYTYPE" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_type({})", target_be.sql),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        }),
-        "STISEMPTY" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_is_empty({})", target_be.sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STISVALID" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_is_valid({})", target_be.sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STSRID" => {
-            let def_srid = if matches!(target_be.sql_type, SqlType::Geography) {
-                4326
-            } else {
-                0
-            };
-            Ok(BoundExpr {
-                sql: format!("tsql_spatial_srid({}, {def_srid})", target_be.sql),
-                sql_type: SqlType::Int,
-                nullable: true,
-            })
-        }
-        "STX" | "LONG" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_x({})", target_be.sql),
-            sql_type: SqlType::Float,
-            nullable: true,
-        }),
-        "STY" | "LAT" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_y({})", target_be.sql),
-            sql_type: SqlType::Float,
-            nullable: true,
-        }),
-        "STNUMPOINTS" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_num_points({})", target_be.sql),
-            sql_type: SqlType::Int,
-            nullable: true,
-        }),
-        "STPOINTN" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_point_n({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STASTEXT" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_as_text({})", target_be.sql),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        }),
-        "STASBINARY" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_as_binary({})", target_be.sql),
-            sql_type: SqlType::VarBinary(None),
-            nullable: true,
-        }),
-        "STINTERSECTION" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_intersection({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STUNION" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_union({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STDIFFERENCE" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_difference({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STSYMDIFFERENCE" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_symdifference({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STEQUALS" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_equals({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: target_be.nullable || arg_be[0].nullable,
-        }),
-        "STDISJOINT" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_disjoint({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: target_be.nullable || arg_be[0].nullable,
-        }),
-        "STTOUCHES" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_touches({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: target_be.nullable || arg_be[0].nullable,
-        }),
-        "STCROSSES" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_crosses({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: target_be.nullable || arg_be[0].nullable,
-        }),
-        "STOVERLAPS" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_overlaps({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: SqlType::Bit,
-            nullable: target_be.nullable || arg_be[0].nullable,
-        }),
-        "STNUMGEOMETRIES" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_num_geometries({})", target_be.sql),
-            sql_type: SqlType::Int,
-            nullable: true,
-        }),
-        "STGEOMETRYN" if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: format!("tsql_spatial_geometry_n({}, {})", target_be.sql, arg_be[0].sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STSTARTPOINT" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_start_point({})", target_be.sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STENDPOINT" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_end_point({})", target_be.sql),
-            sql_type: target_be.sql_type.clone(),
-            nullable: true,
-        }),
-        "STISCLOSED" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_is_closed({})", target_be.sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STISSIMPLE" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_is_simple({})", target_be.sql),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        }),
-        "STEXTERIORRING" => Ok(BoundExpr {
-            sql: format!("tsql_spatial_exterior_ring({})", target_be.sql),
-            sql_type: target_be.sql_type.clone(),
+        "TOSTRING" => Ok(BoundExpr {
+            sql: format!("tsql_hid_to_string({})", target_be.sql),
+            sql_type: SqlType::NVarChar(Some(4000)),
             nullable: true,
         }),
         "GETLEVEL" => Ok(BoundExpr {
@@ -420,26 +218,80 @@ pub(super) fn lower_method_call(
     }
 }
 
-/// Check a method of `hierarchyid` and give its arguments their types.
-/// A node has methods only.
-pub(super) fn check_property(ty: &SqlType, name: &str) -> Result<(), SqlError> {
-    if *ty != SqlType::HierarchyId {
-        return Ok(());
+/// A property of a CLR type. Its name is case-sensitive, and a node has none.
+pub(super) fn lower_property(target: BoundExpr, name: &str) -> Result<BoundExpr, SqlError> {
+    let geography = is_geography(&target.sql_type);
+    match geography.and_then(|geography| methods::find(geography, name, true)) {
+        Some(property) => Ok(BoundExpr {
+            sql: format!("tsql_spatial({}, '{name}', {})", u8::from(geography == Some(true)), target.sql),
+            sql_type: property.result.clone(),
+            nullable: true,
+        }),
+        None => Err(no_property(&target.sql_type, name)),
     }
-    Err(SqlError::new(6592, 16, 3, format!(
-        "Could not find property or field '{name}' for type 'Microsoft.SqlServer.Types.SqlHierarchyId' in assembly 'Microsoft.SqlServer.Types'.")))
 }
 
-fn node_arguments(method: &str, args: &mut [BoundExpr]) -> Result<(), SqlError> {
-    // The names of methods are case-sensitive.
-    let types: &[SqlType] = match method {
-        "ToString" | "GetLevel" => &[],
-        "GetAncestor" => &[SqlType::Int],
-        "IsDescendantOf" => &[SqlType::HierarchyId],
-        "GetDescendant" | "GetReparentedValue" => &[SqlType::HierarchyId, SqlType::HierarchyId],
-        _ => return Err(SqlError::new(6506, 16, 10, format!(
-            "Could not find method '{method}' for type 'Microsoft.SqlServer.Types.SqlHierarchyId' in assembly 'Microsoft.SqlServer.Types'"))),
+/// `SET value.property = x` and `SET value.method(…)`: the new value.
+pub(super) fn lower_mutation(args: &[FunctionArg], mut types: Vec<SqlType>, mut sqls: Vec<String>) -> Result<BoundExpr, SqlError> {
+    let [FunctionArg::Expr(target), FunctionArg::Expr(Expr::String { value: name, .. }), ..] = args else {
+        return Err(SqlError::internal("The property of a SET clause is missing."));
     };
+    let ty = types[0].clone();
+    if !ty.is_clr() {
+        return Err(SqlError::new(258, 15, 1, format!("Cannot call methods on {}.", ty.sql_server_name())));
+    }
+    let class = clr_class(&ty);
+    let geography = is_geography(&ty);
+    let (Some(given), Some(sql)) = (types.get_mut(2), sqls.get_mut(2)) else {
+        if geography.is_none_or(|geography| methods::find(geography, name, false).is_none()) {
+            return Err(no_method(&ty, name));
+        }
+        return Err(SqlError::new(6201, 16, 1, format!(
+            "Method \"{name}\" of type \"Microsoft.SqlServer.Types.{class}\" in assembly \"Microsoft.SqlServer.Types\" is not marked as a mutator. Only mutators can be used to update the value of a CLR type.")));
+    };
+    let Some(geography) = geography.filter(|geography| methods::find(*geography, name, true).is_some()) else {
+        return Err(no_property(&ty, name));
+    };
+    if name != "STSrid" {
+        return Err(SqlError::new(6595, 16, 1, format!(
+            "Could not assign to property '{name}' for type 'Microsoft.SqlServer.Types.{class}' in assembly 'Microsoft.SqlServer.Types' because it is read only.")));
+    }
+    if !matches!(given, SqlType::Int | SqlType::Null) {
+        given.validate_assignment_pair(&SqlType::Int)?;
+        *sql = convert_sql(std::mem::take(sql), given, &SqlType::Int);
+    }
+    let shown = match target {
+        Expr::Ident(name) => name.clone(),
+        Expr::Var(name) => format!("@{}", name.trim_start_matches('@')),
+        _ => String::new(),
+    };
+    Ok(BoundExpr {
+        sql: format!("tsql_spatial_set_srid({}, {}, {}, '{}')", u8::from(geography), sqls[0], sqls[2], shown.replace('\'', "''")),
+        sql_type: ty,
+        nullable: true,
+    })
+}
+
+fn no_property(ty: &SqlType, name: &str) -> SqlError {
+    SqlError::new(6592, 16, 3, format!(
+        "Could not find property or field '{name}' for type 'Microsoft.SqlServer.Types.{}' in assembly 'Microsoft.SqlServer.Types'.", clr_class(ty)))
+}
+
+fn clr_class(ty: &SqlType) -> &'static str {
+    match ty {
+        SqlType::Geometry => "SqlGeometry",
+        SqlType::Geography => "SqlGeography",
+        _ => "SqlHierarchyId",
+    }
+}
+
+fn no_method(ty: &SqlType, method: &str) -> SqlError {
+    SqlError::new(6506, 16, 10, format!(
+        "Could not find method '{method}' for type 'Microsoft.SqlServer.Types.{}' in assembly 'Microsoft.SqlServer.Types'", clr_class(ty)))
+}
+
+/// Give the arguments of a method their types.
+fn typed_arguments<'t>(method: &str, args: &mut [BoundExpr], types: impl ExactSizeIterator<Item = &'t SqlType>) -> Result<(), SqlError> {
     if args.len() != types.len() {
         return Err(SqlError::new(174, 15, 1, format!("The {method} function requires {} argument(s).", types.len())));
     }
@@ -453,12 +305,49 @@ fn node_arguments(method: &str, args: &mut [BoundExpr]) -> Result<(), SqlError> 
     Ok(())
 }
 
-const SPATIAL_METHODS: &[&str] = &[
-    "STGeomFromText", "STPointFromText", "STLineFromText", "STPolyFromText", "STMPointFromText", "STMLineFromText",
-    "STMPolyFromText", "STGeomCollFromText", "STGeomFromWKB", "STPointFromWKB", "STLineFromWKB", "STPolyFromWKB",
-    "STMPointFromWKB", "STMLineFromWKB", "STMPolyFromWKB", "STGeomCollFromWKB", "GeomFromGml", "Parse", "Point",
-    "UnionAggregate", "EnvelopeAggregate", "CollectionAggregate", "ConvexHullAggregate",
-];
+fn joined(args: &[BoundExpr]) -> String {
+    args.iter().map(|arg| format!(", {}", arg.sql)).collect()
+}
+
+fn lower_spatial_method(geography: bool, target: BoundExpr, name: &str, mut args: Vec<BoundExpr>) -> Result<BoundExpr, SqlError> {
+    // The value itself has the type of the arguments and results without one.
+    let own = |ty: &'static SqlType| if *ty == SqlType::Null { target.sql_type.clone() } else { ty.clone() };
+    let method = methods::find(geography, name, false).ok_or_else(|| no_method(&target.sql_type, name))?;
+    let types: Vec<SqlType> = method.arguments.iter().map(own).collect();
+    typed_arguments(name, &mut args, types.iter())?;
+    Ok(BoundExpr {
+        sql: format!("tsql_spatial({}, '{name}', {}{})", u8::from(geography), target.sql, joined(&args)),
+        sql_type: own(&method.result),
+        nullable: true,
+    })
+}
+
+/// Check a method of `hierarchyid` and give its arguments their types.
+fn node_arguments(method: &str, args: &mut [BoundExpr]) -> Result<(), SqlError> {
+    // The names of methods are case-sensitive.
+    let types: &[SqlType] = match method {
+        "ToString" | "GetLevel" => &[],
+        "GetAncestor" => &[SqlType::Int],
+        "IsDescendantOf" => &[SqlType::HierarchyId],
+        "GetDescendant" | "GetReparentedValue" => &[SqlType::HierarchyId, SqlType::HierarchyId],
+        _ => return Err(no_method(&SqlType::HierarchyId, method)),
+    };
+    typed_arguments(method, args, types.iter())
+}
+
+/// The types of the arguments of a static method.
+fn static_arguments(ty: &SqlType, method: &str) -> Option<Vec<SqlType>> {
+    let text = SqlType::NVarChar(None);
+    Some(match (ty, method) {
+        (SqlType::HierarchyId, "GetRoot") => Vec::new(),
+        (_, "Parse") => vec![text],
+        (SqlType::HierarchyId, _) => return None,
+        (_, "Point") => vec![SqlType::Float, SqlType::Float, SqlType::Int],
+        (_, "GeomFromGml") => vec![SqlType::Xml, SqlType::Int],
+        _ if methods::Aggregate::from_name(method).is_some() => vec![ty.clone()],
+        _ => vec![if methods::constructor(method)?.1 { SqlType::VarBinary(None) } else { text }, SqlType::Int],
+    })
+}
 
 pub(super) fn lower_static_method_call(
     type_name: &str,
@@ -467,89 +356,33 @@ pub(super) fn lower_static_method_call(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
-    let t_up = type_name.to_ascii_uppercase();
-    let m_up = method.to_ascii_uppercase();
-    let class = match t_up.as_str() {
-        "GEOMETRY" => Some(("SqlGeometry", SqlType::Geometry)),
-        "GEOGRAPHY" => Some(("SqlGeography", SqlType::Geography)),
-        "HIERARCHYID" => Some(("SqlHierarchyId", SqlType::HierarchyId)),
-        _ => None,
+    let ty = match type_name.to_ascii_uppercase().as_str() {
+        "GEOMETRY" => SqlType::Geometry,
+        "GEOGRAPHY" => SqlType::Geography,
+        "HIERARCHYID" => SqlType::HierarchyId,
+        _ => return Err(SqlError::invalid_syntax(format!("Unsupported static method '{type_name}::{method}'."))),
     };
-    if let Some((class, ty)) = class {
-        if method == "Null" {
-            return Ok(BoundExpr { sql: "NULL".into(), sql_type: ty, nullable: true });
-        }
-        let known: &[&str] = if class == "SqlHierarchyId" { &["GetRoot", "Parse"] } else { SPATIAL_METHODS };
-        // The names of methods are case-sensitive.
-        if !known.contains(&method) {
-            return Err(SqlError::new(6506, 16, 10, format!(
-                "Could not find method '{method}' for type 'Microsoft.SqlServer.Types.{class}' in assembly 'Microsoft.SqlServer.Types'")));
-        }
+    if method == "Null" {
+        return Ok(BoundExpr { sql: "NULL".into(), sql_type: ty, nullable: true });
     }
+    // The names of methods are case-sensitive.
+    let types = static_arguments(&ty, method).ok_or_else(|| no_method(&ty, method))?;
     let mut arg_be = Vec::with_capacity(args.len());
     for a in args {
         arg_be.push(lower_expr(a, ctx, scope)?);
     }
-    if t_up == "HIERARCHYID" {
-        let count = usize::from(method == "Parse");
-        if arg_be.len() != count {
-            return Err(SqlError::new(174, 15, 1, format!("The {method} function requires {count} argument(s).")));
-        }
+    if method == "Parse" && let [text] = arg_be.as_slice() {
+        return Ok(BoundExpr { sql: convert_sql(text.sql.clone(), &text.sql_type.implicit_text_input(), &ty), sql_type: ty, nullable: true });
     }
-
-    match (t_up.as_str(), m_up.as_str()) {
-        ("HIERARCHYID", "GETROOT") => Ok(BoundExpr {
-            sql: "tsql_hid_root()".into(),
-            sql_type: SqlType::HierarchyId,
-            nullable: false,
-        }),
-        ("HIERARCHYID", "PARSE") if !arg_be.is_empty() => Ok(BoundExpr {
-            sql: convert_sql(arg_be[0].sql.clone(), &arg_be[0].sql_type.implicit_text_input(), &SqlType::HierarchyId),
-            sql_type: SqlType::HierarchyId,
-            nullable: arg_be[0].nullable,
-        }),
-        (
-            "GEOMETRY",
-            "STGEOMFROMTEXT" | "PARSE" | "STPOINTFROMTEXT" | "STLINEFROMTEXT" | "STPOLYFROMTEXT"
-            | "STMPOINTFROMTEXT" | "STMLINEFROMTEXT" | "STMPOLYFROMTEXT" | "STGEOMCOLLFROMTEXT",
-        ) if !arg_be.is_empty() => {
-            let srid_sql = arg_be.get(1).map(|x| x.sql.as_str()).unwrap_or("0");
-            Ok(BoundExpr {
-                sql: format!("tsql_geom_from_text({}, {srid_sql})", arg_be[0].sql),
-                sql_type: SqlType::Geometry,
-                nullable: arg_be[0].nullable,
-            })
-        }
-        (
-            "GEOGRAPHY",
-            "STGEOMFROMTEXT" | "PARSE" | "STPOINTFROMTEXT" | "STLINEFROMTEXT" | "STPOLYFROMTEXT"
-            | "STMPOINTFROMTEXT" | "STMLINEFROMTEXT" | "STMPOLYFROMTEXT" | "STGEOMCOLLFROMTEXT",
-        ) if !arg_be.is_empty() => {
-            let srid_sql = arg_be.get(1).map(|x| x.sql.as_str()).unwrap_or("4326");
-            Ok(BoundExpr {
-                sql: format!("tsql_geog_from_text({}, {srid_sql})", arg_be[0].sql),
-                sql_type: SqlType::Geography,
-                nullable: arg_be[0].nullable,
-            })
-        }
-        ("GEOMETRY", "POINT") if arg_be.len() >= 3 => Ok(BoundExpr {
-            sql: format!(
-                "tsql_geom_point({}, {}, {})",
-                arg_be[0].sql, arg_be[1].sql, arg_be[2].sql
-            ),
-            sql_type: SqlType::Geometry,
-            nullable: false,
-        }),
-        ("GEOGRAPHY", "POINT") if arg_be.len() >= 3 => Ok(BoundExpr {
-            sql: format!(
-                "tsql_geog_point({}, {}, {})",
-                arg_be[0].sql, arg_be[1].sql, arg_be[2].sql
-            ),
-            sql_type: SqlType::Geography,
-            nullable: false,
-        }),
-        _ => Err(SqlError::invalid_syntax(format!("Unsupported static method '{type_name}::{method}'."))),
-    }
+    typed_arguments(method, &mut arg_be, types.iter())?;
+    let geography = u8::from(ty == SqlType::Geography);
+    let sql = if ty == SqlType::HierarchyId {
+        "tsql_hid_root()".into()
+    } else {
+        let function = if methods::Aggregate::from_name(method).is_some() { "tsql_spatial_aggregate" } else { "tsql_spatial_new" };
+        format!("{function}({geography}, '{method}'{})", joined(&arg_be))
+    };
+    Ok(BoundExpr { sql, sql_type: ty.clone(), nullable: ty != SqlType::HierarchyId })
 }
 
 pub(super) fn lower_fulltext_predicate(

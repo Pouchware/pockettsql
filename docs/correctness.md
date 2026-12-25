@@ -5593,7 +5593,7 @@ Measured on SQL Server 2022 (16.0), on 2026-12-24:
 - `geometry`, `geography` and `hierarchyid` are in the table of type pairs too (207 more pairs for each operation). They
   have no operators: 403, also with NULL. `hierarchyid` compares with character and binary values. A conversion to or
   from another type is 529 if it is explicit, and 206 or 257 if it is not. A client gets a `hierarchyid` with its CLR
-  type, and `geometry` and `geography` as text (known difference).
+  type, and so for `geometry` and `geography`.
 - `CREATE TYPE … FROM` refuses `sysname`, `rowversion`, the CLR types and other alias types with 222, and `xml` with
   15226. The name of a type has at most a schema: 117. 218 and 222 roll back the transaction.
 - The options of `CREATE TABLE` are after `ON`, `TEXTIMAGE_ON` and `FILESTREAM_ON`. `WITH (…) ON …` is 156, and an
@@ -5674,8 +5674,7 @@ depends on the order of the additions (1); an error that the server reports twic
   removes it.
 - `STRING_ESCAPE` with an unknown type gives 13622, or 8116 if the type is NULL. It gave NULL.
 
-Known differences: `CAST` and `INSERT` accept a text that is not a valid `geometry` or `geography`, where
-SQL Server gives 6522. JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
+Known differences: JSON errors do not name the unexpected character. `ROUND` of a decimal that overflows has state 8
 and not 2.
 
 ## Constants of a statement
@@ -6134,6 +6133,41 @@ More than 1,800 recorded answers cover the conversions, methods and errors:
 Known differences, only for damaged binary values: the list of .NET methods in
 the message can be shorter or longer (`0x50.ToString()`), and
 `GetAncestor` can return a node where the server finds the damage.
+
+## geometry and geography
+
+A value is stored and sent as the bytes of SQL Server (`MS-SSCLRT`), and
+`crates/pockettsql-types/src/spatial` reads and writes them, WKT, WKB and GML.
+More than 4,000 recorded answers cover the conversions, methods and errors:
+
+- An invalid text gives 6522 with state 1 and the .NET message with its list of
+  methods. `TRY_CAST` gives NULL. Earlier versions kept any text.
+- An invalid figure is a value: `STIsValid` is 0, `IsValidDetailed` gives the
+  reason, and most methods give 6522 (24144).
+- The names of methods and properties are case-sensitive: 6506 and 6592.
+- The types have no order: 249 (ORDER BY, GROUP BY, PARTITION BY), 421, 5335,
+  403, 6210 with 8117, 1978, and 1919 for a constraint. FOR XML gives 6865 and
+  FOR JSON 13604.
+- `SET @g.STSrid = 4326` and `UPDATE t SET g.STSrid = 4326` change a value. On
+  NULL they give 5302.
+- `sys.spatial_reference_systems` has the 393 rows of the server.
+- A value that an earlier version stored as text is still read.
+
+Known differences, all of them in computed coordinates and measures:
+
+- The server snaps the coordinates of set operations, centroids and envelopes
+  to an internal grid. A computed point differs by at most 1e-13 of the size
+  of the figure: `STCentroid` of `POLYGON((0 0,4 0,4 4,0 4,0 0))` is
+  `POINT (2.0000000000000071 2.0000000000000071)` there and `POINT (2 2)` here.
+  With this grid a line that only touches the corner of an area can miss it:
+  `LINESTRING(0 4,4 0)` and `POLYGON((1 1,2 1,2 2,1 2,1 1))` have the common
+  point `2 2`, and `STIntersects` is 0 on the server and 1 here.
+- The server approximates lengths, distances and areas on the ellipsoid. The
+  largest difference in the recorded answers is 1.5e-7 of the value:
+  `STDistance` of `POINT(1 2)` and `POINT(4 6)` is 553706.634018756 there and
+  553706.633960462 here, and Vincenty's formula gives 553706.633946.
+- `STBuffer` has other vertices, and a hole that `ReorientObject` turns, the
+  parts of `MakeValid` and the arcs of `STBoundary` can start at another point.
 
 ## Triggers that call each other
 

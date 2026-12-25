@@ -732,13 +732,11 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
         | SqlType::VarChar(_)
         | SqlType::NChar(_)
         | SqlType::NVarChar(_)
-        | SqlType::Geometry
-        | SqlType::Geography
         | SqlType::Json
         | SqlType::Vector(_) => Ok(SqlValue::String(val.to_display_string())),
-        SqlType::HierarchyId => {
+        ty if ty.is_clr() => {
             let source = if matches!(val, SqlValue::Binary(_)) { SqlType::VarBinary(None) } else { SqlType::NVarChar(None) };
-            pockettsql_types::hierarchy::convert(&val, &source, target)
+            pockettsql_types::clr::convert(&val, &source, target)
         }
         SqlType::Xml => {
             use pockettsql_types::xml_text::{Source, canonical};
@@ -820,7 +818,7 @@ pub(super) fn format_resultset_as_xml(
         row.iter().zip(&rs.columns).map(|(value, column)| {
             Ok(match value {
                 SqlValue::Null => None,
-                SqlValue::Binary(bytes) if column.sql_type == SqlType::HierarchyId => Some(pockettsql_types::hierarchy::to_text(bytes)?),
+                SqlValue::Binary(bytes) if column.sql_type.is_clr() => Some(pockettsql_types::clr::to_text(&column.sql_type, bytes)?),
                 SqlValue::Binary(bytes) => Some(pockettsql_catalog::functions::base64_encode_bytes(bytes, false)),
                 _ if column.sql_type.is_datetime() || matches!(column.sql_type,
                     SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) =>

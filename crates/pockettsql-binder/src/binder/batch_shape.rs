@@ -751,6 +751,7 @@ pub fn wire_type(ty: &SqlType, nullable: bool) -> (i32, i32) {
         SqlType::Xml => (241, 8100),
         SqlType::SqlVariant => (98, 8009),
         SqlType::HierarchyId => (240, 892),
+        SqlType::Geometry | SqlType::Geography => (240, i32::MAX),
         SqlType::Text | SqlType::Image => (id, i32::MAX),
         SqlType::NText => (id, i32::MAX - 1),
         _ if length < 0 => (id, 65535),

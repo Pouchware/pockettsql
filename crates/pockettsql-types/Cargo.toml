@@ -12,4 +12,5 @@ include = ["src/**", "Cargo.toml", "README.md"]
 [dependencies]
 chrono = { workspace = true }
 thiserror = { workspace = true }
+roxmltree = { workspace = true }
 uuid = { workspace = true }

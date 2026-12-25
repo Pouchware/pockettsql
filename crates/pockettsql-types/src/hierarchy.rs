@@ -1,7 +1,7 @@
 //! The binary form of `hierarchyid`, which sorts byte by byte in tree order,
 //! and the methods of the type.
 
-use crate::{SqlError, SqlType, SqlValue};
+use crate::{SqlError, SqlType};
 
 /// Number of the first value, the bits that start the code, and the widths of
 /// its groups of value bits. A group ends with a zero, the last two with a one.
@@ -198,7 +198,7 @@ pub(crate) fn clr_error(ty: &str, exception: &str, message: &str, trace: &[&str]
     clr_error_with(ty, exception, message, &trace)
 }
 
-fn clr_error_with(ty: &str, exception: &str, message: &str, trace: &str) -> SqlError {
+pub(crate) fn clr_error_with(ty: &str, exception: &str, message: &str, trace: &str) -> SqlError {
     SqlError::new(6522, 16, 2, format!(
         "A .NET Framework error occurred during execution of user-defined routine or aggregate \"{ty}\": \r\n{exception}: {message}\r\n{exception}: \r\n{trace}."))
 }
@@ -256,46 +256,6 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
         ], "   at SqlHierarchyId::.DeserializeValidate(IntPtr , SqlHierarchyId& , CClrLobContext* )\r\n"));
     }
     Ok(bytes.to_vec())
-}
-
-/// Conversion from or to a CLR type.
-pub fn convert(value: &SqlValue, source: &SqlType, target: &SqlType) -> Result<SqlValue, SqlError> {
-    let bytes = match value {
-        SqlValue::Binary(bytes) if source.is_clr() => bytes.clone(),
-        SqlValue::Binary(bytes) => from_bytes(bytes)?,
-        other => parse(&other.to_display_string())?,
-    };
-    let name = source.sql_server_name();
-    match target {
-        SqlType::VarBinary(Some(n)) | SqlType::Binary(n) if bytes.len() > usize::from(*n) => Err(SqlError::new(9801, 16, 1,
-            format!("Error converting sys.{name} to binary. The result would be truncated."))),
-        SqlType::Binary(n) if bytes.len() < usize::from(*n) => Err(SqlError::new(6207, 16, 1, format!(
-            "Error converting sys.{name} to fixed length binary type. The result would be padded and cannot be converted back."))),
-        ty if ty.is_string() => {
-            let mut text = to_text(&bytes)?;
-            if let SqlType::Char(n) | SqlType::NChar(n) | SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) = target {
-                let (used, width) = (text.encode_utf16().count(), usize::from(*n));
-                if used > width {
-                    return Err(clr_error_with(name, TRUNCATION, &format!(
-                        "Trying to convert return value or output parameter of size {} bytes to a T-SQL type with a smaller size limit of {} bytes.",
-                        used * 2, width * 2),
-                        "   at System.Data.SqlServer.Internal.CXVariantBase.StringToWSTR(String pstrValue, Int64 cbMaxLength, Int32 iOffset, EPadding ePad)\r\n"));
-                }
-                if matches!(target, SqlType::Char(_) | SqlType::NChar(_)) {
-                    text.push_str(&" ".repeat(width - used));
-                }
-            }
-            Ok(SqlValue::String(text))
-        }
-        _ => Ok(SqlValue::Binary(bytes)),
-    }
-}
-
-const TRUNCATION: &str = "System.Data.SqlServer.TruncationException";
-
-/// `TRY_CAST` does not hide a text that is too long for its type.
-pub fn is_truncation(error: &SqlError) -> bool {
-    error.number == 6522 && error.message.contains(TRUNCATION)
 }
 
 pub fn to_text(bytes: &[u8]) -> Result<String, SqlError> {

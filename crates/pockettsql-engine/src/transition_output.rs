@@ -109,7 +109,7 @@ impl TransitionOutput {
                     let bound = lower_expr(expr, &mut ctx, &scope)?;
                     let column = pockettsql_binder::binder::pseudocolumn(expr, &scope).map(|c| c.display_name.clone());
                     let name = alias.clone().or(column).unwrap_or_else(|| match expr {
-                        Expr::CompoundIdent(parts) => parts.last().cloned().unwrap_or_default(),
+                        Expr::CompoundIdent(parts) if !pockettsql_binder::expr::is_property(&bound.sql) => parts.last().cloned().unwrap_or_default(),
                         Expr::Ident(name) => name.clone(),
                         Expr::DollarAction => "$action".into(),
                         _ => String::new(),

@@ -993,7 +993,18 @@ impl<'a> Parser<'a> {
                     self.resolve_target(target, 1);
                     return Ok(Stmt::XmlModifyVar { var: v, dml });
                 }
-                return Err(self.syntax_err(format!("Unsupported variable method '.{m}'.")));
+                let current = Expr::Var(v.clone());
+                let value = if self.check_tok(&TokenKind::LParen) {
+                    self.parse_paren_expr_list()?;
+                    None
+                } else {
+                    let op = self.parse_assign_op()?;
+                    let value = self.parse_expr()?;
+                    let member = Expr::MethodCall { call: false, target: Box::new(current.clone()), method: m.clone(), args: Vec::new() };
+                    Some(Self::assigned_value(op, member, value))
+                };
+                self.resolve_target(target, 1);
+                return Ok(Stmt::SetVar { name: v, value: Self::changed_value(current, m, value) });
             }
             let op = self.parse_assign_op()?;
             if op.is_none() && self.eat_kw("CURSOR") {

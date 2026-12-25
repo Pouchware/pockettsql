@@ -199,7 +199,7 @@ impl SqlType {
 
     /// False for the types without comparison and sorting.
     pub fn is_comparable(&self) -> bool {
-        !matches!(self, SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml)
+        !matches!(self, SqlType::Text | SqlType::NText | SqlType::Image | SqlType::Xml | SqlType::Geometry | SqlType::Geography)
     }
 
     pub fn is_numeric(&self) -> bool {
@@ -398,7 +398,7 @@ impl SqlType {
 
     /// A CLR type, whose values are stored in their binary form.
     pub fn is_clr(&self) -> bool {
-        matches!(self, SqlType::HierarchyId)
+        matches!(self, SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography)
     }
 
     pub fn is_binary(&self) -> bool {

@@ -57,6 +57,13 @@ impl Session {
         let tm = self.resolve_user_table(table)?;
         let key = tm.storage_rowid()?;
         let clean_col = column.replace(['"', '\''], "");
+        if let Some(column) = tm.columns.iter().find(|c| c.name.same_name(&clean_col))
+            && !matches!(column.sql_type, SqlType::Geometry | SqlType::Geography)
+        {
+            return Err(SqlError::new(12002, 16, 1, format!(
+                "The requested spatial index on column '{}' of table '{}' could not be created because the column type is not geometry or geography . Specify a column name that refers to a column with a geometry or geography data type.",
+                column.name, table.display())));
+        }
         let rtree_name = format!(
             "__rtree_{}_{}",
             tm.object_id,
@@ -107,7 +114,7 @@ impl Session {
         let cols_json = clean_col.clone();
         self.conn
             .execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, columns_json) VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, columns_json, kind) VALUES (?1, ?2, ?3, 0, 0, ?4, 4)",
                 params![tm.object_id, next_idx, name, cols_json],
             )
             .map_err(|e| self.map_sqlite_err(e))?;

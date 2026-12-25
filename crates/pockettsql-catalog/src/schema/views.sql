@@ -285,7 +285,7 @@ DROP VIEW IF EXISTS __view_sys_indexes;
 CREATE VIEW __view_sys_indexes AS
 SELECT object_id, name, index_id,
        COALESCE(kind, CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END) AS type,
-       CASE WHEN kind = 3 THEN 'XML' ELSE
+       CASE WHEN kind = 3 THEN 'XML' WHEN kind = 4 THEN 'SPATIAL' ELSE
            CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END
            || CASE WHEN kind IS NULL THEN '' ELSE ' COLUMNSTORE' END END AS type_desc,
        is_unique,
@@ -318,7 +318,7 @@ SELECT object_id, name, index_id AS stats_id,
        has_filter, COALESCE(tsql_filter, filter_definition) AS filter_definition,
        0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
        0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
-FROM __sys_indexes WHERE kind IS NOT 3
+FROM __sys_indexes WHERE kind IS NULL OR kind NOT IN (3, 4)
 UNION ALL
 SELECT object_id, name, stats_id,
        0 AS auto_created, 1 AS user_created, 0 AS no_recompute,
@@ -1367,7 +1367,7 @@ WITH places AS (
     )
     UNION ALL
     SELECT object_id, index_id, filter_definition, partition_scheme, partition_column, kind IS NOT NULL
-    FROM __sys_indexes WHERE kind IS NOT 3
+    FROM __sys_indexes WHERE kind IS NULL OR kind NOT IN (3, 4)
 ),
 numbered AS (
     SELECT object_id, index_id, 1 AS partition_number, tsql_table_rows(object_id, filter_definition) AS rows, columnstore
@@ -2234,13 +2234,19 @@ SELECT 0 AS plan_guide_id, '' AS name, CAST(NULL AS TEXT) AS create_date,
        '' AS scope_batch, '' AS parameters, '' AS hints
 WHERE 0 = 1;
 
+DROP VIEW IF EXISTS __view_sys_spatial_reference_systems;
+CREATE VIEW __view_sys_spatial_reference_systems AS
+SELECT spatial_reference_id, authority_name, authorized_spatial_reference_id, well_known_text, unit_of_measure,
+       unit_conversion_factor
+FROM tsql_spatial_reference_systems;
+
 DROP VIEW IF EXISTS __view_sys_spatial_indexes;
 CREATE VIEW __view_sys_spatial_indexes AS
 SELECT object_id, name, index_id, 4 AS type, 'SPATIAL' AS type_desc,
        0 AS is_unique, 1 AS data_space_id, 2 AS spatial_index_type,
        'GEOMETRY_GRID' AS spatial_index_type_desc, 'GEOMETRY_GRID' AS tessellation_scheme
 FROM __sys_indexes
-WHERE UPPER(COALESCE(filter_definition, '')) = 'SPATIAL' OR LOWER(name) LIKE 'spidx%';
+WHERE kind = 4;
 
 DROP VIEW IF EXISTS __view_sys_spatial_index_tessellations;
 CREATE VIEW __view_sys_spatial_index_tessellations AS
@@ -2249,7 +2255,7 @@ SELECT object_id, index_id, 'GEOMETRY_GRID' AS tessellation_scheme,
        100.0 AS bounding_box_xmax, 100.0 AS bounding_box_ymax,
        16 AS cells_per_object
 FROM __sys_indexes
-WHERE UPPER(COALESCE(filter_definition, '')) = 'SPATIAL' OR LOWER(name) LIKE 'spidx%';
+WHERE kind = 4;
 
 DROP VIEW IF EXISTS __view_sys_xml_indexes;
 CREATE VIEW __view_sys_xml_indexes AS

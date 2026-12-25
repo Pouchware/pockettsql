@@ -484,7 +484,7 @@ pub fn read_tds_type_value(
         },
         0xF0 => match read_plp(buf, pos)? {
             None => Ok(SqlValue::Null),
-            Some(bytes) => pockettsql_types::hierarchy::from_bytes(&bytes).map(SqlValue::Binary),
+            Some(bytes) => pockettsql_types::clr::from_bytes(&wire.sql_type, &bytes),
         },
         0x62 => {
             let total_len = read_u32(buf, pos)? as usize;

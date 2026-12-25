@@ -184,7 +184,7 @@ impl<'a> Parser<'a> {
     /// `UPDATE s.t SET s.t.c = 1` names the target with its schema.
     /// The parts before the column that SET assigns, as in `SET dbo.t.a = 1`.
     /// Returns the whole name when they do not name the target.
-    fn skip_qualifier(&mut self, target: &ObjectName) -> Option<String> {
+    fn skip_qualifier(&mut self, target: &ObjectName) -> Option<Vec<String>> {
         let mut parts = Vec::new();
         let assigned = loop {
             let at = parts.len() * 2;
@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
         let names_target = table.same_name(target.table_name())
             && schema.last().zip(target.schema_name()).is_none_or(|(schema, own)| schema.is_empty() || schema.same_name(own));
         self.pos += qualifier.len() * 2;
-        (!names_target && !target.table_name().starts_with('@')).then(|| parts.join("."))
+        (!names_target && !target.table_name().starts_with('@')).then_some(parts)
     }
 
     pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
@@ -255,7 +255,18 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let unbound = self.skip_qualifier(&target);
-            unbound_column = unbound_column.or(unbound);
+            if let Some([column, _]) = unbound.as_deref() {
+                // No table has the name of a target, so it is a property of a column.
+                let column = column.clone();
+                let property = self.parse_name_part()?;
+                let value = self.parse_column_value(Expr::CompoundIdent(vec![column.clone(), property.clone()]))?;
+                assignments.push((column.clone(), Self::changed_value(Expr::Ident(column), property, Some(value))));
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
+            unbound_column = unbound_column.or(unbound.map(|parts| parts.join(".")));
             // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
             let mut col = self.parse_new_name()?;
             if self.eat_tok(&TokenKind::Dot) {
@@ -649,6 +660,19 @@ impl<'a> Parser<'a> {
 
     /// `SET column.WRITE(value, offset, length)`. The function name cannot be
     /// written in a statement.
+    /// The value after `SET value.property = x`, or after a call of a method.
+    pub(super) fn changed_value(target: Expr, member: String, value: Option<Expr>) -> Expr {
+        let member = Expr::String { value: member, is_unicode: false };
+        Expr::FunctionCall {
+            name: ObjectName { parts: vec![".SET".into()] },
+            distinct: false,
+            args: [target, member].into_iter().chain(value).map(FunctionArg::Expr).collect(),
+            over: None,
+            within_group: None,
+            ignore_nulls: false,
+        }
+    }
+
     fn desugar_col_write(col: &str, value: Expr, offset: Expr, length: Expr) -> Expr {
         Expr::FunctionCall {
             name: ObjectName { parts: vec![".WRITE".into()] },

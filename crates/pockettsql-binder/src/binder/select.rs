@@ -1986,7 +1986,7 @@ fn lower_group_branch(
                             .iter().any(|f| id.same_name(f)) => String::new(),
                         Expr::Ident(id) => id.clone(),
                         Expr::QuotedIdent(id) if ctx.vars.quoted_identifier() => id.clone(),
-                        Expr::CompoundIdent(parts) => {
+                        Expr::CompoundIdent(parts) if !crate::expr::is_property(&be.sql) => {
                             parts.last().cloned().unwrap_or_default()
                         }
                         _ => {
@@ -2077,7 +2077,7 @@ fn lower_group_branch(
     let mut sql = String::from("SELECT ");
     if q.distinct || unique_rows {
         let errors = out_cols.iter()
-            .filter(|c| !c.sql_type.is_comparable() || matches!(c.sql_type, SqlType::Geometry | SqlType::Geography)).map(|c| SqlError::new(421, 16, 1, format!(
+            .filter(|c| !c.sql_type.is_comparable()).map(|c| SqlError::new(421, 16, 1, format!(
             "The {} data type cannot be selected as DISTINCT because it is not comparable.", c.sql_type.sql_server_name())));
         if let Some(error) = errors.reduce(SqlError::followed_by) { return Err(error); }
     }
@@ -2114,7 +2114,7 @@ fn lower_group_branch(
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
-            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.group_key()?.sql);
+            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.group_key("GROUP BY")?.sql);
         }
         groups = gs.join(", ");
         sql.push_str(&format!(" GROUP BY {groups}"));
@@ -2314,6 +2314,10 @@ pub fn for_xml_spec(
     outer: &[Cte],
 ) -> Result<pockettsql_catalog::for_xml::Spec, SqlError> {
     use pockettsql_catalog::for_xml::{Column, Mode, Spec};
+    if columns.iter().any(|column| matches!(column.sql_type, SqlType::Geometry | SqlType::Geography)) {
+        return Err(SqlError::new(6865, 16, 1,
+            "FOR XML does not support CLR types - cast CLR types explicitly into one of the supported types in FOR XML queries."));
+    }
     let mode = match &fx.mode {
         ForXmlMode::Raw(tag) => Mode::Raw(tag.clone().unwrap_or_else(|| "row".into())),
         ForXmlMode::Path(tag) => Mode::Path(tag.clone().unwrap_or_else(|| "row".into())),

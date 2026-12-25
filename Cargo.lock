@@ -1141,6 +1141,7 @@ name = "pockettsql-types"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "roxmltree",
  "thiserror",
  "uuid",
 ]

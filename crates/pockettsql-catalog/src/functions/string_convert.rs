@@ -1038,7 +1038,7 @@ pub(super) fn register_string_and_convert_udfs(
             };
             return match typed_text(target, val, spec, style) {
                 Ok(text) => Ok(Value::Text(text)),
-                Err(e) if is_try && !pockettsql_types::hierarchy::is_truncation(&e) => Ok(Value::Null),
+                Err(e) if is_try && !pockettsql_types::clr::is_truncation(&e) => Ok(Value::Null),
                 Err(e) if matches!(e.number, 232 | 8115) && rt_conv.write().suppress_arithmetic(8115) => Ok(Value::Null),
                 Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
             };
@@ -1333,7 +1333,7 @@ pub(super) fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Re
         (_, ValueRef::Integer(i)) => SqlValue::BigInt(i),
         (SqlType::Binary(_) | SqlType::VarBinary(_), ValueRef::Blob(b)) => SqlValue::Binary(b.to_vec()),
         (ty, ValueRef::Blob(b)) if ty.is_clr() => SqlValue::Binary(b.to_vec()),
-        (SqlType::HierarchyId, ValueRef::Text(t)) => SqlValue::Binary(pockettsql_types::hierarchy::parse(&String::from_utf8_lossy(t))?),
+        (ty, ValueRef::Text(t)) if ty.is_clr() => pockettsql_types::clr::parse(ty, &String::from_utf8_lossy(t))?,
         _ => SqlValue::String(value_ref_to_string(val)),
     })
 }

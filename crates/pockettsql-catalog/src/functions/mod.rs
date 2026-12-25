@@ -304,7 +304,6 @@ pub fn register_sqlite_extensions(
     crate::xml::register_xml_udfs(conn)?;
     crate::hierarchy::register_hierarchy_udfs(conn)?;
     crate::spatial::register_spatial_udfs(conn)?;
-    crate::spatial::register_spatial_ops_udfs(conn)?;
     crate::tz::register_timezone_udfs(conn)?;
     system::register_variant_udfs(conn)?;
     system::register_ddm_udf(conn)?;

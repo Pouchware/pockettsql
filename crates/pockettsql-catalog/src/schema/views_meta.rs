@@ -1099,6 +1099,11 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("scope_type", TINYINT, false), ("scope_type_desc", NV60, true), ("scope_type_id", INT, true),
             ("scope_batch", NVMAX, true), ("parameters", NVMAX, true), ("hints", NVMAX, true),
         ])),
+        ("SYS", "SPATIAL_REFERENCE_SYSTEMS") => Some(view("__view_sys_spatial_reference_systems", &[
+            ("spatial_reference_id", INT, true), ("authority_name", NV128, true), ("authorized_spatial_reference_id", INT, true),
+            ("well_known_text", SqlType::NVarChar(Some(4000)), true), ("unit_of_measure", NV128, true),
+            ("unit_conversion_factor", SqlType::Float, true),
+        ])),
         ("SYS", "SPATIAL_INDEXES") => Some(view("__view_sys_spatial_indexes", &[
             ("object_id", INT, false), ("name", NV128, false), ("index_id", INT, false),
             ("type", TINYINT, false), ("type_desc", NV60, false), ("is_unique", BIT, false),

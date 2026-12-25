@@ -88,7 +88,7 @@ pub fn convert(value: &SqlValue, source: &SqlType, target: &SqlType, round_abort
         return Ok(SqlValue::Null);
     }
     if target.is_clr() || source.is_clr() {
-        return crate::hierarchy::convert(value, source, target);
+        return crate::clr::convert(value, source, target);
     }
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return crate::binary::to_binary(value, source, target);

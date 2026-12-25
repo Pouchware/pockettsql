@@ -64,7 +64,8 @@ impl BoundExpr {
 
     /// The key of GROUP BY or PARTITION BY: also binary values that differ only
     /// in the zeros at the end are equal.
-    pub(crate) fn group_key(self) -> Result<Self, SqlError> {
+    pub(crate) fn group_key(self, clause: &str) -> Result<Self, SqlError> {
+        check_key(&self.sql_type, clause)?;
         let mut key = self.sort_key()?;
         if matches!(key.sql_type, SqlType::VarBinary(_)) {
             key.sql = format!("tsql_bin_key({})", key.sql);
@@ -150,7 +151,22 @@ fn convert_binary_operands(values: &mut [BoundExpr], compared: bool) -> Result<(
 }
 
 pub(crate) fn check_sortable(ty: &SqlType) -> Result<(), SqlError> {
-    if ty.is_comparable() { Ok(()) } else { Err(not_comparable(ty, 2)) }
+    check_key(ty, "ORDER BY")
+}
+
+/// Whether the SQL of a name with dots reads a property of a column, which has
+/// no name of its own.
+pub fn is_property(sql: &str) -> bool {
+    sql.starts_with("tsql_spatial(")
+}
+
+fn check_key(ty: &SqlType, clause: &str) -> Result<(), SqlError> {
+    match ty {
+        SqlType::Geometry | SqlType::Geography => Err(SqlError::new(249, 16, 1, format!(
+            "The type \"{}\" is not comparable. It cannot be used in the {clause} clause.", ty.sql_server_name()))),
+        ty if ty.is_comparable() => Ok(()),
+        _ => Err(not_comparable(ty, 2)),
+    }
 }
 
 fn not_comparable(ty: &SqlType, state: u8) -> SqlError {
@@ -537,6 +553,9 @@ pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
 
 /// JSON_OBJECT and JSON_ARRAY write a node as an empty XML element.
 fn json_value(value: BoundExpr) -> String {
+    if let Some(geography) = pockettsql_types::spatial::is_geography(&value.sql_type) {
+        return format!("tsql_spatial_element({}, {})", u8::from(geography), value.sql);
+    }
     if value.sql_type == SqlType::HierarchyId {
         return format!("CASE WHEN ({}) IS NOT NULL THEN '{}' END", value.sql, pockettsql_types::hierarchy::JSON_ELEMENT);
     }
@@ -850,23 +869,10 @@ fn lower_value(
                 Err(e) if parts.len() >= 2 && matches!(e.number, 207 | 4104)
                     && let [prefix @ .., column, _] = parts.as_slice()
                     && let Ok(target) = resolve_scope_col(prefix.last().map(String::as_str), column, scope, ctx)
-                    && target.sql_type == SqlType::HierarchyId => Err(check_property(&target.sql_type, col_name).err().unwrap_or(e)),
-                Err(_orig_err)
-                    if parts.len() >= 2
-                        && matches!(
-                            col_name.to_ascii_uppercase().as_str(),
-                            "STX" | "STY" | "LAT" | "LONG" | "STSRID"
-                        ) =>
-                {
-                    let mut prefix = parts[..parts.len() - 1].to_vec();
-                    let tgt_e = if prefix.len() == 1 {
-                        Expr::Ident(prefix.remove(0))
-                    } else {
-                        Expr::CompoundIdent(prefix)
-                    };
-                    let target_be = lower_expr(&tgt_e, ctx, scope)?;
-                    lower_method_call(&tgt_e, target_be, col_name, &[], ctx, scope)
-                }
+                    && target.sql_type.is_clr() => {
+                        let column = BoundExpr { sql: target.sql_ref(), sql_type: target.sql_type, nullable: target.nullable };
+                        helpers::lower_property(column, col_name)
+                    }
                 Err(e) => Err(e),
             }
         }
@@ -1522,7 +1528,7 @@ fn lower_value(
             let lhs = lower_expr(expr, ctx, scope)?.text_argument();
             let pat = lower_expr(pattern, ctx, scope)?.text_argument();
             for (position, side) in [&lhs, &pat].into_iter().enumerate() {
-                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml | SqlType::Geometry | SqlType::Geography) || side.sql_type.is_clr() {
+                if matches!(side.sql_type, SqlType::SqlVariant | SqlType::Xml) || side.sql_type.is_clr() {
                     return Err(invalid_argument(&side.sql_type, position, "like"));
                 }
             }
@@ -1817,8 +1823,8 @@ fn lower_value(
             call,
         } => {
             let target_be = lower_method_target(target, ctx, scope)?;
-            if !call {
-                check_property(&target_be.sql_type, method)?;
+            if !call && target_be.sql_type.is_clr() {
+                return helpers::lower_property(target_be, method);
             }
             lower_method_call(target, target_be, method, args, ctx, scope)
         }

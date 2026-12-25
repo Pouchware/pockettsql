@@ -556,7 +556,7 @@ fn lower_call_body(
             name.parts.join("."), name.parts[0])));
     }
     let on_node = || matches!(name.parts.as_slice(), [prefix @ .., column, _] if prefix.len() < 2
-        && resolve_scope_col(prefix.last().map(String::as_str), column, scope, ctx).is_ok_and(|c| c.sql_type == SqlType::HierarchyId));
+        && resolve_scope_col(prefix.last().map(String::as_str), column, scope, ctx).is_ok_and(|c| c.sql_type.is_clr()));
     if name.parts.len() >= 2 && (is_known_type_method(&fn_upper) || on_node()) {
         let mut col_parts = name.parts[..name.parts.len() - 1].to_vec();
         let target_expr = if col_parts.len() == 1 {
@@ -565,7 +565,7 @@ fn lower_call_body(
             Expr::CompoundIdent(col_parts)
         };
         if let Ok(target_be) = lower_method_target(&target_expr, ctx, scope)
-            && (target_be.sql_type.is_clr() || matches!(target_be.sql_type, SqlType::Xml | SqlType::Geometry | SqlType::Geography | SqlType::Null | SqlType::UserDefined(_)))
+            && (target_be.sql_type.is_clr() || matches!(target_be.sql_type, SqlType::Xml | SqlType::Null | SqlType::UserDefined(_)))
         {
             let arg_exprs: Vec<Expr> = args
                 .iter()
@@ -709,7 +709,9 @@ fn lower_call_body(
                     }
                     clr_in_concat.get_or_insert_with(|| be.sql_type.sql_server_name());
                 }
-                if !be.sql_type.is_comparable() {
+                if matches!(be.sql_type, SqlType::Geometry | SqlType::Geography) {
+                    check_spatial_argument(&fn_upper, position, &be.sql_type, distinct)?;
+                } else if !be.sql_type.is_comparable() {
                     check_large_argument(&fn_upper, position, &be.sql_type, text, distinct)?;
                 }
                 if position == 0 { first_type = be.sql_type.clone(); }
@@ -1424,6 +1426,7 @@ fn lower_call_body(
                 sql_type, nullable: false,
             }
         }
+        ".SET" => return super::helpers::lower_mutation(args, arg_types, arg_sqls),
         ".WRITE" => {
             let [FunctionArg::Expr(Expr::Ident(column)), ..] = args else {
                 return Err(SqlError::internal("The column of a .WRITE clause is missing."));
@@ -2570,7 +2573,7 @@ fn lower_call_body(
         if !resolved_w.partition_by.is_empty() {
             let mut p_sqls = Vec::new();
             for p in &resolved_w.partition_by {
-                p_sqls.push(lower_expr(p, ctx, scope)?.group_key()?.sql);
+                p_sqls.push(lower_expr(p, ctx, scope)?.group_key("PARTITION BY")?.sql);
             }
             over_parts.push(format!("PARTITION BY {}", p_sqls.join(", ")));
         }
@@ -2603,6 +2606,19 @@ fn lower_call_body(
     }
 
     Ok(base)
+}
+
+/// `geometry` and `geography` have no order.
+fn check_spatial_argument(function: &str, position: usize, ty: &SqlType, distinct: bool) -> Result<(), SqlError> {
+    let (name, operator) = (ty.sql_server_name(), function.to_ascii_lowercase());
+    let invalid = |state| SqlError::new(8117, 16, state, format!("Operand data type {name} is invalid for {operator} operator."));
+    match function {
+        "MIN" | "MAX" => Err(SqlError::new(6210, 16, 1, format!("CLR type '{name}' is not fully comparable.")).followed_by(invalid(1))),
+        "COUNT" | "COUNT_BIG" if distinct => Err(invalid(2)),
+        "CHECKSUM" => Err(SqlError::new(8116, 16, 4, format!(
+            "Argument data type sys.{name} is invalid for argument {} of checksum function.", position + 1))),
+        _ => Ok(()),
+    }
 }
 
 /// Few functions take text, ntext, image or xml.
@@ -3038,7 +3054,7 @@ fn lower_percentile_fn(
         if !resolved_w.partition_by.is_empty() {
             let mut ps = Vec::new();
             for p in &resolved_w.partition_by {
-                ps.push(lower_expr(p, ctx, scope)?.group_key()?.sql);
+                ps.push(lower_expr(p, ctx, scope)?.group_key("PARTITION BY")?.sql);
             }
             parts.push(format!("PARTITION BY {}", ps.join(", ")));
         }

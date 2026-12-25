@@ -33,6 +33,7 @@ impl Import {
             return Err(SqlError::database_already_exists(&db.name));
         }
         let path = dir.join(format!(".import-{}", uuid::Uuid::new_v4()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

@@ -464,87 +464,9 @@ fn lower_call_body(
     // T-SQL scalar UDF calls require a schema. An unqualified built-in
     // must not depend on a same-named UDF in the default schema.
     if name.schema_name().is_some()
-        && let Some(module) = ctx.load_module(name, "FN")?
-        && let Stmt::CreateFunction(cf) = &module.definition
-        && let FunctionKind::Scalar { return_type, body } = &cf.kind
+        && let Some(bound) = lower_scalar_udf_call(name, args, ctx, scope)?
     {
-        if ctx.output_object.is_some() && !(cf.raw_sql.to_ascii_uppercase().contains("SCHEMABINDING")
-            && module.definition.module_reads().iter().flat_map(|reads| &reads.scopes).all(|scope| scope.tables.is_empty()))
-        {
-            return Err(SqlError::new(345, 16, 1, format!(
-                "Function '{}' is not allowed in the OUTPUT clause, because it performs user or system data access, or is assumed to perform this access. A function is assumed by default to perform data access if it is not schemabound.",
-                name.display())));
-        }
-        let given: Vec<Expr> = args.iter().map(|arg| match arg {
-            FunctionArg::Expr(e) => e.clone(),
-            FunctionArg::Star => Expr::Null,
-        }).collect();
-        ctx.has_volatile_sysvar |= module.foreign;
-        let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
-        let first = ctx.params.len();
-        let mut arguments = Vec::with_capacity(values.len());
-        for (param, value) in cf.params.iter().zip(&values) {
-            let bound = lower_expr(value, ctx, scope)?;
-            bound.sql_type.validate_assignment_pair(&param.sql_type)?;
-            arguments.push(bound.sql);
-        }
-        let skipped: Vec<String> = if cf.null_on_null_input {
-            arguments.iter().map(|sql| format!("({sql}) IS NULL")).collect()
-        } else {
-            Vec::new()
-        };
-        // A function that calls itself runs, and stops at the limit of 32 levels.
-        // A function with EXECUTE AS must run under its own security context, never inlined.
-        let called = name.display().name_key();
-        if cf.execute_as.is_none() && skipped.is_empty() && !ctx.inlined.contains(&called) && values.iter().all(helpers::is_repeatable) {
-            let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
-            let mut types = HashMap::with_capacity(cf.params.len());
-            let mut subst = Arguments::new(&values, |column| table_of_column(column, scope, ctx));
-            for (p, value) in cf.params.iter().zip(&values) {
-                let sql_type = system_type(&p.sql_type)?;
-                types.insert(p.name.name_key(), sql_type.clone());
-                subst.insert_argument(&p.name, value, |value| Expr::Cast { expr: Box::new(value), sql_type, is_try: false });
-            }
-            let returned = system_type(return_type)?;
-            let mut subst = subst.for_body();
-            // A query cannot stand in these places, but the call of a function can.
-            let single = ctx.declares || ctx.grouping.is_some() || matches!(ctx.clause, Clause::GroupBy | Clause::Aggregate);
-            if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types).filter(|value| !(single && value.has_query())) {
-                let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
-                let before = ctx.clone();
-                ctx.drop_params(first);
-                ctx.inlined.push(called);
-                let lowered = lower_expr(&result, ctx, scope);
-                ctx.inlined.pop();
-                match lowered {
-                    // The body names an object that does not exist. That is an
-                    // error only when the function runs, so call it.
-                    Err(e) if matches!(e.number, 207 | 208 | 4121) => *ctx = before,
-                    // The server runs the body for a row, also when it needs no column.
-                    result => {
-                        let value = result?;
-                        return Ok(BoundExpr { nullable: true, sql: format!("/*udf*/({})", value.sql), sql_type: value.sql_type });
-                    }
-                }
-            }
-        }
-        module.require_local(name)?;
-        let m = &module.meta;
-        let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
-        let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
-        let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
-        sql_args.push(format!("?{s_idx}"));
-        sql_args.push(format!("?{n_idx}"));
-        sql_args.extend(arguments);
-        let mut sql = format!("tsql_eval_scalar_udf({})", sql_args.join(", "));
-        if !skipped.is_empty() {
-            sql = format!("(CASE WHEN {} THEN NULL ELSE {sql} END)", skipped.join(" OR "));
-        }
-        return Ok(BoundExpr {
-            sql,
-            sql_type: return_type.clone(),
-            nullable: true,
-        });
+        return Ok(bound);
     }
 
     if over.is_some() {
@@ -760,8 +682,6 @@ fn lower_call_body(
         }
     }
 
-    let distinct_prefix = if distinct { "DISTINCT " } else { "" };
-
     if matches!(
         fn_upper.as_str(),
         "PERCENTILE_CONT" | "PERCENTILE_DISC" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
@@ -769,8 +689,180 @@ fn lower_call_body(
         return lower_percentile_fn(&fn_upper, &arg_sqls, within_group, over, ctx, scope);
     }
 
+    let mut base = lower_builtin_call(
+        name,
+        distinct,
+        args,
+        within_group,
+        ignore_nulls,
+        ctx,
+        scope,
+        &fn_upper,
+        LoweredCallArgs {
+            arg_sqls,
+            arg_types,
+            first_type,
+            arg_is_raw,
+            nullable_argument,
+            clr_in_concat,
+            nullable_iif_branch,
+            iif_values,
+            first_nullable,
+            coalesce_nullable,
+            coalesce_constant,
+        },
+    )?;
+
+    if let Some(w) = over {
+        apply_over_clause(&fn_upper, w, &mut base, ctx, scope)?;
+    }
+    if matches!(fn_upper.as_str(), "MIN" | "MAX") && base.sql_type == SqlType::UniqueIdentifier {
+        base.sql = format!("tsql_guid_value({})", base.sql);
+    }
+    if fn_upper == "SUM" && base.sql_type == SqlType::Int {
+        base.sql = format!("tsql_checked_int({})", base.sql);
+    }
+
+    Ok(base)
+}
+
+fn lower_scalar_udf_call(
+    name: &ObjectName,
+    args: &[FunctionArg],
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<Option<BoundExpr>, SqlError> {
+    let Some(module) = ctx.load_module(name, "FN")? else {
+        return Ok(None);
+    };
+    let Stmt::CreateFunction(cf) = &module.definition else {
+        return Ok(None);
+    };
+    let FunctionKind::Scalar { return_type, body } = &cf.kind else {
+        return Ok(None);
+    };
+    if ctx.output_object.is_some() && !(cf.raw_sql.to_ascii_uppercase().contains("SCHEMABINDING")
+        && module.definition.module_reads().iter().flat_map(|reads| &reads.scopes).all(|scope| scope.tables.is_empty()))
+    {
+        return Err(SqlError::new(345, 16, 1, format!(
+            "Function '{}' is not allowed in the OUTPUT clause, because it performs user or system data access, or is assumed to perform this access. A function is assumed by default to perform data access if it is not schemabound.",
+            name.display())));
+    }
+    let given: Vec<Expr> = args.iter().map(|arg| match arg {
+        FunctionArg::Expr(e) => e.clone(),
+        FunctionArg::Star => Expr::Null,
+    }).collect();
+    ctx.has_volatile_sysvar |= module.foreign;
+    let values = crate::binder::function_arguments(name, &cf.params, &given, 2)?;
+    let first = ctx.params.len();
+    let mut arguments = Vec::with_capacity(values.len());
+    for (param, value) in cf.params.iter().zip(&values) {
+        let bound = lower_expr(value, ctx, scope)?;
+        bound.sql_type.validate_assignment_pair(&param.sql_type)?;
+        arguments.push(bound.sql);
+    }
+    let skipped: Vec<String> = if cf.null_on_null_input {
+        arguments.iter().map(|sql| format!("({sql}) IS NULL")).collect()
+    } else {
+        Vec::new()
+    };
+    // A function that calls itself runs, and stops at the limit of 32 levels.
+    // A function with EXECUTE AS must run under its own security context, never inlined.
+    let called = name.display().name_key();
+    if cf.execute_as.is_none() && skipped.is_empty() && !ctx.inlined.contains(&called) && values.iter().all(helpers::is_repeatable) {
+        let system_type = |ty| pockettsql_catalog::resolve_sql_type_alias(ctx.conn, ty).map(|(ty, _)| ty);
+        let mut types = HashMap::with_capacity(cf.params.len());
+        let mut subst = Arguments::new(&values, |column| table_of_column(column, scope, ctx));
+        for (p, value) in cf.params.iter().zip(&values) {
+            let sql_type = system_type(&p.sql_type)?;
+            types.insert(p.name.name_key(), sql_type.clone());
+            subst.insert_argument(&p.name, value, |value| Expr::Cast { expr: Box::new(value), sql_type, is_try: false });
+        }
+        let returned = system_type(return_type)?;
+        let mut subst = subst.for_body();
+        // A query cannot stand in these places, but the call of a function can.
+        let single = ctx.declares || ctx.grouping.is_some() || matches!(ctx.clause, Clause::GroupBy | Clause::Aggregate);
+        if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types).filter(|value| !(single && value.has_query())) {
+            let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
+            let before = ctx.clone();
+            ctx.drop_params(first);
+            ctx.inlined.push(called);
+            let lowered = lower_expr(&result, ctx, scope);
+            ctx.inlined.pop();
+            match lowered {
+                // The body names an object that does not exist. That is an
+                // error only when the function runs, so call it.
+                Err(e) if matches!(e.number, 207 | 208 | 4121) => *ctx = before,
+                // The server runs the body for a row, also when it needs no column.
+                result => {
+                    let value = result?;
+                    return Ok(Some(BoundExpr { nullable: true, sql: format!("/*udf*/({})", value.sql), sql_type: value.sql_type }));
+                }
+            }
+        }
+    }
+    module.require_local(name)?;
+    let m = &module.meta;
+    let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
+    let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
+    let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
+    sql_args.push(format!("?{s_idx}"));
+    sql_args.push(format!("?{n_idx}"));
+    sql_args.extend(arguments);
+    let mut sql = format!("tsql_eval_scalar_udf({})", sql_args.join(", "));
+    if !skipped.is_empty() {
+        sql = format!("(CASE WHEN {} THEN NULL ELSE {sql} END)", skipped.join(" OR "));
+    }
+    Ok(Some(BoundExpr {
+        sql,
+        sql_type: return_type.clone(),
+        nullable: true,
+    }))
+}
+
+struct LoweredCallArgs {
+    arg_sqls: Vec<String>,
+    arg_types: Vec<SqlType>,
+    first_type: SqlType,
+    arg_is_raw: Vec<bool>,
+    nullable_argument: bool,
+    clr_in_concat: Option<&'static str>,
+    nullable_iif_branch: bool,
+    iif_values: super::Branches,
+    first_nullable: bool,
+    coalesce_nullable: bool,
+    coalesce_constant: Option<Option<SqlType>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_builtin_call(
+    name: &ObjectName,
+    distinct: bool,
+    args: &[FunctionArg],
+    within_group: Option<&[OrderByExpr]>,
+    ignore_nulls: bool,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+    fn_upper: &str,
+    lowered: LoweredCallArgs,
+) -> Result<BoundExpr, SqlError> {
+    let LoweredCallArgs {
+        mut arg_sqls,
+        mut arg_types,
+        first_type,
+        arg_is_raw,
+        nullable_argument,
+        clr_in_concat,
+        nullable_iif_branch,
+        iif_values,
+        first_nullable,
+        coalesce_nullable,
+        coalesce_constant,
+    } = lowered;
+    let distinct_prefix = if distinct { "DISTINCT " } else { "" };
+
     // The other positions that take an integer or a float.
-    let positions: &[(usize, SqlType)] = match fn_upper.as_str() {
+    let positions: &[(usize, SqlType)] = match fn_upper {
         "REPLICATE" | "LEFT" | "RIGHT" => &[(1, SqlType::Int)],
         "CHOOSE" => &[(0, SqlType::Int)],
         "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "COL_NAME" | "STATS_DATE" => &[(0, SqlType::Int), (1, SqlType::Int)],
@@ -796,7 +888,7 @@ fn lower_call_body(
         }
     }
     // An id of another type becomes an integer.
-    let ids = fn_upper.ends_with("FROMPARTS") || matches!(fn_upper.as_str(), "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "COL_NAME"
+    let ids = fn_upper.ends_with("FROMPARTS") || matches!(fn_upper, "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "COL_NAME"
         | "STATS_DATE" | "DB_NAME" | "TYPE_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME" | "FILE_NAME" | "OBJECT_DEFINITION"
         | "OBJECTPROPERTY" | "OBJECTPROPERTYEX" | "RAND" | "FILEGROUP_NAME" | "PARSENAME" | "ROUND");
     for (at, target) in positions.iter().filter(|_| ids) {
@@ -807,7 +899,7 @@ fn lower_call_body(
             *ty = target.clone();
         }
     }
-    let refused = match fn_upper.as_str() {
+    let refused = match fn_upper {
         "STR" => arg_types.iter().enumerate().skip(1).map(|(at, ty)| (ty, at)).find(|(ty, _)| !matches!(ty,
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null)),
         _ => None,
@@ -816,7 +908,7 @@ fn lower_call_body(
         return Err(super::invalid_argument(ty, at, &fn_upper.to_ascii_lowercase()));
     }
     if let Some(ty) = arg_types.first() {
-        let target = match fn_upper.as_str() {
+        let target = match fn_upper {
             "ABS" | "CEILING" | "FLOOR" | "ROUND" | "POWER" | "SIGN" | "SQRT" | "SQUARE" | "EXP" | "LOG" | "LOG10" | "SIN" | "COS"
             | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATN2" | "DEGREES" | "RADIANS" => Some(SqlType::Float),
             "CHAR" | "NCHAR" | "SPACE" => Some(SqlType::Int),
@@ -827,14 +919,14 @@ fn lower_call_body(
             ty.validate_assignment_pair(&target)?;
         }
         let number = ty.is_numeric() && *ty != SqlType::Bit || *ty == SqlType::Null;
-        if matches!(fn_upper.as_str(), "STDEV" | "STDEVP" | "VAR" | "VARP") && !number
+        if matches!(fn_upper, "STDEV" | "STDEVP" | "VAR" | "VARP") && !number
             || fn_upper == "CHECKSUM_AGG" && !matches!(ty, SqlType::Int | SqlType::Null)
         {
             return Err(super::invalid_operand(ty, &fn_upper.to_ascii_lowercase()));
         }
     }
     // Text becomes a float before the function sees it.
-    let floats: &[usize] = match fn_upper.as_str() {
+    let floats: &[usize] = match fn_upper {
         "SQRT" | "SQUARE" | "EXP" | "LOG10" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "DEGREES" | "RADIANS"
         | "STR" => &[0],
         "LOG" | "ATN2" => &[0, 1],
@@ -847,7 +939,7 @@ fn lower_call_body(
             *ty = SqlType::Float;
         }
     }
-    let offset = match fn_upper.as_str() {
+    let offset = match fn_upper {
         "SWITCHOFFSET" => Some(SqlType::DateTimeOffset(7)),
         "TODATETIMEOFFSET" => Some(SqlType::DateTime2(7)),
         _ => None,
@@ -855,12 +947,12 @@ fn lower_call_body(
     if let Some(target) = &offset && let Some(ty) = arg_types.first() {
         ty.validate_assignment_pair(target)?;
     }
-    if matches!(fn_upper.as_str(), "YEAR" | "MONTH" | "DAY" | "EOMONTH" | "SWITCHOFFSET" | "TODATETIMEOFFSET")
+    if matches!(fn_upper, "YEAR" | "MONTH" | "DAY" | "EOMONTH" | "SWITCHOFFSET" | "TODATETIMEOFFSET")
         && let (Some(sql), Some(ty)) = (arg_sqls.first_mut(), arg_types.first())
     {
         *sql = date_text(std::mem::take(sql), ty, false);
     }
-    let whole = match fn_upper.as_str() {
+    let whole = match fn_upper {
         "CHAR" | "NCHAR" => Some(0),
         "EOMONTH" => Some(1),
         "SWITCHOFFSET" | "TODATETIMEOFFSET" if arg_types.get(1).is_some_and(|ty| !ty.is_string()) => Some(1),
@@ -872,11 +964,11 @@ fn lower_call_body(
     if fn_upper == "JSON_CONTAINS" && ctx.vars.server_level() < 170 {
         return Err(SqlError::new(195, 15, 10, "'JSON_CONTAINS' is not a recognized built-in function name."));
     }
-    let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
+    let base = if let Some(simple) = try_lower_simple_udf(fn_upper, &arg_sqls) {
         let constructed = fn_upper.ends_with("FROMPARTS");
         BoundExpr { nullable: if constructed { nullable_argument } else { simple.nullable }, ..simple }
     } else {
-        match fn_upper.as_str() {
+        match fn_upper {
         "LEN" => {
             let [FunctionArg::Expr(input)] = args else {
                 return Err(SqlError::new(174, 15, 1, "LEN requires 1 argument."));
@@ -983,7 +1075,7 @@ fn lower_call_body(
                     format!("'{fn_upper}' is not a recognized built-in function name."),
                 ));
             }
-            let (sql_fn, ty) = match fn_upper.as_str() {
+            let (sql_fn, ty) = match fn_upper {
                 "REGEXP_LIKE" => ("tsql_regexp_like", SqlType::Bit),
                 "REGEXP_REPLACE" => ("tsql_regexp_replace", SqlType::NVarChar(None)),
                 "REGEXP_SUBSTR" => ("tsql_regexp_substr", SqlType::NVarChar(None)),
@@ -1128,7 +1220,7 @@ fn lower_call_body(
             }
         }
         "ERROR_NUMBER" | "ERROR_MESSAGE" | "ERROR_SEVERITY" | "ERROR_STATE"
-        | "ERROR_PROCEDURE" | "ERROR_LINE" => lower_error_info_fn(&fn_upper, ctx),
+        | "ERROR_PROCEDURE" | "ERROR_LINE" => lower_error_info_fn(fn_upper, ctx),
         "FORMATMESSAGE" if !arg_sqls.is_empty() => {
             let tmpl_expr = match arg_types.first() {
                 Some(
@@ -1507,7 +1599,7 @@ fn lower_call_body(
             }
         }
         "TIMEFROMPARTS" | "DATETIME2FROMPARTS" | "DATETIMEOFFSETFROMPARTS" => {
-            let (name, count) = match fn_upper.as_str() {
+            let (name, count) = match fn_upper {
                 "TIMEFROMPARTS" => ("time", 5),
                 "DATETIME2FROMPARTS" => ("datetime2", 8),
                 _ => ("datetimeoffset", 10),
@@ -1680,14 +1772,14 @@ fn lower_call_body(
         },
         "SUM" | "AVG" | "MIN" | "MAX" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
-            if !input.accepts_aggregate(&fn_upper) {
+            if !input.accepts_aggregate(fn_upper) {
                 return Err(super::invalid_operand(&input, &fn_upper.to_ascii_lowercase()));
             }
-            let ty = match fn_upper.as_str() {
+            let ty = match fn_upper {
                 "SUM" | "AVG" => input.sum_or_average_type(fn_upper == "AVG"),
                 _ => input.clone(),
             };
-            let func = match (fn_upper.as_str(), &input) {
+            let func = match (fn_upper, &input) {
                 ("AVG", SqlType::BigInt) => "tsql_avg_bigint",
                 ("AVG", ty) if ty.is_integer() => "tsql_avg_int",
                 ("AVG", SqlType::Money | SqlType::SmallMoney) => "tsql_avg_money",
@@ -1696,7 +1788,7 @@ fn lower_call_body(
                 ("SUM", ty) if ty.is_integer() => "tsql_sum_int",
                 ("SUM", SqlType::Money | SqlType::SmallMoney) => "tsql_sum_money",
                 ("SUM", ty) if ty.is_decimal() => "tsql_sum_decimal",
-                _ => fn_upper.as_str(),
+                _ => fn_upper,
             };
             BoundExpr {
                 sql: format!("{func}({distinct_prefix}{})", arg_sqls.join(", ")),
@@ -1805,7 +1897,7 @@ fn lower_call_body(
             let path = arg_sqls.get(1).map_or("'$'", String::as_str);
             let bound = BoundExpr {
                 sql: format!("tsql_{}({}, {path}, {})", fn_upper.to_ascii_lowercase(), arg_sqls[0], if large { 2 } else { 1 }),
-                sql_type: match fn_upper.as_str() {
+                sql_type: match fn_upper {
                     "JSON_PATH_EXISTS" => SqlType::Int,
                     "JSON_QUERY" if large => SqlType::NVarChar(None),
                     _ => SqlType::NVarChar(Some(4000)),
@@ -2025,12 +2117,12 @@ fn lower_call_body(
         "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" | "SIGN" => {
             let mut input = arg_types.first().cloned().unwrap_or(SqlType::Float);
             // Only these can overflow or fail to convert.
-            let nullable = nullable_argument || matches!(fn_upper.as_str(), "ABS" | "POWER") || !input.is_numeric();
+            let nullable = nullable_argument || matches!(fn_upper, "ABS" | "POWER") || !input.is_numeric();
             if input.is_string() || input == SqlType::Null {
                 arg_sqls[0] = super::branch_sql(std::mem::take(&mut arg_sqls[0]), &input, &SqlType::Float);
                 input = SqlType::Float;
             }
-            let ty = match (&input, fn_upper.as_str()) {
+            let ty = match (&input, fn_upper) {
                 (SqlType::TinyInt | SqlType::SmallInt, _) => SqlType::Int,
                 (SqlType::Bit | SqlType::Real, _) => SqlType::Float,
                 (SqlType::SmallMoney, _) => SqlType::Money,
@@ -2058,7 +2150,7 @@ fn lower_call_body(
                 }
             }
             let args = arg_sqls.join(", ");
-            let sql = match fn_upper.as_str() {
+            let sql = match fn_upper {
                 "CEILING" | "FLOOR" if input.is_integer() => args,
                 "CEILING" if input.is_decimal() => format!("tsql_dec_ceil({args})"),
                 "FLOOR" if input.is_decimal() => format!("tsql_dec_floor({args})"),
@@ -2077,7 +2169,7 @@ fn lower_call_body(
                 _ => format!("{fn_upper}({args})"),
             };
             let sql = if (fn_upper == "POWER" && ty != SqlType::Float)
-                || (matches!(fn_upper.as_str(), "ROUND" | "SIGN") && ty.is_decimal()) {
+                || (matches!(fn_upper, "ROUND" | "SIGN") && ty.is_decimal()) {
                 let source = if fn_upper == "POWER" { conversion_source(&SqlType::Float, &ty) } else { String::new() };
                 format!("tsql_convert('{}', {sql}, 0, 0{source})", ty.serialize_spec())
             } else {
@@ -2495,7 +2587,7 @@ fn lower_call_body(
         "LEFT_SHIFT" | "RIGHT_SHIFT" | "GET_BIT" | "SET_BIT" | "BIT_COUNT" if ctx.vars.server_level() < 160 =>
             return Err(SqlError::new(195, 15, 10, format!("'{fn_upper}' is not a recognized built-in function name."))),
         "LEFT_SHIFT" | "RIGHT_SHIFT" | "<<" | ">>" | "GET_BIT" | "SET_BIT" | "BIT_COUNT" => {
-            let (function, sql_type, counts) = match fn_upper.as_str() {
+            let (function, sql_type, counts) = match fn_upper {
                 "BIT_COUNT" => ("tsql_bit_count", SqlType::BigInt, 1..=1),
                 "GET_BIT" => ("tsql_get_bit", SqlType::Bit, 2..=2),
                 "SET_BIT" => ("tsql_set_bit", first_type.clone(), 2..=3),
@@ -2582,98 +2674,99 @@ fn lower_call_body(
         }
     };
 
-    if let Some(w) = over {
-        let resolved_w = if let Some(ref_name) = &w.window_ref {
-            let base = ctx
-                .window_defs
-                .get(&ref_name.name_key())
-                .cloned()
-                .ok_or_else(|| {
-                    SqlError::new(
-                        10751,
-                        15,
-                        1,
-                        format!("The window name '{ref_name}' does not exist in the current scope."),
-                    )
-                })?;
-            let mut merged_pb = base.partition_by;
-            if !w.partition_by.is_empty() {
-                merged_pb = w.partition_by.clone();
-            }
-            let mut merged_ob = base.order_by;
-            if !w.order_by.is_empty() {
-                merged_ob.extend(w.order_by.clone());
-            }
-            let merged_frame = w.frame.clone().or(base.frame);
-            pockettsql_parser::WindowSpec {
-                window_ref: None,
-                partition_by: merged_pb,
-                order_by: merged_ob,
-                frame: merged_frame,
-            }
-        } else {
-            w.clone()
-        };
-        if let Some(state) = window_function_state(&fn_upper) {
-            if resolved_w.order_by.is_empty() {
-                return Err(if w.window_ref.is_some() {
-                    SqlError::new(5366, 15, 3, format!(
-                        "The function '{}' must have an OVER clause or a WINDOW with ORDER BY.", fn_upper.to_ascii_lowercase()))
-                } else {
-                    SqlError::new(4112, 15, 1, format!("The function '{fn_upper}' must have an OVER clause with ORDER BY."))
-                });
-            }
-            if resolved_w.frame.is_some() && !matches!(fn_upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
-                return Err(SqlError::new(10752, 15, state, format!("The function '{fn_upper}' may not have a window frame.")));
-            }
-        }
-        for o in &resolved_w.order_by {
-            use crate::binder::grouping::{is_constant, is_integer_constant};
-            let place = "Windowed functions, aggregates and NEXT VALUE FOR functions do not support";
-            if is_integer_constant(&o.expr) {
-                return Err(SqlError::new(5308, 16, 1, format!("{place} integer indices as ORDER BY clause expressions.")));
-            }
-            if is_constant(&o.expr) {
-                return Err(SqlError::new(5309, 16, 1, format!("{place} constants as ORDER BY clause expressions.")));
-            }
-        }
-        let mut over_parts = Vec::new();
-        if !resolved_w.partition_by.is_empty() {
-            let mut p_sqls = Vec::new();
-            for p in &resolved_w.partition_by {
-                p_sqls.push(lower_expr(p, ctx, scope)?.group_key("PARTITION BY")?.sql);
-            }
-            over_parts.push(format!("PARTITION BY {}", p_sqls.join(", ")));
-        }
-        if !resolved_w.order_by.is_empty() {
-            let mut o_sqls = Vec::new();
-            for o in &resolved_w.order_by {
-                let bo = lower_expr(&o.expr, ctx, scope)?;
-                super::check_sortable(&bo.sql_type)?;
-                // Without this key SQLite does not have to read all rows before the first result.
-                if crate::binder::grouping::gives_no_order(&o.expr) {
-                    continue;
-                }
-                let dir = if o.asc { "ASC" } else { "DESC" };
-                o_sqls.push(format!("{} {dir}", bo.ordered(projected_collation(&o.expr, ctx))));
-            }
-            if !o_sqls.is_empty() {
-                over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
-            }
-        }
-        if let Some(frame) = &resolved_w.frame {
-            over_parts.push(frame.clone());
-        }
-        base.sql = format!("{} OVER ({})", base.sql, over_parts.join(" "));
-    }
-    if matches!(fn_upper.as_str(), "MIN" | "MAX") && base.sql_type == SqlType::UniqueIdentifier {
-        base.sql = format!("tsql_guid_value({})", base.sql);
-    }
-    if fn_upper == "SUM" && base.sql_type == SqlType::Int {
-        base.sql = format!("tsql_checked_int({})", base.sql);
-    }
-
     Ok(base)
+}
+
+fn apply_over_clause(
+    fn_upper: &str,
+    w: &WindowSpec,
+    base: &mut BoundExpr,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<(), SqlError> {
+    let resolved_w = if let Some(ref_name) = &w.window_ref {
+        let base_w = ctx
+            .window_defs
+            .get(&ref_name.name_key())
+            .cloned()
+            .ok_or_else(|| {
+                SqlError::new(
+                    10751,
+                    15,
+                    1,
+                    format!("The window name '{ref_name}' does not exist in the current scope."),
+                )
+            })?;
+        let mut merged_pb = base_w.partition_by;
+        if !w.partition_by.is_empty() {
+            merged_pb = w.partition_by.clone();
+        }
+        let mut merged_ob = base_w.order_by;
+        if !w.order_by.is_empty() {
+            merged_ob.extend(w.order_by.clone());
+        }
+        let merged_frame = w.frame.clone().or(base_w.frame);
+        pockettsql_parser::WindowSpec {
+            window_ref: None,
+            partition_by: merged_pb,
+            order_by: merged_ob,
+            frame: merged_frame,
+        }
+    } else {
+        w.clone()
+    };
+    if let Some(state) = window_function_state(fn_upper) {
+        if resolved_w.order_by.is_empty() {
+            return Err(if w.window_ref.is_some() {
+                SqlError::new(5366, 15, 3, format!(
+                    "The function '{}' must have an OVER clause or a WINDOW with ORDER BY.", fn_upper.to_ascii_lowercase()))
+            } else {
+                SqlError::new(4112, 15, 1, format!("The function '{fn_upper}' must have an OVER clause with ORDER BY."))
+            });
+        }
+        if resolved_w.frame.is_some() && !matches!(fn_upper, "FIRST_VALUE" | "LAST_VALUE") {
+            return Err(SqlError::new(10752, 15, state, format!("The function '{fn_upper}' may not have a window frame.")));
+        }
+    }
+    for o in &resolved_w.order_by {
+        use crate::binder::grouping::{is_constant, is_integer_constant};
+        let place = "Windowed functions, aggregates and NEXT VALUE FOR functions do not support";
+        if is_integer_constant(&o.expr) {
+            return Err(SqlError::new(5308, 16, 1, format!("{place} integer indices as ORDER BY clause expressions.")));
+        }
+        if is_constant(&o.expr) {
+            return Err(SqlError::new(5309, 16, 1, format!("{place} constants as ORDER BY clause expressions.")));
+        }
+    }
+    let mut over_parts = Vec::new();
+    if !resolved_w.partition_by.is_empty() {
+        let mut p_sqls = Vec::new();
+        for p in &resolved_w.partition_by {
+            p_sqls.push(lower_expr(p, ctx, scope)?.group_key("PARTITION BY")?.sql);
+        }
+        over_parts.push(format!("PARTITION BY {}", p_sqls.join(", ")));
+    }
+    if !resolved_w.order_by.is_empty() {
+        let mut o_sqls = Vec::new();
+        for o in &resolved_w.order_by {
+            let bo = lower_expr(&o.expr, ctx, scope)?;
+            super::check_sortable(&bo.sql_type)?;
+            // Without this key SQLite does not have to read all rows before the first result.
+            if crate::binder::grouping::gives_no_order(&o.expr) {
+                continue;
+            }
+            let dir = if o.asc { "ASC" } else { "DESC" };
+            o_sqls.push(format!("{} {dir}", bo.ordered(projected_collation(&o.expr, ctx))));
+        }
+        if !o_sqls.is_empty() {
+            over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
+        }
+    }
+    if let Some(frame) = &resolved_w.frame {
+        over_parts.push(frame.clone());
+    }
+    base.sql = format!("{} OVER ({})", base.sql, over_parts.join(" "));
+    Ok(())
 }
 
 /// `geometry` and `geography` have no order.

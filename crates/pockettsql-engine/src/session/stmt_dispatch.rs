@@ -1593,131 +1593,191 @@ impl Session {
             }
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => self.exec_select_stmt(sel, outputs),
-            Stmt::Insert(ins) => {
-                if let Some(dest_db) = self.resolve_other_db(&ins.table)? {
-                    self.require_cross_db_access(&dest_db)?;
-                    if self.transaction.depth() > 0
-                        && !self.moved
-                        && !self.replica_boundary
-                        && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
-                    {
-                        return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
-                    }
-                } else if self.transaction.depth() > 0
-                    && !self.transaction.storage_active()
-                    && self.conn.is_autocommit()
-                    && !self.moved
-                    && !self.replica_boundary
-                    && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
-                    && self.reads_other_db(&Stmt::Select((**sel).clone()).reads())
-                {
-                    // Evaluate cross-DB SELECT while still autocommit, detach the
-                    // source DB so BEGIN IMMEDIATE on `current_db` never locks it.
-                    let rewritten = self.materialize_insert_source(ins, sel)?;
-                    self.detach_databases()?;
-                    return self.exec_stmt_inner(&Stmt::Insert(rewritten), outputs);
-                }
-                let through = self.insert_through(ins)?;
-                let through_view = through.as_ref().is_some_and(|t| t.written.through_view);
-                let ins = through.as_ref().map_or(ins, |t| &t.stmt);
-                if self.showplan_text || self.showplan_xml || self.showplan_all {
-                    let bound = bind_insert(ins, &self.conn, self)?;
-                    return self.emit_showplan(&bound.sql, outputs);
-                }
-                let mut target_oid = None;
-                let mut target_meta_opt = None;
-                if !is_temp_or_var_obj(&ins.table) {
-                    let s = ins.table.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
-                        self.check_table_clustered_index_enabled(tm.object_id, &ins.table.display())?;
-                        target_oid = Some(tm.object_id);
-                        let db_now = self.current_db();
-                        if !through_view && !self.is_current_principal_sysadmin() {
-                            crate::security::check_object_permission_with_chain(
-                                &self.conn,
-                                &db_now,
-                                self.current_user_name(),
-                                tm.object_id,
-                                "INSERT",
-                                self.ownership_chain_schema.as_deref(),
-                            )?;
-                        }
-                        target_meta_opt = Some(tm);
-                    }
-                }
-                let prev_verb = self.current_dml_verb;
-                let prev_oid = self.current_dml_target_oid;
-                self.current_dml_verb = "INSERT";
-                self.current_dml_target_oid = target_oid;
-                let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some())
-                    || ins.table.db_name().is_some()
-                    || ins.table.table_name().starts_with("##")
-                    || self.temp_tables.get(&ins.table.table_name().name_key())
-                        .is_some_and(|t| t.custom_identity().is_some());
-                let res = self.skipping_duplicates(outputs, |s, out| {
-                    match &through {
-                        Some(t) if !t.written.checks.is_empty() => s.with_view_checks(&t.written.table, &t.written.checks, &["INSERT"], out,
-                            |s, out| s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out)),
-                        _ => s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out),
-                    }
-                });
-                self.current_dml_verb = prev_verb;
-                self.current_dml_target_oid = prev_oid;
-                res?;
-                if self.stats_io {
-                    self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
-                }
-                Ok(FlowSignal::None)
+            Stmt::Insert(ins) => self.exec_insert_stmt(ins, outputs),
+            Stmt::InsertBulk { .. } => self.exec_insert_bulk_stmt(stmt),
+            Stmt::Update(upd) => self.exec_update_checked(upd, outputs),
+            Stmt::Delete(del) => self.exec_delete_checked(del, outputs),
+            Stmt::CreateDatabase { .. }
+            | Stmt::DropDatabase { .. }
+            | Stmt::AlterDatabase { .. }
+            | Stmt::AlterScopedConfiguration { .. }
+            | Stmt::UseDatabase { .. }
+            | Stmt::CreateLogin { .. }
+            | Stmt::AlterLogin { .. }
+            | Stmt::DropLogin { .. }
+            | Stmt::AlterAuthorization { .. }
+            | Stmt::IgnoredDatabases(_)
+            | Stmt::ChangeContext(_) => self.exec_database_and_principal_stmt(stmt, outputs),
+            Stmt::CreateMasterKey { .. }
+            | Stmt::CreateCertificate { .. }
+            | Stmt::CreateDatabaseEncryptionKey { .. }
+            | Stmt::DropDatabaseEncryptionKey
+            | Stmt::CreateColumnMasterKey { .. }
+            | Stmt::DropColumnMasterKey { .. }
+            | Stmt::CreateColumnEncryptionKey { .. }
+            | Stmt::DropColumnEncryptionKey { .. } => self.exec_tde_stmt(stmt),
+            Stmt::CreateSymmetricKey { .. }
+            | Stmt::OpenSymmetricKey { .. }
+            | Stmt::CloseSymmetricKey { .. }
+            | Stmt::DropSymmetricKey { .. }
+            | Stmt::CreateAsymmetricKey { .. }
+            | Stmt::DropAsymmetricKey { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
+            Stmt::CreateSchema { .. }
+            | Stmt::DropSchema { .. }
+            | Stmt::CreateTable(_)
+            | Stmt::DropTable { .. }
+            | Stmt::DropTables { .. }
+            | Stmt::CreateView(_)
+            | Stmt::DropView { .. }
+            | Stmt::CreateProcedure(_)
+            | Stmt::DropProcedure { .. }
+            | Stmt::CreateFunction(_)
+            | Stmt::DropFunction { .. }
+            | Stmt::DropTrigger { .. } => self.exec_ddl_primary_stmt(stmt, outputs),
+            Stmt::CreateTrigger(ct) => self.exec_create_trigger_stmt(ct, outputs),
+            Stmt::ToggleTrigger { .. } => self.exec_toggle_trigger_stmt(stmt, outputs),
+            Stmt::CreateSequence { .. } | Stmt::DropSequence { .. } | Stmt::AlterSequence { .. } => self.exec_sequence_stmt(stmt, outputs),
+            Stmt::AlterSchemaTransfer { .. } => self.exec_alter_schema_transfer_stmt(stmt, outputs),
+            Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(..) | Stmt::SetCursorVar { .. } | Stmt::OpenCursor { .. } | Stmt::FetchCursor { .. } | Stmt::CloseCursor { .. } | Stmt::DeallocateCursor { .. } => self.exec_cursor_stmt(stmt, outputs),
+            _ => self.exec_stmt_secondary(stmt, outputs),
+        }
+    }
+
+    fn exec_insert_stmt(&mut self, ins: &pockettsql_parser::InsertStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        if let Some(dest_db) = self.resolve_other_db(&ins.table)? {
+            self.require_cross_db_access(&dest_db)?;
+            if self.transaction.depth() > 0
+                && !self.moved
+                && !self.replica_boundary
+                && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
+            {
+                return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
             }
-            Stmt::InsertBulk {
-                table,
-                columns,
-                keep_identity,
-                check_constraints,
-                keep_nulls,
-                fire_triggers,
-            } => {
-                let schema = table.schema_name().unwrap_or("dbo").to_string();
-                let tname = table.table_name().to_string();
-                let is_temp = tname.starts_with('#') && !tname.starts_with("##");
-                let target = if is_temp {
-                    self.temp_tables.get(&tname.to_ascii_lowercase()).cloned()
-                } else {
-                    find_table(&self.conn, &schema, &tname)?
-                }.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
-                self.pending_bulk = Some(PendingBulkInsert {
-                    database: self.current_db(),
-                    target,
-                    source_types: columns.iter()
-                        .map(|(_, ty)| resolve_sql_type_alias(&self.conn, ty).map(|(ty, _)| ty))
-                        .collect::<Result<_, _>>()?,
-                    table_schema: schema,
-                    table_name: tname,
-                    columns: columns.iter().map(|(c, _)| c.clone()).collect(),
-                    keep_identity: *keep_identity,
-                    check_constraints: *check_constraints,
-                    keep_nulls: *keep_nulls,
-                    fire_triggers: *fire_triggers,
-                    is_temp,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::Update(upd) => {
-                let target = pockettsql_binder::binder::named_target(&upd.target, &upd.from, &upd.ctes)?
-                    .unwrap_or(&upd.target);
-                if let Some(dest_db) = self.resolve_other_db(target)? {
-                    self.require_cross_db_access(&dest_db)?;
+        } else if self.transaction.depth() > 0
+            && !self.transaction.storage_active()
+            && self.conn.is_autocommit()
+            && !self.moved
+            && !self.replica_boundary
+            && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
+            && self.reads_other_db(&Stmt::Select((**sel).clone()).reads())
+        {
+            // Evaluate cross-DB SELECT while still autocommit, detach the
+            // source DB so BEGIN IMMEDIATE on `current_db` never locks it.
+            let rewritten = self.materialize_insert_source(ins, sel)?;
+            self.detach_databases()?;
+            return self.exec_stmt_inner(&Stmt::Insert(rewritten), outputs);
+        }
+        let through = self.insert_through(ins)?;
+        let through_view = through.as_ref().is_some_and(|t| t.written.through_view);
+        let ins = through.as_ref().map_or(ins, |t| &t.stmt);
+        if self.showplan_text || self.showplan_xml || self.showplan_all {
+            let bound = bind_insert(ins, &self.conn, self)?;
+            return self.emit_showplan(&bound.sql, outputs);
+        }
+        let mut target_oid = None;
+        let mut target_meta_opt = None;
+        if !is_temp_or_var_obj(&ins.table) {
+            let s = ins.table.schema_name().unwrap_or("dbo");
+            if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
+                self.check_table_clustered_index_enabled(tm.object_id, &ins.table.display())?;
+                target_oid = Some(tm.object_id);
+                let db_now = self.current_db();
+                if !through_view && !self.is_current_principal_sysadmin() {
+                    crate::security::check_object_permission_with_chain(
+                        &self.conn,
+                        &db_now,
+                        self.current_user_name(),
+                        tm.object_id,
+                        "INSERT",
+                        self.ownership_chain_schema.as_deref(),
+                    )?;
                 }
-                self.exec_update_stmt(upd, outputs)
+                target_meta_opt = Some(tm);
             }
-            Stmt::Delete(del) => {
-                let target = pockettsql_binder::binder::named_target(&del.target, &del.from, &del.ctes)?
-                    .unwrap_or(&del.target);
-                if let Some(dest_db) = self.resolve_other_db(target)? {
-                    self.require_cross_db_access(&dest_db)?;
-                }
-                self.exec_delete_stmt(del, outputs)
+        }
+        let prev_verb = self.current_dml_verb;
+        let prev_oid = self.current_dml_target_oid;
+        self.current_dml_verb = "INSERT";
+        self.current_dml_target_oid = target_oid;
+        let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some())
+            || ins.table.db_name().is_some()
+            || ins.table.table_name().starts_with("##")
+            || self.temp_tables.get(&ins.table.table_name().name_key())
+                .is_some_and(|t| t.custom_identity().is_some());
+        let res = self.skipping_duplicates(outputs, |s, out| {
+            match &through {
+                Some(t) if !t.written.checks.is_empty() => s.with_view_checks(&t.written.table, &t.written.checks, &["INSERT"], out,
+                    |s, out| s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out)),
+                _ => s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out),
             }
+        });
+        self.current_dml_verb = prev_verb;
+        self.current_dml_target_oid = prev_oid;
+        res?;
+        if self.stats_io {
+            self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_insert_bulk_stmt(&mut self, stmt: &Stmt) -> Result<FlowSignal, SqlError> {
+        let Stmt::InsertBulk {
+            table,
+            columns,
+            keep_identity,
+            check_constraints,
+            keep_nulls,
+            fire_triggers,
+        } = stmt
+        else {
+            unreachable!()
+        };
+        let schema = table.schema_name().unwrap_or("dbo").to_string();
+        let tname = table.table_name().to_string();
+        let is_temp = tname.starts_with('#') && !tname.starts_with("##");
+        let target = if is_temp {
+            self.temp_tables.get(&tname.to_ascii_lowercase()).cloned()
+        } else {
+            find_table(&self.conn, &schema, &tname)?
+        }.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
+        self.pending_bulk = Some(PendingBulkInsert {
+            database: self.current_db(),
+            target,
+            source_types: columns.iter()
+                .map(|(_, ty)| resolve_sql_type_alias(&self.conn, ty).map(|(ty, _)| ty))
+                .collect::<Result<_, _>>()?,
+            table_schema: schema,
+            table_name: tname,
+            columns: columns.iter().map(|(c, _)| c.clone()).collect(),
+            keep_identity: *keep_identity,
+            check_constraints: *check_constraints,
+            keep_nulls: *keep_nulls,
+            fire_triggers: *fire_triggers,
+            is_temp,
+        });
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_update_checked(&mut self, upd: &pockettsql_parser::UpdateStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        let target = pockettsql_binder::binder::named_target(&upd.target, &upd.from, &upd.ctes)?
+            .unwrap_or(&upd.target);
+        if let Some(dest_db) = self.resolve_other_db(target)? {
+            self.require_cross_db_access(&dest_db)?;
+        }
+        self.exec_update_stmt(upd, outputs)
+    }
+
+    fn exec_delete_checked(&mut self, del: &pockettsql_parser::DeleteStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        let target = pockettsql_binder::binder::named_target(&del.target, &del.from, &del.ctes)?
+            .unwrap_or(&del.target);
+        if let Some(dest_db) = self.resolve_other_db(target)? {
+            self.require_cross_db_access(&dest_db)?;
+        }
+        self.exec_delete_stmt(del, outputs)
+    }
+
+    fn exec_database_and_principal_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
             Stmt::CreateDatabase { name, collation } => {
                 if self.transaction.depth() > 0 {
                     return Err(SqlError::new(226, 16, 5,
@@ -1755,6 +1815,94 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
+            Stmt::UseDatabase { name } => {
+                let (old_db, old) = (self.current_db(), self.database_collation());
+                if !name.same_name(&self.current_db_cached) {
+                    self.require_cross_db_access(name)?;
+                }
+                self.switch_database(name)?;
+                let new = self.database_collation();
+                if !self.quiet_database_change {
+                    outputs.push(ExecOutput::EnvDbChange {
+                        old_db,
+                        new_db: self.current_db(),
+                        collations: (old != new).then_some((old, new)),
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateLogin { name, password } => {
+                self.instance.create_login(name, password)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterLogin {
+                name,
+                password,
+                enable,
+                default_database,
+            } => {
+                self.instance.alter_login(
+                    name,
+                    password.as_deref(),
+                    *enable,
+                    default_database.as_deref(),
+                )?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterAuthorization { class, target, principal } => {
+                if class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("SCHEMA")) {
+                    let pid: Option<i64> = self.conn.query_row(
+                        "SELECT principal_id FROM __sys_principals WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![principal],
+                        |r| r.get(0),
+                    ).optional().map_err(|e| self.map_sqlite_err(e))?;
+                    let Some(pid) = pid else {
+                        return Err(SqlError::new(15151, 16, 1, format!(
+                            "Cannot find the user '{principal}', because it does not exist or you do not have permission.")));
+                    };
+                    let changed = self.conn.execute(
+                        "UPDATE __sys_schemas SET principal_id = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![pid, target],
+                    ).map_err(|e| self.map_sqlite_err(e))?;
+                    if changed == 0 {
+                        return Err(SqlError::new(15151, 16, 1, format!(
+                            "Cannot find the schema '{target}', because it does not exist or you do not have permission.")));
+                    }
+                }
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropLogin { name, if_exists } => {
+                self.instance.drop_login(name, *if_exists)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::IgnoredDatabases(names) => {
+                outputs.extend(names.iter().map(|name| ExecOutput::info(2701, 0, 99, format!(
+                    "Database name '{name}' ignored, referencing object in tempdb."))));
+                Ok(FlowSignal::None)
+            }
+            Stmt::ChangeContext(context) => {
+                let value = self.eval_expr_typed(context, None)?;
+                let bytes = match value {
+                    SqlValue::Binary(bytes) => Some(bytes),
+                    SqlValue::Null => None,
+                    _ => return Err(SqlError::invalid_syntax("The context must be varbinary(128).")),
+                };
+                self.runtime.write().next_change_context = bytes;
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_tde_stmt(&mut self, stmt: &Stmt) -> Result<FlowSignal, SqlError> {
+        match stmt {
             Stmt::CreateMasterKey { password } => {
                 pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
                 Ok(FlowSignal::None)
@@ -1763,12 +1911,6 @@ impl Session {
                 pockettsql_catalog::tde::create_certificate(&self.conn, name, subject)?;
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateSymmetricKey { .. }
-            | Stmt::OpenSymmetricKey { .. }
-            | Stmt::CloseSymmetricKey { .. }
-            | Stmt::DropSymmetricKey { .. }
-            | Stmt::CreateAsymmetricKey { .. }
-            | Stmt::DropAsymmetricKey { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
             Stmt::CreateDatabaseEncryptionKey {
                 algorithm,
                 encryptor_cert,
@@ -1858,22 +2000,12 @@ impl Session {
                 pockettsql_catalog::tde::drop_column_encryption_key(&self.conn, name)?;
                 Ok(FlowSignal::None)
             }
-            Stmt::UseDatabase { name } => {
-                let (old_db, old) = (self.current_db(), self.database_collation());
-                if !name.same_name(&self.current_db_cached) {
-                    self.require_cross_db_access(name)?;
-                }
-                self.switch_database(name)?;
-                let new = self.database_collation();
-                if !self.quiet_database_change {
-                    outputs.push(ExecOutput::EnvDbChange {
-                        old_db,
-                        new_db: self.current_db(),
-                        collations: (old != new).then_some((old, new)),
-                    });
-                }
-                Ok(FlowSignal::None)
-            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_ddl_primary_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
             Stmt::CreateSchema { name, elements } => {
                 execute_create_schema(&self.conn, name)?;
                 // Tables come first, in the order of their foreign keys.
@@ -1923,57 +2055,6 @@ impl Session {
             }
             Stmt::DropSchema { name, if_exists } => {
                 execute_drop_schema(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::Done);
-                Ok(FlowSignal::None)
-            }
-            Stmt::CreateLogin { name, password } => {
-                self.instance.create_login(name, password)?;
-                self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::Done);
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterLogin {
-                name,
-                password,
-                enable,
-                default_database,
-            } => {
-                self.instance.alter_login(
-                    name,
-                    password.as_deref(),
-                    *enable,
-                    default_database.as_deref(),
-                )?;
-                self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::Done);
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterAuthorization { class, target, principal } => {
-                if class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("SCHEMA")) {
-                    let pid: Option<i64> = self.conn.query_row(
-                        "SELECT principal_id FROM __sys_principals WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![principal],
-                        |r| r.get(0),
-                    ).optional().map_err(|e| self.map_sqlite_err(e))?;
-                    let Some(pid) = pid else {
-                        return Err(SqlError::new(15151, 16, 1, format!(
-                            "Cannot find the user '{principal}', because it does not exist or you do not have permission.")));
-                    };
-                    let changed = self.conn.execute(
-                        "UPDATE __sys_schemas SET principal_id = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![pid, target],
-                    ).map_err(|e| self.map_sqlite_err(e))?;
-                    if changed == 0 {
-                        return Err(SqlError::new(15151, 16, 1, format!(
-                            "Cannot find the schema '{target}', because it does not exist or you do not have permission.")));
-                    }
-                }
-                outputs.push(ExecOutput::Done);
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropLogin { name, if_exists } => {
-                self.instance.drop_login(name, *if_exists)?;
-                self.sync_server_principals_runtime();
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -2232,7 +2313,6 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateTrigger(ct) => self.exec_create_trigger_stmt(ct, outputs),
             Stmt::DropTrigger {
                 name,
                 if_exists,
@@ -2270,26 +2350,7 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::ToggleTrigger { .. } => self.exec_toggle_trigger_stmt(stmt, outputs),
-            Stmt::IgnoredDatabases(names) => {
-                outputs.extend(names.iter().map(|name| ExecOutput::info(2701, 0, 99, format!(
-                    "Database name '{name}' ignored, referencing object in tempdb."))));
-                Ok(FlowSignal::None)
-            }
-            Stmt::ChangeContext(context) => {
-                let value = self.eval_expr_typed(context, None)?;
-                let bytes = match value {
-                    SqlValue::Binary(bytes) => Some(bytes),
-                    SqlValue::Null => None,
-                    _ => return Err(SqlError::invalid_syntax("The context must be varbinary(128).")),
-                };
-                self.runtime.write().next_change_context = bytes;
-                Ok(FlowSignal::None)
-            }
-            Stmt::CreateSequence { .. } | Stmt::DropSequence { .. } | Stmt::AlterSequence { .. } => self.exec_sequence_stmt(stmt, outputs),
-            Stmt::AlterSchemaTransfer { .. } => self.exec_alter_schema_transfer_stmt(stmt, outputs),
-            Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(..) | Stmt::SetCursorVar { .. } | Stmt::OpenCursor { .. } | Stmt::FetchCursor { .. } | Stmt::CloseCursor { .. } | Stmt::DeallocateCursor { .. } => self.exec_cursor_stmt(stmt, outputs),
-            _ => self.exec_stmt_secondary(stmt, outputs),
+            _ => unreachable!(),
         }
     }
 

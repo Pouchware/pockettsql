@@ -1653,7 +1653,9 @@ impl Session {
                         ))
                     }));
                 }
+                let prev_froid = std::mem::replace(&mut session.froid_in_scope, false);
                 last_res = session.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
+                session.froid_in_scope = prev_froid;
                 session.parseonly = parsing;
                 if last_res.is_err() {
                     break;

@@ -60,6 +60,7 @@ mod btree_scan;
 mod fast_path;
 mod foreign_key_errors;
 mod format_mstvf;
+mod froid;
 mod helpers;
 mod rpc_cursors_meta;
 mod rpc_arguments;
@@ -374,6 +375,12 @@ pub struct Session {
     /// The batch that `compile_check` reads now.
     compiled: RefCell<Option<compile_check::Compiled>>,
     known_texts: RefCell<compile_check::KnownTexts>,
+    /// True while already inside a batch/procedure scope whose Froid scalar UDF
+    /// inlining pre-pass has run.
+    froid_in_scope: bool,
+    /// Scalar UDFs whose nested child UDF failed Froid inlining in this catalog
+    /// epoch `(parse_cache_epoch, object_ids)`, matching SQL Server's plan cache.
+    froid_non_inlineable: RefCell<(u64, HashSet<i64>)>,
     trigger_depth: u8,
     /// An INSERT takes the rows of the procedure that runs.
     feeds_insert: bool,
@@ -992,6 +999,8 @@ impl Session {
             attached_dbs: RefCell::new(HashMap::new()),
             compiled: RefCell::new(None),
             known_texts: RefCell::default(),
+            froid_in_scope: false,
+            froid_non_inlineable: RefCell::new((0, HashSet::new())),
             trigger_depth: 0,
             feeds_insert: false,
             fetch_result_indices: Vec::new(),

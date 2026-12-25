@@ -306,6 +306,54 @@ impl Session {
         Err(errors.fold(last, |next, error| error.followed_by(next)))
     }
 
+    /// Run `body` under a temporary `Compiled` scope initialized with scalar UDF
+    /// parameters, for the Froid scalar UDF inlining pre-pass.
+    pub(super) fn with_froid_scope<T>(
+        &self,
+        params: &[ProcParam],
+        schema: &str,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let mut variables = HashMap::new();
+        let mut declared = 0;
+        for (name, ty) in parameter_types(params) {
+            declared += 1;
+            if let Ok((ty, _)) = resolve_sql_type_alias(&self.conn, &ty) {
+                variables.insert(name.trim_start_matches('@').name_key(), ty);
+            }
+        }
+        let compiled = Compiled {
+            created: false,
+            variables,
+            declared,
+            schema: Some(Arc::from(schema)),
+            temps: false,
+            private: std::cell::Cell::new(false),
+        };
+        let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
+        body()
+    }
+
+    /// Register a local `DECLARE` variable inside the active Froid `Compiled` scope.
+    pub(super) fn froid_register_var(&self, name: &str, ty: &SqlType) {
+        if let Ok((resolved, _)) = resolve_sql_type_alias(&self.conn, ty)
+            && let Some(compiled) = self.compiled.borrow_mut().as_mut()
+        {
+            compiled
+                .variables
+                .insert(name.trim_start_matches('@').name_key(), resolved);
+        }
+    }
+
+    /// Bind a query inside a Froid scalar UDF body without swallowing missing
+    /// table/column errors.
+    pub(super) fn bind_query_for_froid(
+        &self,
+        select: &SelectStmt,
+    ) -> Result<pockettsql_binder::BoundQuery, SqlError> {
+        self.bind_query(select)
+    }
+
     /// The variables of the batch that is checked have a type and no value.
     pub(super) fn compiled_variable(&self, name: &str) -> Option<Option<(SqlType, SqlValue)>> {
         self.compiled.borrow().as_ref().map(|c| c.variables.get(name).map(|ty| (ty.clone(), SqlValue::Null)))

@@ -1936,14 +1936,20 @@ fn a_missing_object_in_a_function_matters_only_when_the_function_runs() {
     for sql in [
         "CREATE TABLE t(x int) INSERT t VALUES(1),(2)",
         "CREATE FUNCTION s(@p int) RETURNS int AS BEGIN RETURN (SELECT MAX(x) FROM nope WHERE x<@p) END",
+        "CREATE FUNCTION s_ni(@p int) RETURNS int AS BEGIN DECLARE @r int WHILE 1=0 BREAK SELECT @r=MAX(x) FROM nope WHERE x<@p RETURN @r END",
         "CREATE VIEW v AS SELECT dbo.s(x) a, x FROM t",
         "CREATE FUNCTION i(@p int) RETURNS TABLE AS RETURN SELECT dbo.s(x) a, x FROM t WHERE x>@p",
     ] {
         assert_eq!(run(&mut s, sql), "", "{sql}");
     }
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM v"), "2");
-    assert_eq!(run(&mut s, "SELECT CASE WHEN x=99 THEN dbo.s(x) ELSE 5 END FROM t"), "5;5");
-    for sql in ["SELECT dbo.s(1)", "SELECT a FROM v", "SELECT a FROM i(0)"] {
+    // SQL Server 2022 Froid pre-pass emits 208 for inlineable `s`, then evaluates CASE -> 5;5.
+    assert_eq!(run(&mut s, "SELECT CASE WHEN x=99 THEN dbo.s(x) ELSE 5 END FROM t"), "E208.1;5;5");
+    assert_eq!(run(&mut s, "SELECT dbo.s(1)"), "E208.1;E208.1");
+    // Non-inlineable `s_ni` (contains WHILE) skips Froid pre-pass.
+    assert_eq!(run(&mut s, "SELECT CASE WHEN x=99 THEN dbo.s_ni(x) ELSE 5 END FROM t"), "5;5");
+    assert_eq!(run(&mut s, "SELECT dbo.s_ni(1)"), "E208.1");
+    for sql in ["SELECT a FROM v", "SELECT a FROM i(0)"] {
         assert_eq!(run(&mut s, sql), "E208.1", "{sql}");
     }
     run(&mut s, "CREATE TABLE nope(x int) INSERT nope VALUES(0)");

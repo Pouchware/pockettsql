@@ -231,6 +231,34 @@ impl Session {
         progress: &mut usize,
         sources: Option<&[String]>,
     ) -> Result<FlowSignal, SqlError> {
+        let enter_froid = !self.froid_in_scope;
+        let froid_emitted = if enter_froid {
+            self.froid_in_scope = true;
+            match self.run_froid_prepass(stmts, outputs) {
+                Ok(emitted) => emitted,
+                Err(e) => {
+                    self.froid_in_scope = false;
+                    return Err(e);
+                }
+            }
+        } else {
+            false
+        };
+        let res = self.exec_stmt_list_inner(stmts, outputs, progress, sources, froid_emitted);
+        if enter_froid {
+            self.froid_in_scope = false;
+        }
+        res
+    }
+
+    fn exec_stmt_list_inner(
+        &mut self,
+        stmts: &pockettsql_parser::StmtList,
+        outputs: &mut Vec<ExecOutput>,
+        progress: &mut usize,
+        sources: Option<&[String]>,
+        froid_emitted: bool,
+    ) -> Result<FlowSignal, SqlError> {
         // Consume once at the outer list, never inside a trigger. RPC
         // parameter declarations must run before the captured registers.
         let inputs = self.replay_inputs.take();
@@ -270,6 +298,14 @@ impl Session {
             };
             if self.nocount && outputs.len() > first_output && matches!(outputs.last(), Some(ExecOutput::ResultSet(_))) {
                 outputs.push(ExecOutput::Uncounted);
+            }
+            if froid_emitted
+                && pc == 0
+                && outcome.is_ok()
+                && matches!(cur_stmt, Stmt::Select(_))
+                && matches!(outputs.last(), Some(ExecOutput::RowCount { is_select: true, .. }))
+            {
+                outputs.pop();
             }
             let single_stmt = stmts.len() == 1;
             for output in outputs.iter_mut().skip(first_output) {

@@ -445,7 +445,10 @@ impl Session {
         let exec_res = self.enter_module_users(proc_object_id, cp.execute_as.as_ref()).and_then(|users| {
             let result = self.with_module_options(|session| {
                 session.check_procedure(definition, cp, called)?;
-                session.exec_stmt_list(&cp.body, outputs)
+                let prev_froid = std::mem::replace(&mut session.froid_in_scope, false);
+                let r = session.exec_stmt_list(&cp.body, outputs);
+                session.froid_in_scope = prev_froid;
+                r
             });
             self.leave_module_users(users);
             result

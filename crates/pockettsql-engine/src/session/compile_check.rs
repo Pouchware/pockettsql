@@ -414,6 +414,9 @@ impl Session {
             let compiled = self.compiled.borrow();
             let Some(compiled) = compiled.as_ref() else { return false };
             compiled.private.set(true);
+            if table.starts_with("##") && self.public_global(table).is_ok_and(|found| found.is_some()) {
+                return true;
+            }
             return compiled.temps && self.find_temp_table(table).is_some();
         }
         !table.starts_with('@')

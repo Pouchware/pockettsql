@@ -7,6 +7,12 @@ use super::helpers::*;
 use super::*;
 
 impl Session {
+    /// Functions of the statement change the runtime, so nothing may hold it.
+    fn truncation_level(&self) -> i32 {
+        let runtime = self.runtime.read();
+        runtime.truncation_level(runtime.compat_level)
+    }
+
     pub(super) fn exec_stmt_secondary(
         &mut self,
         stmt: &Stmt,
@@ -86,10 +92,11 @@ impl Session {
                     local = Some(stmt);
                 }
                 let at = local.as_ref().unwrap_or(at);
-                if table.starts_with("##") {
+                self.adopt_global(table)?;
+                if table.starts_with("##") && !self.is_own_temp(table) {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
                     let (_, tempdb) = self.instance.open_database_connection("tempdb", rt)?;
-                    execute_alter_table_in_database(&tempdb, at, "tempdb", self.compat_level())?;
+                    execute_alter_table_in_database(&tempdb, at, "tempdb", self.truncation_level())?;
                     outputs.push(ExecOutput::Done);
                     return Ok(FlowSignal::None);
                 }
@@ -109,7 +116,7 @@ impl Session {
                     outputs,
                     |s| {
                         s.switch_partitions(at)?;
-                        execute_alter_table_in_database(&s.conn, at, &s.current_db(), s.compat_level())
+                        execute_alter_table_in_database(&s.conn, at, &s.current_db(), s.truncation_level())
                     },
                 )?;
                 outputs.push(ExecOutput::Done);
@@ -118,7 +125,8 @@ impl Session {
             Stmt::CreateIndex(_) | Stmt::DropIndex { .. } | Stmt::AlterIndex { .. } if self.exec_view_index(stmt, outputs)? => Ok(FlowSignal::None),
             Stmt::CreateIndex(ci) => {
                 let tbl = ci.table.table_name();
-                if tbl.starts_with("##") {
+                self.adopt_global(tbl)?;
+                if tbl.starts_with("##") && !self.is_own_temp(tbl) {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                         "tempdb",
                         &self.runtime.read().login_name,
@@ -165,7 +173,8 @@ impl Session {
             } => {
                 if let Some(tbl_obj) = table {
                     let tbl = tbl_obj.table_name();
-                    if tbl.starts_with("##") {
+                    self.adopt_global(tbl)?;
+                    if tbl.starts_with("##") && !self.is_own_temp(tbl) {
                         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                             "tempdb",
                             &self.runtime.read().login_name,
@@ -783,6 +792,14 @@ impl Session {
                         ),
                     ));
                 }
+                self.adopt_global(name.table_name())?;
+                if name.table_name().starts_with("##") && !self.is_own_temp(name.table_name()) && !self.current_db().same_name("tempdb") {
+                    if self.public_global(name.table_name())?.is_none() {
+                        return Err(SqlError::new(4701, 16, 1, format!(
+                            "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", name.display())));
+                    }
+                    return self.exec_in_database("tempdb", stmt, outputs);
+                }
                 let tm = self.resolve_user_table(name)?;
                 if tm.versioning != Versioning::Off {
                     return Err(SqlError::new(13545, 16, 1, format!(
@@ -816,8 +833,21 @@ impl Session {
                     return Ok(FlowSignal::None);
                 }
                 pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
+                    use pockettsql_catalog::change_tracking as changes;
+                    // The deleted rows are no changes.
+                    let version: Option<(i64, Option<String>)> = if tm.object_id >= 0 && changes::is_tracked(&self.conn, tm.object_id)? {
+                        Some(self.conn.query_row("SELECT current_version, writer FROM __sys_ct_state WHERE id = 1", [],
+                            |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| self.map_sqlite_err(e))?)
+                    } else {
+                        None
+                    };
                     self.conn.execute(&format!("DELETE FROM {}", sqlite_ident(&tm.physical_name)), [])
                         .map_err(|e| self.map_sqlite_err(e))?;
+                    if let Some((version, writer)) = version {
+                        self.conn.execute("UPDATE __sys_ct_state SET current_version = ?1, writer = ?2 WHERE id = 1", params![version, writer])
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                        changes::restart_table_change_tracking(&self.conn, tm.object_id)?;
+                    }
                     if tm.custom_identity().is_some() {
                         let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
                         self.conn.execute(&format!("UPDATE {state} SET last_value=NULL WHERE object_id=?1"),
@@ -2412,7 +2442,7 @@ impl Session {
                 if parts.is_empty() {
                     return Err(SqlError::invalid_object(&value));
                 }
-                ObjectName { parts }
+                ObjectName::from(parts)
             }
             _ => table.clone(),
         };

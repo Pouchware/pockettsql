@@ -27,12 +27,6 @@ struct Changed {
 #[derive(Default)]
 pub(crate) struct Cascades(Vec<Watched>);
 
-impl Cascades {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
 /// The rows that the foreign keys have changed.
 #[derive(Default)]
 pub(crate) struct CascadedRows(Vec<Changed>);
@@ -105,10 +99,14 @@ impl Session {
                 let columns: String = (0..table.columns.len()).map(|i| format!(", c{i}")).collect();
                 let old: String = table.columns.iter().map(|c| format!(", OLD.{}", sqlite_ident(&c.name))).collect();
                 let (when, row) = if cascade.deletes { ("AFTER DELETE", "OLD") } else { ("BEFORE UPDATE", "NEW") };
+                // A row that frees its key for another row changes twice.
+                let moved = if cascade.deletes { String::new() } else {
+                    format!("UPDATE {capture} SET rid = NEW.{key} WHERE rid = OLD.{key} AND NEW.{key} <> OLD.{key};")
+                };
                 self.conn.execute_batch(&format!(
                     "CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY{columns});
                      CREATE TEMP TRIGGER {capture}_tr {when} ON {}
-                     BEGIN INSERT INTO {capture} VALUES({row}.{key}{old}) ON CONFLICT(rid) DO NOTHING; END;",
+                     BEGIN {moved} INSERT INTO {capture} VALUES({row}.{key}{old}) ON CONFLICT(rid) DO NOTHING; END;",
                     sqlite_table_ref(&table.physical_name)
                 )).map_err(|e| self.map_sqlite_err(e))?;
                 watched.push(Watched { table, event, columns: cascade.columns, capture });

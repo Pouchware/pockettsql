@@ -44,6 +44,9 @@ impl BoundExpr {
     pub(crate) fn into_order_sql(self) -> String {
         if self.sql_type == SqlType::UniqueIdentifier {
             format!("tsql_guid_key({})", self.sql)
+        } else if matches!(self.sql_type, SqlType::VarBinary(_)) {
+            // Values that differ only in the zeros at the end are equal.
+            format!("tsql_bin_key({})", self.sql)
         } else {
             self.with_key_collation().sql
         }
@@ -1329,7 +1332,9 @@ fn lower_value(
                 format!("((({}) COLLATE {coll}) {op} (({}) COLLATE {coll}))", l.sql, r.sql)
             } else {
                 let op = if *negated { "IS" } else { "IS NOT" };
-                format!("(({}) {op} ({}))", l.sql, r.sql)
+                let binary = is_binary_value(&l.sql_type) || is_binary_value(&r.sql_type);
+                let key = if binary { "tsql_bin_key" } else { "" };
+                format!("({key}({}) {op} {key}({}))", l.sql, r.sql)
             };
             Ok(BoundExpr {
                 sql,
@@ -1914,7 +1919,7 @@ pub(crate) fn next_value(
         None => String::new(),
         Some(over) => {
             let rank = Expr::FunctionCall {
-                name: ObjectName { parts: vec!["ROW_NUMBER".into()] }, distinct: false, args: Vec::new(),
+                name: ObjectName::from(vec!["ROW_NUMBER".into()]), distinct: false, args: Vec::new(),
                 within_group: None, over: Some(over.clone()), ignore_nulls: false,
             };
             format!(", {}", lower_expr(&rank, ctx, scope)?.sql)

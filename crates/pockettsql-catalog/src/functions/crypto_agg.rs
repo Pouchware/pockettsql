@@ -1004,6 +1004,23 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
             _ => Value::Null,
         })
     })?;
+    // Equal rows are found by a collation, and SQLite has one only for text.
+    conn.create_scalar_function("tsql_bin_text", 1, det, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Value::Text(super::hex_bytes(bytes)),
+            _ => Value::Null,
+        })
+    })?;
+    conn.create_scalar_function("tsql_text_bin", 1, det, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Text(text) => Value::Blob(text.as_chunks::<2>().0.iter().map(|pair| {
+                let digit = |b: u8| char::from(b).to_digit(16).unwrap_or_default() as u8;
+                digit(pair[0]) << 4 | digit(pair[1])
+            }).collect()),
+            _ => Value::Null,
+        })
+    })?;
+    conn.create_collation("TSQL_BINARY", |a, b| a.trim_end_matches('0').cmp(b.trim_end_matches('0')))?;
     conn.create_scalar_function("tsql_bin_cmp", 2, det, |ctx| {
         let a = ctx.get_raw(0);
         let b = ctx.get_raw(1);

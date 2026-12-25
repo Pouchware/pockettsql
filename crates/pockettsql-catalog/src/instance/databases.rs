@@ -41,14 +41,20 @@ impl Instance {
         Ok(())
     }
 
+    /// The highest compatibility level that a database can have.
+    pub fn last_compat_level(&self) -> i32 {
+        match self.sql_version() {
+            pockettsql_types::SqlServerVersion::AzureSql => 170,
+            version => version.default_compat_level(),
+        }
+    }
+
     pub fn set_database_compat_level(&self, name: &str, level: i32) -> Result<(), SqlError> {
-        if !matches!(level, 100 | 110 | 120 | 130 | 140 | 150 | 160 | 170) {
-            return Err(SqlError::new(
-                15048,
-                16,
-                1,
-                "Valid values of the database compatibility level are 100, 110, 120, 130, 140, 150, 160, or 170.",
-            ));
+        let last = self.last_compat_level();
+        if level % 10 != 0 || !(100..=last).contains(&level) {
+            let known = (100..last).step_by(10).map(|level| level.to_string()).collect::<Vec<_>>().join(", ");
+            return Err(SqlError::new(15048, 16, 1, format!(
+                "Valid values of the database compatibility level are {known}{} or {last}.", if last > 160 { "," } else { "" })));
         }
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
@@ -81,8 +87,17 @@ impl Instance {
         let canonical = self
             .resolve_database_name(name)?
             .ok_or_else(|| SqlError::database_not_found(name))?;
-        self.snapshot_manager
-            .set_db_flags(&canonical, allow_snapshot, rcsi);
+        let flag = |key: &str, on: Option<bool>| on.map(|on| (key.to_owned(), i32::from(on).to_string()));
+        let options: Vec<_> = flag("snapshot_isolation_state", allow_snapshot).into_iter()
+            .chain(flag("is_read_committed_snapshot_on", rcsi)).collect();
+        self.set_database_options(&canonical, &options)
+    }
+
+    /// State 6 of `sys.databases` is OFFLINE.
+    pub fn require_online(&self, name: &str) -> Result<(), SqlError> {
+        if self.database_options.get(name, "state").as_deref() == Some("6") {
+            return Err(SqlError::new(942, 14, 4, format!("Database '{name}' cannot be opened because it is offline.")));
+        }
         Ok(())
     }
 
@@ -184,6 +199,10 @@ impl Instance {
             files.push(dir.join(format!("{safe}.db")));
         }
         let deleted = retry_locked(|| {
+            master.execute(
+                "DELETE FROM __master_database_options WHERE database_id IN
+                    (SELECT database_id FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)", [name])
+                .map_err(storage_error)?;
             master
                 .execute(
                     "DELETE FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -202,6 +221,7 @@ impl Instance {
         phases.remove(&key);
         self.sequences.forget_database(&key);
         self.snapshot_manager.retire_database(&key, None);
+        self.database_options.forget(&key);
         self.log_backup_watermarks.write().remove(&key);
         self.write_coordinator.close_db(name);
         self.clear_query_store(name);
@@ -323,7 +343,8 @@ impl Instance {
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
         self.db_catalog_version.fetch_add(1, Ordering::Release);
-        self.snapshot_manager.retire_database(&old_key, Some(new_key));
+        self.snapshot_manager.retire_database(&old_key, Some(new_key.clone()));
+        self.database_options.rename(&old_key, &new_key);
         self.bump_db_schema_version(new_name);
         Ok(())
     }
@@ -446,9 +467,11 @@ impl Instance {
                 format!("Database '{canonical}' cannot be opened. It is in the middle of a restore."),
             ));
         }
+        self.require_online(&canonical)?;
         {
             let mut rt_w = runtime.write();
             rt_w.db_name = canonical.clone();
+            rt_w.database_options = Arc::clone(&self.database_options);
             rt_w.server_version = self.sql_version();
             rt_w.compat_level = compat;
             rt_w.collation = CollationInfo::find(&collation).unwrap_or_else(CollationInfo::server);

@@ -684,7 +684,7 @@ impl Session {
         let adds = merge.when_clauses.iter().any(|w| matches!(w, MergeWhen::NotMatchedByTarget { .. }));
         let rest = merge.when_clauses.iter().any(|w| matches!(w, MergeWhen::NotMatchedBySource { .. }));
         let target = match &merge.target_alias {
-            Some(alias) => ObjectName { parts: vec![alias.clone()] },
+            Some(alias) => ObjectName::from(vec![alias.clone()]),
             None => merge.target.clone(),
         };
         let source = Join { join_type: JoinType::Inner, hint: None, right: merge.source.clone(), on: Some(merge.on.clone()) };

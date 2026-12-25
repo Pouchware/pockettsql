@@ -640,7 +640,7 @@ pub fn insert_through(stmt: &InsertStmt, conn: &Connection, vars: &dyn SessionVa
     let table = if base.foreign || base.table.object_id <= 0 {
         base.name.clone()
     } else {
-        ObjectName { parts: vec![base.table.schema_name.clone(), base.table.table_name.clone()] }
+        ObjectName::from(vec![base.table.schema_name.clone(), base.table.table_name.clone()])
     };
     Ok(InsertThrough { stmt: InsertStmt { table, columns, output, ctes: Vec::new(), ..stmt.clone() }, written: access.base })
 }

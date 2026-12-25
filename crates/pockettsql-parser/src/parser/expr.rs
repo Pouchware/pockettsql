@@ -640,9 +640,7 @@ impl<'a> Parser<'a> {
                     let arg = self.parse_expr()?;
                     self.expect_tok(&TokenKind::RParen)?;
                     Ok(Expr::FunctionCall {
-                        name: ObjectName {
-                            parts: vec!["$PARTITION".into(), pf],
-                        },
+                        name: ObjectName::from(vec!["$PARTITION".into(), pf]),
                         distinct: false,
                         args: vec![FunctionArg::Expr(arg)],
                         within_group: None,

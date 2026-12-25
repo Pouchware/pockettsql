@@ -1589,7 +1589,7 @@ impl<'a> Parser<'a> {
         let clustered = self.parse_clustering() == Some(true);
         if self.eat_kw("COLUMNSTORE") {
             let start = self.pos;
-            let index = self.parse_columnstore(unique, clustered, name, ObjectName { parts: Vec::new() })?;
+            let index = self.parse_columnstore(unique, clustered, name, ObjectName::from(Vec::new()))?;
             let filter = index.where_clause.is_some().then(|| self.filter_text(start));
             return Ok(TableConstraint::Index(Box::new(InlineIndex { index, column: column.map(str::to_owned), filter })));
         }
@@ -1621,7 +1621,7 @@ impl<'a> Parser<'a> {
         let (ignore_dup_key, data_space) = self.parse_index_constraint_tail()?;
         Ok(TableConstraint::Index(Box::new(InlineIndex {
             index: CreateIndexStmt {
-                clustered, name, table: ObjectName { parts: Vec::new() }, unique, columns, included_columns, where_clause,
+                clustered, name, table: ObjectName::from(Vec::new()), unique, columns, included_columns, where_clause,
                 ignore_dup_key, data_space, kind: IndexKind::Rows, drop_existing: false,
             },
             column: column.map(str::to_owned),

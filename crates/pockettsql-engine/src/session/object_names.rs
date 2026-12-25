@@ -70,7 +70,7 @@ impl Session {
              WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
                AND o.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1")
             .and_then(|mut stmt| stmt.query_row(
-                params![name.schema_name().unwrap_or("dbo"), name.table_name()], |row| row.get(0)).optional())
+                params![name.schema_name().filter(|schema| !schema.is_empty()).unwrap_or("dbo"), name.table_name()], |row| row.get(0)).optional())
             .map_err(|e| self.map_sqlite_err(e))?;
         Ok(found.map(|kind| match kind.trim() {
             "U" => Kind::Table,
@@ -89,7 +89,7 @@ impl Session {
 
     /// Why EXEC cannot run a name that is no procedure.
     pub(super) fn uncallable(&self, called: &str) -> Result<Option<SqlError>, SqlError> {
-        let name = ObjectName { parts: called.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect() };
+        let name = ObjectName::from(called.split('.').map(|part| part.trim_matches(['[', ']']).to_owned()).collect::<Vec<_>>());
         if let Some(db) = name.db_name().filter(|db| !db.is_empty())
             && !self.instance.list_databases()?.iter().any(|(_, known, ..)| known.same_name(db))
         {
@@ -400,7 +400,7 @@ impl Session {
 
     pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {
         let table = name.table_name();
-        if is_temp_or_var_obj(name) && !table.starts_with("##") {
+        if is_temp_or_var_obj(name) && (!table.starts_with("##") || self.is_own_temp(table)) {
             return table.starts_with('@') || self.temp_tables.contains_key(&table.name_key());
         }
         self.resolve_user_table(name).is_ok()

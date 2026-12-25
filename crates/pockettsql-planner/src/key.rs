@@ -77,7 +77,8 @@ impl SqlKey {
             SqlValue::Float(v) => normalize_float(*v),
             SqlValue::Decimal(d) => normalize_decimal(d.unscaled, d.scale),
             SqlValue::String(s) => SqlKey::Text(collation.key(s)),
-            SqlValue::Binary(b) => SqlKey::Bytes(b.clone()),
+            // Zeros at the end do not count in a comparison.
+            SqlValue::Binary(b) => SqlKey::Bytes(b[..b.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1)].to_vec()),
             SqlValue::Guid(g) => SqlKey::Guid(*g),
             SqlValue::Date(d) => {
                 let dt = d.and_hms_opt(0, 0, 0).unwrap_or_default();

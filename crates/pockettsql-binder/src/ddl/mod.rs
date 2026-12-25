@@ -28,6 +28,8 @@ pub use declaration::{check_indexes, check_batch, check_own_columns, check_state
 mod dependents;
 mod determinism;
 pub use determinism::is_persisted;
+mod binary_references;
+pub use binary_references::{reference_equal, refresh_binary_references};
 mod foreign_keys;
 mod ignored_keys;
 mod keys;
@@ -518,7 +520,7 @@ fn create_table_inner(
     if !foreign_keys.is_empty() {
         let child = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
         for (name, columns, target) in &foreign_keys {
-            col_defs_sql.push(declare_foreign_key(conn, &child, &foreign_keys::Declaration {
+            col_defs_sql.extend(declare_foreign_key(conn, &child, &foreign_keys::Declaration {
                 name, table: &stmt.name, columns, target,
             })?);
         }
@@ -530,10 +532,17 @@ fn create_table_inner(
     );
     conn.execute_batch(&create_sql)
         .map_err(|e| SqlError::internal(format!("CREATE TABLE failed: {e}")))?;
+    if !foreign_keys.is_empty() {
+        refresh_binary_references(conn)?;
+    }
     if separate_pk {
         let meta = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
         conn.execute_batch(&keys::storage_index_sql(&meta, &constraint_name(&pk_custom_name)?, &table_pk_cols))
             .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    if !table_pk_cols.is_empty() {
+        let meta = find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?;
+        create_null_guard(conn, &meta, &constraint_name(&pk_custom_name)?, &table_pk_cols, None, true)?;
     }
 
     for (col_idx, col) in stmt.columns.iter().enumerate() {
@@ -922,10 +931,11 @@ fn name_constraints<'a>(
     Ok((stmt, generator))
 }
 
-/// Record a foreign key and return its clause in the table definition.
+/// Record a foreign key and return its clause in the table definition, if
+/// SQLite checks it.
 fn declare_foreign_key(
     conn: &Connection, child: &TableMeta, key: &foreign_keys::Declaration<'_>,
-) -> Result<String, SqlError> {
+) -> Result<Option<String>, SqlError> {
     let (target, names) = foreign_keys::resolve(conn, child, key)?;
     let error = |e: rusqlite::Error| SqlError::internal(e.to_string());
     conn.execute(
@@ -949,6 +959,9 @@ fn declare_foreign_key(
     }
     pockettsql_catalog::schema::bind_foreign_key_index(conn, Some(id))
         .map_err(|e| if e.number == 1776 { foreign_keys::no_matching_key(key) } else { e })?;
+    if binary_references::is_binary_reference(conn, id)? {
+        return Ok(None);
+    }
     let quote = |names: &[String]| names.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
     let mut sql = format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", sqlite_ident(key.name),
         quote(key.columns), sqlite_ident(&target.physical_name), quote(&names));
@@ -958,7 +971,7 @@ fn declare_foreign_key(
     if let Some(action) = key.target.on_update {
         sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(action)));
     }
-    Ok(sql)
+    Ok(Some(sql))
 }
 
 pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {
@@ -1410,6 +1423,8 @@ fn drop_table_inner(
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_fks WHERE parent_object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
+    refresh_binary_references(conn)?;
+    pockettsql_catalog::change_tracking::forget_table_change_tracking(conn, meta.object_id)?;
     conn.execute("DELETE FROM __sys_columns WHERE object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_indexes WHERE object_id = ?1", params![meta.object_id])

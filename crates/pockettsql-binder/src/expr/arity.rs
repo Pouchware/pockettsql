@@ -15,7 +15,8 @@ fn range(name: &str) -> Option<(usize, usize)> {
         | "ACOS" | "ATAN" | "DEGREES" | "RADIANS" | "YEAR" | "MONTH" | "DAY" | "ISDATE" | "ISNUMERIC" | "DATALENGTH"
         | "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG" | "STDEV" | "STDEVP" | "VAR" | "VARP" => (1, 1),
         "LEFT" | "RIGHT" | "REPLICATE" | "DIFFERENCE" | "POWER" | "ATN2" | "DATEPART" | "DATENAME" | "DATETRUNC"
-        | "COL_NAME" | "PARSENAME" | "JSON_VALUE" | "JSON_PATH_EXISTS" | "HASHBYTES" | "ISNULL" | "PATINDEX" | "STRING_AGG" => (2, 2),
+        | "COL_NAME" | "PARSENAME" | "JSON_VALUE" | "JSON_PATH_EXISTS" | "HASHBYTES" | "ISNULL" | "PATINDEX" | "STRING_AGG"
+        | "DATABASEPROPERTY" | "DATABASEPROPERTYEX" => (2, 2),
         "REPLACE" | "TRANSLATE" | "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATEFROMPARTS" | "JSON_MODIFY" => (3, 3),
         "STUFF" => (4, 4),
         "SMALLDATETIMEFROMPARTS" => (5, 5),

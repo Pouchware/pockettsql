@@ -3,7 +3,7 @@ use super::*;
 
 fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::FunctionCall {
-        name: ObjectName { parts: vec![name.into()] },
+        name: ObjectName::from(vec![name.into()]),
         distinct: false,
         args: args.into_iter().map(FunctionArg::Expr).collect(),
         within_group: None,

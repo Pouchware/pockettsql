@@ -6,6 +6,8 @@ const IX_GUARD: &str = "__ix_null_";
 
 // SQLite allows repeated NULL keys. Keep the ordinary index for lookups and
 // foreign keys, and index just the rows where its uniqueness check is missing.
+// It also takes binary values as different that differ only in the zeros at the
+// end. Such a key needs the second index for every row.
 pub fn null_guard_identity(index: &str) -> Option<(i64, &str, bool)> {
     let (rest, constraint) = if let Some(rest) = index.strip_prefix(UQ_GUARD) {
         (rest, true)
@@ -51,6 +53,7 @@ pub fn create_null_guard(
 ) -> Result<(), SqlError> {
     let mut terms = Vec::new();
     let mut predicate = Vec::new();
+    let mut every_row = false;
     for column in columns {
         let col = meta
             .columns
@@ -58,8 +61,11 @@ pub fn create_null_guard(
             .find(|c| c.name.same_name(column))
             .ok_or_else(|| SqlError::internal("Unknown UNIQUE key column"))?;
         let id = sqlite_ident(column);
+        let binary = matches!(col.sql_type, SqlType::VarBinary(_));
+        every_row |= binary;
+        let value = if binary { format!("tsql_bin_key({id})") } else { id.clone() };
         if !col.nullable || col.is_primary_key {
-            terms.push(id);
+            terms.push(value);
             continue;
         }
         // A separate discriminator keeps NULL distinct from zero or empty text.
@@ -69,7 +75,10 @@ pub fn create_null_guard(
             .or(col.collation_name.as_deref().map(|name| pockettsql_types::collation::comparison_name(name, &col.sql_type)))
             .map(|c| format!(" COLLATE {}", sqlite_ident(c)))
             .unwrap_or_default();
-        terms.push(format!("IFNULL({id}, 0){collation}"));
+        terms.push(format!("IFNULL({value}, 0){collation}"));
+    }
+    if every_row {
+        predicate = vec!["1".to_owned()];
     }
     if predicate.is_empty() {
         return Ok(());

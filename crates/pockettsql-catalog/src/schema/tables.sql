@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS __sys_fks (
     is_not_trusted INTEGER NOT NULL DEFAULT 0
 );
 
+-- Rows of a foreign key with a varbinary column that have no parent now.
+CREATE TABLE IF NOT EXISTS __pql_no_parent (id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS __pql_open_references (
+    reference INTEGER NOT NULL,
+    child INTEGER NOT NULL,
+    parent INTEGER NOT NULL REFERENCES __pql_no_parent(id),
+    PRIMARY KEY(reference, child)
+);
+
 CREATE TABLE IF NOT EXISTS __sys_types (
     name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
     system_type_id INTEGER NOT NULL,
@@ -405,6 +414,11 @@ CREATE TABLE IF NOT EXISTS __sys_ct_tables (
     min_valid_version INTEGER NOT NULL DEFAULT 0
 );
 
+-- The columns that an UPDATE writes to the present row.
+CREATE TABLE IF NOT EXISTS __sys_ct_written (
+    object_id INTEGER NOT NULL, column_id INTEGER NOT NULL, PRIMARY KEY(object_id, column_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS __sys_ct_changes (
     change_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     change_version INTEGER NOT NULL,
@@ -693,4 +707,19 @@ CREATE TABLE IF NOT EXISTS __sys_identity_state (
 CREATE TRIGGER IF NOT EXISTS __pql_drop_identity AFTER DELETE ON __sys_tables
 BEGIN
     DELETE FROM __sys_identity_state WHERE object_id=OLD.object_id;
+END;
+
+-- A property goes with its object. The other objects never get the number of an earlier one.
+CREATE TRIGGER IF NOT EXISTS __pql_drop_schema_properties AFTER DELETE ON __sys_schemas
+BEGIN
+    DELETE FROM __sys_extended_properties WHERE class = 3 AND major_id = OLD.schema_id;
+END;
+CREATE TRIGGER IF NOT EXISTS __pql_drop_index_properties AFTER DELETE ON __sys_indexes
+BEGIN
+    DELETE FROM __sys_extended_properties WHERE class = 7 AND major_id = OLD.object_id AND minor_id = OLD.index_id
+        OR class = 1 AND major_id = 500000000 + OLD.object_id * 100 + OLD.index_id AND minor_id = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS __pql_drop_default_properties AFTER UPDATE OF default_expr ON __sys_columns WHEN NEW.default_expr IS NULL
+BEGIN
+    DELETE FROM __sys_extended_properties WHERE class = 1 AND major_id = 1000000000 + OLD.object_id * 1000 + OLD.column_id AND minor_id = 0;
 END;

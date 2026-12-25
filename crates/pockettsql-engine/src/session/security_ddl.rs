@@ -248,14 +248,14 @@ impl Session {
                     {
                         if oid >= 0 {
                             let key = self.conn.query_row(
-                                "SELECT s.name,t.name,i.name,i.columns_json FROM __sys_indexes i
+                                "SELECT s.name,t.name,i.name,i.columns_json,i.is_primary_key FROM __sys_indexes i
                                  JOIN __sys_tables t ON i.object_id=t.object_id
                                  JOIN __sys_schemas s ON t.schema_id=s.schema_id
                                  WHERE i.object_id=?1 AND i.name=?2 COLLATE NOCASE
-                                   AND i.is_unique=1 AND i.is_disabled=0 AND i.is_unique_constraint=?3",
+                                   AND i.is_unique=1 AND i.is_disabled=0 AND (i.is_unique_constraint OR i.is_primary_key)=?3",
                                 params![oid, name, constraint], |r| Ok(DuplicateKey {
                                     oid, schema: r.get(0)?, table: r.get(1)?, name: r.get(2)?,
-                                    primary: false, constraint,
+                                    primary: r.get(4)?, constraint,
                                     columns: r.get::<_, String>(3)?.split(',').map(str::to_owned).collect(),
                                 }),
                             );
@@ -308,11 +308,16 @@ impl Session {
                             Ok(None) => {}
                         }
                     }
-                    if let Some((oid, schema_name, table_name)) = self.resolve_physical_table(phys) {
+                    let place = self.resolve_physical_table(phys).map(|table| ("main".to_owned(), table))
+                        .or_else(|| self.other_catalogs().into_iter().find_map(|(_, alias)| {
+                            let table = self.physical_table_in(&alias, phys)?;
+                            Some((alias, table))
+                        }));
+                    if let Some((catalog, (oid, schema_name, table_name))) = place {
                         let idx_row: rusqlite::Result<Option<(String, i64, i64)>> = self
                             .conn
                             .query_row(
-                                "SELECT name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND is_disabled = 0 AND columns_json = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                                &format!("SELECT name, is_primary_key, is_unique_constraint FROM {}.__sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND is_disabled = 0 AND columns_json = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1", sqlite_ident(&catalog)),
                                 params![oid, cols_joined],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )
@@ -338,9 +343,12 @@ impl Session {
                     if let Some(error) = self.temp_check_violation(ck_raw, self.current_dml_verb) {
                         return error;
                     }
-                    if let Some((ck_name, schema_name, table_name, col_opt)) =
-                        self.resolve_check_constraint_meta(ck_raw)
-                    {
+                    let place = self.resolve_check_constraint_meta("main", ck_raw).map(|found| (db_now.clone(), found))
+                        .or_else(|| self.other_catalogs().into_iter().find_map(|(name, alias)| {
+                            let found = self.resolve_check_constraint_meta(&alias, ck_raw)?;
+                            Some((self.instance.resolve_database_name(&name).ok().flatten().unwrap_or(name), found))
+                        }));
+                    if let Some((db_now, (ck_name, schema_name, table_name, col_opt))) = place {
                         let col_suffix = match col_opt {
                             Some(col) if !col.is_empty() => format!(", column '{col}'"),
                             _ => String::new(),
@@ -388,13 +396,23 @@ impl Session {
     }
 
     pub(super) fn resolve_physical_table(&self, phys: &str) -> Option<(i64, String, String)> {
+        self.physical_table_in("main", phys)
+    }
+
+    /// The catalogs of the other databases that the session uses.
+    fn other_catalogs(&self) -> Vec<(String, String)> {
+        self.attached_dbs.borrow().iter().map(|(name, (alias, _))| (name.clone(), alias.clone())).collect()
+    }
+
+    fn physical_table_in(&self, catalog: &str, phys: &str) -> Option<(i64, String, String)> {
+        let at = sqlite_ident(catalog);
         self.conn
             .query_row(
                 // SQLite constraint diagnostics omit the attached database alias.
                 // Compare the entire local name and never guess between candidates.
-                "WITH candidates AS (
+                &format!("WITH candidates AS (
                     SELECT t.object_id, s.name AS schema_name, t.name AS table_name
-                    FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id
+                    FROM {at}.__sys_tables t JOIN {at}.__sys_schemas s ON s.schema_id = t.schema_id
                     WHERE t.physical_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
                        OR (t.physical_name GLOB 'fg_*.*'
                            AND substr(t.physical_name, instr(t.physical_name, '.') + 1)
@@ -402,7 +420,7 @@ impl Session {
                     LIMIT 2
                 )
                 SELECT object_id, schema_name, table_name FROM candidates
-                WHERE (SELECT count(*) FROM candidates) = 1",
+                WHERE (SELECT count(*) FROM candidates) = 1"),
                 params![phys],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -431,12 +449,14 @@ impl Session {
 
     pub(super) fn resolve_check_constraint_meta(
         &self,
+        catalog: &str,
         ck_raw: &str,
     ) -> Option<(String, String, String, Option<String>)> {
+        let at = sqlite_ident(catalog);
         let (ck_name, oid, col_id, ck_def): (String, i64, i64, String) = self
             .conn
             .query_row(
-                "SELECT name, parent_object_id, parent_column_id, definition FROM __sys_check_constraints WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                &format!("SELECT name, parent_object_id, parent_column_id, definition FROM {at}.__sys_check_constraints WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1"),
                 params![ck_raw],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -444,10 +464,10 @@ impl Session {
             .ok()
             .flatten()
             .or_else(|| {
-                let oid = self.current_dml_target_oid?;
+                let oid = self.current_dml_target_oid.filter(|_| catalog == "main")?;
                 self.conn
                     .query_row(
-                        "SELECT name, parent_object_id, parent_column_id, definition FROM __sys_check_constraints WHERE parent_object_id = ?1 LIMIT 1",
+                        &format!("SELECT name, parent_object_id, parent_column_id, definition FROM {at}.__sys_check_constraints WHERE parent_object_id = ?1 LIMIT 1"),
                         params![oid],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
@@ -458,7 +478,7 @@ impl Session {
         let (schema_name, table_name): (String, String) = self
             .conn
             .query_row(
-                "SELECT s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ?1 LIMIT 1",
+                &format!("SELECT s.name, t.name FROM {at}.__sys_tables t JOIN {at}.__sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ?1 LIMIT 1"),
                 params![oid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -466,7 +486,7 @@ impl Session {
         let col_opt = if col_id > 0 {
             self.conn
                 .query_row(
-                    "SELECT name FROM __sys_columns WHERE object_id = ?1 AND column_id = ?2 LIMIT 1",
+                    &format!("SELECT name FROM {at}.__sys_columns WHERE object_id = ?1 AND column_id = ?2 LIMIT 1"),
                     params![oid, col_id],
                     |r| r.get::<_, String>(0),
                 )
@@ -474,7 +494,7 @@ impl Session {
         } else {
             let mut stmt = self
                 .conn
-                .prepare("SELECT name FROM __sys_columns WHERE object_id = ?1 ORDER BY column_id")
+                .prepare(&format!("SELECT name FROM {at}.__sys_columns WHERE object_id = ?1 ORDER BY column_id"))
                 .ok()?;
             let cols: Vec<String> = stmt
                 .query_map(params![oid], |r| r.get::<_, String>(0))
@@ -684,14 +704,14 @@ impl Session {
                         pockettsql_binder::ddl::seed_copied_stamps(&self.conn, true, rows, i)?;
                     }
                 }
-                if col.is_unique && !col.is_primary_key {
+                if col.is_unique || col.is_primary_key {
                     pockettsql_binder::ddl::create_null_guard(
                         &self.conn, &meta, &format!("col_{i}"), std::slice::from_ref(&col.name), None, true,
                     )?;
                 }
             }
             for (i, constraint) in constraints.iter().enumerate() {
-                if let TableConstraint::Unique { columns, .. } = constraint {
+                if let TableConstraint::Unique { columns, .. } | TableConstraint::PrimaryKey { columns, .. } = constraint {
                     pockettsql_binder::ddl::create_null_guard(
                         &self.conn, &meta, &format!("key_{i}"), columns, None, true,
                     )?;
@@ -705,7 +725,9 @@ impl Session {
             pockettsql_binder::ddl::install_ignored_keys(&self.conn, &meta, &ignored)
         })?;
         if key.starts_with('#') {
-            self.runtime.write().temp_object_ids.insert(key.clone(), -next);
+            let mut runtime = self.runtime.write();
+            runtime.temp_object_ids.insert(key.clone(), -next);
+            runtime.temp_object_names.insert(-next, name.to_owned());
         }
         if let Some(definition) = named {
             self.temp_definitions.insert(meta.physical_name.clone(), definition);
@@ -722,6 +744,9 @@ impl Session {
     ) -> Result<(), SqlError> {
         let tbl = name.table_name();
         if name.parts.len() == 1 && tbl.starts_with("##") {
+            if self.drop_own_global(tbl)? {
+                return Ok(());
+            }
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                 "tempdb",
                 &self.runtime.read().login_name,

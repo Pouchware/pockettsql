@@ -8,6 +8,8 @@ struct Reference {
     parent: Side,
     /// ON UPDATE has an action.
     cascades: bool,
+    /// ON DELETE and ON UPDATE with SET DEFAULT.
+    defaults: (bool, bool),
 }
 
 struct Side {
@@ -16,15 +18,21 @@ struct Side {
     name: String,
     storage: String,
     columns: Vec<String>,
+    /// The columns of type varbinary.
+    binary: Vec<bool>,
 }
 
 impl Reference {
+    /// The row `c` refers to the values that `parent` gives for the key.
+    fn equal(&self, parent: impl Fn(&String) -> String) -> String {
+        self.child.columns.iter().zip(&self.parent.columns).enumerate().map(|(i, (c, p))| pockettsql_binder::ddl::reference_equal(
+            self.child.binary.get(i) == Some(&true), &parent(p), &format!("c.{}", sqlite_ident(c)))).collect::<Vec<_>>().join(" AND ")
+    }
+
     /// Count the rows of the referencing table that have no parent.
     fn orphans(&self, conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
-        let pairs = self.child.columns.iter().zip(&self.parent.columns)
-            .map(|(child, parent)| (sqlite_ident(child), sqlite_ident(parent)));
-        let present = pairs.clone().map(|(child, _)| format!("c.{child} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
-        let equal = pairs.map(|(child, parent)| format!("p.{parent} = c.{child}")).collect::<Vec<_>>().join(" AND ");
+        let present = self.child.columns.iter().map(|c| format!("c.{} IS NOT NULL", sqlite_ident(c))).collect::<Vec<_>>().join(" AND ");
+        let equal = self.equal(|parent| format!("p.{}", sqlite_ident(parent)));
         conn.query_row(&format!(
             "SELECT COUNT(*) FROM {} c WHERE {present} AND NOT EXISTS(SELECT 1 FROM {} p WHERE {equal})",
             sqlite_table_ref(&self.child.storage), sqlite_table_ref(&self.parent.storage),
@@ -34,7 +42,13 @@ impl Reference {
     fn error(&self, verb: &str, database: &str, written: Option<i64>, stored: bool) -> SqlError {
         let itself = self.child.oid == self.parent.oid;
         // A table that references itself can break on either side.
-        let outgoing = written == Some(self.child.oid) && (!itself || stored);
+        // The default of a referencing row is a value that it stores.
+        let default = !itself && written == Some(self.parent.oid) && match verb {
+            "DELETE" => self.defaults.0,
+            "UPDATE" => self.defaults.1,
+            _ => false,
+        };
+        let outgoing = default || written == Some(self.child.oid) && (!itself || stored);
         let (kind, side) = match (outgoing, itself) {
             (true, false) => ("FOREIGN KEY", &self.parent),
             (true, true) => ("FOREIGN KEY SAME TABLE", &self.parent),
@@ -140,9 +154,8 @@ impl Session {
                     columns.iter().rposition(|c| *c == name).map_or_else(|| format!("n.{name}"), |i| format!("b.c{i}"))
                 };
                 if !r.parent.columns.iter().any(|name| columns.contains(&sqlite_ident(name))) { return false }
-                let pairs = || r.child.columns.iter().zip(&r.parent.columns);
-                let old = pairs().map(|(c, p)| format!("o.{} = c.{}", sqlite_ident(p), sqlite_ident(c))).collect::<Vec<_>>().join(" AND ");
-                let kept = pairs().map(|(c, p)| format!("{} = c.{}", new(p), sqlite_ident(c))).collect::<Vec<_>>().join(" AND ");
+                let old = r.equal(|p| format!("o.{}", sqlite_ident(p)));
+                let kept = r.equal(new);
                 self.conn.query_row(&format!(
                     "SELECT EXISTS(SELECT 1 FROM temp.{capture} a JOIN {written} o ON o.{key} = a.rid JOIN {} c ON {old}
                      WHERE NOT EXISTS(SELECT 1 FROM temp.{capture} b JOIN {written} n ON n.{key} = b.rid WHERE {kept}))",
@@ -184,7 +197,11 @@ impl Session {
     fn references(&self, written: Option<i64>) -> rusqlite::Result<Vec<Reference>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT f.name, f.parent_object_id, cs.name||'.'||c.name, c.physical_name, f.parent_columns,
-                    f.referenced_object_id, ps.name||'.'||p.name, p.physical_name, f.referenced_columns, f.update_referential_action<>0
+                    f.referenced_object_id, ps.name||'.'||p.name, p.physical_name, f.referenced_columns, f.update_referential_action<>0,
+                    (SELECT group_concat(b, '') FROM (SELECT k.system_type_id=165 b FROM __sys_fk_columns x JOIN __sys_columns k
+                        ON k.object_id=x.parent_object_id AND k.column_id=x.parent_column_id
+                        WHERE x.constraint_object_id=f.object_id ORDER BY x.constraint_column_id)),
+                    f.delete_referential_action=3, f.update_referential_action=3
              FROM __sys_fks f
              JOIN __sys_tables c ON c.object_id=f.parent_object_id JOIN __sys_schemas cs ON cs.schema_id=c.schema_id
              JOIN __sys_tables p ON p.object_id=f.referenced_object_id JOIN __sys_schemas ps ON ps.schema_id=p.schema_id
@@ -193,7 +210,8 @@ impl Session {
         let side = |r: &rusqlite::Row<'_>, at: usize| Ok::<_, rusqlite::Error>(Side {
             oid: r.get(at)?, name: r.get(at + 1)?, storage: r.get(at + 2)?,
             columns: r.get::<_, String>(at + 3)?.split(',').map(|c| c.trim().to_owned()).collect(),
+            binary: r.get::<_, Option<String>>(10)?.unwrap_or_default().chars().map(|b| b == '1').collect(),
         });
-        stmt.query_map([written], |r| Ok(Reference { name: r.get(0)?, child: side(r, 1)?, parent: side(r, 5)?, cascades: r.get(9)? }))?.collect()
+        stmt.query_map([written], |r| Ok(Reference { name: r.get(0)?, child: side(r, 1)?, parent: side(r, 5)?, cascades: r.get(9)?, defaults: (r.get(11)?, r.get(12)?) }))?.collect()
     }
 }

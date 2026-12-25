@@ -314,106 +314,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::AlterAuthorization { target, principal });
         }
         if self.eat_kw("DATABASE") {
-            if self.eat_kw("SCOPED") {
-                while !self.is_eof()
-                    && !self.check_tok(&TokenKind::Semicolon)
-                    && !self.check_kw("GO")
-                    && !self.check_kw("END")
-                    && !self.check_kw("ELSE")
-                {
-                    self.advance();
-                }
-                return Ok(Stmt::NoOp);
-            }
-            let name = self.parse_identifier()?;
-            let mut compatibility_level = None;
-            let mut allow_snapshot_isolation = None;
-            let mut read_committed_snapshot = None;
-            let mut change_tracking: Option<bool> = None;
-            let mut change_tracking_retention_minutes: Option<i64> = None;
-            let mut change_tracking_auto_cleanup: Option<bool> = None;
-            let mut encryption: Option<bool> = None;
-            let mut collation = None;
-            while !self.is_eof()
-                && !self.check_tok(&TokenKind::Semicolon)
-                && !self.check_kw("GO")
-                && !self.check_kw("END")
-                && !self.check_kw("ELSE")
-                && !self.check_kw("CATCH")
-            {
-                if self.eat_kw("COMPATIBILITY_LEVEL") {
-                    let _ = self.eat_tok(&TokenKind::Eq);
-                    if let Ok(lvl) = self.parse_i64_lit() {
-                        compatibility_level = Some(lvl as i32);
-                    }
-                } else if self.eat_kw("ALLOW_SNAPSHOT_ISOLATION") {
-                    allow_snapshot_isolation = Some(self.eat_kw("ON"));
-                    if allow_snapshot_isolation == Some(false) {
-                        let _ = self.eat_kw("OFF");
-                    }
-                } else if self.eat_kw("READ_COMMITTED_SNAPSHOT") {
-                    read_committed_snapshot = Some(self.eat_kw("ON"));
-                    if read_committed_snapshot == Some(false) {
-                        let _ = self.eat_kw("OFF");
-                    }
-                } else if self.eat_kw("CHANGE_TRACKING") {
-                    let _ = self.eat_tok(&TokenKind::Eq);
-                    let on = self.eat_kw("ON");
-                    if !on {
-                        let _ = self.eat_kw("OFF");
-                    }
-                    change_tracking = Some(on);
-                    if self.eat_tok(&TokenKind::LParen) {
-                        while !self.eat_tok(&TokenKind::RParen) && !self.is_eof() {
-                            if self.eat_kw("CHANGE_RETENTION") {
-                                let _ = self.eat_tok(&TokenKind::Eq);
-                                let num = self.parse_i64_lit().unwrap_or(48);
-                                let unit = self.parse_identifier().unwrap_or_else(|_| "HOURS".into());
-                                let mins = if unit.eq_ignore_ascii_case("DAYS") || unit.eq_ignore_ascii_case("DAY") {
-                                    num * 24 * 60
-                                } else if unit.eq_ignore_ascii_case("HOURS") || unit.eq_ignore_ascii_case("HOUR") {
-                                    num * 60
-                                } else {
-                                    num
-                                };
-                                change_tracking_retention_minutes = Some(mins.max(0));
-                            } else if self.eat_kw("AUTO_CLEANUP") {
-                                let _ = self.eat_tok(&TokenKind::Eq);
-                                let ac = self.eat_kw("ON");
-                                if !ac {
-                                    let _ = self.eat_kw("OFF");
-                                }
-                                change_tracking_auto_cleanup = Some(ac);
-                            } else {
-                                self.advance();
-                            }
-                            let _ = self.eat_tok(&TokenKind::Comma);
-                        }
-                    }
-                } else if self.eat_kw("ENCRYPTION") {
-                    let on = self.eat_kw("ON");
-                    if !on {
-                        let _ = self.eat_kw("OFF");
-                    }
-                    encryption = Some(on);
-                } else if self.eat_kw("COLLATE") {
-                    collation = Some(self.parse_identifier()?);
-                } else {
-                    self.advance();
-                }
-            }
-            // An option without an effect here still names a database, and cannot run in a transaction.
-            return Ok(Stmt::AlterDatabase {
-                name,
-                compatibility_level,
-                allow_snapshot_isolation,
-                read_committed_snapshot,
-                change_tracking,
-                change_tracking_retention_minutes,
-                change_tracking_auto_cleanup,
-                encryption,
-                collation,
-            });
+            return self.parse_alter_database();
         }
         if self.eat_kw("SECURITY") {
             self.expect_kw("POLICY")?;
@@ -802,9 +703,9 @@ impl<'a> Parser<'a> {
         Ok((name, is_global, false))
     }
 
-    /// The options after CURSOR, and whether the cursor is global.
-    pub(super) fn parse_cursor_definition(&mut self, insensitive: bool, scroll: bool, default_global: bool) -> Result<(bool, CursorDefinition), SqlError> {
-        let mut is_global = default_global;
+    /// The options after CURSOR, and whether they say that the cursor is global.
+    pub(super) fn parse_cursor_definition(&mut self, insensitive: bool, scroll: bool) -> Result<(Option<bool>, CursorDefinition), SqlError> {
+        let mut is_global = None;
         if (insensitive || scroll) && !self.check_kw("FOR") {
             self.note(self.pos, SqlError::new(1049, 15, 1,
                 "Mixing old and new syntax to specify cursor options is not allowed."));
@@ -814,8 +715,8 @@ impl<'a> Parser<'a> {
         while !self.is_eof() && !self.check_kw("FOR") {
             let opt = self.parse_identifier()?.to_ascii_uppercase();
             match opt.as_str() {
-                "LOCAL" => is_global = false,
-                "GLOBAL" => is_global = true,
+                "LOCAL" => is_global = Some(false),
+                "GLOBAL" => is_global = Some(true),
                 "SCROLL" => scroll = true,
                 "FORWARD_ONLY" => forward_only = true,
                 "READ_ONLY" => read_only = true,
@@ -875,7 +776,7 @@ impl<'a> Parser<'a> {
                 insensitive |= kw.eq_ignore_ascii_case("INSENSITIVE");
             }
             self.expect_kw("CURSOR")?;
-            let (is_global, cursor) = self.parse_cursor_definition(insensitive, scroll, true)?;
+            let (is_global, cursor) = self.parse_cursor_definition(insensitive, scroll)?;
             return Ok(Stmt::DeclareCursor { name, is_global, cursor: Box::new(cursor) });
         }
         if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))
@@ -1014,7 +915,7 @@ impl<'a> Parser<'a> {
             }
             let op = self.parse_assign_op()?;
             if op.is_none() && self.eat_kw("CURSOR") {
-                let (_, cursor) = self.parse_cursor_definition(false, false, false)?;
+                let (_, cursor) = self.parse_cursor_definition(false, false)?;
                 self.resolve_target(target, 3);
                 return Ok(Stmt::SetCursorVar { var: v, cursor: Box::new(cursor) });
             }
@@ -1224,16 +1125,14 @@ impl<'a> Parser<'a> {
             if parts.is_empty() {
                 return Err(self.syntax_err("Invalid object name in DBCC statement."));
             }
-            Ok(ObjectName { parts })
+            Ok(ObjectName::from(parts))
         } else if let Some(Token {
             kind: TokenKind::Var(v),
             ..
         }) = self.peek().cloned()
         {
             self.advance();
-            Ok(ObjectName {
-                parts: vec![format!("@{v}")],
-            })
+            Ok(ObjectName::from(vec![format!("@{v}")]))
         } else {
             self.parse_object_name()
         }
@@ -1504,7 +1403,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if self.eat_kw("TRAN") || self.eat_kw("TRANSACTION") {
-            let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
+            let name = if self.at_trigger_switch() || !self.is_stmt_end() && !self.check_kw("WITH") {
                 Some(self.parse_transaction_name()?)
             } else {
                 None
@@ -1595,7 +1494,7 @@ impl<'a> Parser<'a> {
         if !had_tran && self.eat_kw("WORK") {
             return Ok(Stmt::CommitTran { name: None });
         }
-        let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
+        let name = if had_tran && self.at_trigger_switch() || !self.is_stmt_end() && !self.check_kw("WITH") {
             Some(self.parse_transaction_name()?)
         } else {
             None

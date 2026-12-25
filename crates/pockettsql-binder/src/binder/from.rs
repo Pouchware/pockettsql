@@ -77,10 +77,12 @@ pub(super) fn lower_table_ref(
                         continue;
                     }
                     if !is_value_rowset(&fn_upper)
-                        && !fn_upper.starts_with("CHANGETABLE")
                         && !fn_upper.starts_with("FN_CDC_")
                         && fn_upper != "OPENXML"
                         && fn_upper != "FN_LISTEXTENDEDPROPERTY"
+                        && fn_upper != "FN_HELPCOLLATIONS"
+                        && fn_upper != "FN_MAPPED_SYSTEM_ERROR_LIST"
+                        && !fn_upper.starts_with("CHANGETABLE")
                         && fn_upper != "DM_DB_INDEX_PHYSICAL_STATS"
                     {
                         let tbl = name.table_name();
@@ -124,6 +126,8 @@ pub(super) fn lower_table_ref(
                         "FN_LISTEXTENDEDPROPERTY"
                             | "FN_HELPCOLLATIONS"
                             | "FN_MAPPED_SYSTEM_ERROR_LIST"
+                            | "CHANGETABLE"
+                            | "CHANGETABLE_VERSION"
                     ) {
                         let qual = alias
                             .clone()
@@ -135,6 +139,9 @@ pub(super) fn lower_table_ref(
                             &combined_outer,
                         )?
                         .unwrap();
+                        if fn_upper.starts_with("CHANGETABLE") {
+                            super::change_tracking::record_collations(&args[0], &cols, &qual, ctx)?;
+                        }
                         let (rsql, rscope) = wrap_inner_subquery_apply(
                             &inner_sql,
                             &cols,
@@ -279,6 +286,8 @@ fn lower_builtin_catalog_tvf(
         "FN_LISTEXTENDEDPROPERTY" => {
             lower_fn_listextendedproperty_inner(args, ctx, outer_scope).map(Some)
         }
+        "CHANGETABLE" => super::change_tracking::lower_changes(args, ctx, outer_scope).map(Some),
+        "CHANGETABLE_VERSION" => super::change_tracking::lower_version(args, ctx, outer_scope).map(Some),
         "FN_HELPCOLLATIONS" => {
             let sql = "SELECT value ->> 0 AS \"name\", value ->> 1 AS \"description\" FROM json_each(tsql_collations())".to_owned();
             let cols = vec![
@@ -368,81 +377,33 @@ fn lower_fn_listextendedproperty_inner(
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<TvfColSpec>), SqlError> {
     if args.len() < 7 {
-        return Err(SqlError::new(
-            313,
-            16,
-            2,
-            "An insufficient number of arguments were supplied for the procedure or function sys.fn_listextendedproperty.",
-        ));
+        return Err(SqlError::new(313, 16, 3,
+            "An insufficient number of arguments were supplied for the procedure or function fn_listextendedproperty."));
     }
     if args.len() > 7 {
-        return Err(SqlError::new(
-            8144,
-            16,
-            10,
-            "Procedure or function sys.fn_listextendedproperty has too many arguments specified.",
-        ));
+        return Err(SqlError::new(8144, 16, 3, "Procedure or function fn_listextendedproperty has too many arguments specified."));
     }
-    let p_name = lower_expr(&args[0], ctx, outer_scope)?.sql;
-    let l0_t = lower_expr(&args[1], ctx, outer_scope)?.sql;
-    let l0_n = lower_expr(&args[2], ctx, outer_scope)?.sql;
-    let l1_t = lower_expr(&args[3], ctx, outer_scope)?.sql;
-    let l1_n = lower_expr(&args[4], ctx, outer_scope)?.sql;
-    let l2_t = lower_expr(&args[5], ctx, outer_scope)?.sql;
-    let l2_n = lower_expr(&args[6], ctx, outer_scope)?.sql;
-
-    let inner_sql = format!(
-        "SELECT \
-            CASE \
-                WHEN ep.class = 0 THEN NULL \
-                WHEN ep.class = 3 THEN 'SCHEMA' \
-                WHEN ep.class = 1 AND ep.minor_id > 0 THEN 'COLUMN' \
-                WHEN t1.object_id IS NOT NULL THEN 'TABLE' \
-                WHEN m1.object_type = 'V' THEN 'VIEW' \
-                WHEN m1.object_type = 'P' THEN 'PROCEDURE' \
-                WHEN m1.object_type IN ('FN','IF','TF') THEN 'FUNCTION' \
-                WHEN m1.object_type = 'TR' THEN 'TRIGGER' \
-                ELSE UPPER(CAST(COALESCE(({l1_t}), 'OBJECT') AS TEXT)) \
-            END AS \"objtype\", \
-            CASE \
-                WHEN ep.class = 0 THEN NULL \
-                WHEN ep.class = 3 THEN s0.name \
-                WHEN ep.minor_id > 0 THEN c2.name \
-                ELSE COALESCE(t1.name, m1.name) \
-            END AS \"objname\", \
-            ep.name AS \"name\", \
-            ep.value AS \"value\" \
-         FROM __sys_extended_properties ep \
-         LEFT JOIN __sys_schemas s0 ON ep.class = 3 AND s0.schema_id = ep.major_id \
-         LEFT JOIN __sys_tables t1 ON ep.class = 1 AND t1.object_id = ep.major_id \
-         LEFT JOIN __sys_modules m1 ON ep.class = 1 AND m1.object_id = ep.major_id \
-         LEFT JOIN __sys_schemas s1 ON s1.schema_id = COALESCE(t1.schema_id, m1.schema_id) \
-         LEFT JOIN __sys_columns c2 ON ep.class = 1 AND ep.minor_id > 0 AND c2.object_id = ep.major_id AND c2.column_id = ep.minor_id \
-         WHERE (({p_name}) IS NULL OR ep.name = ({p_name}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-           AND ( \
-               (({l0_t}) IS NULL AND ({l0_n}) IS NULL AND ({l1_t}) IS NULL AND ({l1_n}) IS NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL AND ep.class = 0) \
-               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NULL AND ({l1_n}) IS NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL AND ep.class = 3 \
-                   AND (({l0_n}) IS NULL OR s0.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS)) \
-               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NOT NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL \
-                   AND ep.class = 1 AND ep.minor_id = 0 AND (t1.object_id IS NOT NULL OR m1.object_id IS NOT NULL) \
-                   AND (({l0_n}) IS NULL OR s1.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                   AND (({l1_n}) IS NULL OR COALESCE(t1.name, m1.name) = ({l1_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                   AND (UPPER(CAST(({l1_t}) AS TEXT)) = CASE WHEN t1.object_id IS NOT NULL THEN 'TABLE' WHEN m1.object_type = 'V' THEN 'VIEW' WHEN m1.object_type = 'P' THEN 'PROCEDURE' WHEN m1.object_type IN ('FN','IF','TF') THEN 'FUNCTION' WHEN m1.object_type = 'TR' THEN 'TRIGGER' ELSE UPPER(CAST(({l1_t}) AS TEXT)) END)) \
-               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NOT NULL AND ({l2_t}) IS NOT NULL \
-                   AND ep.class = 1 AND ep.minor_id > 0 AND c2.object_id IS NOT NULL \
-                   AND (({l0_n}) IS NULL OR s1.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                   AND (({l1_n}) IS NULL OR COALESCE(t1.name, m1.name) = ({l1_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                   AND (({l2_n}) IS NULL OR c2.name = ({l2_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
-                   AND UPPER(CAST(({l2_t}) AS TEXT)) = 'COLUMN') \
-           )"
-    );
+    let values = args.iter().map(|arg| lower_expr(arg, ctx, outer_scope).map(|arg| arg.sql)).collect::<Result<Vec<_>, _>>()?;
+    // The last level that has a type can leave its name open.
+    let sql = format!(
+        "SELECT COALESCE(t.level2type, t.level1type, t.level0type) AS \"objtype\", \
+                CASE WHEN t.level2type IS NOT NULL THEN t.level2name WHEN t.level1type IS NOT NULL THEN t.level1name ELSE t.level0name END AS \"objname\", \
+                p.name AS \"name\", p.value AS \"value\" \
+         FROM (SELECT ({}) AS name, upper({}) AS t0, ({}) AS n0, upper({}) AS t1, ({}) AS n1, upper({}) AS t2, ({}) AS n2) a \
+         JOIN __pql_property_targets t ON t.level0type IS a.t0 AND t.level1type IS a.t1 AND t.level2type IS a.t2 \
+         JOIN __view_sys_extended_properties p ON p.class = t.class AND p.major_id = t.major_id AND p.minor_id = t.minor_id \
+         WHERE (a.name IS NULL OR p.name = a.name COLLATE SQL_Latin1_General_CP1_CI_AS) \
+           AND (t.level0name IS a.n0 COLLATE SQL_Latin1_General_CP1_CI_AS OR a.n0 IS NULL AND a.t1 IS NULL) \
+           AND (t.level1name IS a.n1 COLLATE SQL_Latin1_General_CP1_CI_AS OR a.n1 IS NULL AND a.t2 IS NULL) \
+           AND (t.level2name IS a.n2 COLLATE SQL_Latin1_General_CP1_CI_AS OR a.n2 IS NULL)",
+        values[0], values[1], values[2], values[3], values[4], values[5], values[6]);
     let cols = vec![
-        ("objtype".into(), SqlType::NVarChar(Some(128)), true),
+        ("objtype".into(), SqlType::VarChar(Some(128)), true),
         ("objname".into(), SqlType::NVarChar(Some(128)), true),
         ("name".into(), SqlType::NVarChar(Some(128)), false),
-        ("value".into(), SqlType::NVarChar(None), true),
+        ("value".into(), SqlType::SqlVariant, true),
     ];
-    Ok((inner_sql, cols))
+    Ok((sql, cols))
 }
 
 struct BoundValues {
@@ -814,7 +775,7 @@ fn lower_table_source(
                 ctx.has_volatile_sysvar = true;
                 let tables = ctx.vars.temp_tables();
                 if !tables.is_empty()
-                    && let Some(source) = super::temp_catalog::with_temp_tables(&phys, name.table_name(), &cols, &tables)
+                    && let Some(source) = super::temp_catalog::with_temp_tables(&phys, name.table_name(), &cols, ctx.vars, &tables)
                 {
                     phys = source;
                 }
@@ -1343,7 +1304,7 @@ fn lower_table_function(
             }
             let tbl_obj = match &args[0] {
                 Expr::Ident(s) => ObjectName::single(s.clone()),
-                Expr::CompoundIdent(parts) => ObjectName { parts: parts.clone() },
+                Expr::CompoundIdent(parts) => ObjectName::from(parts.clone()),
                 _ => return Err(SqlError::invalid_syntax("First argument to fulltext table must be table name.")),
             };
             let (_, _, meta_opt) = ctx.resolve_table_or_view(&tbl_obj)?;
@@ -1507,7 +1468,6 @@ fn lower_table_function(
             }
             Ok((sql, scope))
         }
-        "CHANGETABLE" => lower_changetable_tvf(args, &qual, ctx, outer_scope),
         s if s.starts_with("FN_CDC_GET_ALL_CHANGES_") => {
             if args.len() < 3 {
                 return Err(SqlError::invalid_syntax(format!("{} requires (from_lsn, to_lsn, row_filter_option).", name.display())));
@@ -1550,6 +1510,8 @@ fn lower_table_function(
         "FN_LISTEXTENDEDPROPERTY"
         | "FN_HELPCOLLATIONS"
         | "FN_MAPPED_SYSTEM_ERROR_LIST"
+        | "CHANGETABLE"
+        | "CHANGETABLE_VERSION"
         | "DM_EXEC_SQL_TEXT"
         | "DM_EXEC_QUERY_PLAN"
         | "DM_EXEC_INPUT_BUFFER"
@@ -1559,6 +1521,9 @@ fn lower_table_function(
             let (inner_sql, cols) =
                 lower_builtin_catalog_tvf(&fn_upper, args, ctx, outer_scope)?.unwrap();
             let q_ident = sqlite_ident(&qual);
+            if fn_upper.starts_with("CHANGETABLE") {
+                super::change_tracking::record_collations(&args[0], &cols, &qual, ctx)?;
+            }
             let sql = format!("({inner_sql}) AS {q_ident}");
             let scope = cols
                 .into_iter()
@@ -1986,122 +1951,6 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
     }
     ctx.record_projection(qual, &names, &semantics);
     let sql = format!("tsql_openjson({json}, {path}, {}) AS {q_ident}", sql_text(&pockettsql_catalog::functions::json_columns(&columns)));
-    Ok((sql, scope))
-}
-
-
-fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, outer_scope: &[ScopeColumn]) -> Result<(String, Vec<ScopeColumn>), SqlError> {
-    if args.len() < 2 {
-        return Err(SqlError::invalid_syntax("CHANGETABLE requires (CHANGES table, sync_version)."));
-    }
-    let tbl_display = match &args[0] {
-        Expr::String { value, .. } => value.clone(),
-        _ => return Err(SqlError::invalid_syntax("Invalid CHANGETABLE table argument.")),
-    };
-    let (sch, tbl_name) = match tbl_display.rsplit_once('.') {
-        Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),
-        None => ("dbo", tbl_display.trim_matches(|c| c == '[' || c == ']')),
-    };
-    let meta = ctx
-        .find_table_cached(sch, tbl_name)?
-        .ok_or_else(|| SqlError::invalid_object(&tbl_display))?;
-    let oid = meta.object_id;
-    let ver_be = lower_expr(&args[1], ctx, outer_scope)?;
-    let pk_cols: Vec<_> = meta.columns.iter().filter(|c| c.is_primary_key).collect();
-    let mut pk_selects = Vec::with_capacity(pk_cols.len());
-    let mut scope = vec![
-        ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: "SYS_CHANGE_VERSION".into(),
-            physical_name: "SYS_CHANGE_VERSION".into(),
-            sql_type: SqlType::BigInt,
-            nullable: false,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        },
-        ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: "SYS_CHANGE_CREATION_VERSION".into(),
-            physical_name: "SYS_CHANGE_CREATION_VERSION".into(),
-            sql_type: SqlType::BigInt,
-            nullable: true,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        },
-        ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: "SYS_CHANGE_OPERATION".into(),
-            physical_name: "SYS_CHANGE_OPERATION".into(),
-            sql_type: SqlType::Char(1),
-            nullable: false,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        },
-        ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: "SYS_CHANGE_COLUMNS".into(),
-            physical_name: "SYS_CHANGE_COLUMNS".into(),
-            sql_type: SqlType::VarBinary(Some(4100)),
-            nullable: true,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        },
-        ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: "SYS_CHANGE_CONTEXT".into(),
-            physical_name: "SYS_CHANGE_CONTEXT".into(),
-            sql_type: SqlType::VarBinary(Some(128)),
-            nullable: true,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        },
-    ];
-    for c in &pk_cols {
-        let esc_key = c.name.replace('\'', "''");
-        let c_ident = sqlite_ident(&c.name);
-        pk_selects.push(format!(", json_extract(c.pk_json, '$.{esc_key}') AS {c_ident}"));
-        scope.push(ScopeColumn {
-            qualifier: Some(qual.to_string()),
-            display_name: c.name.clone(),
-            physical_name: c.name.clone(),
-            sql_type: c.sql_type.clone(),
-            nullable: false,
-            is_identity: false,
-            hidden: false,
-            rowguid: false,
-            computed_sql: None,
-        });
-    }
-    let ver_sql = &ver_be.sql;
-    let q_ident = sqlite_ident(qual);
-    let sql = format!(
-        "(SELECT \
-            MAX(c.change_version) AS \"SYS_CHANGE_VERSION\", \
-            MAX(c.creation_version) AS \"SYS_CHANGE_CREATION_VERSION\", \
-            CASE \
-                WHEN MAX(CASE WHEN c.operation = 'D' THEN c.change_seq ELSE -1 END) >= MAX(c.change_seq) THEN 'D' \
-                WHEN MAX(CASE WHEN c.operation = 'I' THEN 1 ELSE 0 END) = 1 THEN 'I' \
-                ELSE 'U' \
-            END AS \"SYS_CHANGE_OPERATION\", \
-            CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.pk_json = c.pk_json AND ({ver_sql} IS NULL OR c2.change_version > ({ver_sql})) ORDER BY c2.change_seq DESC LIMIT 1) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
-            CAST(NULL AS BLOB) AS \"SYS_CHANGE_CONTEXT\" \
-            {} \
-          FROM __sys_ct_changes c \
-          WHERE c.object_id = {oid} AND ({ver_sql} IS NULL OR c.change_version > ({ver_sql})) \
-          GROUP BY c.pk_json \
-          ORDER BY MAX(c.change_seq) ASC) AS {q_ident}",
-        pk_selects.join("")
-    );
     Ok((sql, scope))
 }
 

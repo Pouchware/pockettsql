@@ -1102,7 +1102,7 @@ impl ScalarUdfVm<'_> {
                         "Only functions and some extended stored procedures can be executed from within a function."));
                 }
                 let call = Expr::FunctionCall {
-                    name: ObjectName { parts: vec![schema, name.table_name().to_owned()] },
+                    name: ObjectName::from(vec![schema, name.table_name().to_owned()]),
                     distinct: false,
                     args: exec_stmt.args.iter().map(|arg| pockettsql_parser::FunctionArg::Expr(arg.value.clone())).collect(),
                     within_group: None,

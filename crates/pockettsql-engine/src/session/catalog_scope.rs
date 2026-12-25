@@ -17,6 +17,7 @@ impl Session {
             {
                 return Err(SqlError::new(2702, 16, 2, format!("Database '{db}' does not exist.")));
             }
+            self.instance.require_online(obj.db_name().unwrap_or_default())?;
             return Err(SqlError::internal(format!(
                 "Cross-database target '{}' is unsupported for this operation. Execute in the target database.",
                 obj.display()
@@ -59,6 +60,18 @@ impl Session {
             }
             Ok::<_, SqlError>(())
         };
+        // A few statements report the object and not the database.
+        let known = |name: &ObjectName| Ok::<_, SqlError>(match name.db_name() {
+            Some(db) if name.parts.len() == 3 => self.instance.resolve_database_name(db)?.is_some(),
+            _ => true,
+        });
+        match stmt {
+            Stmt::DropTable { name, .. } if !known(name)? => return Err(SqlError::new(3701, 11, 5, format!(
+                "Cannot drop the table '{}', because it does not exist or you do not have permission.", name.display()))),
+            Stmt::CreateIndex(index) if !known(&index.table)? => return Err(SqlError::new(1088, 16, 12, format!(
+                "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", index.table.display()))),
+            _ => {}
+        }
         match stmt {
             Stmt::Select(s) => s.body.into_target().map_or(Ok(()), check),
             Stmt::Merge(m) => check(&m.target),

@@ -480,7 +480,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ])),
         ("SYS", "EXTENDED_PROPERTIES") => Some(view("__view_sys_extended_properties", &[
             ("class", TINYINT, false), ("class_desc", NV60, true), ("major_id", INT, false),
-            ("minor_id", INT, false), ("name", NV128, false), ("value", NVMAX, true),
+            ("minor_id", INT, false), ("name", NV128, false), ("value", SqlType::SqlVariant, true),
         ])),
         ("SYS", "PARTITIONS") => Some(view("__view_sys_partitions", &[
             ("partition_id", BIGINT, false), ("object_id", INT, false), ("index_id", INT, false),
@@ -767,14 +767,14 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("DATETIME_PRECISION", SMALLINT, true), ("DOMAIN_DEFAULT", NV4000, true),
         ])),
         ("SYS", "CHANGE_TRACKING_DATABASES") => Some(view("__view_sys_change_tracking_databases", &[
-            ("database_id", INT, false), ("is_auto_cleanup_on", BIT, false),
-            ("retention_period", INT, false), ("retention_period_units", TINYINT, false),
-            ("retention_period_units_desc", NV60, false), ("max_cleanup_version", BIGINT, false),
+            ("database_id", INT, false), ("is_auto_cleanup_on", TINYINT, true),
+            ("retention_period", INT, true), ("retention_period_units", TINYINT, true),
+            ("retention_period_units_desc", NV60, true), ("max_cleanup_version", BIGINT, true),
         ])),
         ("SYS", "CHANGE_TRACKING_TABLES") => Some(view("__view_sys_change_tracking_tables", &[
             ("object_id", INT, false), ("is_track_columns_updated_on", BIT, false),
-            ("min_valid_version", BIGINT, false), ("begin_version", BIGINT, false),
-            ("cleanup_version", BIGINT, false),
+            ("min_valid_version", BIGINT, true), ("begin_version", BIGINT, true),
+            ("cleanup_version", BIGINT, true),
         ])),
         ("CDC", "CHANGE_TABLES") => Some(view("__view_cdc_change_tables", &[
             ("object_id", INT, false), ("source_object_id", INT, false), ("capture_instance", NV128, false),
@@ -1301,8 +1301,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("object_id", INT, false), ("start_column_id", INT, false), ("end_column_id", INT, false),
         ])),
         ("SYS", "DATABASE_SCOPED_CONFIGURATIONS") => Some(view("__view_sys_database_scoped_configurations", &[
-            ("configuration_id", INT, false), ("name", NV60, false), ("value", NV128, true),
-            ("value_for_secondary", NV128, true), ("is_value_default", BIT, false),
+            ("configuration_id", INT, true), ("name", NV60, true), ("value", SqlType::SqlVariant, true),
+            ("value_for_secondary", SqlType::SqlVariant, true), ("is_value_default", BIT, true),
         ])),
         ("SYS", "DM_EXEC_QUERY_STATS") => Some(view("__view_sys_dm_exec_query_stats", &[
             ("sql_handle", SqlType::VarBinary(Some(64)), false),

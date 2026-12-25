@@ -314,7 +314,9 @@ impl Session {
             Stmt::DeclareCursor { name, is_global, cursor } => {
                 // A cursor cannot live longer than a table variable that it reads.
                 let own = cursor.query.table_references().iter().any(|table| table.table_name().starts_with('@'));
-                let is_global = &(*is_global && !own);
+                let is_global = is_global.unwrap_or_else(||
+                    !self.instance.database_options.is_on(&self.current_db_cached, "is_local_cursor_default"));
+                let is_global = &(is_global && !own);
                 let scope = if *is_global { &self.global_cursors } else { &self.cursors };
                 if scope.contains_key(&name.name_key()) {
                     return Err(error(16915, 1, format!("A cursor with the name '{name}' already exists.")));

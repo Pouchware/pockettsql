@@ -439,6 +439,50 @@ impl<'a> Parser<'a> {
         Ok((xml_ns, ctes))
     }
 
+    /// The table and the version of CHANGETABLE(CHANGES table, version).
+    fn parse_changes(&mut self) -> Result<Vec<Expr>, SqlError> {
+        let table = self.parse_object_name()?.quoted();
+        self.expect_tok(&TokenKind::Comma)?;
+        let start = self.pos;
+        let negative = self.eat_tok(&TokenKind::Minus);
+        let number = matches!(self.peek(), Some(Token { kind: TokenKind::IntLit(_), .. }));
+        if !number && (negative || !self.check_kw("NULL") && !matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))) {
+            return Err(self.unexpected());
+        }
+        self.pos = start;
+        let version = if negative { self.parse_expr()? } else { self.parse_primary_atom()? };
+        self.parse_seek_hint()?;
+        Ok(vec![Expr::String { value: table, is_unicode: true }, version])
+    }
+
+    /// The table, the columns and the values of CHANGETABLE(VERSION table, (columns), (values)).
+    fn parse_row_version(&mut self) -> Result<Vec<Expr>, SqlError> {
+        let mut args = vec![Expr::String { value: self.parse_object_name()?.quoted(), is_unicode: true }];
+        self.expect_tok(&TokenKind::Comma)?;
+        self.expect_tok(&TokenKind::LParen)?;
+        args.extend(self.parse_ident_list()?.into_iter().map(|value| Expr::String { value, is_unicode: true }));
+        let columns = args.len() - 1;
+        self.expect_tok(&TokenKind::RParen)?;
+        self.expect_tok(&TokenKind::Comma)?;
+        self.expect_tok(&TokenKind::LParen)?;
+        for at in 0..columns {
+            if at > 0 {
+                self.expect_tok(&TokenKind::Comma)?;
+            }
+            args.push(self.parse_expr()?);
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        self.parse_seek_hint()?;
+        Ok(args)
+    }
+
+    fn parse_seek_hint(&mut self) -> Result<(), SqlError> {
+        if self.eat_tok(&TokenKind::Comma) {
+            self.expect_kw("FORCESEEK")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_cte_list(&mut self) -> Result<Vec<Cte>, SqlError> {
         let mut ctes = Vec::new();
         loop {
@@ -936,7 +980,7 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek_n(1), Some(Token { kind: TokenKind::Star, .. })) {
                     self.advance(); // .
                     self.advance(); // *
-                    return Ok(SelectItem::QualifiedWildcard(ObjectName { parts }));
+                    return Ok(SelectItem::QualifiedWildcard(ObjectName::from(parts)));
                 }
                 self.advance(); // .
                 if let Ok(seg) = self.parse_name_part() {
@@ -985,7 +1029,7 @@ impl<'a> Parser<'a> {
         let mut args = vec![FunctionArg::Expr(Expr::Cast { expr: Box::new(Expr::Null), sql_type, is_try: false })];
         args.extend(numbers.map(|number| FunctionArg::Expr(Expr::Int(number.to_string()))));
         Ok(Some(Expr::FunctionCall {
-            name: ObjectName { parts: vec!["IDENTITY".into()] },
+            name: ObjectName::from(vec!["IDENTITY".into()]),
             distinct: false,
             args,
             within_group: None,
@@ -1380,12 +1424,10 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let (name, force_tvf) = if self.eat_tok(&TokenKind::ColonColon) {
+        let (mut name, force_tvf) = if self.eat_tok(&TokenKind::ColonColon) {
             let fn_name = self.parse_identifier()?;
             (
-                ObjectName {
-                    parts: vec!["sys".to_string(), fn_name],
-                },
+                ObjectName::from(vec!["sys".to_string(), fn_name]),
                 true,
             )
         } else {
@@ -1463,14 +1505,10 @@ impl<'a> Parser<'a> {
                 }
             } else if !self.check_tok(&TokenKind::RParen) {
                 if fn_up == "CHANGETABLE" && self.eat_kw("CHANGES") {
-                    let target = self.parse_object_name()?;
-                    self.expect_tok(&TokenKind::Comma)?;
-                    let ver_expr = self.parse_expr()?;
-                    args.push(Expr::String {
-                        value: target.display(),
-                        is_unicode: true,
-                    });
-                    args.push(ver_expr);
+                    args = self.parse_changes()?;
+                } else if fn_up == "CHANGETABLE" && self.eat_kw("VERSION") {
+                    args = self.parse_row_version()?;
+                    name = ObjectName::single("CHANGETABLE_VERSION");
                 } else if fn_up == "OPENROWSET" && self.eat_kw("BULK") {
                     let path_expr = self.parse_expr()?;
                     self.expect_tok(&TokenKind::Comma)?;
@@ -1563,6 +1601,18 @@ impl<'a> Parser<'a> {
                 Vec::new()
             };
             let alias = self.parse_optional_alias(false)?;
+            if name.table_name().to_ascii_uppercase().starts_with("CHANGETABLE") {
+                let Some(alias) = &alias else {
+                    return Err(SqlError::new(22104, 16, 1, "A table returned by the CHANGETABLE function must be aliased."));
+                };
+                if self.eat_tok(&TokenKind::LParen) {
+                    let columns = self.parse_ident_list()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    let factor = TableFactor::TableFunction { name, args, with_schema, alias: Some(alias.clone()) };
+                    let query = SelectStmt::simple(vec![SelectItem::Wildcard], vec![TableRef { factor, joins: Vec::new() }]);
+                    return Ok(TableFactor::Derived { query: Box::new(query), alias: alias.clone(), columns });
+                }
+            }
             return Ok(TableFactor::TableFunction {
                 name,
                 args,

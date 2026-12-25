@@ -279,9 +279,9 @@ impl Session {
         if table.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
             self.conn.execute(&rows.plan.update(&rows.capture).sql, []).map_err(|e| self.map_sqlite_err(e))?;
         }
-        self.count_written(rows.count, outputs)?;
         // Triggers run, but `inserted` and `deleted` have no rows.
-        self.fire_triggers_for_event_with_cols(table, TriggerEvent::Update, &[], &[], &[], outputs)
+        self.count_after(rows.count, outputs, |session, outputs|
+            session.fire_triggers_for_event_with_cols(table, TriggerEvent::Update, &[], &[], &[], outputs))
     }
 
     fn count_written(&mut self, count: usize, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
@@ -387,12 +387,11 @@ impl Session {
             _ => Default::default(),
         };
         let Some(table) = table.filter(|_| has_triggers || upd.output.is_some()) else {
-            let park = cascades.is_empty();
             let start = outputs.len();
             return match self.run_bound_write(&bound, outputs) {
                 Ok(()) => self.finish_cascades(cascades, start, outputs),
                 Err(error) => {
-                    let images = self.update_again(upd, rows, &bound, error, park)?;
+                    let images = self.update_again(upd, rows, &bound, error)?;
                     self.count_written(images.keys.len(), outputs)?;
                     self.finish_cascades(cascades, start, outputs)
                 }
@@ -402,7 +401,7 @@ impl Session {
         let output = self.write_output(upd.output.as_ref(), table, TriggerEvent::Update, has_triggers, &target.shown, rows)?;
         self.output_constants(output.as_ref(), rows, || bind_update(&UpdateStmt { output: listed(&upd.output), ..upd.clone() }, &self.conn, self))?;
         let images = match self.update_images(table, &bound, upd) {
-            Err(error) => self.update_again(upd, rows, &bound, error, cascades.is_empty())?,
+            Err(error) => self.update_again(upd, rows, &bound, error)?,
             images => images?,
         };
         let cascaded = self.cascaded_rows(cascades)?;
@@ -426,7 +425,7 @@ impl Session {
 
     /// The first try found a repeated key. A later row can free this key.
     fn update_again(
-        &mut self, upd: &UpdateStmt, rows: Option<&Evaluated<'_>>, bound: &BoundWrite, error: SqlError, park: bool,
+        &mut self, upd: &UpdateStmt, rows: Option<&Evaluated<'_>>, bound: &BoundWrite, error: SqlError,
     ) -> Result<Images, SqlError> {
         if bound.sql.contains("tsql_next_seq") {
             return Err(error);
@@ -447,18 +446,18 @@ impl Session {
         let mut images = None;
         self.with_write_scope(true, &mut Vec::new(), |s, _| {
             if let Some(rows) = rows {
-                images = s.update_rows_again(upd, rows, park)?;
+                images = s.update_rows_again(upd, rows)?;
                 return Ok(());
             }
             let plan = plan_update(&UpdateStmt { output: None, ..upd.clone() }, &s.conn, s)?;
             let rows = s.evaluate_rows(&plan)?;
-            images = s.update_rows_again(upd, &rows, park)?;
+            images = s.update_rows_again(upd, &rows)?;
             s.drop_rows(rows)
         })?;
         images.ok_or(error)
     }
 
-    fn update_rows_again(&self, upd: &UpdateStmt, rows: &Evaluated<'_>, park: bool) -> Result<Option<Images>, SqlError> {
+    fn update_rows_again(&self, upd: &UpdateStmt, rows: &Evaluated<'_>) -> Result<Option<Images>, SqlError> {
         let (table, columns) = (&rows.plan.target, rows.plan.columns());
         match self.repeated_after_update(table, columns, &rows.capture) {
             Some(error) => {
@@ -466,7 +465,7 @@ impl Session {
                 let lost = if several { self.lost_reference(table, columns, &rows.capture) } else { None };
                 Err(lost.unwrap_or(error))
             }
-            None => self.update_in_order(table, columns, &rows.capture, park),
+            None => self.update_in_order(table, columns, &rows.capture),
         }
     }
 

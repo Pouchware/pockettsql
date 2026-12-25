@@ -324,7 +324,7 @@ pub(super) fn lower_ctes_into_prefix(
                     let mut step = step.clone();
                     step.projection.push(SelectItem::Expr {
                         expr: Expr::FunctionCall {
-                            name: ObjectName { parts: vec!["tsql_maxrec_step".into()] },
+                            name: ObjectName::from(vec!["tsql_maxrec_step".into()]),
                             distinct: false,
                             args: vec![
                                 FunctionArg::Expr(Expr::CompoundIdent(vec![source.to_owned(), DEPTH.into()])),
@@ -551,6 +551,10 @@ fn lower_select(
                 return Err(SqlError::internal("Invalid projected order key."));
             };
             crate::expr::check_sortable(&column.sql_type)?;
+            let twice = |name: &str| columns.iter().enumerate().any(|(i, c)| i != idx && c.name.same_name(name));
+            if matches!(column.sql_type, SqlType::VarBinary(_)) && !column.name.is_empty() && !twice(&column.name) {
+                return Ok(format!("tsql_bin_key({}) {dir}", sqlite_ident(&column.name)));
+            }
             if column.sql_type != SqlType::UniqueIdentifier {
                 let name = projection_semantics.get(idx).and_then(|info| info.collation);
                 let suffix = crate::expr::unicode_order_suffix(&column.sql_type, name);
@@ -561,7 +565,7 @@ fn lower_select(
             } else {
                 column.name.clone()
             };
-            if columns.iter().enumerate().any(|(i,c)| i != idx && c.name.same_name(&name)) {
+            if twice(&name) {
                 return Err(SqlError::internal("Ambiguous GUID projection in ordinal ORDER BY."));
             }
             Ok(format!("tsql_guid_key({}) {dir}", sqlite_ident(&name)))
@@ -883,6 +887,43 @@ fn normalize_set_operand(
         projection.join(", "), aliases.join(", "))
 }
 
+/// SQLite finds equal rows by the bytes of a binary value. SQL Server also takes
+/// values as equal that differ only in the zeros at the end.
+fn has_binary(columns: &[ColumnMeta]) -> bool {
+    columns.iter().any(|c| matches!(c.sql_type, SqlType::VarBinary(_)))
+}
+
+/// The columns of `sql` by position, each with the name that a query gives it.
+fn over_slots(sql: &str, columns: &[ColumnMeta], function: &str, collation: &str) -> String {
+    let source = private_cte_name("__pql_binary", sql);
+    let slots = (0..columns.len()).map(|at| format!("__b{at}")).collect::<Vec<_>>();
+    let list = columns.iter().zip(&slots).enumerate().map(|(at, (column, slot))| {
+        let name = if column.name.is_empty() { format!("column_{}", at + 1) } else { column.name.clone() };
+        match column.sql_type {
+            SqlType::VarBinary(_) => format!("{function}({slot}){collation} AS {}", sqlite_ident(&name)),
+            _ => format!("{slot} AS {}", sqlite_ident(&name)),
+        }
+    }).collect::<Vec<_>>();
+    format!("SELECT {} FROM (WITH {source}({}) AS ({sql}) SELECT * FROM {source})", list.join(", "), slots.join(", "))
+}
+
+/// Text with a collation that finds the equal values.
+fn binary_as_text(sql: &str, columns: &[ColumnMeta]) -> String {
+    over_slots(sql, columns, "tsql_bin_text", " COLLATE TSQL_BINARY")
+}
+
+fn text_as_binary(sql: &str, columns: &[ColumnMeta]) -> String {
+    over_slots(sql, columns, "tsql_text_bin", "")
+}
+
+fn distinct_rows(sql: &str, columns: &[ColumnMeta]) -> String {
+    if has_binary(columns) {
+        text_as_binary(&format!("SELECT DISTINCT * FROM ({})", binary_as_text(sql, columns)), columns)
+    } else {
+        format!("SELECT DISTINCT * FROM ({sql})")
+    }
+}
+
 /// The expression that an operand of UNION, INTERSECT or EXCEPT returns.
 fn set_item(operand: &SetExpr, at: usize) -> Option<&Expr> {
     let SetExpr::Query(q) = operand else { return None };
@@ -1055,6 +1096,12 @@ fn lower_set_expr(
                 (SetOp::Except, false) => "EXCEPT",
                 (_, true) => return Err(SqlError::invalid_syntax("Incorrect syntax near 'ALL'.")),
             };
+            let joined = if !*all && has_binary(&lcols) {
+                let sides = [lsql, rsql].map(|sql| binary_as_text(&sql, &lcols));
+                text_as_binary(&sides.join(&format!(" {kw} ")), &lcols)
+            } else {
+                format!("{lsql} {kw} {rsql}")
+            };
             let mut used = vec![false; lscope.columns.len()];
             let mut name_counts: HashMap<String, usize> = HashMap::new();
             for c in &lcols {
@@ -1101,7 +1148,7 @@ fn lower_set_expr(
                     }
                 })
                 .collect();
-            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, OrderScope::from(out_scope), output_info))
+            Ok((joined, lcols, None, OrderScope::from(out_scope), output_info))
         }
     }
 }
@@ -1234,7 +1281,7 @@ fn generated_identity(q: &QuerySpec, projection: &[ColumnMeta]) -> Result<Option
 /// The condition of HAVING for a group that has at least one row.
 fn with_rows(having: Option<&Expr>) -> Expr {
     let count = Expr::FunctionCall {
-        name: ObjectName { parts: vec!["COUNT_BIG".into()] },
+        name: ObjectName::from(vec!["COUNT_BIG".into()]),
         distinct: false,
         args: vec![FunctionArg::Star],
         within_group: None,
@@ -1453,7 +1500,7 @@ fn lower_query_spec(
                 return Err(SqlError::new(145, 15, 1,
                     "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
             }
-            format!("SELECT DISTINCT * FROM ({union_sql})")
+            distinct_rows(&union_sql, &first_cols)
         } else {
             union_sql
         };
@@ -1487,6 +1534,8 @@ fn lower_query_spec(
                         .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?;
                     if first_cols[ordinal - 1].sql_type == SqlType::UniqueIdentifier {
                         obs.push(format!("tsql_guid_key({}) {dir}", full_scope[ordinal - 1].sql_ref()));
+                    } else if matches!(first_cols[ordinal - 1].sql_type, SqlType::VarBinary(_)) {
+                        obs.push(format!("tsql_bin_key({}) {dir}", full_scope[ordinal - 1].sql_ref()));
                     } else {
                         obs.push(format!("{ordinal} {dir}"));
                     }
@@ -1701,6 +1750,21 @@ impl RankStage {
         Ok(())
     }
 
+    /// The rows of `input` in the order, without a number.
+    fn sorted(self, input: &str, columns: &[ColumnMeta]) -> String {
+        if self.order.is_empty() {
+            return input.to_owned();
+        }
+        let source = private_cte_name("__rank_input", input);
+        let slots = (0..self.width).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let list = columns.iter().zip(&slots).enumerate().map(|(i, (column, slot))| {
+            let name = if column.name.is_empty() { format!("column_{}", i + 1) } else { column.name.clone() };
+            format!("{slot} AS {}", sqlite_ident(&name))
+        }).collect::<Vec<_>>();
+        format!("SELECT {} FROM (WITH {source}({}) AS ({input}) SELECT * FROM {source}) ORDER BY {}",
+            list.join(", "), slots.join(", "), self.order.join(", "))
+    }
+
     fn apply(self, input: String, top: Option<&TopClause>) -> Result<String, SqlError> {
         if top.is_some_and(|t| t.with_ties) && self.order.is_empty() {
             return Err(SqlError::new(1062, 16, 1, "The TOP N WITH TIES clause is not allowed without a corresponding ORDER BY clause."));
@@ -1872,7 +1936,8 @@ fn lower_group_branch(
     let mut proj_sqls = Vec::new();
     let relations_end = ctx.startup.len();
     // Keep source expressions aligned with expanded wildcard columns.
-    let mut rank_keys = (rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx))).then(Vec::new);
+    let ranked = rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx));
+    let mut rank_keys = (ranked || q.distinct).then(Vec::new);
     let mut out_cols = Vec::new();
     let mut projected = Vec::new();
     let mut anon_counter = 0usize;
@@ -2063,7 +2128,8 @@ fn lower_group_branch(
 
     let subqueries = ctx.startup.split(relations_end);
     let mut stage = None;
-    if let Some(keys) = rank_keys {
+    let same_bytes = !(q.distinct && has_binary(&out_cols));
+    if let Some(keys) = rank_keys.filter(|_| ranked || !same_bytes) {
         let mut rank = RankStage::new(out_cols.len());
         for o in outer_order_by {
             let index = projected_index(&o.expr, &out_cols)?.or_else(|| {
@@ -2115,7 +2181,7 @@ fn lower_group_branch(
             "The {} data type cannot be selected as DISTINCT because it is not comparable.", c.sql_type.sql_server_name())));
         if let Some(error) = errors.reduce(SqlError::followed_by) { return Err(error); }
     }
-    if q.distinct {
+    if q.distinct && same_bytes {
         sql.push_str("DISTINCT ");
     }
     match applied.filter(|_| !totals(q)) {
@@ -2167,8 +2233,11 @@ fn lower_group_branch(
         more: outer_order_by.iter().any(|o| !matches!(o.expr, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) | Expr::Int(_))),
     }, subqueries)?;
 
+    if !same_bytes {
+        sql = distinct_rows(&sql, &out_cols);
+    }
     if let Some(rank) = stage {
-        sql = rank.apply(sql, q.top.as_ref())?;
+        sql = if ranked { rank.apply(sql, q.top.as_ref())? } else { rank.sorted(&sql, &out_cols) };
         ctx.order_by_consumed = true;
     }
 

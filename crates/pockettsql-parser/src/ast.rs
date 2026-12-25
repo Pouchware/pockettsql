@@ -79,16 +79,36 @@ pub struct Batch {
     pub parse_only: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct ObjectName {
     pub parts: Vec<String>,
+    /// `database..name`: an error shows the name without a schema.
+    pub omits_schema: bool,
+}
+
+impl PartialEq for ObjectName {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts == other.parts
+    }
+}
+
+impl Eq for ObjectName {}
+
+impl std::hash::Hash for ObjectName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts.hash(state);
+    }
+}
+
+impl From<Vec<String>> for ObjectName {
+    fn from(parts: Vec<String>) -> Self {
+        Self { parts, omits_schema: false }
+    }
 }
 
 impl ObjectName {
     pub fn single(name: impl Into<String>) -> Self {
-        Self {
-            parts: vec![name.into()],
-        }
+        vec![name.into()].into()
     }
 
     pub fn table_name(&self) -> &str {
@@ -121,6 +141,9 @@ impl ObjectName {
     }
 
     pub fn display(&self) -> String {
+        if let ([front @ .., _, name], true) = (self.parts.as_slice(), self.omits_schema) {
+            return format!("{}..{name}", front.join("."));
+        }
         self.parts.join(".")
     }
 }
@@ -129,6 +152,21 @@ impl ObjectName {
 pub enum TransactionName {
     Identifier(String),
     Variable(String),
+}
+
+/// An option of ALTER DATABASE SET, as the column of `sys.databases` that shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseOption {
+    pub word: String,
+    pub column: &'static str,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilegroupChange {
+    Add(String),
+    Remove(String),
+    Modify(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +201,18 @@ pub enum Stmt {
         change_tracking_auto_cleanup: Option<bool>,
         encryption: Option<bool>,
         collation: Option<String>,
+        options: Vec<DatabaseOption>,
+        rename: Option<String>,
+        filegroup: Option<FilegroupChange>,
+        /// WITH ROLLBACK or NO_WAIT.
+        terminates: bool,
+    },
+    AlterScopedConfiguration {
+        secondary: bool,
+        /// None is CLEAR PROCEDURE_CACHE.
+        setting: Option<(String, String)>,
+        /// CLEAR PROCEDURE_CACHE names a plan.
+        plan: bool,
     },
     UseDatabase {
         name: String,
@@ -266,7 +316,8 @@ pub enum Stmt {
     },
     DeclareCursor {
         name: String,
-        is_global: bool,
+        /// None follows the option CURSOR_DEFAULT of the database.
+        is_global: Option<bool>,
         cursor: Box<CursorDefinition>,
     },
     DeclareCursorVar(String),
@@ -508,6 +559,10 @@ pub enum Stmt {
         triggers: Option<Vec<ObjectName>>,
         scope: TriggerScope,
     },
+    /// WITH CHANGE_TRACKING_CONTEXT belongs to the next statement.
+    ChangeContext(Expr),
+    /// The next statement gives a database to a temporary table.
+    IgnoredDatabases(Vec<String>),
     AlterSequence {
         name: ObjectName,
         restart_with: Option<Option<i64>>,
@@ -852,7 +907,11 @@ impl SelectStmt {
         if self.for_json.is_none() && self.for_xml.is_none() {
             return self;
         }
-        let projection = vec![SelectItem::Expr { expr: Expr::Subquery(Box::new(self)), alias: None }];
+        Self::simple(vec![SelectItem::Expr { expr: Expr::Subquery(Box::new(self)), alias: None }], Vec::new())
+    }
+
+    /// SELECT with no clause but FROM.
+    pub(crate) fn simple(projection: Vec<SelectItem>, from: Vec<TableRef>) -> Self {
         Self {
             ctes: Vec::new(),
             xml_namespaces: Vec::new(),
@@ -861,7 +920,7 @@ impl SelectStmt {
                 top: None,
                 projection,
                 into: None,
-                from: Vec::new(),
+                from,
                 where_clause: None,
                 group_by: Vec::new(),
                 group_by_sets: None,

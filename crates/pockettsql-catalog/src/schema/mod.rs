@@ -212,7 +212,7 @@ impl ColumnCatalogMeta {
 
 /// SQL Server pads the name of a local temporary table to 128 characters.
 pub fn temp_internal_name(name: &str, object_id: i64) -> String {
-    format!("{name:_<116}{:012X}", object_id.unsigned_abs())
+    if name.starts_with("##") { name.to_owned() } else { format!("{name:_<116}{:012X}", object_id.unsigned_abs()) }
 }
 
 pub fn physical_table_name(schema: &str, table: &str) -> String {
@@ -246,6 +246,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         identity::upgrade(conn)?;
         rowversion::upgrade(conn)?;
         timestamps::upgrade(conn)?;
+        crate::change_tracking::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;

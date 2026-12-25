@@ -829,8 +829,7 @@ until the next write. Test the first UPDATE even if no value changes.
 describes duplicated tokens with SELECT INTO. Exact counter movement
 in tempdb, identity inheritance, failure leaving an empty table, and
 cross-database projection metadata need live checks. Cross-database
-destinations and transactional global temp copies currently fail
-explicitly. The local DDL savepoint can remove the entire destination
+destinations inside a transaction currently fail explicitly. The local DDL savepoint can remove the entire destination
 on load failure.
 
 [SQL Server set precedence](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/set-operators-except-and-intersect-transact-sql?view=sql-server-ver17)
@@ -4945,10 +4944,13 @@ itself the argument of an inline function can bind to a table of the body; `dele
 of a CTE with ROW_NUMBER shows the number before the DELETE. An error of a module that
 is used more than once in a statement is shown once.
 
-`varbinary` values that differ only in zeros at the end (`0x41` and `0x4100`) are equal in
-comparisons, joins, GROUP BY, PARTITION BY and COUNT(DISTINCT). SELECT DISTINCT, UNION,
-INTERSECT, EXCEPT, RANK and UNIQUE or PRIMARY KEY still take them as different values,
-where SQL Server takes them as equal.
+`varbinary` values that differ only in zeros at the end (`0x41` and `0x4100`) are equal
+everywhere: in comparisons, joins, GROUP BY, DISTINCT, UNION, INTERSECT, EXCEPT, RANK, and
+in PRIMARY KEY, UNIQUE and unique indexes (2627, 2601, 1505). One exception is a FOREIGN KEY:
+SQLite compares the bytes of the two columns. After `INSERT u VALUES(0x01)`, SQL Server
+accepts `0x0100` in a column that refers to `u`, and PocketTSQL returns 547. The spelling
+that a group of equal values shows (`0x01` or `0x0100`), and the one that error 1505 names,
+depends on the order in which the rows are read.
 
 ## Cancellation of single statements
 
@@ -5423,9 +5425,10 @@ Measured on SQL Server 2022 with 6,100 random writes and 340 selected ones.
   that sends rows to the client also turns them off.
 - Unique keys hold at the end of a statement. `UPDATE t SET id = id + 1`, two rows that exchange their
   keys, and a `MERGE` that inserts a key it also deletes gave message 2627. SQLite checks every row, so
-  after such an error the rows are written again in an order in which each key is free. This is not
-  possible, and message 2627 remains, if rows exchange keys in a table with change tracking, change data
-  capture or system versioning, or if a trigger of a referencing table has to run.
+  after such an error the rows are written again in an order in which each key is free. Rows that
+  exchange their keys get a value in between. Change tracking, change data capture, the history of a
+  system-versioned table and the triggers of referencing tables do not see this value. With `OUTPUT` the
+  order of these rows can differ: the server sends them in the order of its plan.
 - If a statement repeats several keys, the message names the one with the lowest index id, and its lowest
   value.
 - A row is checked for NULL first (515), then for a repeated key (2627, 2601), for `CHECK` (547) and for
@@ -5849,8 +5852,7 @@ Known differences: a missing column in a CHECK constraint is caught as 207, not
 default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
 102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
 instead of 4913; 8710 and 8711 also come where a WHERE clause that is never true lets
-the server drop the aggregate; `DISTINCT`, `GROUP BY` and unique keys keep
-varbinary values apart that differ only in zeros at the end; a constant such as
+the server drop the aggregate; a constant such as
 `CAST(7 AS tinyint)` never cuts a binary value; `<datetime> / 2` gives 257 and not
 260; a second 102 for `EXEC p @i + 1` in one batch is not sent; `INSERT` computes a column that is not
 persisted, so its error comes earlier; message 2724 with severity 0 is not sent; a range also matches
@@ -6206,9 +6208,70 @@ or a text that it runs. If another trigger comes between, it runs again, until
 the 32nd level gives error 217. Earlier versions never ran a trigger again
 that was still active, so two triggers that call each other ended too early.
 An INSTEAD OF trigger that a trigger of another table would run again gives
-error 570. `ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON` is accepted without
-an effect: a trigger still does not call itself. When `CATCH` handles error 217
+error 570. With `ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON` an AFTER trigger
+also runs for its own writes, up to the same limit. When `CATCH` handles error 217
 of triggers, SQL Server also sends a row count of 0 for the failed statement.
 
 The warning 8153 can be missing for an aggregate in an APPLY that nothing
 reads. SQL Server computes such an aggregate in some plans.
+
+## Options of a database
+
+Measured with about 1,050 answers: `ALTER DATABASE ... SET`, `sys.databases`,
+`DATABASEPROPERTYEX`, `DATABASEPROPERTY`, scoped configurations, names, and
+writes to a read-only database. The recorded answers are in
+`crates/pockettsql-engine/tests/recorded/database_options.jsonl`. A line with
+`null` has one of these differences:
+
+- `ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT`: the server first
+  reports error 319 for `WITH`. PocketTSQL reports only the next error, 156.
+- `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR`: the server reads `SELECT` as a
+  part of the name and gives 102. PocketTSQL starts a new statement there.
+- A database is one file of SQLite. `MODIFY FILE`, `ADD FILE`, `REMOVE FILE`
+  and changes of filegroups are accepted without an effect, so errors 5050,
+  5009, 5041 and 1036 of wrong file names do not come.
+- `SINGLE_USER` is stored and shown, but it does not end or refuse other
+  sessions. The server gives them error 924. This rule is not implemented.
+- `SELECT` in a snapshot transaction of a database without this option gives
+  3952. The server sends the names of the columns before the error.
+- A statement that follows the caught error 2714 of `SELECT ... INTO` has a row
+  count of 0 on the server.
+
+## Extended properties
+
+Measured with 356 answers for all levels and value types. Differences:
+
+- `OBJECT_NAME(major_id)` for a property of a schema or a principal reads a
+  number of another kind. The result depends on the object numbers.
+- Without arguments, or with too many, `sp_addextendedproperty` gives 15600.
+  The server gives 201 or 8144, and 15004 for an empty name.
+
+## Binary keys and foreign keys
+
+Values of `varbinary` that differ only in zeros at the end are equal in
+comparisons, `DISTINCT`, set operators, groups, unique keys and foreign keys.
+A child row can refer to `0x01` with `0x0100`. A cascade writes the value of the
+parent. All 278 recorded answers of foreign keys are the same.
+
+## Change tracking
+
+Measured with about 510 answers: `CHANGETABLE(CHANGES)` and
+`CHANGETABLE(VERSION)`, all key types, column masks, contexts, transactions,
+`TRUNCATE TABLE` and changed keys. All answers are the same. A transaction gets
+its version when it commits. The cleanup task does not run, so
+`CHANGE_RETENTION` never removes a change.
+
+## Global temporary tables in transactions
+
+A `##` table that a transaction creates or changes belongs to its session until
+`COMMIT`. `ROLLBACK` brings the earlier table back. Another session sees the state
+before the transaction and does not wait. Two sessions at the same time were not
+compared with the server.
+Names such as `tempdb..#t` and `other.dbo.#t` name the temporary table, with
+message 2701 as on the server. Differences in 163 recorded answers:
+
+- The server sends message 2701 while it compiles the batch, so before the
+  results of all statements. PocketTSQL sends it with its statement.
+- `CREATE TABLE tempdb.dbo.t` inside a transaction of another database gives
+  error 50000. One transaction writes to one SQLite database. Outside of a
+  transaction it works.

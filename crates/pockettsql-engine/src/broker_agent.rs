@@ -629,9 +629,7 @@ impl Session {
 
         self.rowcount = received_rows.len() as i32;
         if let Some(tbl_name) = into_table {
-            let obj = ObjectName {
-                parts: tbl_name.split('.').map(|s| s.to_string()).collect(),
-            };
+            let obj = ObjectName::from(tbl_name.split('.').map(|s| s.to_string()).collect::<Vec<_>>());
             let tm = self.resolve_user_table(&obj)?;
             let col_names: Vec<String> = tm.columns.iter().map(|c| c.name.clone()).collect();
             self.insert_rows_into_physical(&tm.physical_name, &col_names, &received_rows)?;

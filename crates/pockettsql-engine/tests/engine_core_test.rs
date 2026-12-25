@@ -1135,7 +1135,7 @@ fn engine_fn_listextendedproperty_and_extended_props_script() {
     assert_eq!(sets[1].rows[0][0], SqlValue::String("COLUMN".into()));
     assert_eq!(sets[1].rows[0][1], SqlValue::String("Name".into()));
     assert_eq!(sets[1].rows[0][2], SqlValue::String("KindType".into()));
-    assert_eq!(sets[1].rows[0][3], SqlValue::String("string".into()));
+    assert_eq!(sets[1].rows[0][3], SqlValue::Variant { base_type: Box::new(pockettsql_types::SqlType::NVarChar(Some(6))), value: Box::new(SqlValue::String("string".into())) });
 }
 
 #[test]

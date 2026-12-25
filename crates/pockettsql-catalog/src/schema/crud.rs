@@ -1283,36 +1283,20 @@ pub fn drop_synonym(
     Ok(())
 }
 
+/// The value is the text of a sql_variant.
 pub fn upsert_extended_property(
-    conn: &Connection,
-    class: i32,
-    class_desc: &str,
-    major_id: i64,
-    minor_id: i64,
-    name: &str,
-    value: Option<&str>,
+    conn: &Connection, class: i64, major_id: i64, minor_id: i64, name: &str, value: Option<&str>,
 ) -> Result<(), SqlError> {
     conn.execute(
-        r#"
-        INSERT INTO __sys_extended_properties (class, class_desc, major_id, minor_id, name, value)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(class, major_id, minor_id, name) DO UPDATE SET
-            value = excluded.value,
-            class_desc = excluded.class_desc
-        "#,
-        params![class, class_desc, major_id, minor_id, name, value],
+        "INSERT INTO __sys_extended_properties (class, major_id, minor_id, name, value) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(class, major_id, minor_id, name) DO UPDATE SET value = excluded.value",
+        params![class, major_id, minor_id, name, value],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(())
 }
 
-pub fn drop_extended_property(
-    conn: &Connection,
-    class: i32,
-    major_id: i64,
-    minor_id: i64,
-    name: &str,
-) -> Result<(), SqlError> {
+pub fn drop_extended_property(conn: &Connection, class: i64, major_id: i64, minor_id: i64, name: &str) -> Result<(), SqlError> {
     conn.execute(
         "DELETE FROM __sys_extended_properties WHERE class = ?1 AND major_id = ?2 AND minor_id = ?3 AND name = ?4 COLLATE SQL_Latin1_General_CP1_CI_AS",
         params![class, major_id, minor_id, name],

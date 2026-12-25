@@ -2553,7 +2553,7 @@ GO
                     FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 's'),
                     FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 'yyyy-MMM-dd'),
                     FILE_ID('master'),
-                    CHANGE_TRACKING_IS_COLUMN_IN_MASK(1, 0x01);",
+                    CHANGE_TRACKING_IS_COLUMN_IN_MASK(1, 0x0000000001000000);",
         )
         .unwrap(),
     );
@@ -2561,7 +2561,7 @@ GO
     assert_eq!(rs_fmt.rows[0][1], SqlValue::String("2025-03-09T14:05:07".into()));
     assert_eq!(rs_fmt.rows[0][2], SqlValue::String("2025-Mar-09".into()));
     assert_eq!(rs_fmt.rows[0][3], SqlValue::SmallInt(1));
-    assert_eq!(rs_fmt.rows[0][4], SqlValue::Bit(true));
+    assert_eq!(rs_fmt.rows[0][4], SqlValue::Int(1));
 }
 
 #[test]

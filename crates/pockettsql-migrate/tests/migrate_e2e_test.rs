@@ -811,10 +811,12 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         db_res
             .warnings
             .iter()
-            .all(|w| w.category == "unsupported_clr"),
+            .all(|w| w.category == "unsupported_clr" || w.category == "compatibility_level"),
         "unexpected non-CLR warnings: {:?}",
         db_res.warnings
     );
+    let level: Vec<_> = db_res.warnings.iter().filter(|w| w.category == "compatibility_level").map(|w| w.message.as_str()).collect();
+    assert_eq!(level, ["The source has compatibility level 170. The highest level of this version is 160."]);
     for t in &db_res.tables {
         assert!(t.verification.as_ref().unwrap().rows_matched);
     }

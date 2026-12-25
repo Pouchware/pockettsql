@@ -7,8 +7,8 @@ use super::Session;
 
 /// Functions whose value depends only on their arguments, with the settings
 /// that `Session::has_writer_settings` checks.
-const INDEPENDENT: [&str; 16] = [
-    "tsql_bin_cmp", "tsql_bin_key", "tsql_convert", "tsql_datalength", "tsql_fit", "tsql_guid_key",
+const INDEPENDENT: [&str; 18] = [
+    "tsql_bin_cmp", "tsql_bin_key", "tsql_bin_text", "tsql_text_bin", "tsql_convert", "tsql_datalength", "tsql_fit", "tsql_guid_key",
     "tsql_guid_value", "tsql_idiv", "tsql_imod", "tsql_len", "tsql_lower", "tsql_missing", "tsql_newid", "tsql_round",
     "tsql_upper", "tsql_variant_pack",
 ];
@@ -57,6 +57,7 @@ impl Session {
         let runtime = self.runtime.read();
         runtime.ansi_warnings && !runtime.numeric_roundabort && runtime.dateformat == "mdy"
             && self.language.eq_ignore_ascii_case("us_english")
+            && !self.instance.database_options.is_on(&runtime.db_name, "is_read_only")
     }
 }
 

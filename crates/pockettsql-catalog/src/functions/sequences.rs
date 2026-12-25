@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::Connection;
 
-use super::SessionRuntimeInfo;
+use super::{SessionRuntimeInfo, tsql_udf_err};
 
 /// The size that SQL Server uses for CACHE without a number.
 pub const DEFAULT_CACHE: i64 = 50;
@@ -212,7 +212,10 @@ pub fn register(conn: &Connection, runtime: Arc<RwLock<SessionRuntimeInfo>>, seq
         let name: String = ctx.get(1)?;
         let (key, statement) = {
             let runtime = runtime.read();
-            (sequence_key(&runtime.db_name, &ctx.get::<String>(0)?, &name), runtime.clock.statement_id())
+            if runtime.database_options.is_on(&runtime.db_name, "is_read_only") {
+                return Err(tsql_udf_err(3906, 16, 1, format!("Failed to update database \"{}\" because the database is read-only.", runtime.db_name)));
+            }
+            (sequence_key(&runtime.db_name, ctx.get_raw(0).as_str()?, &name), runtime.clock.statement_id())
         };
         if ctx.len() < 4 {
             return sequences.next(&key, &name);

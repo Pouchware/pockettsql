@@ -1196,7 +1196,7 @@ impl Session {
                         7202,
                         11,
                         2,
-                        format!("Could not find server '{server}' in sys.servers."),
+                        format!("Could not find server '{server}' in sys.servers. Verify that the correct server name was specified. If necessary, execute the stored procedure sp_addlinkedserver to add the server to sys.servers."),
                     )
                 })?;
                 let client = self.instance.linked_server_client().ok_or_else(|| {
@@ -1290,7 +1290,7 @@ impl Session {
                             7202,
                             11,
                             2,
-                            format!("Could not find server '{server}' in sys.servers."),
+                            format!("Could not find server '{server}' in sys.servers. Verify that the correct server name was specified. If necessary, execute the stored procedure sp_addlinkedserver to add the server to sys.servers."),
                         )
                     })?;
                     let client = self.instance.linked_server_client().ok_or_else(|| {

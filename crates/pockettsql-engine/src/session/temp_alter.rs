@@ -587,6 +587,55 @@ impl Session {
         }).collect()))
     }
 
+    /// The rows of `sys.indexes` for one table.
+    pub(super) fn index_rows(&self, table: &TableMeta) -> Vec<serde_json::Value> {
+        struct Found { name: String, clustered: Option<bool>, primary: bool, constraint: bool, unique: bool, ignores: bool, filter: bool }
+        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Vec::new() };
+        let mut found = Vec::new();
+        let named = |given: Option<&String>, primary: bool, columns: Vec<String>| self.temp_key(table, given, primary, columns).name;
+        for c in &definition.columns {
+            let key = |given: Option<&String>, primary| named(given, primary, vec![c.name.clone()]);
+            if c.is_primary_key {
+                found.push(Found { name: key(c.pk_constraint_name.as_ref(), true), clustered: c.pk_clustered, primary: true, constraint: false, unique: true, ignores: false, filter: false });
+            }
+            if c.is_unique {
+                found.push(Found { name: key(c.uq_constraint_name.as_ref(), false), clustered: c.uq_clustered.then_some(true), primary: false, constraint: true, unique: true, ignores: false, filter: false });
+            }
+        }
+        for constraint in &definition.constraints {
+            let (TableConstraint::PrimaryKey { name, columns, clustered, ignore_dup_key, .. }
+                | TableConstraint::Unique { name, columns, clustered, ignore_dup_key, .. }) = constraint else { continue };
+            let primary = matches!(constraint, TableConstraint::PrimaryKey { .. });
+            found.push(Found { name: named(name.as_ref(), primary, columns.clone()), clustered: *clustered, primary, constraint: !primary,
+                unique: true, ignores: *ignore_dup_key, filter: false });
+        }
+        for index in self.live_temp_indexes(table, &definition.indexes).unwrap_or_default() {
+            found.push(Found { clustered: Some(index.clustered), primary: false, constraint: false, unique: index.unique,
+                ignores: index.ignore_dup_key, filter: index.where_clause.is_some(), name: index.name });
+        }
+        let clustered = found.iter().position(|f| f.clustered == Some(true))
+            .or_else(|| found.iter().position(|f| f.primary && f.clustered.is_none()));
+        let row = |id: i32, kind: i32, text: &str, found: Option<&Found>| {
+            let is = |test: fn(&Found) -> bool| i32::from(found.is_some_and(test));
+            serde_json::json!({
+                "object_id": table.object_id, "name": found.map(|f| &f.name), "index_id": id, "type": kind, "type_desc": text,
+                "is_unique": is(|f| f.unique), "data_space_id": 1, "ignore_dup_key": is(|f| f.ignores), "is_primary_key": is(|f| f.primary),
+                "is_unique_constraint": is(|f| f.constraint), "allow_row_locks": 1, "allow_page_locks": 1, "has_filter": is(|f| f.filter),
+            })
+        };
+        let mut id = 1;
+        let mut rows = match clustered { None => vec![row(0, 0, "HEAP", None)], Some(_) => Vec::new() };
+        for (at, index) in found.iter().enumerate() {
+            if Some(at) == clustered {
+                rows.push(row(1, 1, "CLUSTERED", Some(index)));
+            } else {
+                id += 1;
+                rows.push(row(id, 2, "NONCLUSTERED", Some(index)));
+            }
+        }
+        rows
+    }
+
     pub(super) fn temp_clustered_key(&self, table: &TableMeta) -> Vec<String> {
         let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
             return Vec::new();
@@ -674,11 +723,14 @@ impl Session {
         }
         let position = |prefix: &str| guard.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok());
         if let Some(column) = position("col_").and_then(|i| definition.columns.get(i)) {
-            return Some(self.temp_key(table, column.uq_constraint_name.as_ref(), false, vec![column.name.clone()]));
+            let name = if column.is_primary_key { &column.pk_constraint_name } else { &column.uq_constraint_name };
+            return Some(self.temp_key(table, name.as_ref(), column.is_primary_key, vec![column.name.clone()]));
         }
         match definition.constraints.get(position("key_")?)? {
             TableConstraint::Unique { name, columns, .. } =>
                 Some(self.temp_key(table, name.as_ref(), false, columns.clone())),
+            TableConstraint::PrimaryKey { name, columns, .. } =>
+                Some(self.temp_key(table, name.as_ref(), true, columns.clone())),
             _ => None,
         }
     }
@@ -714,8 +766,8 @@ impl Session {
             _ => String::new(),
         };
         SqlError::new(547, 16, 0, format!(
-            "The {verb} statement conflicted with the CHECK constraint \"{name}\". The conflict occurred in database \"tempdb\", table \"{}\"{column}.",
-            table.table_name))
+            "The {verb} statement conflicted with the CHECK constraint \"{name}\". The conflict occurred in database \"tempdb\", table \"{}{}\"{column}.",
+            if table.table_name.starts_with("##") { "dbo." } else { "" }, table.table_name))
     }
 
     pub(super) fn alter_temp_table(&mut self, stmt: &AlterTableStmt) -> Result<(), SqlError> {
@@ -730,6 +782,10 @@ impl Session {
             edit.apply(self, action, &old, populated)?;
         }
         self.replace_temp_table(old, &edit)
+    }
+
+    pub(super) fn temp_declaration(&self, table: &TableMeta) -> Result<TempDefinition, SqlError> {
+        Ok(self.temp_edit(table)?.definition)
     }
 
     /// The present declaration of a table, to be changed.

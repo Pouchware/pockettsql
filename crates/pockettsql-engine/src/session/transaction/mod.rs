@@ -473,11 +473,11 @@ impl Session {
                 row.remove(i);
             }
         }
-        let obj = ObjectName { parts: if pending.is_temp {
+        let obj = ObjectName::from(if pending.is_temp {
             vec![pending.table_name]
         } else {
             vec![pending.table_schema, pending.table_name]
-        }};
+        });
         let need_replay_sql = !pending.is_temp
             && !self.in_execute_batch
             && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
@@ -866,6 +866,7 @@ impl Session {
             self.tx_resources.committed_reader = None;
             self.dropped_temps.clear();
             self.retired_temp_storage.clear();
+            self.publish_globals()?;
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));

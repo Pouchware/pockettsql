@@ -308,7 +308,7 @@ impl ScalarUdfVm<'_> {
         let target = &table.columns[column];
         let (strict, compatibility) = {
             let runtime = self.runtime.read();
-            (runtime.ansi_warnings, runtime.compat_level)
+            (runtime.ansi_warnings, runtime.truncation_level(runtime.compat_level))
         };
         let cut = |prefix: &str| SqlError::truncation(compatibility, &table.full_name, &target.name, prefix);
         let bounded = match target.sql_type {

@@ -104,8 +104,12 @@ pub(super) fn duplicate_key(
     let types: Vec<_> = columns.iter()
         .filter_map(|name| meta.columns.iter().find(|c| c.name.same_name(name)).map(|c| &c.sql_type))
         .collect();
+    let keys = columns.iter().zip(&types).map(|(c, ty)| match ty {
+        SqlType::VarBinary(_) => format!("tsql_bin_key({})", sqlite_ident(c)),
+        _ => sqlite_ident(c),
+    }).collect::<Vec<_>>().join(", ");
     let value = conn.query_row(
-        &format!("SELECT {list} FROM {}{filter} GROUP BY {list} HAVING COUNT(*) > 1 ORDER BY {list} LIMIT 1",
+        &format!("SELECT {list} FROM {}{filter} GROUP BY {keys} HAVING COUNT(*) > 1 ORDER BY {list} LIMIT 1",
             sqlite_table_ref(&meta.physical_name)), [],
         |row| {
             let mut parts = Vec::with_capacity(types.len());
@@ -167,9 +171,7 @@ pub(super) fn add_key(conn: &Connection, meta: &TableMeta, key: &NewKey<'_>) -> 
             storage_error(e)
         }
     })?;
-    if !key.primary {
-        create_null_guard(conn, meta, &key.name, key.columns, None, true).map_err(as_constraint)?;
-    }
+    create_null_guard(conn, meta, &key.name, key.columns, None, true).map_err(as_constraint)?;
     conn.execute(
         "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered, ignore_dup_key)
          VALUES (?1, ?2, ?3, 1, ?5, NOT ?5, ?4, ?2=1, ?6)",
@@ -252,8 +254,8 @@ pub(super) fn drop_key(conn: &Connection, meta: &TableMeta, name: &str, primary:
     if separate {
         conn.execute_batch(&format!("DROP INDEX main.{}", sqlite_ident(&storage))).map_err(storage_error)?;
     }
+    remove_null_guard(conn, meta, name, true)?;
     if !primary {
-        remove_null_guard(conn, meta, name, true)?;
         return Ok(separate);
     }
     if !separate {

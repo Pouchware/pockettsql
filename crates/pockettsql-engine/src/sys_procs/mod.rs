@@ -20,6 +20,7 @@ mod who;
 mod catalog_admin;
 mod columns;
 mod data_types;
+pub(crate) mod extended_properties;
 mod p2_procs;
 pub(crate) mod scripts;
 mod security_linked;
@@ -395,128 +396,6 @@ impl Session {
             .with_line(1).in_module(Some(procedure.into()))
     }
 
-    pub(crate) fn run_sp_extendedproperty(
-        &mut self,
-        params: &[RpcParam],
-        mode: &str,
-    ) -> Result<(), SqlError> {
-        let name = s_opt(find_param(params, "name", 0))
-            .ok_or_else(|| SqlError::invalid_syntax("Extended property requires @name."))?;
-        let mut p_idx = 1usize;
-        let val_opt = if mode != "DROP" {
-            p_idx = 2;
-            s_opt(find_param(params, "value", 1))
-        } else {
-            None
-        };
-        let l0_type = s_opt(find_param(params, "level0type", p_idx));
-        let l0_name = s_opt(find_param(params, "level0name", p_idx + 1));
-        let l1_type = s_opt(find_param(params, "level1type", p_idx + 2));
-        let l1_name = s_opt(find_param(params, "level1name", p_idx + 3));
-        let l2_type = s_opt(find_param(params, "level2type", p_idx + 4));
-        let l2_name = s_opt(find_param(params, "level2name", p_idx + 5));
-
-        let (class, class_desc, major_id, minor_id) = match (l0_type, l0_name, l1_type, l1_name) {
-            (None, _, _, _) => (0, "DATABASE", 0i64, 0i64),
-            (Some(_), Some(schema), None, _) => {
-                let sid: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![schema],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?
-                    .ok_or_else(|| SqlError::invalid_object(&schema))?;
-                (3, "SCHEMA", sid, 0)
-            }
-            (Some(_), Some(schema), Some(_l1t), Some(obj)) => {
-                let mut oid = None;
-                let mut minor = 0i64;
-                if let Some(tm) = find_table(&self.conn, &schema, &obj)? {
-                    oid = Some(tm.object_id);
-                    if let (Some(l2t), Some(l2n)) = (&l2_type, &l2_name)
-                        && l2t.eq_ignore_ascii_case("COLUMN")
-                        && let Some(c) = tm.columns.iter().find(|c| c.name.same_name(l2n))
-                    {
-                        minor = c.column_id as i64;
-                    }
-                } else if let Some(m) = find_module(&self.conn, &schema, &obj, None)? {
-                    oid = Some(m.object_id);
-                }
-                let Some(oid) = oid else {
-                    return Err(SqlError::invalid_object(&format!("{schema}.{obj}")));
-                };
-                (1, "OBJECT_OR_COLUMN", oid, minor)
-            }
-            _ => return Err(SqlError::invalid_syntax("Invalid extended property target.")),
-        };
-
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM __sys_extended_properties WHERE class = ?1 AND major_id = ?2 AND minor_id = ?3 AND name = ?4 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![class, major_id, minor_id, name],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| self.map_sqlite_err(e))?;
-
-        match mode {
-            "ADD" => {
-                if exists.is_some() {
-                    return Err(SqlError::new(
-                        15233,
-                        16,
-                        1,
-                        format!("Property cannot be added. Property '{name}' already exists for object."),
-                    ));
-                }
-                upsert_extended_property(
-                    &self.conn,
-                    class,
-                    class_desc,
-                    major_id,
-                    minor_id,
-                    &name,
-                    val_opt.as_deref(),
-                )?;
-            }
-            "UPDATE" => {
-                if exists.is_none() {
-                    return Err(SqlError::new(
-                        15217,
-                        16,
-                        1,
-                        format!("Property cannot be updated or deleted. Property '{name}' does not exist."),
-                    ));
-                }
-                upsert_extended_property(
-                    &self.conn,
-                    class,
-                    class_desc,
-                    major_id,
-                    minor_id,
-                    &name,
-                    val_opt.as_deref(),
-                )?;
-            }
-            _ => {
-                if exists.is_none() {
-                    return Err(SqlError::new(
-                        15217,
-                        16,
-                        1,
-                        format!("Property cannot be updated or deleted. Property '{name}' does not exist."),
-                    ));
-                }
-                drop_extended_property(&self.conn, class, major_id, minor_id, &name)?;
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn run_sp_refreshview(&self, params: &[RpcParam]) -> Result<(), SqlError> {
         let obj_raw = s_opt(find_param(params, "viewname", 0))
             .ok_or_else(|| SqlError::invalid_syntax("sp_refreshview requires @viewname."))?;
@@ -555,7 +434,7 @@ impl Session {
         let clean = obj_raw.replace(['[', ']'], "");
         let (schema_opt, name) = split_two_part_name(&clean);
         let schema = schema_opt.unwrap_or("dbo");
-        let object = pockettsql_parser::ObjectName { parts: vec![schema.to_owned(), name.to_owned()] };
+        let object = pockettsql_parser::ObjectName::from(vec![schema.to_owned(), name.to_owned()]);
         if !self.object_exists(&object)? {
             return Err(self.unknown_object(&obj_raw, "sp_depends"));
         }

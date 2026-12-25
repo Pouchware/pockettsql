@@ -380,6 +380,13 @@ fn alter_table_inner(
                 conn.execute_batch(&format!("ALTER TABLE {} DROP COLUMN {}",
                     sqlite_table_ref(&meta.physical_name), sqlite_ident(cname)))
                     .map_err(storage_error)?;
+                let column = meta.columns[pos].column_id;
+                conn.execute(
+                    "DELETE FROM __sys_extended_properties WHERE class = 1 AND (major_id = ?1 AND minor_id = ?2
+                         OR major_id = 1000000000 + ?1 * 1000 + ?2 AND minor_id = 0)",
+                    params![meta.object_id, column],
+                )
+                .map_err(storage_error)?;
                 conn.execute(
                     "DELETE FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![meta.object_id, cname],
@@ -542,6 +549,12 @@ fn alter_table_inner(
                 if matches!(kind.as_str(), "PK" | "UQ") {
                     pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname).map_err(could_not_drop)?;
                 }
+                if kind == "PK" && pockettsql_catalog::change_tracking::is_tracked(conn, meta.object_id)? {
+                    return Err(could_not_drop(SqlError::new(3735, 16, 1, format!(concat!(
+                        "The primary key constraint '{}' on table '{}' cannot be dropped because change tracking is enabled on the table. ",
+                        "Change tracking requires a primary key constraint on the table. Disable change tracking before dropping the constraint."),
+                        cname, meta.table_name))));
+                }
                 constraint_names::forget_generated_name(conn, meta.object_id, cname)?;
                 if kind == "D" {
                     drop_default(conn, &meta, cname)?;
@@ -555,6 +568,10 @@ fn alter_table_inner(
                      OR EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND is_disabled=1)
                      OR EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND is_disabled=1)",
                     params![meta.object_id, cname], |r| r.get(0)).map_err(storage_error)?;
+                let reference: Option<i64> = conn.query_row(
+                    "SELECT object_id FROM __sys_fks WHERE parent_object_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![meta.object_id, cname], |r| r.get(0)).optional().map_err(storage_error)?;
+                let triggered = reference.map_or(Ok(false), |key| binary_references::is_binary_reference(conn, key))?;
                 let dropped_index = matches!(kind.as_str(), "PK" | "UQ") && !disabled
                     && keys::drop_key(conn, &meta, cname, kind == "PK")?;
 
@@ -564,7 +581,7 @@ fn alter_table_inner(
                     let prefix = format!("CONSTRAINT {} ", sqlite_ident(cname)).to_ascii_uppercase();
                     if !rebuild_sqlite_table(conn, &meta.physical_name, None, None, |clause| {
                         !clause.trim_start().to_ascii_uppercase().starts_with(&prefix)
-                    })? && !disabled {
+                    })? && !disabled && !triggered {
                         return Err(SqlError::internal("Cannot safely identify the physical constraint."));
                     }
                 }
@@ -591,6 +608,9 @@ fn alter_table_inner(
                     params![meta.object_id, cname],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                if triggered {
+                    refresh_binary_references(conn)?;
+                }
                 conn.execute(
                     "DELETE FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![meta.object_id, cname],
@@ -658,22 +678,19 @@ fn alter_table_inner(
             AlterTableAction::EnableChangeTracking {
                 track_columns_updated,
             } => {
-                pockettsql_catalog::enable_table_change_tracking(
-                    conn,
-                    schema,
-                    table,
-                    *track_columns_updated,
-                )?;
+                pockettsql_catalog::change_tracking::enable_table_change_tracking(conn, database, &meta, *track_columns_updated)?;
             }
             AlterTableAction::DisableChangeTracking => {
-                pockettsql_catalog::disable_table_change_tracking(conn, schema, table)?;
+                pockettsql_catalog::change_tracking::disable_table_change_tracking(conn, &meta)?;
             }
         }
         if meta.versioning == pockettsql_catalog::schema::Versioning::Current {
             mirror_action(conn, database, compatibility, &meta, action)?;
         }
     }
-    system_versioning::install_triggers(conn, &reload(conn, stmt)?)
+    let meta = reload(conn, stmt)?;
+    pockettsql_catalog::change_tracking::refresh_table_change_tracking(conn, &meta)?;
+    system_versioning::install_triggers(conn, &meta)
 }
 
 /// The history table follows the columns of its table.
@@ -682,7 +699,7 @@ fn mirror_action(
 ) -> Result<(), SqlError> {
     let Some(action) = system_versioning::mirrored(action, meta) else { return Ok(()) };
     let history = system_versioning::history_of(conn, meta)?;
-    let name = ObjectName { parts: vec![history.schema_name.clone(), history.table_name.clone()] };
+    let name = ObjectName::from(vec![history.schema_name.clone(), history.table_name.clone()]);
     let added = match &action {
         AlterTableAction::AddColumn(col) if col.default.is_some() => Some(col.name.clone()),
         _ => None,
@@ -824,7 +841,12 @@ fn execute_add_constraint(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
-            rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
+            match clause {
+                Some(clause) => {
+                    rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
+                }
+                None => refresh_binary_references(conn)?,
+            }
         }
         TableConstraint::Check { name, expr } => {
             let col_scope = DdlScope::catalog(meta);
@@ -930,7 +952,10 @@ pub fn validate_table_constraints_in_conn(
         let joins: Vec<String> = pcols
             .iter()
             .zip(rcols.iter())
-            .map(|(pc, rc)| format!("r.{} = p.{}", sqlite_ident(rc), sqlite_ident(pc)))
+            .map(|(pc, rc)| {
+                let binary = meta.columns.iter().any(|c| c.name.same_name(pc) && matches!(c.sql_type, SqlType::VarBinary(_)));
+                reference_equal(binary, &format!("r.{}", sqlite_ident(rc)), &format!("p.{}", sqlite_ident(pc)))
+            })
             .collect();
         let probe = format!(
             "SELECT COUNT(*) FROM {phys} p WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {} r WHERE {})",

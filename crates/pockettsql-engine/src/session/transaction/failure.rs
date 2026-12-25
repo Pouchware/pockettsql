@@ -77,8 +77,10 @@ impl Policy {
             _ => (false, error.number == 1750 && error.state == 0),
         };
         let schema_exists = error.number == 2760 && error.last_number() == 2759;
+        // A read-only database: DROP only ends the statement.
+        let refused_drop = error.number == 3906 && error.origin == ErrorOrigin::ExecutedRow;
         let ends_transaction = refused_constraint
-            || (!wrong_constraint && !schema_exists && !(error.number == 2714 && error.state == 8)
+            || (!refused_drop && !wrong_constraint && !schema_exists && !(error.number == 2714 && error.state == 8)
                 && is_batch_txn_aborting_error(error.number, is_dml));
         let abort = error.aborts_batch || conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
             || (self.xact_abort && !ignore_xact_abort_error(error));
@@ -88,6 +90,7 @@ impl Policy {
             Disposition::EndBatch
         } else if error.origin == ErrorOrigin::RaiseError
             || (runtime && error.number == 1222)
+            || refused_drop
             || (error.origin == ErrorOrigin::ExecutedRow && error.number == 257)
             // Only the argument of a procedure has the wrong type; elsewhere the statement does not compile.
             || (matches!(error.origin, ErrorOrigin::ParameterBinding | ErrorOrigin::ExecutedRow) && error.number == 206)
@@ -209,10 +212,10 @@ fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
     }
     matches!(
         num,
-        217..=219 | 222 | 289 | 293 | 556 | 628 | 911 | 1088 | 1205 | 1505 | 1701 | 1715 | 1750 | 1765 | 1767 | 1768 | 1778 | 1946
-            | 2714 | 3609 | 3915 | 3916 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
+        217..=219 | 222 | 289 | 293 | 556 | 628 | 911 | 1088 | 1205 | 1505 | 1701 | 1715 | 1718 | 1750 | 1765 | 1767 | 1768 | 1778 | 1946
+            | 2714 | 3609 | 3906 | 3915 | 3916 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
             | 1902 | 1911 | 1913 | 1919 | 2706 | 2727 | 2760 | 4506 | 4511 | 4913 | 4916 | 4917 | 4922..=4924 | 5074 | 15217 | 15517
-            | 4701 | 4901 | 4920 | 4936 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
+            | 4701 | 4901 | 4920 | 4936 | 4996..=4998 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
             | 11705 | 11706 | 11708 | 15226
     )
 }

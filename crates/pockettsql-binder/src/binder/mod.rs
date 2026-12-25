@@ -27,6 +27,7 @@ mod cursor;
 pub use cursor::{CursorShape, CursorSource, cursor_shape};
 mod describe;
 mod dml;
+mod change_tracking;
 mod from;
 pub use from::{function_arguments, is_value_rowset};
 pub(crate) mod group_windows;
@@ -74,6 +75,16 @@ pub trait SessionVarsView {
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
     fn last_identity(&self) -> Option<i64>;
     fn last_catch_error(&self) -> Option<&SqlError>;
+    /// The rows of `tempdb.sys.indexes` for the tables of `temp_tables`.
+    fn temp_index_rows(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    /// A global temporary table that the transaction of the session has dropped.
+    fn is_dropped_global(&self, _name: &str) -> bool {
+        false
+    }
+
     fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
         None
     }
@@ -796,6 +807,12 @@ impl<'a> BindContext<'a> {
 
         let temporary = obj.parts.len() == 1 || obj.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb"));
         if temporary && table.starts_with("##") {
+            if let Some(own) = self.vars.find_temp_table(table) {
+                return Ok(Relation::table(own, None));
+            }
+            if self.vars.is_dropped_global(table) {
+                return Err(SqlError::invalid_object(&obj.display()));
+            }
             let alias = self.vars.attach_external_db("tempdb")?
                 .ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
             let tm = pockettsql_catalog::schema::find_table_in_catalog(self.conn, &alias, "dbo", table)?
@@ -810,7 +827,8 @@ impl<'a> BindContext<'a> {
         }
 
         let attached = match obj.db_name() {
-            Some(db) => self.vars.attach_external_db(db)?,
+            Some(db) => self.vars.attach_external_db(db)
+                .map_err(|error| if error.number == 911 { SqlError::invalid_object(&obj.display()) } else { error })?,
             None => None,
         };
         if let Some(alias) = &attached

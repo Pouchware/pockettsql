@@ -29,7 +29,8 @@ pub fn install_ignored_keys(conn: &Connection, meta: &TableMeta, keys: &[Vec<Str
                 sql_type: column.sql_type.clone(),
                 nullable: column.nullable,
             }.with_key_collation();
-            terms.push(format!("{} IS NEW.{}", stored.sql, sqlite_ident(&column.name)));
+            let key = if matches!(column.sql_type, SqlType::VarBinary(_)) { "tsql_bin_key" } else { "" };
+            terms.push(format!("{key}({}) IS {key}(NEW.{})", stored.sql, sqlite_ident(&column.name)));
         }
         repeated.push(format!("EXISTS(SELECT 1 FROM {} k WHERE {})", sqlite_ident(table), terms.join(" AND ")));
     }

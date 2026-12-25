@@ -152,10 +152,8 @@ impl Session {
         let count = i32::try_from(rows.len())
             .map_err(|_| SqlError::arithmetic_overflow("SELECT INTO row count exceeds INT."))?;
         let dest_name = dest.table_name();
-        if dest.parts.len() == 1 && dest_name.starts_with("##") {
-            if self.transaction.depth() > 0 || self.replica_boundary {
-                return Err(SqlError::internal("Transactional SELECT INTO a global temporary table is unsupported."));
-            }
+        let kept = dest.parts.len() == 1 && self.keeps_new_global(dest_name)?;
+        if dest.parts.len() == 1 && dest_name.starts_with("##") && !kept {
             let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
             let (_, conn) = self.instance.open_database_connection("tempdb", runtime)?;
             create_copy(&conn, dest, col_defs, &rows)?;
@@ -524,9 +522,11 @@ impl Session {
     }
 
     /// A trigger does not run for its own writes, also not for those of a
-    /// procedure that it calls. It runs again if another trigger comes between.
+    /// procedure that it calls. It runs again if another trigger comes between, or
+    /// if the database has the option RECURSIVE_TRIGGERS.
     fn calls_itself(&self, trigger: i64) -> bool {
         self.active_trigger_stack.last().is_some_and(|(active, _)| *active == trigger)
+            && !self.instance.database_options.is_on(&self.current_db_cached, "is_recursive_triggers_on")
     }
 
     /// An INSTEAD OF trigger does not run for the write that it makes itself, and
@@ -867,7 +867,6 @@ impl Session {
                 batches.push((target, rs.rows));
             }
             let keep = self.insert_row_limit(ins, total)?;
-            let count = u64::try_from(keep).map_err(|_| SqlError::internal("Too many rows."))?;
             let rowcount = i32::try_from(keep).map_err(|_| SqlError::arithmetic_overflow("INSERT EXEC row count exceeds INT."))?;
             let range = batches.first().filter(|_| keep > 0)
                 .and_then(|(target, _)| target.generated_identity.as_deref())
@@ -919,18 +918,12 @@ impl Session {
             } else if identity.is_none() {
                 self.clear_insert_identity();
             }
-            self.rowcount = rowcount - skipped;
-            if !self.nocount {
-                outputs.push(ExecOutput::RowCount {
-                    count: count - u64::from(skipped.unsigned_abs()),
-                    is_select: false,
-                });
-            }
-            if let Some(meta) = meta_opt {
+            let written = usize::try_from(rowcount - skipped).unwrap_or(0);
+            return self.count_after(written, outputs, |session, outputs| {
+                let Some(meta) = meta_opt else { return Ok(()) };
                 let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
-                self.fire_triggers(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, true, outputs)?;
-            }
-            return Ok(());
+                session.fire_triggers(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, true, outputs)
+            });
         }
 
         let mut generated_identity = None;

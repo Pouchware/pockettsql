@@ -273,7 +273,7 @@ impl Session {
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
                     // TRY hides the error, but not the end of the statement.
-                    if is_dml && self.try_depth > 0 && !self.nocount && (matches!(e.number, 547 | 3930) || failed_at_run_time(&e))
+                    if is_dml && self.try_depth > 0 && !self.nocount && (matches!(e.number, 217 | 547 | 3906 | 3930) || failed_at_run_time(&e))
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                     } else if self.try_depth > 0 && !self.nocount && matches!(cur_stmt, Stmt::Select(_))
@@ -420,7 +420,7 @@ impl Session {
         Ok(moves.then_some(home.database))
     }
 
-    fn exec_in_database(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+    pub(super) fn exec_in_database(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         let own = self.current_db();
         let stmt = pockettsql_binder::binder::moved_statement(stmt, &self.conn, self);
         self.switch_database(database)?;
@@ -623,6 +623,10 @@ impl Session {
         if self.instance.lock_manager.has_holders() {
             self.check_schema_access(stmt)?;
         }
+        let read_only = if executes { self.read_only_target(stmt) } else { None };
+        if let Some(database) = &read_only {
+            self.refuse_new_object(database, stmt)?;
+        }
         self.validate_catalog_scope(stmt)?;
         self.check_object_names(stmt)?;
         self.check_new_module(stmt)?;
@@ -657,6 +661,7 @@ impl Session {
             let depth = self.transaction.depth();
             let mut runtime = self.runtime.write();
             runtime.open_transactions = depth;
+            runtime.change_context = runtime.next_change_context.take();
             if depth == 0 {
                 runtime.current_tx_id = self.instance.allocate_tx_id();
             }
@@ -701,11 +706,13 @@ impl Session {
             Stmt::CreateIndex(index) => Some(&index.table),
             _ => None,
         };
-        let mut res = match indexed.filter(|_| executes) {
+        let mut res = if let Some(database) = read_only {
+            self.run_read_only(&database, stmt, outputs, |s, out| s.with_statement_locks(stmt, |s| s.exec_stmt_inner(stmt, out)))
+        } else { match indexed.filter(|_| executes) {
             Some(table) => self.with_key_warnings(table, outputs, |s, out| s.exec_stmt_inner(stmt, out)),
             None if executes => self.with_statement_locks(stmt, |s| s.exec_stmt_inner(stmt, outputs)),
             None => self.exec_stmt_inner(stmt, outputs),
-        };
+        } };
         if res.is_err() {
             self.observe_storage_error();
         }
@@ -1024,14 +1031,16 @@ impl Session {
                     return Err(SqlError::new(226, 16, 6,
                         "ALTER DATABASE statement not allowed within multi-statement transaction."));
                 }
-                if let Stmt::AlterDatabase { name, .. } = stmt
-                    && !name.eq_ignore_ascii_case("CURRENT") && self.instance.resolve_database_name(name)?.is_none()
-                {
-                    return Err(SqlError::new(5011, 14, 5, format!(
-                        "User does not have permission to alter database '{name}', the database does not exist, or the database is not in a state that allows access checks."))
-                        .followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed.")));
+                if !self.check_database_change(stmt, outputs)? {
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
                 }
                 self.exec_alter_database_stmt(stmt, outputs)
+            }
+            Stmt::AlterScopedConfiguration { secondary, setting, plan } => {
+                self.change_scoped_configuration(*secondary, setting.as_ref(), *plan)?;
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
             }
             Stmt::CreateMasterKey { password } => {
                 pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
@@ -1244,7 +1253,8 @@ impl Session {
                     local = Some(table);
                 }
                 let ct = local.as_ref().unwrap_or(ct);
-                if ct.name.parts.len() == 1 && tbl.starts_with("##") {
+                let kept = ct.name.parts.len() == 1 && self.keeps_new_global(tbl)?;
+                if ct.name.parts.len() == 1 && tbl.starts_with("##") && !kept {
                     let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                         "tempdb",
                         &self.runtime.read().login_name,
@@ -1522,6 +1532,21 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::ToggleTrigger { .. } => self.exec_toggle_trigger_stmt(stmt, outputs),
+            Stmt::IgnoredDatabases(names) => {
+                outputs.extend(names.iter().map(|name| ExecOutput::info(2701, 0, 99, format!(
+                    "Database name '{name}' ignored, referencing object in tempdb."))));
+                Ok(FlowSignal::None)
+            }
+            Stmt::ChangeContext(context) => {
+                let value = self.eval_expr_typed(context, None)?;
+                let bytes = match value {
+                    SqlValue::Binary(bytes) => Some(bytes),
+                    SqlValue::Null => None,
+                    _ => return Err(SqlError::invalid_syntax("The context must be varbinary(128).")),
+                };
+                self.runtime.write().next_change_context = bytes;
+                Ok(FlowSignal::None)
+            }
             Stmt::CreateSequence { .. } | Stmt::DropSequence { .. } | Stmt::AlterSequence { .. } => self.exec_sequence_stmt(stmt, outputs),
             Stmt::AlterSchemaTransfer { .. } => self.exec_alter_schema_transfer_stmt(stmt, outputs),
             Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(..) | Stmt::SetCursorVar { .. } | Stmt::OpenCursor { .. } | Stmt::FetchCursor { .. } | Stmt::CloseCursor { .. } | Stmt::DeallocateCursor { .. } => self.exec_cursor_stmt(stmt, outputs),
@@ -2030,6 +2055,7 @@ impl Session {
                 change_tracking_auto_cleanup,
                 encryption,
                 collation,
+                ..
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
                     self.current_db()
@@ -2064,11 +2090,13 @@ impl Session {
                         *read_committed_snapshot,
                     )?;
                 }
-                if let Some(ct_enabled) = change_tracking {
+                self.change_database_options(&target_db, stmt, outputs)?;
+                if change_tracking.is_some() || change_tracking_retention_minutes.is_some() || change_tracking_auto_cleanup.is_some() {
                     if target_db.same_name(&self.current_db()) {
                         pockettsql_catalog::set_database_change_tracking_options(
                             &self.conn,
-                            *ct_enabled,
+                            &target_db,
+                            *change_tracking,
                             *change_tracking_retention_minutes,
                             *change_tracking_auto_cleanup,
                         )?;
@@ -2082,7 +2110,8 @@ impl Session {
                             .open_database_connection(&target_db, helper_rt)?;
                         pockettsql_catalog::set_database_change_tracking_options(
                             &target_conn,
-                            *ct_enabled,
+                            &target_db,
+                            *change_tracking,
                             *change_tracking_retention_minutes,
                             *change_tracking_auto_cleanup,
                         )?;
@@ -2130,6 +2159,7 @@ impl Session {
                         pockettsql_catalog::tde::set_database_encryption(
                             &helper(&target_db)?, master.as_ref(), &target_db, *enc_on)?;
                     }
+                    self.instance.set_database_options(&target_db, &[("is_encrypted".into(), i32::from(*enc_on).to_string())])?;
                 }
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)

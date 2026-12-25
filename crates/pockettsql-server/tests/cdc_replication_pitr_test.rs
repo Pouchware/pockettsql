@@ -203,7 +203,8 @@ fn change_tracking_and_cdc_e2e() {
             .unwrap(),
     );
     let v1: i64 = v1_rows[0][0].parse().unwrap();
-    assert!(v1 >= 2);
+    // A version belongs to a transaction, not to a row.
+    assert_eq!(v1, 1);
 
     let ct0 = collect_rows(
         sess.execute_batch(

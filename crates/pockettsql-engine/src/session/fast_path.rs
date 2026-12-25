@@ -633,7 +633,7 @@ impl Session {
     ) -> Result<Option<CompiledDmlOutcome>, SqlError> {
         self.transaction.require_usable()?;
         // Compiled statements assume the collation of the server.
-        if self.has_own_text_rules() {
+        if self.has_own_text_rules() || self.instance.database_options.is_on(&self.current_db_cached, "is_read_only") {
             return Ok(None);
         }
         let _clock = self.hold_clock(true);

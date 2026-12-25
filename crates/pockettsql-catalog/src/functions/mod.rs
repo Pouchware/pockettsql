@@ -69,7 +69,9 @@ pub struct ContextEntry {
 #[derive(Debug, Clone)]
 pub struct SessionRuntimeInfo {
     pub db_name: String,
+    pub database_options: Arc<crate::instance::DatabaseOptions>,
     pub temp_object_ids: HashMap<String, i32>,
+    pub temp_object_names: HashMap<i32, String>,
     pub login_name: String,
     pub spid: u64,
     pub session_context: HashMap<String, ContextEntry>,
@@ -110,6 +112,9 @@ pub struct SessionRuntimeInfo {
     pub local_net_address: String,
     pub local_tcp_port: i32,
     pub current_tx_id: i64,
+    /// WITH CHANGE_TRACKING_CONTEXT of this statement and of the next one.
+    pub change_context: Option<Vec<u8>>,
+    pub next_change_context: Option<Vec<u8>>,
     pub ansi_nulls: bool,
     pub ansi_padding: bool,
     pub concat_null_yields_null: bool,
@@ -170,7 +175,9 @@ impl Default for SessionRuntimeInfo {
     fn default() -> Self {
         Self {
             db_name: "master".into(),
+            database_options: Arc::default(),
             temp_object_ids: HashMap::new(),
+            temp_object_names: HashMap::new(),
             login_name: "sa".into(),
             spid: 51,
             session_context: HashMap::new(),
@@ -205,6 +212,8 @@ impl Default for SessionRuntimeInfo {
             local_net_address: "127.0.0.1".into(),
             local_tcp_port: 1433,
             current_tx_id: 100,
+            change_context: None,
+            next_change_context: None,
             ansi_nulls: true,
             ansi_padding: true,
             concat_null_yields_null: true,
@@ -234,6 +243,12 @@ impl Default for SessionRuntimeInfo {
 }
 
 impl SessionRuntimeInfo {
+    /// The compatibility level that decides which truncation error comes.
+    pub fn truncation_level(&self, level: i32) -> i32 {
+        let short = self.database_options.get(&self.db_name, "scoped.VERBOSE_TRUNCATION_WARNINGS").as_deref() == Some("0");
+        if short { level.min(140) } else { level }
+    }
+
     pub(super) fn suppress_arithmetic(&mut self, number: i32) -> bool {
         if !self.arithmetic_returns_null() { return false; }
         if number == 3623 {

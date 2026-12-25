@@ -31,7 +31,10 @@ use crate::schema::{
 use crate::writer::WriteCoordinator;
 
 
+pub use database_options::DatabaseOptions;
+
 mod backup_file;
+mod database_options;
 mod databases;
 mod security;
 mod recovery;
@@ -368,6 +371,7 @@ pub struct Instance {
     pub lock_manager: Arc<LockManager>,
     pub activity: Arc<crate::activity::ServerActivity>,
     pub snapshot_manager: SnapshotManager,
+    pub database_options: Arc<DatabaseOptions>,
     wal_archiver: RwLock<Arc<WalArchiver>>,
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
     tde_master_key: RwLock<Option<String>>,
@@ -427,6 +431,7 @@ impl Instance {
             activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
             lock_manager,
             snapshot_manager: SnapshotManager::new(),
+            database_options: Arc::default(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
@@ -474,6 +479,7 @@ impl Instance {
             activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
             lock_manager,
             snapshot_manager: SnapshotManager::new(),
+            database_options: Arc::default(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
@@ -1003,6 +1009,8 @@ impl Instance {
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
+        master.execute_batch(database_options::TABLE).map_err(|e| SqlError::internal(e.to_string()))?;
+        self.load_database_options(master)?;
         self.load_storage_keys(master)?;
         let fixed_srv_roles: &[(i64, &str)] = &[
             (2, "public"),

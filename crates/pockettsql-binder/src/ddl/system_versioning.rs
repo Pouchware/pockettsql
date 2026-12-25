@@ -244,7 +244,7 @@ fn unused_history_name(conn: &Connection, meta: &TableMeta) -> Result<ObjectName
         next += 1;
         table = format!("{base}_{next:08X}");
     }
-    Ok(ObjectName { parts: vec![meta.schema_name.clone(), table] })
+    Ok(ObjectName::from(vec![meta.schema_name.clone(), table]))
 }
 
 /// A stored type without the properties that a history table does not have.

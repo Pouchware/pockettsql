@@ -259,7 +259,7 @@ fn group_order(q: &QuerySpec, aggregates: bool, ctx: &BindContext<'_>) -> Option
             .all(|n| sets.iter().any(|set| set.len() == n && keys.starts_with(set)));
         return rolls_up.then(|| keys.iter().flat_map(|key| {
             let grouping = Expr::FunctionCall {
-                name: ObjectName { parts: vec!["GROUPING".into()] },
+                name: ObjectName::from(vec!["GROUPING".into()]),
                 distinct: false,
                 args: vec![FunctionArg::Expr(key.clone())],
                 within_group: None,

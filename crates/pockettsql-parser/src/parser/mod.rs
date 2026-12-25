@@ -11,6 +11,7 @@ mod body_rules;
 use body_rules::{TypePlace, is_type_size_error};
 mod nested_write;
 mod odbc;
+mod alter_database;
 mod alter_tsql;
 mod ddl;
 mod dml;
@@ -100,6 +101,7 @@ pub fn statement_start(input: &str, quoted_identifier: bool, index: usize) -> Re
 /// Consume a complete catalog identifier using the same rules as SQL text.
 pub fn parse_object_name(input: &str) -> Result<ObjectName, SqlError> {
     let mut parser = Parser::new(input, tokenize(input)?);
+    parser.keeps_place = true;
     let name = parser.parse_object_name()?;
     if !parser.is_eof() || name.parts.len() > 4 {
         return Err(parser.unexpected());
@@ -139,6 +141,9 @@ struct Parser<'a> {
     marks: Marks,
     /// The current statement contains NEXT VALUE FOR.
     sequences_used: bool,
+    /// The databases that the current statement gives to temporary tables.
+    ignored_databases: Vec<String>,
+    keeps_place: bool,
     batch_start: usize,
     place: Place,
     /// Whether the next statement list is a whole batch.
@@ -171,6 +176,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             marks: Marks::default(),
             sequences_used: false,
+            ignored_databases: Vec::new(),
+            keeps_place: false,
             batch_start: 0,
             place: Place::Nested,
             batch_list: false,
@@ -292,7 +299,10 @@ impl<'a> Parser<'a> {
                 }
             }
             None => {
-                let last_lex = self.tokens.last().map(|t| t.lexeme.as_str()).unwrap_or("");
+                let last_lex = self.tokens.last().map(|t| match &t.kind {
+                    TokenKind::BracketIdent(value) | TokenKind::QuotedIdent(value) => value,
+                    _ => t.lexeme.as_str(),
+                }).unwrap_or("");
                 SqlError::syntax(
                     format!("Incorrect syntax near '{last_lex}'."),
                     self.current_line(),
@@ -417,6 +427,10 @@ impl<'a> Parser<'a> {
             }
             let before = self.pos;
             let line = self.current_line();
+            // Only a semicolon ends the statement in front of it.
+            if !stmts.is_empty() && self.tokens[before - 1].kind != TokenKind::Semicolon && self.at_trigger_switch() {
+                return Err(self.unexpected());
+            }
             // The name of a procedure hides that CREATE begins a statement.
             let called = std::mem::take(&mut self.called);
             self.place = match whole_batch && !called {
@@ -468,12 +482,19 @@ impl<'a> Parser<'a> {
         }
         let outer = std::mem::take(&mut self.sequences_used);
         let line = self.current_line();
-        let stmt = self.parse_stmt_kind()?;
+        let ignored = std::mem::take(&mut self.ignored_databases);
+        let mut stmt = self.parse_stmt_kind()?;
         self.refuse_nested_write(&stmt)?;
         if self.sequences_used {
             stmt.check_sequence_use().map_err(|error| error.with_line(line))?;
         }
         self.sequences_used |= outer;
+        let ignored = std::mem::replace(&mut self.ignored_databases, ignored);
+        if !ignored.is_empty() {
+            let mut both = StmtList::single(Stmt::IgnoredDatabases(ignored), line);
+            both.push(stmt, line);
+            stmt = Stmt::BeginEnd(both);
+        }
         Ok(stmt)
     }
 
@@ -564,66 +585,84 @@ impl<'a> Parser<'a> {
         self.parse_expr()
     }
 
-    fn parse_kind_of_stmt(&mut self) -> Result<Stmt, SqlError> {
-        if self.check_kw("WITH") {
-            let (xml_namespaces, ctes) = {
-                self.expect_kw("WITH")?;
-                self.parse_with_prefix()?
-            };
-            {
-                if self.check_kw("INSERT") {
-                    let mut ins = self.parse_insert()?;
-                    if ins.table.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(ins.table.table_name())) {
-                        ins.ctes.clone_from(&ctes);
-                    }
-                    if let Some(written) = &mut ins.written {
-                        match &mut written.stmt {
-                            Stmt::Insert(i) => i.ctes.clone_from(&ctes),
-                            Stmt::Update(u) => u.ctes.clone_from(&ctes),
-                            Stmt::Delete(d) => d.ctes.clone_from(&ctes),
-                            Stmt::Merge(m) => m.ctes.clone_from(&ctes),
-                            _ => {}
-                        }
-                    }
-                    if let InsertSource::Select(ref mut sel) = ins.source {
-                        let mut combined = ctes;
-                        combined.append(&mut sel.ctes);
-                        sel.ctes = combined;
-                    }
-                    return Ok(Stmt::Insert(ins));
-                }
-                if self.check_kw("UPDATE") {
-                    let mut upd = self.parse_update()?;
-                    upd.ctes = ctes;
-                    return Ok(Stmt::Update(upd));
-                }
-                if self.check_kw("DELETE") {
-                    let mut del = self.parse_delete()?;
-                    del.ctes = ctes;
-                    return Ok(Stmt::Delete(del));
-                }
-                if self.check_kw("MERGE") {
-                    let mut m = self.parse_merge_statement()?;
-                    m.ctes = ctes;
-                    return Ok(Stmt::Merge(m));
-                }
-                if self.check_kw("SELECT") {
-                    let start = self.pos;
-                    let has_ctes = !ctes.is_empty();
-                    let stmt = self.parse_select_or_assign_with_ctes(ctes)?;
-                    // Any other clause makes a query of the list of values.
-                    let clauses = ["FROM", "SELECT", "INTO", "WHERE", "TOP", "DISTINCT", "ORDER", "FOR", "OPTION"];
-                    if has_ctes && !self.tokens[start + 1..self.pos].iter().any(|token| matches!(&token.kind,
-                        TokenKind::Ident(word) if clauses.iter().any(|clause| word.eq_ignore_ascii_case(clause))))
-                    {
-                        self.note(start, SqlError::new(422, 16, 4, "Common table expression defined but not used."));
-                    }
-                    return Ok(stmt);
+    /// WITH CHANGE_TRACKING_CONTEXT (context) before an INSERT, UPDATE, DELETE or MERGE.
+    fn parse_change_context(&mut self) -> Result<Stmt, SqlError> {
+        let line = self.current_line();
+        self.pos += 2;
+        self.expect_tok(&TokenKind::LParen)?;
+        if !matches!(self.peek(), Some(Token { kind: TokenKind::HexLit(_) | TokenKind::Var(_), .. })) {
+            return Err(self.unexpected());
+        }
+        let context = self.parse_primary()?;
+        self.expect_tok(&TokenKind::RParen)?;
+        let more = self.eat_tok(&TokenKind::Comma);
+        let stmt = if more { self.parse_after_with()? } else { self.parse_kind_of_stmt()? };
+        let mut both = StmtList::single(Stmt::ChangeContext(context), line);
+        both.push(stmt, line);
+        Ok(Stmt::BeginEnd(both))
+    }
+
+    /// The word WITH is read.
+    fn parse_after_with(&mut self) -> Result<Stmt, SqlError> {
+        let (xml_namespaces, ctes) = self.parse_with_prefix()?;
+        if self.check_kw("INSERT") {
+            let mut ins = self.parse_insert()?;
+            if ins.table.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(ins.table.table_name())) {
+                ins.ctes.clone_from(&ctes);
+            }
+            if let Some(written) = &mut ins.written {
+                match &mut written.stmt {
+                    Stmt::Insert(i) => i.ctes.clone_from(&ctes),
+                    Stmt::Update(u) => u.ctes.clone_from(&ctes),
+                    Stmt::Delete(d) => d.ctes.clone_from(&ctes),
+                    Stmt::Merge(m) => m.ctes.clone_from(&ctes),
+                    _ => {}
                 }
             }
-            return Ok(Stmt::Select(
-                self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)?,
-            ));
+            if let InsertSource::Select(ref mut sel) = ins.source {
+                let mut combined = ctes;
+                combined.append(&mut sel.ctes);
+                sel.ctes = combined;
+            }
+            return Ok(Stmt::Insert(ins));
+        }
+        if self.check_kw("UPDATE") {
+            let mut upd = self.parse_update()?;
+            upd.ctes = ctes;
+            return Ok(Stmt::Update(upd));
+        }
+        if self.check_kw("DELETE") {
+            let mut del = self.parse_delete()?;
+            del.ctes = ctes;
+            return Ok(Stmt::Delete(del));
+        }
+        if self.check_kw("MERGE") {
+            let mut m = self.parse_merge_statement()?;
+            m.ctes = ctes;
+            return Ok(Stmt::Merge(m));
+        }
+        if self.check_kw("SELECT") {
+            let start = self.pos;
+            let has_ctes = !ctes.is_empty();
+            let stmt = self.parse_select_or_assign_with_ctes(ctes)?;
+            // Any other clause makes a query of the list of values.
+            let clauses = ["FROM", "SELECT", "INTO", "WHERE", "TOP", "DISTINCT", "ORDER", "FOR", "OPTION"];
+            if has_ctes && !self.tokens[start + 1..self.pos].iter().any(|token| matches!(&token.kind,
+                TokenKind::Ident(word) if clauses.iter().any(|clause| word.eq_ignore_ascii_case(clause))))
+            {
+                self.note(start, SqlError::new(422, 16, 4, "Common table expression defined but not used."));
+            }
+            return Ok(stmt);
+        }
+        Ok(Stmt::Select(self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)?))
+    }
+
+    fn parse_kind_of_stmt(&mut self) -> Result<Stmt, SqlError> {
+        if self.check_kw("WITH") && self.check_kw_at(1, "CHANGE_TRACKING_CONTEXT") && self.check_tok_at(2, &TokenKind::LParen) {
+            return self.parse_change_context();
+        }
+        if self.eat_kw("WITH") {
+            return self.parse_after_with();
         }
         if self.check_kw("SELECT") {
             return self.parse_select_or_assign_with_ctes(Vec::new());
@@ -1075,7 +1114,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::TruncateTable { name, partitions });
         }
-        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER") {
+        if self.at_trigger_switch() {
             let enable = self.eat_kw("ENABLE");
             if !enable {
                 self.advance();
@@ -1347,6 +1386,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn at_trigger_switch(&self) -> bool {
+        (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER")
+    }
+
     fn is_stmt_end(&self) -> bool {
         if self.is_eof()
             || self.check_tok(&TokenKind::Semicolon)
@@ -1357,8 +1400,7 @@ impl<'a> Parser<'a> {
         {
             return true;
         }
-        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER")
-        {
+        if self.at_trigger_switch() {
             return true;
         }
         matches!(
@@ -1440,18 +1482,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_name_after(&mut self, first: String) -> Result<ObjectName, SqlError> {
+        let mut omits_schema = false;
         let mut parts = vec![first];
         while self.eat_tok(&TokenKind::Dot) {
             if self.check_tok(&TokenKind::Dot) {
                 // `db..Table` omits schema -> treat missing middle part as "dbo"
                 parts.push("dbo".to_string());
+                omits_schema = true;
                 self.advance();
                 parts.push(self.parse_name_part()?);
             } else {
                 parts.push(self.parse_name_part()?);
             }
         }
-        Ok(ObjectName { parts })
+        // A temporary table has no other place than tempdb.
+        if !self.keeps_place && (2..=3).contains(&parts.len()) && parts.last().is_some_and(|name| name.starts_with('#')) {
+            let name = parts.pop().unwrap_or_default();
+            if parts.len() == 2 {
+                self.ignored_databases.push(parts.swap_remove(0));
+            }
+            return Ok(ObjectName::single(name));
+        }
+        Ok(ObjectName { parts, omits_schema })
     }
 
     fn parse_sql_type(&mut self) -> Result<SqlType, SqlError> {

@@ -378,38 +378,79 @@ pub(super) fn register_json_format_udfs(
 
     let rt_dbp = Arc::clone(&runtime);
     reg_fn(conn, "tsql_databasepropertyex", 2, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let ver = rt_dbp.read().server_version;
-        let name = value_ref_to_string(ctx.get_raw(0));
-        let prop = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase();
-        // SAFETY: the borrowed connection stays inside this synchronous call.
-        let row: Option<(String, String)> = unsafe { ctx.get_connection()? }.query_row(
-            "SELECT recovery_model_desc, collation_name FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-            [name.trim_end_matches(' ')], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((recovery, collation)) = row else { return Ok(Value::Null) };
-        let info = pockettsql_types::CollationInfo::find(&collation).unwrap_or_else(pockettsql_types::CollationInfo::server);
-        Ok(match prop.as_str() {
-            "collation" => property(info.name),
-            "status" => property("ONLINE"),
-            "updateability" => property("READ_WRITE"),
-            "useraccess" => property("MULTI_USER"),
-            "recovery" => property(recovery.as_str()),
-            "isautocreatestatistics" | "isautoupdatestatistics" => property(1),
-            "isautoshrink" | "isautoclose" | "isansinullsenabled" | "isansinulldefault" | "isansipaddingenabled"
-            | "isansiwarningsenabled" | "isarithmeticabortenabled" | "isclosecursorsoncommitenabled" | "isfulltextenabled"
-            | "isinstandby" | "islocalcursorsdefault" | "ismergepublished" | "isnullconcat" | "isnumericroundabortenabled"
-            | "isparameterizationforced" | "isquotedidentifiersenabled" | "ispublished" | "isrecursivetriggersenabled"
-            | "issubscribed" | "issyncwithbackup" | "istornpagedetectionenabled" => property(0),
-            "isverifiedclone" => property(0u8),
+        let version = rt_dbp.read().server_version.db_internal_version() as i32;
+        let Some(DatabaseRow { name, collation, .. }) = database_row(ctx)? else { return Ok(Value::Null) };
+        let info = collation.map(|name| pockettsql_types::CollationInfo::find(&name).unwrap_or_else(pockettsql_types::CollationInfo::server));
+        let text = |column: &str| database_column::<String>(ctx, &name, column).map(|text| property(text.as_str()));
+        Ok(match name_of_property(ctx).as_str() {
+            "collation" => info.map_or(Value::Null, |info| property(info.name)),
+            "status" => text("state_desc")?,
+            "updateability" => property(if database_column::<i64>(ctx, &name, "is_read_only")? == 0 { "READ_WRITE" } else { "READ_ONLY" }),
+            "useraccess" => text("user_access_desc")?,
+            "recovery" => text("recovery_model_desc")?,
+            "isclone" | "isverifiedclone" => property(0u8),
             "isxtpsupported" => property(1u8),
-            "comparisonstyle" => property(info.comparison_style()),
-            "lcid" => property(info.lcid as i32),
-            "sqlsortorder" => property(info.wire()[4]),
-            "version" => property(ver.db_internal_version() as i32),
-            _ => Value::Null,
+            "comparisonstyle" => info.map_or(Value::Null, |info| property(info.comparison_style())),
+            "lcid" => info.map_or(Value::Null, |info| property(info.lcid as i32)),
+            "sqlsortorder" => info.map_or(Value::Null, |info| property(info.wire()[4])),
+            "version" => property(version),
+            other => match database_flag(other) {
+                Some(column) => property(database_column::<i32>(ctx, &name, column)?),
+                None => Value::Null,
+            },
         })
+    })?;
+
+    let rt_dbo = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_databaseproperty", 2, move |ctx| {
+        let version = rt_dbo.read().server_version.db_internal_version() as i32;
+        let Some(DatabaseRow { name, .. }) = database_row(ctx)? else { return Ok(None) };
+        let is = |column: &str, value: i32| Ok(Some(i32::from(database_column::<i32>(ctx, &name, column)? == value)));
+        match name_of_property(ctx).as_str() {
+            "version" => Ok(Some(version)),
+            "isbulkcopy" => is("recovery_model", 2),
+            "istrunclog" => is("recovery_model", 3),
+            "isdboonly" => is("user_access", 2),
+            "issingleuser" => is("user_access", 1),
+            "isoffline" => is("state", 6),
+            "isemergencymode" => is("state", 5),
+            "isreadonly" => is("is_read_only", 1),
+            "isshutdown" | "issuspect" | "isinload" | "isinrecovery" => Ok(Some(0)),
+            other => database_flag(other).map(|column| database_column::<i32>(ctx, &name, column)).transpose(),
+        }
+    })?;
+
+    let rt_opt = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_db_option", 3, move |ctx| {
+        let value = rt_opt.read().database_options.get(&ctx.get::<String>(0)?, &ctx.get::<String>(1)?);
+        Ok(match value.and_then(|value| value.parse().ok()) {
+            Some(value) => Value::Integer(value),
+            None => ctx.get(2)?,
+        })
+    })?;
+
+    let rt_groups = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_filegroups", 0, move |_| {
+        let runtime = rt_groups.read();
+        Ok(serde_json::Value::from(runtime.database_options.filegroups(&runtime.db_name)).to_string())
+    })?;
+
+    // A configuration of the current database: its key, the value of a new database and the type.
+    let rt_scoped = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_scoped_option", 3, move |ctx| {
+        let value = {
+            let runtime = rt_scoped.read();
+            runtime.database_options.get(&runtime.db_name, &ctx.get::<String>(0)?)
+        };
+        let value = match value.filter(|value| value != "PRIMARY") {
+            Some(value) => Some(value),
+            None => ctx.get::<Option<String>>(1)?,
+        };
+        Ok(value.map_or(Value::Null, |value| match ctx.get::<String>(2).as_deref() {
+            Ok("text") => property(value.as_str()),
+            Ok("int") => property(value.parse::<i32>().unwrap_or(0)),
+            _ => property(value != "0"),
+        }))
     })?;
 
     let rt_dup = Arc::clone(&runtime);
@@ -1580,6 +1621,62 @@ fn property(value: impl Property) -> Value {
     Value::Text(SqlValue::encode_variant_json(&ty, &value))
 }
 
+struct DatabaseRow { name: String, collation: Option<String> }
+
+/// The database that the first argument of DATABASEPROPERTY names.
+fn database_row(ctx: &rusqlite::functions::Context<'_>) -> rusqlite::Result<Option<DatabaseRow>> {
+    if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+        return Ok(None);
+    }
+    let name = value_ref_to_string(ctx.get_raw(0));
+    // SAFETY: the borrowed connection stays inside this synchronous call.
+    unsafe { ctx.get_connection()? }.query_row(
+        "SELECT name, collation_name FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        [name.trim_end_matches(' ')], |r| Ok(DatabaseRow { name: r.get(0)?, collation: r.get(1)? })).optional()
+}
+
+fn database_column<T: rusqlite::types::FromSql>(ctx: &rusqlite::functions::Context<'_>, name: &str, column: &str) -> rusqlite::Result<T> {
+    // SAFETY: the borrowed connection stays inside this synchronous call.
+    unsafe { ctx.get_connection()? }.query_row(
+        &format!("SELECT {column} FROM __view_sys_databases WHERE name=?1"), [name], |r| r.get(0))
+}
+
+fn name_of_property(ctx: &rusqlite::functions::Context<'_>) -> String {
+    value_ref_to_string(ctx.get_raw(1)).to_ascii_lowercase()
+}
+
+/// The column of `sys.databases` for a property that is 0 or 1.
+fn database_flag(property: &str) -> Option<&'static str> {
+    Some(match property {
+        "isansinulldefault" => "is_ansi_null_default_on",
+        "isansinullsenabled" => "is_ansi_nulls_on",
+        "isansipaddingenabled" => "is_ansi_padding_on",
+        "isansiwarningsenabled" => "is_ansi_warnings_on",
+        "isarithmeticabortenabled" => "is_arithabort_on",
+        "isautoclose" => "is_auto_close_on",
+        "isautocreatestatistics" => "is_auto_create_stats_on",
+        "isautocreatestatisticsincremental" => "is_auto_create_stats_incremental_on",
+        "isautoshrink" => "is_auto_shrink_on",
+        "isautoupdatestatistics" => "is_auto_update_stats_on",
+        "isclosecursorsoncommitenabled" => "is_cursor_close_on_commit_on",
+        "isfulltextenabled" => "is_fulltext_enabled",
+        "isinstandby" => "is_in_standby",
+        "islocalcursorsdefault" => "is_local_cursor_default",
+        "ismemoryoptimizedelevatetosnapshotenabled" => "is_memory_optimized_elevate_to_snapshot_on",
+        "ismergepublished" => "is_merge_published",
+        "isnullconcat" => "is_concat_null_yields_null_on",
+        "isnumericroundabortenabled" => "is_numeric_roundabort_on",
+        "isparameterizationforced" => "is_parameterization_forced",
+        "isquotedidentifiersenabled" => "is_quoted_identifier_on",
+        "ispublished" => "is_published",
+        "isrecursivetriggersenabled" => "is_recursive_triggers_on",
+        "issubscribed" => "is_subscribed",
+        "issyncwithbackup" => "is_sync_with_backup",
+        "istornpagedetectionenabled" => "page_verify_option = 1",
+        _ => return None,
+    })
+}
+
 trait Property {
     fn parts(self) -> (SqlType, SqlValue);
 }
@@ -1587,6 +1684,12 @@ trait Property {
 impl Property for i32 {
     fn parts(self) -> (SqlType, SqlValue) {
         (SqlType::Int, SqlValue::Int(self))
+    }
+}
+
+impl Property for bool {
+    fn parts(self) -> (SqlType, SqlValue) {
+        (SqlType::Bit, SqlValue::Bit(self))
     }
 }
 

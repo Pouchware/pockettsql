@@ -357,50 +357,55 @@ LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id;
 DROP VIEW IF EXISTS __view_sys_databases;
 CREATE VIEW __view_sys_databases AS
 SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
-       create_date, collation_name,
+       create_date, CASE WHEN tsql_db_option(name, 'state', 0) <> 6 THEN collation_name END AS collation_name,
        compatibility_level, X'01' AS owner_sid,
-       0 AS user_access, 'MULTI_USER' AS user_access_desc,
-       0 AS is_read_only, 0 AS is_auto_close_on, 0 AS is_auto_shrink_on,
-       0 AS state, 'ONLINE' AS state_desc,
+       tsql_db_option(name, 'user_access', 0) AS user_access,
+       CASE tsql_db_option(name, 'user_access', 0) WHEN 1 THEN 'SINGLE_USER' WHEN 2 THEN 'RESTRICTED_USER' ELSE 'MULTI_USER' END AS user_access_desc,
+       tsql_db_option(name, 'is_read_only', 0) AS is_read_only, tsql_db_option(name, 'is_auto_close_on', 0) AS is_auto_close_on, tsql_db_option(name, 'is_auto_shrink_on', 0) AS is_auto_shrink_on,
+       tsql_db_option(name, 'state', 0) AS state,
+       CASE tsql_db_option(name, 'state', 0) WHEN 6 THEN 'OFFLINE' WHEN 5 THEN 'EMERGENCY' ELSE 'ONLINE' END AS state_desc,
        0 AS is_in_standby,
-       0 AS is_cleanly_shutdown, 0 AS is_supplemental_logging_enabled,
-       0 AS snapshot_isolation_state, 'OFF' AS snapshot_isolation_state_desc,
-       0 AS is_read_committed_snapshot_on,
-       CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 3 ELSE 1 END AS recovery_model,
-       CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 'SIMPLE' ELSE 'FULL' END AS recovery_model_desc,
-       2 AS page_verify_option, 'CHECKSUM' AS page_verify_option_desc,
-       1 AS is_auto_create_stats_on, 0 AS is_auto_create_stats_incremental_on,
-       1 AS is_auto_update_stats_on, 0 AS is_auto_update_stats_async_on,
-       0 AS is_ansi_null_default_on, 0 AS is_ansi_nulls_on,
-       0 AS is_ansi_padding_on, 0 AS is_ansi_warnings_on,
-       0 AS is_arithabort_on, 0 AS is_concat_null_yields_null_on,
-       0 AS is_numeric_roundabort_on, 0 AS is_quoted_identifier_on,
-       0 AS is_recursive_triggers_on, 0 AS is_cursor_close_on_commit_on,
-       0 AS is_local_cursor_default, 0 AS is_fulltext_enabled,
-       0 AS is_trustworthy_on, 0 AS is_db_chaining_on,
-       0 AS is_parameterization_forced, 0 AS is_master_key_encrypted_by_server,
-       0 AS is_query_store_on, 0 AS is_published, 0 AS is_subscribed,
+       0 AS is_cleanly_shutdown, tsql_db_option(name, 'is_supplemental_logging_enabled', 0) AS is_supplemental_logging_enabled,
+       tsql_db_option(name, 'snapshot_isolation_state', lower(name) IN ('master', 'msdb')) AS snapshot_isolation_state,
+       CASE tsql_db_option(name, 'snapshot_isolation_state', lower(name) IN ('master', 'msdb')) WHEN 1 THEN 'ON' ELSE 'OFF' END AS snapshot_isolation_state_desc,
+       tsql_db_option(name, 'is_read_committed_snapshot_on', 0) AS is_read_committed_snapshot_on,
+       tsql_db_option(name, 'recovery_model', CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 3 ELSE 1 END) AS recovery_model,
+       CASE tsql_db_option(name, 'recovery_model', CASE WHEN lower(name) IN ('master', 'tempdb', 'msdb') THEN 3 ELSE 1 END) WHEN 1 THEN 'FULL' WHEN 2 THEN 'BULK_LOGGED' ELSE 'SIMPLE' END AS recovery_model_desc,
+       tsql_db_option(name, 'page_verify_option', 2) AS page_verify_option,
+       CASE tsql_db_option(name, 'page_verify_option', 2) WHEN 0 THEN 'NONE' WHEN 1 THEN 'TORN_PAGE_DETECTION' ELSE 'CHECKSUM' END AS page_verify_option_desc,
+       tsql_db_option(name, 'is_auto_create_stats_on', 1) AS is_auto_create_stats_on, tsql_db_option(name, 'is_auto_create_stats_incremental_on', 0) AS is_auto_create_stats_incremental_on,
+       tsql_db_option(name, 'is_auto_update_stats_on', 1) AS is_auto_update_stats_on, tsql_db_option(name, 'is_auto_update_stats_async_on', 0) AS is_auto_update_stats_async_on,
+       tsql_db_option(name, 'is_ansi_null_default_on', 0) AS is_ansi_null_default_on, tsql_db_option(name, 'is_ansi_nulls_on', 0) AS is_ansi_nulls_on,
+       tsql_db_option(name, 'is_ansi_padding_on', 0) AS is_ansi_padding_on, tsql_db_option(name, 'is_ansi_warnings_on', 0) AS is_ansi_warnings_on,
+       tsql_db_option(name, 'is_arithabort_on', 0) AS is_arithabort_on, tsql_db_option(name, 'is_concat_null_yields_null_on', 0) AS is_concat_null_yields_null_on,
+       tsql_db_option(name, 'is_numeric_roundabort_on', 0) AS is_numeric_roundabort_on, tsql_db_option(name, 'is_quoted_identifier_on', 0) AS is_quoted_identifier_on,
+       tsql_db_option(name, 'is_recursive_triggers_on', 0) AS is_recursive_triggers_on, tsql_db_option(name, 'is_cursor_close_on_commit_on', 0) AS is_cursor_close_on_commit_on,
+       tsql_db_option(name, 'is_local_cursor_default', 0) AS is_local_cursor_default, lower(name) NOT IN ('master', 'tempdb', 'model') AS is_fulltext_enabled,
+       tsql_db_option(name, 'is_trustworthy_on', lower(name) = 'msdb') AS is_trustworthy_on, tsql_db_option(name, 'is_db_chaining_on', lower(name) IN ('master', 'tempdb', 'msdb')) AS is_db_chaining_on,
+       tsql_db_option(name, 'is_parameterization_forced', 0) AS is_parameterization_forced, 0 AS is_master_key_encrypted_by_server,
+       tsql_db_option(name, 'is_query_store_on', NOT lower(name) IN ('master', 'tempdb', 'msdb')) AS is_query_store_on, 0 AS is_published, 0 AS is_subscribed,
        0 AS is_merge_published, 0 AS is_distributor, 0 AS is_sync_with_backup,
-       NULL AS service_broker_guid, 0 AS is_broker_enabled,
+       NULL AS service_broker_guid, tsql_db_option(name, 'is_broker_enabled', lower(name) NOT IN ('master', 'model')) AS is_broker_enabled,
        0 AS log_reuse_wait, 'NOTHING' AS log_reuse_wait_desc,
-       0 AS is_date_correlation_on, 0 AS is_cdc_enabled,
-       0 AS is_encrypted, 0 AS is_honor_broker_priority_on,
+       tsql_db_option(name, 'is_date_correlation_on', 0) AS is_date_correlation_on, 0 AS is_cdc_enabled,
+       tsql_db_option(name, 'is_encrypted', 0) AS is_encrypted, tsql_db_option(name, 'is_honor_broker_priority_on', 0) AS is_honor_broker_priority_on,
        NULL AS replica_id, NULL AS group_database_id, NULL AS resource_pool_id,
-       1033 AS default_language_lcid, 'us_english' AS default_language_name,
-       1033 AS default_fulltext_language_lcid, 'English' AS default_fulltext_language_name,
-       1 AS is_nested_triggers_on, 0 AS is_transform_noise_words_on,
-       2049 AS two_digit_year_cutoff,
+       NULL AS default_language_lcid, NULL AS default_language_name,
+       NULL AS default_fulltext_language_lcid, NULL AS default_fulltext_language_name,
+       NULL AS is_nested_triggers_on, NULL AS is_transform_noise_words_on,
+       NULL AS two_digit_year_cutoff,
        0 AS containment, 'NONE' AS containment_desc,
-       60 AS target_recovery_time_in_seconds,
-       0 AS delayed_durability, 'DISABLED' AS delayed_durability_desc,
-       0 AS is_memory_optimized_elevate_to_snapshot_on,
+       tsql_db_option(name, 'target_recovery_time_in_seconds', CASE WHEN lower(name) = 'master' THEN 0 ELSE 60 END) AS target_recovery_time_in_seconds,
+       tsql_db_option(name, 'delayed_durability', 0) AS delayed_durability,
+       CASE tsql_db_option(name, 'delayed_durability', 0) WHEN 1 THEN 'ALLOWED' WHEN 2 THEN 'FORCED' ELSE 'DISABLED' END AS delayed_durability_desc,
+       tsql_db_option(name, 'is_memory_optimized_elevate_to_snapshot_on', 0) AS is_memory_optimized_elevate_to_snapshot_on,
        0 AS is_federation_member, 0 AS is_remote_data_archive_enabled,
-       0 AS is_mixed_page_allocation_on, 1 AS is_temporal_history_retention_enabled,
+       tsql_db_option(name, 'is_mixed_page_allocation_on', lower(name) IN ('master', 'model', 'msdb')) AS is_mixed_page_allocation_on, tsql_db_option(name, 'is_temporal_history_retention_enabled', 1) AS is_temporal_history_retention_enabled,
        0 AS catalog_collation_type, 'DATABASE_DEFAULT' AS catalog_collation_type_desc,
        name AS physical_database_name,
-       0 AS is_result_set_caching_on, 0 AS is_accelerated_database_recovery_on,
+       0 AS is_result_set_caching_on, tsql_db_option(name, 'is_accelerated_database_recovery_on', 0) AS is_accelerated_database_recovery_on,
        0 AS is_tempdb_spill_to_remote_store, 0 AS is_stale_page_detection_on,
-       0 AS is_memory_optimized_enabled, 0 AS is_ledger_on
+       1 AS is_memory_optimized_enabled, 0 AS is_ledger_on
 FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_syslanguages;
@@ -836,7 +841,10 @@ CREATE VIEW __view_sys_filegroups AS
 SELECT 'PRIMARY' AS name, 1 AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default
 UNION ALL
 SELECT fg_name, 1 + ROW_NUMBER() OVER (ORDER BY LOWER(fg_name)) AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 0 AS is_default
-FROM (SELECT DISTINCT filegroup AS fg_name FROM __sys_tables WHERE LOWER(filegroup) != 'primary');
+FROM (SELECT MIN(fg_name) AS fg_name FROM (
+        SELECT filegroup AS fg_name FROM __sys_tables WHERE LOWER(filegroup) != 'primary'
+        UNION ALL SELECT value FROM json_each(tsql_filegroups()))
+    GROUP BY LOWER(fg_name));
 
 DROP VIEW IF EXISTS __view_sys_sql_logins;
 CREATE VIEW __view_sys_sql_logins AS
@@ -1354,8 +1362,37 @@ FROM __sys_synonyms;
 
 DROP VIEW IF EXISTS __view_sys_extended_properties;
 CREATE VIEW __view_sys_extended_properties AS
-SELECT class, class_desc, major_id, minor_id, name, value
-FROM __sys_extended_properties;
+SELECT class, CASE class WHEN 0 THEN 'DATABASE' WHEN 1 THEN 'OBJECT_OR_COLUMN' WHEN 2 THEN 'PARAMETER' WHEN 3 THEN 'SCHEMA'
+           WHEN 4 THEN 'DATABASE_PRINCIPAL' WHEN 6 THEN 'TYPE' WHEN 7 THEN 'INDEX' ELSE 'DATASPACE' END AS class_desc,
+       major_id, minor_id, name,
+       CASE WHEN value IS NULL OR value LIKE '{"t":%' THEN value ELSE json_object('t', 'NVARCHAR(4000)', 'v', value) END AS value
+FROM __sys_extended_properties p
+WHERE EXISTS (SELECT 1 FROM __pql_property_targets t WHERE t.class = p.class AND t.major_id = p.major_id AND t.minor_id = p.minor_id);
+
+-- What can have an extended property, with the names that sp_addextendedproperty takes.
+DROP VIEW IF EXISTS __pql_property_targets;
+CREATE VIEW __pql_property_targets AS
+WITH objects AS (
+    SELECT o.object_id, s.name AS schema_name, o.name, o.parent_object_id AS parent, rtrim(o.type) AS type,
+           CASE rtrim(o.type) WHEN 'U' THEN 'TABLE' WHEN 'V' THEN 'VIEW' WHEN 'P' THEN 'PROCEDURE' WHEN 'FN' THEN 'FUNCTION' WHEN 'IF' THEN 'FUNCTION'
+               WHEN 'TF' THEN 'FUNCTION' WHEN 'SO' THEN 'SEQUENCE' WHEN 'SN' THEN 'SYNONYM' WHEN 'TR' THEN 'TRIGGER'
+               WHEN 'PK' THEN 'CONSTRAINT' WHEN 'UQ' THEN 'CONSTRAINT' WHEN 'C' THEN 'CONSTRAINT' WHEN 'D' THEN 'CONSTRAINT' WHEN 'F' THEN 'CONSTRAINT' END AS kind
+    FROM __view_sys_objects o JOIN __sys_schemas s ON s.schema_id = o.schema_id
+    WHERE o.object_id > 0
+), tops AS (SELECT * FROM objects WHERE kind NOT IN ('TRIGGER', 'CONSTRAINT'))
+SELECT 0 AS class, 0 AS major_id, 0 AS minor_id, NULL AS level0type, NULL AS level0name, NULL AS level1type, NULL AS level1name, NULL AS level2type, NULL AS level2name
+UNION ALL SELECT 3, schema_id, 0, 'SCHEMA', name, NULL, NULL, NULL, NULL FROM __sys_schemas WHERE schema_id NOT IN (3, 4)
+UNION ALL SELECT 4, principal_id, 0, 'USER', name, NULL, NULL, NULL, NULL FROM __sys_principals
+    WHERE principal_id > 4 AND NOT is_fixed_role AND lower(name) NOT IN ('dbo', 'guest', 'sys', 'information_schema', 'public')
+UNION ALL SELECT 6, t.user_type_id, 0, 'TYPE', t.name, NULL, NULL, NULL, NULL FROM __view_sys_types t WHERE t.is_user_defined
+UNION ALL SELECT 6, t.user_type_id, 0, 'SCHEMA', s.name, 'TYPE', t.name, NULL, NULL FROM __view_sys_types t JOIN __sys_schemas s USING (schema_id) WHERE t.is_user_defined
+UNION ALL SELECT 1, object_id, 0, 'TRIGGER', name, NULL, NULL, NULL, NULL FROM __view_sys_triggers WHERE parent_class = 0
+UNION ALL SELECT 20, data_space_id, 0, 'FILEGROUP', name, NULL, NULL, NULL, NULL FROM __view_sys_filegroups
+UNION ALL SELECT 1, object_id, 0, 'SCHEMA', schema_name, kind, name, NULL, NULL FROM tops
+UNION ALL SELECT 1, o.object_id, c.column_id, 'SCHEMA', o.schema_name, o.kind, o.name, 'COLUMN', c.name FROM tops o JOIN __view_sys_columns c USING (object_id)
+UNION ALL SELECT 2, o.object_id, p.parameter_id, 'SCHEMA', o.schema_name, o.kind, o.name, 'PARAMETER', p.name FROM tops o JOIN __view_sys_parameters p USING (object_id) WHERE p.parameter_id > 0
+UNION ALL SELECT 7, o.object_id, i.index_id, 'SCHEMA', o.schema_name, o.kind, o.name, 'INDEX', i.name FROM tops o JOIN __view_sys_indexes i USING (object_id) WHERE i.name IS NOT NULL
+UNION ALL SELECT 1, c.object_id, 0, 'SCHEMA', o.schema_name, o.kind, o.name, c.kind, c.name FROM objects c JOIN tops o ON o.object_id = c.parent WHERE c.kind IN ('CONSTRAINT', 'TRIGGER');
 
 DROP VIEW IF EXISTS __view_sys_partitions;
 CREATE VIEW __view_sys_partitions AS
@@ -1629,12 +1666,15 @@ SELECT name, current_utc_offset, is_currently_dst FROM __sys_time_zone_info;
 
 DROP VIEW IF EXISTS __view_sys_change_tracking_databases;
 CREATE VIEW __view_sys_change_tracking_databases AS
-SELECT 1 AS database_id, 1 AS is_auto_cleanup_on, retention_hours AS retention_period, 3 AS retention_period_units, 'HOURS' AS retention_period_units_desc, 0 AS max_cleanup_version
-FROM __sys_ct_state WHERE enabled = 1;
+SELECT d.database_id, s.auto_cleanup AS is_auto_cleanup_on, tsql_db_option(d.name, 'change_retention', 2) AS retention_period,
+       tsql_db_option(d.name, 'change_retention_units', 3) AS retention_period_units,
+       CASE tsql_db_option(d.name, 'change_retention_units', 3) WHEN 1 THEN 'MINUTES' WHEN 2 THEN 'HOURS' ELSE 'DAYS' END AS retention_period_units_desc,
+       NULL AS max_cleanup_version
+FROM __sys_ct_state s JOIN __sys_databases_cache d ON d.name = tsql_db_name() WHERE s.enabled = 1;
 
 DROP VIEW IF EXISTS __view_sys_change_tracking_tables;
 CREATE VIEW __view_sys_change_tracking_tables AS
-SELECT object_id, track_columns_updated AS is_track_columns_updated_on, min_valid_version, 0 AS begin_version, 0 AS cleanup_version
+SELECT object_id, track_columns_updated AS is_track_columns_updated_on, min_valid_version, begin_version, NULL AS cleanup_version
 FROM __sys_ct_tables;
 
 DROP VIEW IF EXISTS __view_cdc_change_tables;
@@ -2586,11 +2626,47 @@ WHERE s.generated_always_type = 1;
 
 DROP VIEW IF EXISTS __view_sys_database_scoped_configurations;
 CREATE VIEW __view_sys_database_scoped_configurations AS
-SELECT 1 AS configuration_id, 'MAXDOP' AS name, '0' AS value, CAST(NULL AS TEXT) AS value_for_secondary, 1 AS is_value_default
-UNION ALL SELECT 2, 'LEGACY_CARDINALITY_ESTIMATION', '0', NULL, 1
-UNION ALL SELECT 3, 'PARAMETER_SNIFFING', '1', NULL, 1
-UNION ALL SELECT 4, 'QUERY_OPTIMIZER_HOTFIXES', '0', NULL, 1
-UNION ALL SELECT 5, 'IDENTITY_CACHE', '1', NULL, 1;
+WITH known(id, name, initial, type) AS (VALUES
+    (1, 'MAXDOP', '0', 'int'),
+    (2, 'LEGACY_CARDINALITY_ESTIMATION', '0', 'bit'),
+    (3, 'PARAMETER_SNIFFING', '1', 'bit'),
+    (4, 'QUERY_OPTIMIZER_HOTFIXES', '0', 'bit'),
+    (6, 'IDENTITY_CACHE', '1', 'bit'),
+    (7, 'INTERLEAVED_EXECUTION_TVF', '1', 'bit'),
+    (8, 'BATCH_MODE_MEMORY_GRANT_FEEDBACK', '1', 'bit'),
+    (9, 'BATCH_MODE_ADAPTIVE_JOINS', '1', 'bit'),
+    (10, 'TSQL_SCALAR_UDF_INLINING', '1', 'bit'),
+    (11, 'ELEVATE_ONLINE', 'OFF', 'text'),
+    (12, 'ELEVATE_RESUMABLE', 'OFF', 'text'),
+    (13, 'OPTIMIZE_FOR_AD_HOC_WORKLOADS', '0', 'bit'),
+    (14, 'XTP_PROCEDURE_EXECUTION_STATISTICS', '0', 'bit'),
+    (15, 'XTP_QUERY_EXECUTION_STATISTICS', '0', 'bit'),
+    (16, 'ROW_MODE_MEMORY_GRANT_FEEDBACK', '1', 'bit'),
+    (17, 'ISOLATE_SECURITY_POLICY_CARDINALITY', '0', 'bit'),
+    (18, 'BATCH_MODE_ON_ROWSTORE', '1', 'bit'),
+    (19, 'DEFERRED_COMPILATION_TV', '1', 'bit'),
+    (20, 'ACCELERATED_PLAN_FORCING', '1', 'bit'),
+    (21, 'GLOBAL_TEMPORARY_TABLE_AUTO_DROP', '1', 'bit'),
+    (22, 'LIGHTWEIGHT_QUERY_PROFILING', '1', 'bit'),
+    (23, 'VERBOSE_TRUNCATION_WARNINGS', '1', 'bit'),
+    (24, 'LAST_QUERY_PLAN_STATS', '0', 'bit'),
+    (25, 'PAUSED_RESUMABLE_INDEX_ABORT_DURATION_MINUTES', '1440', 'int'),
+    (26, 'DW_COMPATIBILITY_LEVEL', '0', 'int'),
+    (27, 'EXEC_QUERY_STATS_FOR_SCALAR_FUNCTIONS', '1', 'bit'),
+    (28, 'PARAMETER_SENSITIVE_PLAN_OPTIMIZATION', '1', 'bit'),
+    (29, 'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY', '0', 'bit'),
+    (31, 'CE_FEEDBACK', '1', 'bit'),
+    (33, 'MEMORY_GRANT_FEEDBACK_PERSISTENCE', '1', 'bit'),
+    (34, 'MEMORY_GRANT_FEEDBACK_PERCENTILE_GRANT', '1', 'bit'),
+    (35, 'OPTIMIZED_PLAN_FORCING', '1', 'bit'),
+    (37, 'DOP_FEEDBACK', '0', 'bit'),
+    (38, 'LEDGER_DIGEST_STORAGE_ENDPOINT', 'OFF', 'text'),
+    (39, 'FORCE_SHOWPLAN_RUNTIME_PARAMETER_COLLECTION', '0', 'bit'))
+SELECT id AS configuration_id, name, tsql_scoped_option('scoped.' || name, initial, type) AS value,
+       tsql_scoped_option('secondary.' || name, NULL, type) AS value_for_secondary,
+       tsql_scoped_option('scoped.' || name, initial, type) IS tsql_scoped_option('', initial, type)
+           AND tsql_scoped_option('secondary.' || name, NULL, type) IS NULL AS is_value_default
+FROM known;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_query_stats;
 CREATE VIEW __view_sys_dm_exec_query_stats AS

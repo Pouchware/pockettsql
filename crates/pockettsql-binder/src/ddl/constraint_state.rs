@@ -24,7 +24,7 @@ fn prefix(name: &str) -> String {
     format!("CONSTRAINT {} ", sqlite_ident(name)).to_ascii_uppercase()
 }
 
-fn declares(clause: &str, name: &str) -> bool {
+pub(super) fn declares(clause: &str, name: &str) -> bool {
     clause.trim_start().to_ascii_uppercase().starts_with(&prefix(name))
 }
 
@@ -79,6 +79,7 @@ pub(super) fn disable(conn: &Connection, meta: &TableMeta, only: Option<&str>) -
             names.push(constraint.name);
         }
     }
+    refresh_binary_references(conn)?;
     detach(conn, &meta.physical_name, &names)
 }
 
@@ -110,6 +111,9 @@ pub(super) fn enable(
             if !constraint.disabled || clauses.iter().any(|c| declares(c, &constraint.name)) {
                 continue;
             }
+            if table == KEYS && binary_references::is_binary_reference(conn, constraint.id)? {
+                continue;
+            }
             clauses.push(if table == KEYS {
                 foreign_key_clause(conn, constraint)?
             } else {
@@ -119,6 +123,7 @@ pub(super) fn enable(
             });
         }
     }
+    refresh_binary_references(conn)?;
     if clauses.len() == before {
         return Ok(());
     }
@@ -173,13 +178,14 @@ pub fn enable_key(conn: &Connection, meta: &TableMeta, name: &str, index_id: i64
             storage_error(e)
         }
     })?;
+    create_null_guard(conn, meta, name, &columns, None, true)?;
     if primary {
-        return conn.execute(
+        conn.execute(
             "UPDATE __sys_columns SET is_primary_key=1 WHERE object_id=?1 AND column_id IN
              (SELECT column_id FROM __sys_index_columns WHERE object_id=?1 AND index_id=?2)",
-            params![meta.object_id, index_id]).map(drop).map_err(storage_error);
+            params![meta.object_id, index_id]).map_err(storage_error)?;
     }
-    create_null_guard(conn, meta, name, &columns, None, true)
+    Ok(())
 }
 
 fn key_columns(conn: &Connection, meta: &TableMeta, index_id: i64) -> Result<Vec<String>, SqlError> {

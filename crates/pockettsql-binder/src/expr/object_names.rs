@@ -123,7 +123,7 @@ fn find_object(
         )
         SELECT CASE
           WHEN srv IS NOT NULL OR obj IS NULL THEN NULL
-          WHEN substr(obj,1,1) = '#' THEN
+          WHEN substr(obj,1,1) = '#' AND (substr(obj,1,2) <> '##' OR tsql_temp_object_id(obj) IS NOT NULL) THEN
             CASE WHEN COALESCE(db, tsql_db_name()) = 'tempdb' COLLATE NOCASE
                    AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)
                  THEN tsql_temp_object_id(obj) END
@@ -212,6 +212,18 @@ pub(super) fn table_property(
     }))
 }
 
+/// The database in `OBJECT_NAME(id, DB_ID('name'))`.
+fn known_database(args: &[FunctionArg], ctx: &mut BindContext<'_>) -> Option<String> {
+    match args.get(1)? {
+        FunctionArg::Expr(Expr::FunctionCall { name, args, .. }) if name.table_name().eq_ignore_ascii_case("DB_ID") =>
+            match args.as_slice() {
+                [FunctionArg::Expr(database)] => known_text(database, ctx),
+                _ => None,
+            },
+        _ => None,
+    }
+}
+
 /// `OBJECT_NAME` or `OBJECT_SCHEMA_NAME`. The name of another database is
 /// known only for `DB_ID('name')`.
 pub(super) fn object_name(schema: bool, args: &[FunctionArg], arg_sqls: &[String], ctx: &mut BindContext<'_>) -> BoundExpr {
@@ -227,15 +239,10 @@ pub(super) fn object_name(schema: bool, args: &[FunctionArg], arg_sqls: &[String
     let name = |at: &str| format!("COALESCE({}, {}, {}, {}({id}))",
         find(at, "__sys_tables"), find(at, "__sys_modules"), find(at, "__view_sys_objects"),
         if schema { "tsql_system_object_schema" } else { "tsql_system_object_name" });
-    let other = match args.get(1) {
-        Some(FunctionArg::Expr(Expr::FunctionCall { name, args, .. })) if name.table_name().eq_ignore_ascii_case("DB_ID") =>
-            match args.as_slice() {
-                [FunctionArg::Expr(database)] => known_text(database, ctx).and_then(|database| other_database(&database, ctx)),
-                _ => None,
-            },
-        _ => None,
-    };
+    let other = known_database(args, ctx).and_then(|database| other_database(&database, ctx));
     let sql = match (other, arg_sqls.get(1)) {
+        (Some(at), _) if !schema && known_database(args, ctx).is_some_and(|db| db.same_name("tempdb")) =>
+            format!("COALESCE(tsql_temp_object_name({id}), {})", name(&at)),
         (Some(at), _) => name(&at),
         (None, Some(database)) => format!(
             "(CASE WHEN ({database}) = (SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1) THEN {} END)",

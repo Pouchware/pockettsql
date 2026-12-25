@@ -1194,7 +1194,7 @@ pub(super) fn register_string_and_convert_udfs(
             Err(trunc) => {
                 let table = target_name(&rt_width.read(), &value_ref_to_string(ctx.get_raw(2)));
                 let col = value_ref_to_string(ctx.get_raw(3));
-                let compat = ctx.get::<i32>(4)?;
+                let compat = rt_width.read().truncation_level(ctx.get(4)?);
                 let e = if wide && compat < 170 {
                     pockettsql_types::SqlError::new(8152, 16, 31, "String or binary data would be truncated.")
                 } else {
@@ -1241,7 +1241,7 @@ pub(super) fn register_string_and_convert_udfs(
             if bytes.len() > max_len {
                 let table = target_name(&runtime.read(), &value_ref_to_string(ctx.get_raw(3)));
                 let col = value_ref_to_string(ctx.get_raw(4));
-                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(5)?, &table, &col, "");
+                let e = pockettsql_types::SqlError::truncation(runtime.read().truncation_level(ctx.get(5)?), &table, &col, "");
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
             if is_fixed && bytes.len() < max_len {

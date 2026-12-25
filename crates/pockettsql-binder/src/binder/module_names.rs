@@ -210,7 +210,7 @@ impl ModuleNames<'_> {
                 || ctx.find_module_cached(self.schema, name, None).is_ok_and(|m| m.is_some())
                 || ctx.find_synonym_cached(self.schema, name).is_ok_and(|s| s.is_some());
         };
-        let full = ObjectName { parts: vec![database.to_owned(), self.schema.to_owned(), name.to_owned()] };
+        let full = ObjectName::from(vec![database.to_owned(), self.schema.to_owned(), name.to_owned()]);
         ctx.other_catalog(&full).is_some_and(|alias|
             pockettsql_catalog::schema::find_table_in_catalog(ctx.conn, &alias, self.schema, name).is_ok_and(|t| t.is_some()))
             || ctx.find_named_module(&full, None).is_ok_and(|m| m.is_some())

@@ -665,7 +665,7 @@ impl<'a> Parser<'a> {
     pub(super) fn changed_value(target: Expr, member: String, value: Option<Expr>) -> Expr {
         let member = Expr::String { value: member, is_unicode: false };
         Expr::FunctionCall {
-            name: ObjectName { parts: vec![".SET".into()] },
+            name: ObjectName::from(vec![".SET".into()]),
             distinct: false,
             args: [target, member].into_iter().chain(value).map(FunctionArg::Expr).collect(),
             over: None,
@@ -676,7 +676,7 @@ impl<'a> Parser<'a> {
 
     fn desugar_col_write(col: &str, value: Expr, offset: Expr, length: Expr) -> Expr {
         Expr::FunctionCall {
-            name: ObjectName { parts: vec![".WRITE".into()] },
+            name: ObjectName::from(vec![".WRITE".into()]),
             distinct: false,
             args: [Expr::Ident(col.to_string()), value, offset, length].map(FunctionArg::Expr).into(),
             over: None,

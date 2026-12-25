@@ -230,7 +230,7 @@ pub(crate) fn bind_default_assignment(
 ) -> Result<String, SqlError> {
     let (sql_type, sql) = if let Some(seq) = def.strip_prefix("NEXT VALUE FOR ") {
         let (schema, name) = seq.split_once('.').unwrap_or(("dbo", seq));
-        let name = ObjectName { parts: vec![schema.to_owned(), name.to_owned()] };
+        let name = ObjectName::from(vec![schema.to_owned(), name.to_owned()]);
         let value = crate::expr::next_value(&name, None, ctx, &[])?;
         (value.sql_type, value.sql)
     } else if let Some(bound) = def.strip_prefix("__BOUND__:") {

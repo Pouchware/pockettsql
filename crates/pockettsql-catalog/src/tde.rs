@@ -178,8 +178,8 @@ pub fn require_database_encryption_key(db_conn: &Connection, db_name: &str) -> R
             33106,
             16,
             1,
-            format!("Cannot change database encryption state because no database encryption key is set for '{db_name}'."),
-        ));
+            "Cannot change database encryption state because no database encryption key is set.",
+        ).followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed.")));
     }
     Ok(())
 }

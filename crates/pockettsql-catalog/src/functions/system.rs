@@ -136,6 +136,12 @@ pub(super) fn register_system_udfs(
         Ok(rt_temp.read().temp_object_ids.get(&name).copied())
     })?;
 
+    let rt_temp = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_temp_object_name", 1, move |ctx| {
+        let id = ctx.get::<Option<i64>>(0)?.and_then(|id| i32::try_from(id).ok());
+        Ok(id.and_then(|id| rt_temp.read().temp_object_names.get(&id).map(|name| crate::schema::temp_internal_name(name, id.into()))))
+    })?;
+
     let rt_ci = Arc::clone(&runtime);
     reg_fn(conn, "tsql_context_info", 0, move |_ctx| {
         match &rt_ci.read().context_info {
@@ -267,7 +273,7 @@ pub(super) fn register_system_udfs(
             _ => None,
         };
         Ok(match flag {
-            Some(b) => Value::Integer(if b { 1 } else { 0 }),
+            Some(b) => Value::Text(SqlValue::encode_variant_json(&SqlType::Int, &SqlValue::Int(i32::from(b)))),
             None => Value::Null,
         })
     })?;
@@ -559,6 +565,38 @@ pub(super) fn register_system_udfs(
         };
         let ok = crate::tde::verify_signed_by_cert_mac(thumb, cert_id, &data, sig);
         Ok(Value::Integer(if ok { 1 } else { 0 }))
+    })?;
+    let rt_writer = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_ct_writer", 0, move |_| {
+        Ok(crate::change_tracking::transaction_name(rt_writer.read().current_tx_id))
+    })?;
+    reg_det(conn, "tsql_is_fixed", 1, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|text| !pockettsql_parser::definition::calls_nondeterministic(&text)))
+    })?;
+    let rt_open = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_ct_open", 0, move |_| Ok(rt_open.read().open_transactions > 0))?;
+    let rt_context = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_ct_context", 0, move |_| Ok(rt_context.read().change_context.clone()))?;
+    // Four empty bytes, then the number of each column.
+    reg_det(conn, "tsql_ct_mask", 1, |ctx| {
+        let mut columns: Vec<i32> = Vec::new();
+        for id in ctx.get::<String>(0)?.split(',').filter_map(|id| id.parse().ok()) {
+            if !columns.contains(&id) {
+                columns.push(id);
+            }
+        }
+        Ok(std::iter::once(0).chain(columns).flat_map(i32::to_le_bytes).collect::<Vec<u8>>())
+    })?;
+    reg_det(conn, "tsql_ct_in_mask", 2, |ctx| {
+        let (column, mask) = (ctx.get::<Option<i64>>(0)?, ctx.get::<Option<Vec<u8>>>(1)?);
+        let Some(mask) = mask else { return Ok(column.map(|_| 1)) };
+        if mask.len() < 8 || mask.len() % 4 != 0 || mask[..4] != [0; 4] {
+            return Err(tsql_udf_err(22101, 16, 1, concat!(
+                "The value supplied for the change_columns argument of CHANGE_TRACKING_IS_COLUMN_IN_MASK function is not valid. ",
+                "The value must be a bitmask returned by the CHANGETABLE(CHANGES ...) function.")));
+        }
+        Ok(column.map(|column| i32::from(mask.as_chunks::<4>().0.iter().skip(1)
+            .any(|id| i64::from(i32::from_le_bytes(*id)) == column))))
     })?;
     let rt_txid = Arc::clone(&runtime);
     reg_fn(conn, "tsql_current_transaction_id", 0, move |_ctx| {

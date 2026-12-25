@@ -514,7 +514,7 @@ fn execute_merge_inner(
         // A later row can free the key.
         sess.conn().execute_batch("ROLLBACK TO __pql_merge").map_err(|e| sess.map_err(e))?;
         let final_error = repeated_after_merge(sess, tgt_meta, &writes)?;
-        applied = if let Some(error) = final_error { Err(error) } else { apply_in_order(sess, tgt_meta, &mut writes, cascades.is_empty(), by_row).unwrap_or(applied) };
+        applied = if let Some(error) = final_error { Err(error) } else { apply_in_order(sess, tgt_meta, &mut writes, by_row).unwrap_or(applied) };
     }
     if applied.is_err() {
         sess.conn().execute_batch("ROLLBACK TO __pql_merge").map_err(|e| sess.map_err(e))?;
@@ -656,7 +656,7 @@ fn read_source(sess: &mut Session, m: &MergeStmt) -> Result<Source, SqlError> {
     let mut qualifiers = Vec::with_capacity(bound.columns.len());
     for name in &names {
         let count = if names.len() == 1 { bound.columns.len() } else {
-            let of_relation = SelectItem::QualifiedWildcard(ObjectName { parts: vec![name.clone()] });
+            let of_relation = SelectItem::QualifiedWildcard(ObjectName::from(vec![name.clone()]));
             bind_select(&select(vec![of_relation]), sess.conn(), sess)?.columns.len()
         };
         qualifiers.extend(std::iter::repeat_n(name, count));
@@ -878,7 +878,7 @@ fn repeated_after_merge(
 /// Delete first, then update the rows in an order that keeps the keys unique,
 /// and insert last. None means that another order cannot help.
 fn apply_in_order(
-    sess: &mut Session, target: &TableMeta, writes: &mut [(MergeWrite, &[SqlValue])], park: bool, by_row: bool,
+    sess: &mut Session, target: &TableMeta, writes: &mut [(MergeWrite, &[SqlValue])], by_row: bool,
 ) -> Option<Result<Vec<Written>, SqlError>> {
     let (mut deletes, mut updates, mut inserts) = (Vec::new(), std::collections::HashMap::new(), Vec::new());
     let mut changed = std::collections::BTreeSet::new();
@@ -894,6 +894,7 @@ fn apply_in_order(
     }
     let changed: Vec<usize> = changed.into_iter().collect();
     let names: Vec<String> = changed.iter().map(|&i| target.columns[i].name.clone()).collect();
+    let mut parking = crate::session::Parking::default();
     let mut plan = || -> Result<Option<Vec<usize>>, SqlError> {
         let mut order = deletes.clone();
         if updates.is_empty() {
@@ -916,7 +917,7 @@ fn apply_in_order(
                 insert.execute(rusqlite::params_from_iter(row)).map_err(|e| sess.map_err(e))?;
             }
         }
-        let found = sess.unique_write_order(target, &names, &capture, park)?;
+        let found = sess.unique_write_order(target, &names, &capture)?;
         sess.conn().execute_batch(&format!("DROP TABLE temp.{capture}")).map_err(|e| sess.map_err(e))?;
         let Some(found) = found else {
             if deletes.is_empty() && inserts.is_empty() {
@@ -928,10 +929,10 @@ fn apply_in_order(
             order.extend(&inserts);
             return Ok(Some(order));
         };
-        let moved = sess.park_rows(target, &found)?;
+        parking = sess.park_rows(target, &found)?;
         for row in &found.rows {
             let at = updates[row];
-            if let (Some(place), MergeWrite::Existing { rowid, .. }) = (moved.get(row), &mut writes[at].0) {
+            if let (Some(place), MergeWrite::Existing { rowid, .. }) = (parking.moved.get(row), &mut writes[at].0) {
                 *rowid = *place;
             }
             order.push(at);
@@ -941,7 +942,8 @@ fn apply_in_order(
     };
     match plan() {
         Ok(None) => None,
-        Ok(Some(order)) => Some(apply_writes(sess, target, writes, &order, by_row)),
+        Ok(Some(order)) => Some(apply_writes(sess, target, writes, &order, by_row)
+            .and_then(|written| parking.finish(sess.conn(), target).map(|()| written))),
         Err(error) => Some(Err(error)),
     }
 }

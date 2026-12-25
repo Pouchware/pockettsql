@@ -760,7 +760,7 @@ fn lower_call_body(
         | "OBJECTPROPERTY" | "OBJECTPROPERTYEX" | "RAND" => &[(0, SqlType::Int)],
         "FILEGROUP_NAME" => &[(0, SqlType::SmallInt)],
         "PARSENAME" | "ROUND" => &[(1, SqlType::Int)],
-        "OBJECT_ID" | "DB_ID" | "TYPE_ID" | "SCHEMA_ID" | "COL_LENGTH" | "INDEX_COL" | "HAS_DBACCESS" | "DATABASEPROPERTYEX" =>
+        "OBJECT_ID" | "DB_ID" | "TYPE_ID" | "SCHEMA_ID" | "COL_LENGTH" | "INDEX_COL" | "HAS_DBACCESS" | "DATABASEPROPERTYEX" | "DATABASEPROPERTY" =>
             &const { [(0, SqlType::NVarChar(Some(128)))] },
         "SERVERPROPERTY" | "SESSIONPROPERTY" => &const { [(0, SqlType::VarChar(Some(128)))] },
         "SUSER_SNAME" => &const { [(0, SqlType::VarBinary(Some(85)))] },
@@ -1587,6 +1587,9 @@ fn lower_call_body(
             }
         }
         "CHANGE_TRACKING_MIN_VALID_VERSION" => {
+            if arg_types.first() == Some(&SqlType::Null) {
+                return Err(super::invalid_argument(&SqlType::Null, 0, "change_tracking_min_valid_version"));
+            }
             let oid_sql = arg_sqls.first().map(String::as_str).unwrap_or("0");
             BoundExpr {
                 sql: format!("(SELECT min_valid_version FROM __sys_ct_tables WHERE object_id = ({oid_sql}))"),
@@ -1974,16 +1977,15 @@ fn lower_call_body(
             nullable: true,
         },
         "CHANGE_TRACKING_IS_COLUMN_IN_MASK" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!(
-                "(CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE 1 END)",
-                arg_sqls[0], arg_sqls[1]
-            ),
-            sql_type: SqlType::Bit,
+            sql: if arg_types[0] == SqlType::Null {
+                return Err(super::invalid_argument(&SqlType::Null, 0, "change_tracking_is_column_in_mask"));
+            } else { format!("tsql_ct_in_mask({}, {})", arg_sqls[0], arg_sqls[1]) },
+            sql_type: SqlType::Int,
             nullable: true,
         },
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
-                "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __view_sys_all_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                "(SELECT CASE UPPER(({2})) WHEN 'COLUMNID' THEN c.column_id WHEN 'PRECISION' THEN CASE WHEN c.max_length = -1 THEN -1 WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 WHEN c.system_type_id IN (165, 167, 173, 175) THEN c.max_length ELSE c.precision END WHEN 'ISINDEXABLE' THEN c.max_length <> -1 AND c.system_type_id NOT IN (34, 35, 99, 241) WHEN 'USESANSITRIM' THEN CASE WHEN c.system_type_id IN (165, 167, 173, 175) AND c.max_length <> -1 THEN c.is_ansi_padded END WHEN 'ISIDNOTFORREPL' THEN 0 WHEN 'ISFULLTEXTINDEXED' THEN 0 WHEN 'FULLTEXTTYPECOLUMN' THEN 0 WHEN 'ISOUTPARAM' THEN 0 WHEN 'ISXMLINDEXABLE' THEN c.system_type_id = 241 WHEN 'STATISTICALSEMANTICS' THEN 0 WHEN 'ISCURSORTYPE' THEN 0 WHEN 'ISDETERMINISTIC' THEN CASE WHEN c.is_computed THEN (SELECT tsql_is_fixed(k.computed_definition) FROM __sys_columns k WHERE k.object_id = c.object_id AND k.column_id = c.column_id) END WHEN 'ISPRECISE' THEN CASE WHEN c.is_computed THEN c.system_type_id NOT IN (59, 62) END WHEN 'SYSTEMDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'USERDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'SCALE' THEN CASE WHEN c.system_type_id NOT IN (165, 167, 173, 175, 231, 239) THEN c.scale END WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.system_type_id NOT IN (34, 35, 99, 165, 167, 173, 175, 231, 239, 241) THEN NULL WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __view_sys_all_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0], arg_sqls[1], arg_sqls[2]
             ),
             sql_type: SqlType::Int,
@@ -2745,7 +2747,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("SUSER_ID", 0, false, "tsql_suser_id", SqlType::Int, true),
         ("SUSER_SID", 0, false, "tsql_suser_sid", SqlType::VarBinary(Some(85)), true),
         ("CONNECTIONPROPERTY", 0, false, "tsql_connectionproperty", SqlType::NVarChar(Some(128)), true),
-        ("SESSIONPROPERTY", 0, false, "tsql_sessionproperty", SqlType::Int, true),
+        ("SESSIONPROPERTY", 0, false, "tsql_sessionproperty", SqlType::SqlVariant, true),
         ("FULLTEXTSERVICEPROPERTY", 0, false, "tsql_fulltextserviceproperty", SqlType::Int, true),
         ("CURRENT_REQUEST_ID", 0, true, "tsql_current_request_id()", SqlType::SmallInt, false),
         ("CURRENT_TRANSACTION_ID", 0, true, "tsql_current_transaction_id()", SqlType::BigInt, false),
@@ -2768,7 +2770,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("UNICODE", 0, false, "tsql_unicode", SqlType::Int, true),
         ("CHAR", 0, false, "tsql_char", SqlType::Char(1), true),
         ("NCHAR", 0, false, "tsql_nchar", SqlType::NChar(1), true),
-        ("CHANGE_TRACKING_CURRENT_VERSION", 0, true, "(SELECT CASE WHEN enabled = 1 THEN current_version ELSE NULL END FROM __sys_ct_state WHERE id = 1)", SqlType::BigInt, true),
+        ("CHANGE_TRACKING_CURRENT_VERSION", 0, true, pockettsql_catalog::change_tracking::VISIBLE_VERSION, SqlType::BigInt, true),
         ("FN_CDC_GET_MAX_LSN", 0, true, "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))", SqlType::Binary(10), false),
         ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
@@ -2784,6 +2786,7 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("ISJSON", 0, false, "tsql_isjson", SqlType::Int, true),
         ("EOMONTH", 0, false, "tsql_eomonth", SqlType::Date, true),
         ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::SqlVariant, true),
+        ("DATABASEPROPERTY", 0, false, "tsql_databaseproperty", SqlType::Int, true),
         ("DATABASEPROPERTYEX", 0, false, "tsql_databasepropertyex", SqlType::SqlVariant, true),
         ("HOST_ID", 0, true, "tsql_host_id()", SqlType::Char(10), false),
         ("MAX_CONNECTIONS", 0, true, "32767", SqlType::Int, false),

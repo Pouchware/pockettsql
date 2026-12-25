@@ -2249,3 +2249,59 @@ fn an_aggregate_in_a_subquery_groups_the_query_that_has_its_columns() {
     }
     assert_eq!(run(&mut s, "SELECT 1+(SELECT MAX(t.id)) q FROM t"), "4");
 }
+
+#[test]
+fn zeros_at_the_end_do_not_make_a_binary_value_different() {
+    let mut s = session();
+    run(&mut s, "CREATE TABLE b(i int,v varbinary(8),m varbinary(max),f binary(4))
+        INSERT b VALUES(1,0x01,0x01,0x01),(2,0x0100,0x0100,0x0100),(3,0x010000,0x010000,0x010001),(4,0x,0x,0x),(5,0x00,0x00,0x00),(6,0x0000,0x0000,0x0000),(7,NULL,NULL,NULL),(8,0x02,0x02,0x02)");
+    for (c, groups, common, rest, ranks) in [
+        ("v", 4, 1, 3, "5;5;5;2;2;2;1;8"),
+        ("m", 4, 1, 3, "5;5;5;2;2;2;1;8"),
+        ("f", 5, 0, 4, "5;5;7;2;2;2;1;8"),
+    ] {
+        for (sql, count) in [
+            (format!("SELECT DISTINCT {c} FROM b"), groups),
+            (format!("SELECT DISTINCT {c},1 x FROM b"), groups),
+            (format!("SELECT DISTINCT TOP 100 {c} FROM b ORDER BY {c}"), groups),
+            (format!("SELECT {c} FROM b UNION SELECT {c} FROM b"), groups),
+            (format!("SELECT {c} FROM b GROUP BY {c}"), groups),
+            (format!("SELECT {c} FROM b WHERE i<3 INTERSECT SELECT {c} FROM b WHERE i>2"), common),
+            (format!("SELECT {c} FROM b EXCEPT SELECT {c} FROM b WHERE i=1"), rest),
+        ] {
+            assert_eq!(run(&mut s, &format!("SELECT COUNT(*) FROM ({sql}) d")), count.to_string(), "{sql}");
+        }
+        assert_eq!(run(&mut s, &format!("SELECT RANK() OVER(ORDER BY {c}) FROM b ORDER BY i")), ranks);
+    }
+    assert_eq!(run(&mut s, "SELECT x.i,y.i FROM b x JOIN b y ON x.v=y.v WHERE x.i<3 ORDER BY 1,2"), "1 1;1 2;1 3;2 1;2 2;2 3");
+    assert_eq!(run(&mut s, "SELECT i FROM b WHERE v IS NOT DISTINCT FROM 0x01 ORDER BY i"), "1;2;3");
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM (SELECT 0x01 a UNION SELECT 0x0100 UNION SELECT 0x02) d"), "2");
+}
+
+#[test]
+fn a_unique_key_ignores_zeros_at_the_end_of_a_binary_value() {
+    let mut s = session();
+    for (name, make) in [("#t", "CREATE TABLE #t("), ("dbo.t", "CREATE TABLE dbo.t("), ("@t", "DECLARE @t TABLE(")] {
+        for (key, error) in [
+            ("v varbinary(8) PRIMARY KEY)", 2627), ("v varbinary(8) UNIQUE)", 2627),
+            ("v varbinary(8),INDEX ix UNIQUE(v))", 2601), ("v binary(4) PRIMARY KEY)", 2627),
+        ] {
+            let drop = if name == "@t" { String::new() } else { format!(" DROP TABLE {name}") };
+            assert_eq!(run(&mut s, &format!("{make}{key} INSERT {name} VALUES(0x01) BEGIN TRY INSERT {name} VALUES(0x0100) END TRY
+                BEGIN CATCH SELECT ERROR_NUMBER() END CATCH INSERT {name} VALUES(0x02) SELECT COUNT(*) FROM {name}{drop}")),
+                format!("{error};2"), "{make}{key}");
+        }
+    }
+    run(&mut s, "CREATE TABLE q(v varbinary(8) NOT NULL,k int) INSERT q VALUES(0x01,1),(0x0100,2),(0x02,3)");
+    assert_eq!(run(&mut s, "CREATE UNIQUE INDEX uq ON q(v)"), "E1505.1");
+    assert_eq!(run(&mut s, "CREATE UNIQUE INDEX uq ON q(v) WHERE k>1"), "");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0x0200,5)"), "E2601.1");
+    assert_eq!(run(&mut s, "INSERT q VALUES(0x0200,0)"), "");
+    run(&mut s, "DROP INDEX uq ON q DELETE q WHERE k IN(0,2)");
+    assert_eq!(run(&mut s, "ALTER TABLE q ADD CONSTRAINT pq PRIMARY KEY(v)"), "");
+    assert_eq!(run(&mut s, "UPDATE q SET v=v+0x00 SELECT v,k FROM q ORDER BY k"), "0x0100 1;0x0200 3");
+    assert_eq!(run(&mut s, "UPDATE q SET v=0x07"), "E2627.1");
+    run(&mut s, "CREATE TABLE g(v varbinary(8)) CREATE UNIQUE INDEX ug ON g(v) WITH(IGNORE_DUP_KEY=ON)");
+    assert_eq!(run(&mut s, "INSERT g VALUES(0x01),(0x0100),(0x02) SELECT COUNT(*) FROM g"), "2");
+    assert_eq!(run(&mut s, "INSERT g VALUES(0x0200),(0x03) SELECT COUNT(*) FROM g"), "3");
+}

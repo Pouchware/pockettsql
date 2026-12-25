@@ -22,6 +22,93 @@ pub(crate) struct WriteOrder {
     row_key: Option<String>,
 }
 
+/// The tables that record the old rows of a table see a parked row twice: with
+/// its real values, and then with the values in between.
+#[derive(Default)]
+pub(crate) struct Parking {
+    /// The new row keys of the parked rows.
+    pub moved: HashMap<i64, i64>,
+    columns: Vec<String>,
+    row_key: Option<String>,
+    /// The last change of change tracking before the rows were parked.
+    changes: i64,
+    tracked: Vec<String>,
+    /// The history table, and its last row before the rows were parked.
+    history: Option<(String, i64)>,
+    /// The tables of change data capture with their last rows before and after.
+    captures: Vec<(String, i64, i64)>,
+}
+
+fn last_row(conn: &Connection, table: &str) -> Result<i64, SqlError> {
+    conn.query_row(&format!("SELECT COALESCE(MAX(rowid), 0) FROM {}", sqlite_ident(table)), [], |r| r.get(0))
+        .map_err(|e| SqlError::internal(e.to_string()))
+}
+
+impl Parking {
+    fn before(conn: &Connection, table: &TableMeta) -> Result<Self, SqlError> {
+        let mut parking = Self { changes: pockettsql_catalog::change_tracking::last_change(conn)?, ..Self::default() };
+        if table.object_id <= 0 || table.physical_name.contains('.') {
+            return Ok(parking);
+        }
+        if let Some(link) = pockettsql_catalog::find_temporal_meta(conn, table.object_id)?.filter(|link| link.enabled) {
+            let last = last_row(conn, &link.history_physical_name)?;
+            parking.history = Some((link.history_physical_name, last));
+        }
+        let captures: Vec<String> = conn.prepare("SELECT ct_table_phys FROM main.__sys_cdc_tables WHERE source_object_id = ?1")
+            .and_then(|mut stmt| stmt.query_map([table.object_id], |r| r.get(0))?.collect())
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        for name in captures {
+            let last = last_row(conn, &name)?;
+            parking.captures.push((name, last, last));
+        }
+        Ok(parking)
+    }
+
+    fn after(&mut self, conn: &Connection, table: &TableMeta) -> Result<(), SqlError> {
+        self.tracked = pockettsql_catalog::change_tracking::take_new_keys(conn, table.object_id, self.changes)?;
+        for (name, _, last) in &mut self.captures {
+            *last = last_row(conn, name)?;
+        }
+        Ok(())
+    }
+
+    /// The parked rows have their final values. Forget the values in between.
+    pub(crate) fn finish(&self, conn: &Connection, table: &TableMeta) -> Result<(), SqlError> {
+        if self.columns.is_empty() && self.row_key.is_none() {
+            return Ok(());
+        }
+        let fail = |e: rusqlite::Error| SqlError::internal(e.to_string());
+        pockettsql_catalog::change_tracking::forget_keys(conn, table.object_id, self.changes, &self.tracked)?;
+        let mut parked: Vec<String> = self.columns.iter().map(|name| {
+            let name = sqlite_ident(name);
+            format!("(typeof(r.{name}) = 'blob' AND substr(r.{name}, 1, 13) = CAST('__pql_parked_' AS BLOB))")
+        }).collect();
+        if let Some(name) = &self.row_key {
+            let places = self.moved.values().map(i64::to_string).collect::<Vec<_>>().join(", ");
+            parked.push(format!("r.{} IN ({places})", sqlite_ident(name)));
+        }
+        let parked = parked.join(" OR ");
+        if let Some((name, last)) = &self.history {
+            conn.execute(&format!("DELETE FROM {} AS r WHERE rowid > ?1 AND ({parked})", sqlite_ident(name)), [last]).map_err(fail)?;
+        }
+        for (name, first, last) in &self.captures {
+            let target = sqlite_ident(name);
+            let list = conn.prepare("SELECT name FROM pragma_table_info(?1) WHERE name NOT GLOB '__$*'")
+                .and_then(|mut stmt| stmt.query_map([name], |r| Ok(sqlite_ident(&r.get::<_, String>(0)?)))?.collect::<Result<Vec<_>, _>>())
+                .map_err(fail)?.join(", ");
+            let same = self.columns.iter().chain(&self.row_key)
+                .map(|name| format!("p.{0} IS r.{0}", sqlite_ident(name))).collect::<Vec<_>>().join(" AND ");
+            // The row before the parked values has the real ones.
+            conn.execute(&format!(
+                "UPDATE {target} AS r SET ({list}) = (SELECT {list} FROM {target} o WHERE o.rowid =
+                    (SELECT p.rowid - 1 FROM {target} p WHERE p.rowid > ?1 AND p.rowid <= ?2 AND p.\"__$operation\" = 4 AND {same}))
+                 WHERE rowid > ?2 AND \"__$operation\" = 3 AND ({parked})"), [first, last]).map_err(fail)?;
+            conn.execute(&format!("DELETE FROM {target} WHERE rowid > ?1 AND rowid <= ?2"), [first, last]).map_err(fail)?;
+        }
+        Ok(())
+    }
+}
+
 fn storage_name(table: &TableMeta) -> (&str, &str) {
     table.physical_name.split_once('.').unwrap_or((if table.object_id < 0 { "temp" } else { "main" }, &table.physical_name))
 }
@@ -32,10 +119,9 @@ pub(crate) fn is_repeated_key(error: &SqlError) -> bool {
 
 impl Session {
     /// `temp.<capture>(rid, c0, ...)` has the new values of `columns`. None
-    /// means that another order cannot help. Without `park` a row cannot have a
-    /// value in between.
+    /// means that another order cannot help.
     pub(crate) fn unique_write_order(
-        &self, table: &TableMeta, columns: &[String], capture: &str, park: bool,
+        &self, table: &TableMeta, columns: &[String], capture: &str,
     ) -> Result<Option<WriteOrder>, SqlError> {
         let fail = |e| self.map_sqlite_err(e);
         let (schema, name) = storage_name(table);
@@ -86,12 +172,10 @@ impl Session {
         let (rows, parked) = free_first(&all, &waits);
         let order = WriteOrder { rows, parked, columns: parkable, row_key: row_key.filter(|name| changed(name).is_some()) };
         if !order.parked.is_empty() {
-            if !park {
-                return Ok(None);
-            }
-            // A trigger of the storage would record the value in between.
+            // A trigger of a referencing table would see the value in between.
             let recorded: bool = self.conn.query_row(&format!(
-                "SELECT EXISTS(SELECT 1 FROM {}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
+                "SELECT EXISTS(SELECT 1 FROM {}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE AND name NOT GLOB '__pql_ct_*'
+                    AND name NOT GLOB '__temporal_a*' AND name NOT GLOB '__cdc_tr_a*'
                     AND sql LIKE '% UPDATE %' AND sql LIKE '%OLD.%')", sqlite_ident(schema)), [name], |r| r.get(0)).map_err(fail)?;
             if recorded {
                 return Ok(None);
@@ -145,13 +229,14 @@ impl Session {
             sqlite_table_ref(&table.physical_name), table.storage_rowid().ok()?), &format!("SELECT rid FROM temp.{capture}"))
     }
 
-    /// Free the keys of the parked rows. The result has their new row keys.
-    pub(crate) fn park_rows(&self, table: &TableMeta, order: &WriteOrder) -> Result<HashMap<i64, i64>, SqlError> {
-        let mut moved = HashMap::new();
+    /// Free the keys of the parked rows.
+    pub(crate) fn park_rows(&self, table: &TableMeta, order: &WriteOrder) -> Result<Parking, SqlError> {
         if order.parked.is_empty() {
-            return Ok(moved);
+            return Ok(Parking::default());
         }
         let fail = |e| self.map_sqlite_err(e);
+        let mut parking = Parking::before(&self.conn, table)?;
+        let moved = &mut parking.moved;
         let key = table.storage_rowid()?;
         let target = sqlite_table_ref(&table.physical_name);
         let mut sets: Vec<String> = order.columns.iter()
@@ -169,20 +254,24 @@ impl Session {
                     moved.insert(*row, free);
                 }
             }
-            Ok(moved)
+            Ok(())
         })();
         self.conn.pragma_update(None, "ignore_check_constraints", false).map_err(fail)?;
-        result
+        result?;
+        parking.columns.clone_from(&order.columns);
+        parking.row_key.clone_from(&order.row_key);
+        parking.after(&self.conn, table)?;
+        Ok(parking)
     }
 
     /// Write the rows of an UPDATE in an order that keeps the keys unique.
     pub(super) fn update_in_order(
-        &self, table: &TableMeta, columns: &[String], capture: &str, park: bool,
+        &self, table: &TableMeta, columns: &[String], capture: &str,
     ) -> Result<Option<Images>, SqlError> {
         let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let plain: Vec<String> = columns.iter()
             .map(|column| names.iter().find(|name| sqlite_ident(name) == *column).unwrap_or(column).clone()).collect();
-        let Some(order) = self.unique_write_order(table, &plain, capture, park)? else { return Ok(None) };
+        let Some(order) = self.unique_write_order(table, &plain, capture)? else { return Ok(None) };
         let fail = |e| self.map_sqlite_err(e);
         let key = table.storage_rowid()?;
         let target = sqlite_table_ref(&table.physical_name);
@@ -199,7 +288,7 @@ impl Session {
         let deleted = keys.iter().map(|row| image(*row)).collect::<Result<Vec<_>, _>>()?;
         self.defer_foreign_keys(true)?;
         let written = (|| {
-            let moved = self.park_rows(table, &order)?;
+            let parking = self.park_rows(table, &order)?;
             let sets = columns.iter().enumerate()
                 .map(|(i, column)| format!("{column} = (SELECT c{i} FROM temp.{capture} WHERE rid = ?1)")).collect::<Vec<_>>().join(", ");
             let sql = format!("UPDATE {target} SET {sets} WHERE {key} = ?2 RETURNING {key}");
@@ -207,7 +296,7 @@ impl Session {
             let mut places = HashMap::with_capacity(order.rows.len());
             for row in &order.rows {
                 self.check_attention()?;
-                let at = moved.get(row).unwrap_or(row);
+                let at = parking.moved.get(row).unwrap_or(row);
                 let mut rows = stmt.query([row, at]).map_err(fail)?;
                 let mut place: Option<Value> = None;
                 while let Some(found) = rows.next().map_err(|e| self.map_sqlite_err_for_write(e, &BoundWrite {
@@ -218,6 +307,7 @@ impl Session {
                 let Some(Value::Integer(place)) = place else { return Err(SqlError::internal("Missing row of an UPDATE.")) };
                 places.insert(*row, place);
             }
+            parking.finish(&self.conn, table)?;
             self.check_deferred_foreign_keys(true)?;
             Ok(places)
         })();

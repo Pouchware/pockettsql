@@ -53,6 +53,7 @@ mod inline_budget;
 mod shared_writer;
 mod cascades;
 mod catalog_scope;
+mod database_options;
 mod dml_triggers;
 mod btree_scan;
 mod fast_path;
@@ -91,7 +92,9 @@ mod insert_flow;
 mod cursors;
 mod udf_vm;
 mod unique_order;
+pub(crate) use unique_order::Parking;
 pub(crate) use unique_order::is_repeated_key;
+mod global_temp;
 mod function_tables;
 
 pub(crate) use stmt_dispatch::view_columns;
@@ -337,6 +340,8 @@ pub struct Session {
     dropped_temps: HashMap<String, TableMeta>,
     /// Declarations by physical name. ALTER TABLE builds new storage from them.
     temp_definitions: HashMap<String, temp_alter::TempDefinition>,
+    /// This transaction has dropped a global temporary table.
+    drops_globals: bool,
     retired_temp_storage: Vec<String>,
     initial_db: String,
     xact_abort: bool,
@@ -933,6 +938,7 @@ impl Session {
             batch_temp_mark: 0,
             dropped_temps: HashMap::new(),
             temp_definitions: HashMap::new(),
+            drops_globals: false,
             retired_temp_storage: Vec::new(),
             initial_db: canonical,
             xact_abort: false,
@@ -1803,7 +1809,7 @@ impl SessionVarsView for Session {
     }
 
     fn check_output_destination(&self, name: &ObjectName, target: &TableMeta, names: &[String]) -> Result<(), SqlError> {
-        if !name.table_name().starts_with("##")
+        if (!name.table_name().starts_with("##") || self.is_own_temp(name.table_name()))
             && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))
             && self.temp_tables.get(&name.table_name().name_key())
                 .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
@@ -1949,6 +1955,14 @@ impl SessionVarsView for Session {
                 obj_id.is_none_or(|f| *oid == f) && type_filter.is_none_or(|io| *is_io == io)
             })
             .count() as i32
+    }
+
+    fn temp_index_rows(&self) -> Vec<serde_json::Value> {
+        self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).flat_map(|(_, table)| self.index_rows(table)).collect()
+    }
+
+    fn is_dropped_global(&self, name: &str) -> bool {
+        Session::is_dropped_global(self, name)
     }
 
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
@@ -2170,6 +2184,7 @@ impl SessionVarsView for Session {
         if db.same_name(&self.current_db_cached) {
             return Ok(Some("main".to_string()));
         }
+        self.instance.require_online(db)?;
         self.attachment_epoch.set(self.attachment_epoch.get().wrapping_add(1));
         let db_key = db.to_ascii_lowercase();
         if let Some((a, _)) = self.attached_dbs.borrow().get(&db_key) {

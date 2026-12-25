@@ -173,25 +173,8 @@ pub(crate) fn install_schema(
     let mut master = engine.open_session("master", "sa")?;
     let db_b = bracket_ident(&db.name);
     master.execute_batch(&format!("CREATE DATABASE {db_b};"))?;
-    let compat = db.compatibility_level.clamp(100, 170);
-    // Use standard supported SQL Server compat levels cleanly
-    let compat_level = if compat >= 170 {
-        170
-    } else if compat >= 160 {
-        160
-    } else if compat >= 150 {
-        150
-    } else if compat >= 140 {
-        140
-    } else if compat >= 130 {
-        130
-    } else if compat >= 120 {
-        120
-    } else if compat >= 110 {
-        110
-    } else {
-        100
-    };
+    // A database of a later version gets the last level that this version has.
+    let compat_level = db.compatibility_level.clamp(100, engine.instance().last_compat_level()) / 10 * 10;
     master.execute_batch(&format!(
         "ALTER DATABASE {db_b} SET COMPATIBILITY_LEVEL = {compat_level};"
     ))?;
@@ -319,6 +302,16 @@ pub fn finalize_target_database(
     warnings: &mut Vec<MigrationWarning>,
     strict_modules: bool,
 ) -> Result<usize, SqlError> {
+    let level = first_rs(&sess.execute_batch("SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()")?)
+        .and_then(|rs| rs.rows.first()?.first()?.to_display_string().parse::<i32>().ok());
+    if let Some(level) = level.filter(|level| *level < db.compatibility_level) {
+        warnings.push(MigrationWarning {
+            category: "compatibility_level".to_string(),
+            object_name: db.name.clone(),
+            message: format!("The source has compatibility level {}. The highest level of this version is {level}.", db.compatibility_level),
+        });
+    }
+
     // 1. Align IDENTITY seeds
     for (ti, t) in db.tables.iter().enumerate() {
         if let Some(id_col) = t.columns.iter().find(|c| c.is_identity) {

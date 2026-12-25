@@ -4,10 +4,11 @@ use super::*;
 
 /// A source that gives the rows of `view` and those of the temporary tables,
 /// or `None` for a view that does not list tables.
-pub(super) fn with_temp_tables(view: &str, name: &str, columns: &[ColumnCatalogMeta], tables: &[TableMeta]) -> Option<String> {
+pub(super) fn with_temp_tables(view: &str, name: &str, columns: &[ColumnCatalogMeta], vars: &dyn SessionVarsView, tables: &[TableMeta]) -> Option<String> {
     let rows: Vec<serde_json::Value> = match name.to_ascii_lowercase().as_str() {
         "tables" | "objects" => tables.iter().map(table_row).collect(),
         "columns" => tables.iter().flat_map(|t| t.columns.iter().map(|c| column_row(t.object_id, c))).collect(),
+        "indexes" => vars.temp_index_rows(),
         _ => return None,
     };
     let values = columns.iter().map(|c| {
@@ -26,7 +27,7 @@ pub(super) fn with_temp_tables(view: &str, name: &str, columns: &[ColumnCatalogM
 
 fn table_row(table: &TableMeta) -> serde_json::Value {
     // The server fills the name up to 128 characters with a number at its end.
-    let name = format!("{:_<116.116}{:012X}", table.table_name, table.object_id.unsigned_abs());
+    let name = pockettsql_catalog::schema::temp_internal_name(&table.table_name, table.object_id);
     serde_json::json!({
         "name": name, "object_id": table.object_id, "schema_id": 1, "type": "U ", "type_desc": "USER_TABLE",
         "max_column_id_used": table.columns.len(), "uses_ansi_nulls": 1,

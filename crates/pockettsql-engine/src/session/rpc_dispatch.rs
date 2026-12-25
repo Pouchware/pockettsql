@@ -145,7 +145,7 @@ impl Session {
                     [proc] => proc.clone(),
                     [sch, proc] if sch == "SYS" || sch == "DBO" => proc.clone(),
                     [_db, sch, proc]
-                        if (sch == "SYS" || sch == "DBO")
+                        if (sch == "SYS" || sch == "DBO" || sch.is_empty())
                             && (proc.starts_with("SP_") || proc.starts_with("XP_")) =>
                     {
                         proc.clone()
@@ -674,13 +674,13 @@ impl Session {
                     self.run_sp_who2(&call.params, &mut outputs)?;
                 }
                 "SP_ADDEXTENDEDPROPERTY" | "DBO.SP_ADDEXTENDEDPROPERTY" | "SYS.SP_ADDEXTENDEDPROPERTY" => {
-                    self.run_sp_extendedproperty(&call.params, "ADD")?;
+                    self.run_sp_extendedproperty(&call.params, crate::sys_procs::extended_properties::Change::Add)?;
                 }
                 "SP_UPDATEEXTENDEDPROPERTY" | "DBO.SP_UPDATEEXTENDEDPROPERTY" | "SYS.SP_UPDATEEXTENDEDPROPERTY" => {
-                    self.run_sp_extendedproperty(&call.params, "UPDATE")?;
+                    self.run_sp_extendedproperty(&call.params, crate::sys_procs::extended_properties::Change::Update)?;
                 }
                 "SP_DROPEXTENDEDPROPERTY" | "DBO.SP_DROPEXTENDEDPROPERTY" | "SYS.SP_DROPEXTENDEDPROPERTY" => {
-                    self.run_sp_extendedproperty(&call.params, "DROP")?;
+                    self.run_sp_extendedproperty(&call.params, crate::sys_procs::extended_properties::Change::Drop)?;
                 }
                 "SP_REFRESHVIEW" | "DBO.SP_REFRESHVIEW" | "SYS.SP_REFRESHVIEW" => {
                     self.run_sp_refreshview(&call.params)?;
@@ -1012,6 +1012,7 @@ impl Session {
                 }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
+                    let schema_opt = schema_opt.filter(|schema| !schema.is_empty());
                     let schema = schema_opt.unwrap_or("dbo");
                     let mod_opt = self.find_module_cached(schema, proc_name, Some("P"))?.or_else(|| {
                         if schema_opt.is_none() {

@@ -14,7 +14,7 @@ pub(super) enum TypePlace {
 
 /// The type is known, but not with this size.
 pub(super) fn is_type_size_error(error: &SqlError) -> bool {
-    matches!(error.number, 131 | 183 | 192 | 291 | 1001 | 1002 | 2716 | 2717 | 2750)
+    matches!(error.number, 131 | 183 | 192 | 291 | 1001 | 1002 | 2716 | 2717 | 2724 | 2750)
 }
 
 #[derive(Default)]
@@ -136,6 +136,19 @@ impl Parser<'_> {
 
     pub(super) fn parse_bounded_len(&mut self, ty: &str, max: u64) -> Result<u16, SqlError> {
         let size = self.parse_type_size()?;
+        if self.check_tok(&TokenKind::Comma)
+            && let TypePlace::Column(name, _) | TypePlace::Variable(name, _) = &self.body.type_place
+        {
+            let name = name.clone();
+            self.advance();
+            let _ = self.parse_type_scale();
+            return Err(self.type_error(
+                2724,
+                16,
+                4,
+                format!("Parameter or variable '{name}' has an invalid data type."),
+            ));
+        }
         if size <= max {
             return Ok(size as u16);
         }

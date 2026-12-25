@@ -477,15 +477,15 @@ Differences that remain:
 - `sys.sequences` and `INFORMATION_SCHEMA.SEQUENCES` show bigint or text and not `sql_variant`.
 - An insert that fails while it converts a written value has not used the sequence of a default.
 - A default of a temporary table can use a sequence of the current database (208 on the server).
-- `EXEC` accepts `NEXT VALUE FOR` as an argument (102). The warning 11729 is missing.
+- `EXEC` rejects `NEXT VALUE FOR` as an argument with 102. The warning 11729 is missing.
 - `ROLLBACK` to a savepoint does not restore a changed definition.
 
 ### Text functions on char and nchar
 
 Measured on SQL Server 2022 and 2025. `RTRIM`, `LTRIM`, `TRIM`, `UPPER`, `LOWER` and `REVERSE` return
 varchar or nvarchar with the length of their input. Earlier versions kept char, so `SELECT ... INTO`
-stored the trailing spaces again, and gave `REVERSE` nvarchar(max). A set operation pads a value to
-the longer char. `COALESCE` of an nchar and a longer char does not pad yet.
+stored the trailing spaces again, and gave `REVERSE` nvarchar(max). A set operation and `COALESCE`
+pad a value to the longer fixed-length char/nchar.
 
 `HOST_NAME()`, `APP_NAME()` and `PROGRAM_NAME()` show the names that the client has sent. Earlier
 versions returned a constant.
@@ -5854,9 +5854,8 @@ several equal texts (`Open`, `open`) a group shows, the order of equal rows in
 `STRING_AGG`, and the last digit of a float.
 
 Known differences: a missing column in a CHECK constraint is caught as 207, not
-1750; two `PRIMARY KEY` clauses on one column are accepted; a column name in a
-default or a computed column gives 207 instead of 128 or 102; `varchar(5,2)` gives
-102 instead of 2724; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
+1750; a column name in a
+default or a computed column gives 207 instead of 128 or 102; `ALTER TABLE ... SWITCH` between unlike tables gives 4943
 instead of 4913; 8710 and 8711 also come where a WHERE clause that is never true lets
 the server drop the aggregate; a constant such as
 `CAST(7 AS tinyint)` never cuts a binary value; `<datetime> / 2` gives 257 and not
@@ -6271,8 +6270,9 @@ writes to a read-only database. The recorded answers are in
 
 - `ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT`: the server first
   reports error 319 for `WITH`. PocketTSQL reports only the next error, 156.
-- `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR`: the server reads `SELECT` as a
-  part of the name and gives 102. PocketTSQL starts a new statement there.
+- `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR` now requires a semicolon or batch
+  boundary after the transferred object name and reports 102 (only multi-error
+  recovery inside `TRY`/`CATCH` differs).
 - A database is one file of SQLite. `MODIFY FILEGROUP ... DEFAULT` on an empty
   filegroup, `REMOVE FILE` / `MODIFY FILE` for unknown logical file names, and
   `ADD FILE` without `FILENAME` report errors 5050, 5009, 5041 and 1036 as on

@@ -286,3 +286,45 @@ fn constant_in_list_decimal_preserves_not_null() {
     assert!(!rs.columns[0].nullable, "col 0 must be NOT NULL");
     assert!(!rs.columns[1].nullable, "col 1 (CASE WHEN 1 IN (1.0) THEN 1 ELSE n END) must be NOT NULL");
 }
+
+#[test]
+fn sql_server_2022_pass2_parity_rules() {
+    let engine = pockettsql_engine::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    // 1. TOP + OFFSET in same query -> 10741/15/2
+    let out = answer(&mut s, "SELECT TOP 1 1 ORDER BY 1 OFFSET 0 ROWS");
+    assert_eq!(out, vec!["ERR 10741/15/2 A TOP can not be used in the same query or sub-query as a OFFSET."]);
+    // 2. DATEDIFF / DATEDIFF_BIG iso_week & tzoffset -> 9806 state 1 (non-legacy) / state 2 (datetime)
+    let out = answer(&mut s, "SELECT DATEDIFF(iso_week, '2024-01-01', '2024-01-08')");
+    assert_eq!(out, vec!["ERR 9806/16/1 The datepart iso_week is not supported by date function datediff."]);
+    let out = answer(&mut s, "SELECT DATEDIFF(iso_week, CAST('2024-01-01' AS datetime), CAST('2024-01-08' AS datetime))");
+    assert_eq!(out, vec!["ERR 9806/16/2 The datepart iso_week is not supported by date function datediff."]);
+    // 3. sp_rename in doomed transaction -> 3930/16/1
+    let out = answer(&mut s, "SET XACT_ABORT ON; BEGIN TRAN; BEGIN TRY SELECT 1/0 END TRY BEGIN CATCH EXEC sp_rename 'nosuch', 'b' END CATCH; IF @@TRANCOUNT>0 ROLLBACK");
+    assert_eq!(out.last().map(String::as_str), Some("ERR 3930/16/1 The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction."));
+    s.execute_batch("IF @@TRANCOUNT>0 ROLLBACK; SET XACT_ABORT OFF").unwrap();
+    // 4. SET DATEFIRST "2" -> 2743/16/3
+    let out = answer(&mut s, "SET DATEFIRST \"2\"");
+    assert_eq!(out, vec!["ERR 2743/16/3 SET DATEFIRST option requires integer parameter."]);
+    // 5. EXEC rejects NEXT VALUE FOR as argument -> 102/15/1
+    let out = answer(&mut s, "EXEC sp_executesql N'SELECT 1', N'', NEXT VALUE FOR s");
+    assert_eq!(out, vec!["ERR 102/15/1 Incorrect syntax near 'NEXT'."]);
+    // 6. Duplicate PRIMARY KEY on one column -> 8148 + 8110
+    let out = answer(&mut s, "CREATE TABLE #pk2(a int PRIMARY KEY PRIMARY KEY)");
+    assert_eq!(out, vec![
+        "ERR 8148/16/1 More than one column PRIMARY KEY constraint specified for column 'a', table '#pk2'.",
+        "ERR 8110/16/1 Cannot add multiple PRIMARY KEY constraints to table '#pk2'.",
+    ]);
+    // 7. varchar(5,2) -> 2724/16/4
+    let out = answer(&mut s, "CREATE TABLE #vc2(a varchar(5,2))");
+    assert_eq!(out, vec!["ERR 2724/16/4 Parameter or variable 'a' has an invalid data type."]);
+    // 8. HAS_PERMS_BY_NAME with unknown permission -> NULL
+    let out = answer(&mut s, "SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'NOSUCH_PERM'), HAS_PERMS_BY_NAME(NULL, NULL, 'SELECT')");
+    assert_eq!(out, vec!["ROW NULL | 1", "DONE 1"]);
+    // 9. ROUND(-1e-5, -1, 1) -> positive 0
+    let out = answer(&mut s, "SELECT CAST(ROUND(-1e-5, -1, 1) AS varchar(30))");
+    assert_eq!(out, vec!["ROW 0", "DONE 1"]);
+    // 10. COALESCE(nchar(2), char(5)) pads to nchar(5) (DATALENGTH = 10, LEN(... + N'x') = 6)
+    let out = answer(&mut s, "SELECT DATALENGTH(COALESCE(CAST(N'a' AS nchar(2)), CAST('b' AS char(5)))), LEN(COALESCE(CAST(N'a' AS nchar(2)), CAST('b' AS char(5))) + N'x')");
+    assert_eq!(out, vec!["ROW 10 | 6", "DONE 1"]);
+}

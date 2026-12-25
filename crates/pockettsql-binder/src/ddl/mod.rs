@@ -187,6 +187,26 @@ fn primary_key(
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
 ) -> Result<(Vec<String>, Option<String>), SqlError> {
+    if let Some(col) = columns.iter().find(|c| c.duplicate_primary_key) {
+        return Err(
+            SqlError::new(
+                8148,
+                16,
+                1,
+                format!(
+                    "More than one column PRIMARY KEY constraint specified for column '{}', table '{}'.",
+                    col.name,
+                    table.display()
+                ),
+            )
+            .followed_by(SqlError::new(
+                8110,
+                16,
+                1,
+                format!("Cannot add multiple PRIMARY KEY constraints to table '{}'.", table.display()),
+            )),
+        );
+    }
     let mut keys = constraints.iter().filter_map(|c| match c {
         TableConstraint::PrimaryKey { columns, name, .. } => Some((columns.clone(), name.clone())),
         _ => None,

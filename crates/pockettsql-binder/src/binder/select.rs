@@ -425,7 +425,7 @@ fn lower_select(
     pockettsql_types::stack::check()?;
     let applied = ctx.applied.take();
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
-        return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
+        return Err(SqlError::new(10741, 15, 2, "A TOP can not be used in the same query or sub-query as a OFFSET."));
     }
     ctx.limit_recursion(stmt.max_recursion);
     // Before the binder gives an order to the aggregates that have none.

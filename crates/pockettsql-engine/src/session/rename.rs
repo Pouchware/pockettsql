@@ -60,6 +60,15 @@ impl Session {
         if class.as_deref() == Some("DATABASE") {
             return self.run_sp_renamedb(&params[..params.len().min(2)], outputs);
         }
+        if self.transaction.doomed() {
+            return Err(error(
+                3930,
+                16,
+                1,
+                Line(173, 173),
+                "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.".into(),
+            ));
+        }
         let name = pockettsql_parser::parse_object_name(&written).map_err(|_| error(15253, 11, 1, Line(117, 120),
             format!("Syntax error parsing SQL identifier '{written}'.")))?;
         let target = self.rename_target(&name, class.as_deref())?;

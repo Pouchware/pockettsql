@@ -2338,7 +2338,7 @@ fn lower_call_body(
                 };
                 BoundExpr {
                     sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
-                        SELECT CASE WHEN a2 IS NULL OR (a1 IS NULL) <> (a0 IS NULL)
+                        SELECT CASE WHEN a2 IS NULL OR NOT tsql_valid_permission(a2) OR (a1 IS NULL) <> (a0 IS NULL)
                         THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
                         WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
                         WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
@@ -2356,7 +2356,8 @@ fn lower_call_body(
                 let cur_idx = ctx.push_param(SqlValue::String(cur));
                 BoundExpr {
                     sql: format!(
-                        "(CASE WHEN EXISTS( \
+                        "(CASE WHEN ({perm_expr}) IS NULL OR NOT tsql_valid_permission({perm_expr}) THEN NULL \
+                          WHEN EXISTS( \
                            SELECT 1 FROM __sys_permissions p \
                            JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
                            WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
@@ -2901,7 +2902,7 @@ fn unsupported_datepart(function: &str, part: &str, ty: &SqlType) -> Option<(i32
     let name = function.to_ascii_lowercase();
     let state = match function {
         "DATEDIFF" | "DATEDIFF_BIG" if zone || part == "iso_week" => {
-            return Some((9806, if old { 2 } else { 0 }, format!("The datepart {part} is not supported by date function {name}.")));
+            return Some((9806, if old { 2 } else { 1 }, format!("The datepart {part} is not supported by date function {name}.")));
         }
         "DATEADD" => match ty {
             SqlType::Date | SqlType::Time(_) if foreign => 1,

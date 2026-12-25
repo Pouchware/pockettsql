@@ -2100,8 +2100,11 @@ impl Session {
             self.rowcount_limit = n;
         } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
             let df = if let Some(expr) = &opt.value_expr {
+                if matches!(expr, Expr::Null | Expr::Ident(_) | Expr::QuotedIdent(_)) {
+                    return Err(SqlError::new(2743, 16, 3, "SET DATEFIRST option requires integer parameter."));
+                }
                 let bound = self.bind_scalar_expression(expr)?;
-                if matches!(expr, Expr::Null) || !bound.columns.first().is_some_and(|column| column.sql_type.is_integer()) {
+                if !bound.columns.first().is_some_and(|column| column.sql_type.is_integer()) {
                     return Err(SqlError::new(2743, 16, 3, "SET DATEFIRST option requires integer parameter."));
                 }
                 let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;

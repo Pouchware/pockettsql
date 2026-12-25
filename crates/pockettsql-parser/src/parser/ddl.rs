@@ -1302,6 +1302,9 @@ impl<'a> Parser<'a> {
                         self.pos = saved;
                         break;
                     }
+                    if col.is_primary_key {
+                        col.duplicate_primary_key = true;
+                    }
                     col.is_primary_key = true;
                     col.pk_clustered = clustered;
                     col.pk_constraint_name = Some(cname);
@@ -1357,6 +1360,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 col.pk_clustered = clustered;
+                if col.is_primary_key {
+                    col.duplicate_primary_key = true;
+                }
                 col.is_primary_key = true;
                 let (ignore, space) = self.parse_index_constraint_tail()?;
                 col.ignore_dup_key |= ignore;

@@ -113,6 +113,10 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let object = self.parse_object_name()?;
+            if !self.is_eof() && !self.check_tok(&TokenKind::Semicolon) && !self.check_kw("GO") {
+                self.advance();
+                return Err(self.unexpected());
+            }
             return Ok(Stmt::AlterSchemaTransfer {
                 target_schema,
                 object,
@@ -1732,7 +1736,11 @@ impl<'a> Parser<'a> {
                 if self.eat_kw("NULL") {
                     return Ok(Expr::Null);
                 }
-                if is_reserved_word(&word) {
+                if is_reserved_word(&word)
+                    || (word.eq_ignore_ascii_case("NEXT")
+                        && self.check_kw_at(1, "VALUE")
+                        && self.check_kw_at(2, "FOR"))
+                {
                     return Err(self.unexpected());
                 }
                 self.advance();

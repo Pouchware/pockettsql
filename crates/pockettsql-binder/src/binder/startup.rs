@@ -14,7 +14,7 @@ use pockettsql_types::collation::Name;
 use super::grouping::{has_aggregate, parts};
 use super::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Startup {
     /// Above zero inside CASE and the like.
     pub(crate) lazy: u32,
@@ -39,6 +39,7 @@ pub(crate) struct Startup {
 
 /// A view or a derived table. If a query fixes every column of one of the
 /// keys, it finds one row.
+#[derive(Clone)]
 struct Derived {
     name: String,
     columns: Vec<String>,
@@ -46,6 +47,7 @@ struct Derived {
 }
 
 /// The positions of the constants when the binding of a query started.
+#[derive(Clone)]
 pub(super) struct Mark {
     unread: bool,
     found: usize,

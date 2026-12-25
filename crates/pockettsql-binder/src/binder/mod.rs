@@ -350,6 +350,7 @@ pub fn lower_in(
     result
 }
 
+#[derive(Clone)]
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,

@@ -493,9 +493,15 @@ fn lower_call_body(
             // A query cannot stand in these places, but the call of a function can.
             let single = ctx.declares || ctx.grouping.is_some() || matches!(ctx.clause, Clause::GroupBy | Clause::Aggregate);
             if let Some(value) = extract_scalar_udf_return(body, &mut subst, &mut types).filter(|value| !(single && value.has_query())) {
-                ctx.drop_params(first);
                 let result = Expr::Cast { expr: Box::new(value), sql_type: returned, is_try: false };
-                return Ok(BoundExpr { nullable: true, ..lower_expr(&result, ctx, scope)? });
+                let before = ctx.clone();
+                ctx.drop_params(first);
+                match lower_expr(&result, ctx, scope) {
+                    // The body names an object that does not exist. That is an
+                    // error only when the function runs, so call it.
+                    Err(e) if matches!(e.number, 208 | 4121) => *ctx = before,
+                    result => return Ok(BoundExpr { nullable: true, ..result? }),
+                }
             }
         }
         module.require_local(name)?;

@@ -1091,6 +1091,7 @@ fn expr_has_grouping(e: &Expr) -> bool {
 ///
 /// A key that other keys compute is not read from the group: `a + 1` is NULL
 /// where `a` is left out, and has its value where only `a` is a key.
+#[derive(Clone)]
 pub(crate) struct Grouping {
     keys: Vec<(Expr, bool)>,
     computed: Vec<bool>,

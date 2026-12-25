@@ -6072,9 +6072,11 @@ Measured on SQL Server 2022 (set q128).
   reports either 515 or 547 on the server. The same rows give another error if
   only ON or WHEN NOT MATCHED BY SOURCE changes, so this depends on the plan.
   PocketTSQL reports 515. In both cases nothing is stored.
-- A scalar function that reads a function or view that does not exist: the
-  server reports 208, and can still send the rows of the query. PocketTSQL
-  sends the error only, and none if the function is never called.
+- A scalar function whose body names an object that does not exist: a view or
+  function that calls it can be created, and the error (208 or 4121) comes when
+  the function runs (set q130). The server can also send this error while it
+  prepares the query and still send the rows. PocketTSQL sends no error if the
+  function never runs, and only the error if it does.
 - A group of texts that differ only in case shows one of them. Which one can
   change from run to run in PocketTSQL, and SQL Server does not define it.
 

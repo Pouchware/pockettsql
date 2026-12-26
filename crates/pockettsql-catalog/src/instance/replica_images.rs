@@ -166,8 +166,7 @@ impl Instance {
                 ));
             }
         }
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S%.3f")
@@ -232,6 +231,7 @@ impl Instance {
                 self.mem_anchors.lock().remove(&old);
             }
             self.initialized_dbs.lock().remove(key);
+            self.synced_servers_dbs.lock().remove(key);
             self.db_catalog_caches.write().remove(key);
             self.sequences.forget_database(key);
             self.log_backup_watermarks.write().remove(key);

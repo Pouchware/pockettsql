@@ -88,14 +88,35 @@ pub(super) fn lower(
     }
     // The answer belongs to the session and the catalog of this moment.
     ctx.has_volatile_sysvar = true;
+    let query = match name {
+        "DM_DB_STATS_PROPERTIES" => {
+            let stats_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_stats",
+                None,
+            )?;
+            function.query.replace("__view_sys_stats", &stats_src)
+        }
+        "DM_SQL_REFERENCING_ENTITIES" => {
+            let deps_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_sql_expression_dependencies",
+                None,
+            )?;
+            function
+                .query
+                .replace("__view_sys_sql_expression_dependencies", &deps_src)
+        }
+        _ => function.query.to_string(),
+    };
     let mut values = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
         values.push(format!("({}) AS a{}", lower_expr(arg, ctx, outer_scope)?.sql, i + 1));
     }
     let names = function.columns.iter().map(|(name, ..)| *name).collect::<Vec<_>>().join(", ");
     let sql = format!(
-        "WITH a AS MATERIALIZED (SELECT {}), found({names}) AS ({}) SELECT * FROM found",
-        values.join(", "), function.query,
+        "WITH a AS MATERIALIZED (SELECT {}), found({names}) AS ({query}) SELECT * FROM found",
+        values.join(", "),
     );
     let columns = function.columns.iter().map(|(name, ty, nullable)| ((*name).to_owned(), ty.clone(), *nullable)).collect();
     Ok(Some((sql, columns)))

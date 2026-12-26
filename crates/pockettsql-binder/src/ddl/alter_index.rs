@@ -1265,9 +1265,14 @@ pub fn execute_create_statistics(
     let tbl = table.table_name();
     let meta = find_table(conn, schema, tbl)?.ok_or_else(|| SqlError::missing_ddl_target(&table.display(), 12))?;
 
+    let stats_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+        conn,
+        "__view_sys_stats",
+        None,
+    )?;
     let dup: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM __view_sys_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            &format!("SELECT COUNT(*) FROM {stats_src} WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS"),
             params![meta.object_id, name],
             |r| r.get(0),
         )

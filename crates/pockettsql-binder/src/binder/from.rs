@@ -722,6 +722,11 @@ fn lower_fn_listextendedproperty_inner(
         return Err(SqlError::new(8144, 16, 3, "Procedure or function fn_listextendedproperty has too many arguments specified."));
     }
     let values = args.iter().map(|arg| lower_expr(arg, ctx, outer_scope).map(|arg| arg.sql)).collect::<Result<Vec<_>, _>>()?;
+    let ext_props_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+        ctx.conn,
+        "__view_sys_extended_properties",
+        None,
+    )?;
     // The last level that has a type can leave its name open.
     let sql = format!(
         "SELECT COALESCE(t.level2type, t.level1type, t.level0type) AS \"objtype\", \
@@ -729,7 +734,7 @@ fn lower_fn_listextendedproperty_inner(
                 p.name AS \"name\", p.value AS \"value\" \
          FROM (SELECT ({}) AS name, upper({}) AS t0, ({}) AS n0, upper({}) AS t1, ({}) AS n1, upper({}) AS t2, ({}) AS n2) a \
          JOIN __pql_property_targets t ON t.level0type IS a.t0 AND t.level1type IS a.t1 AND t.level2type IS a.t2 \
-         JOIN __view_sys_extended_properties p ON p.class = t.class AND p.major_id = t.major_id AND p.minor_id = t.minor_id \
+         JOIN {ext_props_src} p ON p.class = t.class AND p.major_id = t.major_id AND p.minor_id = t.minor_id \
          WHERE (a.name IS NULL OR p.name = a.name COLLATE SQL_Latin1_General_CP1_CI_AS) \
            AND (t.level0name IS a.n0 COLLATE SQL_Latin1_General_CP1_CI_AS OR a.n0 IS NULL AND a.t1 IS NULL) \
            AND (t.level1name IS a.n1 COLLATE SQL_Latin1_General_CP1_CI_AS OR a.n1 IS NULL AND a.t2 IS NULL) \
@@ -1284,12 +1289,16 @@ fn lower_table_source(
                 if old && view_obj.schema_name().is_none()
                     && let Some((view_name, cols)) = resolve_system_view("sys", tbl)
                 {
+                    let view_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                        ctx.conn,
+                        view_name,
+                        None,
+                    )?;
                     let qual = alias
                         .clone()
                         .unwrap_or_else(|| name.table_name().to_string());
                     let sql = format!(
-                        "{} AS {}",
-                        sqlite_ident(view_name),
+                        "{view_src} AS {}",
                         sqlite_ident(&qual)
                     );
                     let scope = cols

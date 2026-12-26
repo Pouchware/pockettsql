@@ -286,6 +286,18 @@ pub fn register_null_notice(conn: &Connection, seen: Arc<std::sync::atomic::Atom
     })
 }
 
+/// Register only T-SQL collations (no UDFs or virtual tables) for lightweight
+/// internal connections (e.g. `master` catalog queries).
+pub fn register_collations_only(conn: &Connection) -> rusqlite::Result<()> {
+    for &(name, compare) in KEY_COLLATIONS {
+        conn.create_collation(name, compare)?;
+    }
+    let rules = pockettsql_types::Collation::default();
+    conn.create_collation("DATABASE_DEFAULT", move |a, b| rules.compare(a, b))?;
+    conn.collation_needed(needed_collation)?;
+    Ok(())
+}
+
 pub fn register_sqlite_extensions(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
@@ -306,12 +318,7 @@ pub fn register_sqlite_extensions(
         Ok(0)
     })?;
     // 1. Collations
-    for &(name, compare) in KEY_COLLATIONS {
-        conn.create_collation(name, compare)?;
-    }
-    let rules = pockettsql_types::Collation::default();
-    conn.create_collation("DATABASE_DEFAULT", move |a, b| rules.compare(a, b))?;
-    conn.collation_needed(needed_collation)?;
+    register_collations_only(conn)?;
 
     datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
     string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;

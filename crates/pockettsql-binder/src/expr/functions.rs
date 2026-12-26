@@ -1179,9 +1179,14 @@ fn lower_builtin_call(
         "STATS_DATE" => {
             let oid = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let sid = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("NULL");
+            let stats_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_stats",
+                None,
+            )?;
             BoundExpr {
                 sql: format!(
-                    "(CASE WHEN EXISTS (SELECT 1 FROM __view_sys_stats vs WHERE vs.object_id = ({oid}) AND vs.stats_id = ({sid})) \
+                    "(CASE WHEN EXISTS (SELECT 1 FROM {stats_src} vs WHERE vs.object_id = ({oid}) AND vs.stats_id = ({sid})) \
                      THEN COALESCE((SELECT updated_at FROM __sys_table_stats ts WHERE ts.object_id = ({oid}) LIMIT 1), \
                                    (SELECT modify_date FROM __sys_tables t WHERE t.object_id = ({oid}) LIMIT 1)) \
                      ELSE NULL END)"
@@ -1225,15 +1230,29 @@ fn lower_builtin_call(
             let tmpl_expr = match arg_types.first() {
                 Some(
                     SqlType::Int | SqlType::BigInt | SqlType::SmallInt | SqlType::TinyInt,
-                ) => format!(
-                    "(SELECT text FROM __view_sys_messages WHERE message_id = ({}) LIMIT 1)",
-                    arg_sqls[0]
-                ),
+                ) => {
+                    let msg_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                        ctx.conn,
+                        "__view_sys_messages",
+                        None,
+                    )?;
+                    format!(
+                        "(SELECT text FROM {msg_src} WHERE message_id = ({}) LIMIT 1)",
+                        arg_sqls[0]
+                    )
+                }
                 Some(t) if t.is_string() => arg_sqls[0].clone(),
-                _ => format!(
-                    "(SELECT CASE WHEN typeof(__v) IN ('integer','real') THEN (SELECT text FROM __view_sys_messages WHERE message_id = CAST(__v AS INTEGER) LIMIT 1) ELSE __v END FROM (SELECT ({}) AS __v))",
-                    arg_sqls[0]
-                ),
+                _ => {
+                    let msg_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                        ctx.conn,
+                        "__view_sys_messages",
+                        None,
+                    )?;
+                    format!(
+                        "(SELECT CASE WHEN typeof(__v) IN ('integer','real') THEN (SELECT text FROM {msg_src} WHERE message_id = CAST(__v AS INTEGER) LIMIT 1) ELSE __v END FROM (SELECT ({}) AS __v))",
+                        arg_sqls[0]
+                    )
+                }
             };
             let mut kinds = String::with_capacity(arg_types.len());
             for (i, (ty, arg)) in arg_types.iter().zip(args).enumerate().skip(1) {
@@ -1282,14 +1301,21 @@ fn lower_builtin_call(
                 nullable: true,
             }
         }
-        "COL_NAME" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!(
-                "(SELECT name FROM __view_sys_all_columns WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
-                arg_sqls[0], arg_sqls[1]
-            ),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
+        "COL_NAME" if arg_sqls.len() >= 2 => {
+            let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_all_columns",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(SELECT name FROM {cols_src} WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
+                    arg_sqls[0], arg_sqls[1]
+                ),
+                sql_type: SqlType::NVarChar(Some(128)),
+                nullable: true,
+            }
+        }
         "APPLOCK_MODE" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
                 "tsql_applock_mode({}, {}, {}, {})",
@@ -1840,17 +1866,24 @@ fn lower_builtin_call(
             sql_type: SqlType::NVarChar(Some(256)),
             nullable: true,
         },
-        "LOGINPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!(
-                "(CASE WHEN (({0}) IS NULL OR ({1}) IS NULL OR NOT (({0}) = tsql_suser_sname() COLLATE SQL_Latin1_General_CP1_CI_AS OR EXISTS(SELECT 1 FROM __view_sys_server_principals sp WHERE sp.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) OR EXISTS(SELECT 1 FROM __sys_principals p WHERE p.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS))) THEN NULL \
-                 WHEN UPPER(TRIM(({1}))) IN ('ISLOCKED', 'ISEXPIRED', 'ISMUSTCHANGE', 'BADPASSWORDCOUNT', 'HISTORYLENGTH', 'DAYSUNTILEXPIRATION') THEN 0 \
-                 WHEN UPPER(TRIM(({1}))) = 'PASSWORDLASTSETTIME' THEN tsql_getdate() \
-                 ELSE NULL END)",
-                arg_sqls[0], arg_sqls[1]
-            ),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
+        "LOGINPROPERTY" if arg_sqls.len() >= 2 => {
+            let sp_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_server_principals",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(CASE WHEN (({0}) IS NULL OR ({1}) IS NULL OR NOT (({0}) = tsql_suser_sname() COLLATE SQL_Latin1_General_CP1_CI_AS OR EXISTS(SELECT 1 FROM {sp_src} sp WHERE sp.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) OR EXISTS(SELECT 1 FROM __sys_principals p WHERE p.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS))) THEN NULL \
+                     WHEN UPPER(TRIM(({1}))) IN ('ISLOCKED', 'ISEXPIRED', 'ISMUSTCHANGE', 'BADPASSWORDCOUNT', 'HISTORYLENGTH', 'DAYSUNTILEXPIRATION') THEN 0 \
+                     WHEN UPPER(TRIM(({1}))) = 'PASSWORDLASTSETTIME' THEN tsql_getdate() \
+                     ELSE NULL END)",
+                    arg_sqls[0], arg_sqls[1]
+                ),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "CHECKSUM" | "BINARY_CHECKSUM" => {
             let binary = fn_upper == "BINARY_CHECKSUM";
             let star = args.iter().any(|a| matches!(a, FunctionArg::Star));
@@ -1923,22 +1956,36 @@ fn lower_builtin_call(
         }
         "TYPE_NAME" if !arg_sqls.is_empty() => super::object_names::type_name(&arg_sqls[0], ctx),
         "TYPE_ID" if !arg_sqls.is_empty() => super::object_names::type_id(&arg_sqls[0], ctx),
-        "FILE_NAME" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT name FROM __view_sys_database_files WHERE file_id = ({0}) LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
-        "FILE_IDEX" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT file_id FROM __view_sys_database_files WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
+        "FILE_NAME" if !arg_sqls.is_empty() => {
+            let files_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_database_files",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(SELECT name FROM {files_src} WHERE file_id = ({0}) LIMIT 1)",
+                    arg_sqls[0]
+                ),
+                sql_type: SqlType::NVarChar(Some(128)),
+                nullable: true,
+            }
+        }
+        "FILE_IDEX" if !arg_sqls.is_empty() => {
+            let files_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_database_files",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(SELECT file_id FROM {files_src} WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                    arg_sqls[0]
+                ),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "FILEPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!(
                 "(CASE WHEN ({0}) IS NULL THEN NULL ELSE CASE LOWER(TRIM(({1}))) WHEN 'isprimaryfile' THEN 1 WHEN 'islogfile' THEN 0 WHEN 'isreadonly' THEN 0 WHEN 'spaceused' THEN 128 ELSE 0 END END)",
@@ -1962,8 +2009,13 @@ fn lower_builtin_call(
         },
         "ROLE_ID" => {
             let sql = if let Some(arg) = arg_sqls.first() {
+                let dp_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                    ctx.conn,
+                    "__view_sys_database_principals",
+                    None,
+                )?;
                 format!(
-                    "(CASE LOWER(TRIM(({arg}))) WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 WHEN 'db_accessadmin' THEN 16385 WHEN 'db_securityadmin' THEN 16386 WHEN 'db_ddladmin' THEN 16387 WHEN 'db_backupoperator' THEN 16389 WHEN 'db_datareader' THEN 16390 WHEN 'db_datawriter' THEN 16391 WHEN 'db_denydatareader' THEN 16392 WHEN 'db_denydatawriter' THEN 16393 ELSE (SELECT principal_id FROM __view_sys_database_principals WHERE type = 'R' AND LOWER(name) = LOWER(TRIM(({arg}))) LIMIT 1) END)"
+                    "(CASE LOWER(TRIM(({arg}))) WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 WHEN 'db_accessadmin' THEN 16385 WHEN 'db_securityadmin' THEN 16386 WHEN 'db_ddladmin' THEN 16387 WHEN 'db_backupoperator' THEN 16389 WHEN 'db_datareader' THEN 16390 WHEN 'db_datawriter' THEN 16391 WHEN 'db_denydatareader' THEN 16392 WHEN 'db_denydatawriter' THEN 16393 ELSE (SELECT principal_id FROM {dp_src} WHERE type = 'R' AND LOWER(name) = LOWER(TRIM(({arg}))) LIMIT 1) END)"
                 )
             } else {
                 "0".into()
@@ -2047,14 +2099,21 @@ fn lower_builtin_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: false,
         },
-        "FILE_ID" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!(
-                "(SELECT file_id FROM __view_sys_database_files WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
-                arg_sqls[0]
-            ),
-            sql_type: SqlType::SmallInt,
-            nullable: true,
-        },
+        "FILE_ID" if !arg_sqls.is_empty() => {
+            let files_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_database_files",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(SELECT file_id FROM {files_src} WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                    arg_sqls[0]
+                ),
+                sql_type: SqlType::SmallInt,
+                nullable: true,
+            }
+        }
         "USER_SID" => BoundExpr {
             sql: "X'01'".into(),
             sql_type: SqlType::VarBinary(Some(85)),
@@ -2091,14 +2150,21 @@ fn lower_builtin_call(
             sql_type: SqlType::Int,
             nullable: true,
         },
-        "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
-            sql: format!(
-                "(SELECT CASE UPPER(({2})) WHEN 'COLUMNID' THEN c.column_id WHEN 'PRECISION' THEN CASE WHEN c.max_length = -1 THEN -1 WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 WHEN c.system_type_id IN (165, 167, 173, 175) THEN c.max_length ELSE c.precision END WHEN 'ISINDEXABLE' THEN c.max_length <> -1 AND c.system_type_id NOT IN (34, 35, 99, 241) WHEN 'USESANSITRIM' THEN CASE WHEN c.system_type_id IN (165, 167, 173, 175) AND c.max_length <> -1 THEN c.is_ansi_padded END WHEN 'ISIDNOTFORREPL' THEN 0 WHEN 'ISFULLTEXTINDEXED' THEN 0 WHEN 'FULLTEXTTYPECOLUMN' THEN 0 WHEN 'ISOUTPARAM' THEN 0 WHEN 'ISXMLINDEXABLE' THEN c.system_type_id = 241 WHEN 'STATISTICALSEMANTICS' THEN 0 WHEN 'ISCURSORTYPE' THEN 0 WHEN 'ISDETERMINISTIC' THEN CASE WHEN c.is_computed THEN (SELECT tsql_is_fixed(k.computed_definition) FROM __sys_columns k WHERE k.object_id = c.object_id AND k.column_id = c.column_id) END WHEN 'ISPRECISE' THEN CASE WHEN c.is_computed THEN c.system_type_id NOT IN (59, 62) END WHEN 'SYSTEMDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'USERDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'SCALE' THEN CASE WHEN c.system_type_id NOT IN (165, 167, 173, 175, 231, 239) THEN c.scale END WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.system_type_id NOT IN (34, 35, 99, 165, 167, 173, 175, 231, 239, 241) THEN NULL WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __view_sys_all_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
-                arg_sqls[0], arg_sqls[1], arg_sqls[2]
-            ),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
+        "COLUMNPROPERTY" if arg_sqls.len() >= 3 => {
+            let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                ctx.conn,
+                "__view_sys_all_columns",
+                None,
+            )?;
+            BoundExpr {
+                sql: format!(
+                    "(SELECT CASE UPPER(({2})) WHEN 'COLUMNID' THEN c.column_id WHEN 'PRECISION' THEN CASE WHEN c.max_length = -1 THEN -1 WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 WHEN c.system_type_id IN (165, 167, 173, 175) THEN c.max_length ELSE c.precision END WHEN 'ISINDEXABLE' THEN c.max_length <> -1 AND c.system_type_id NOT IN (34, 35, 99, 241) WHEN 'USESANSITRIM' THEN CASE WHEN c.system_type_id IN (165, 167, 173, 175) AND c.max_length <> -1 THEN c.is_ansi_padded END WHEN 'ISIDNOTFORREPL' THEN 0 WHEN 'ISFULLTEXTINDEXED' THEN 0 WHEN 'FULLTEXTTYPECOLUMN' THEN 0 WHEN 'ISOUTPARAM' THEN 0 WHEN 'ISXMLINDEXABLE' THEN c.system_type_id = 241 WHEN 'STATISTICALSEMANTICS' THEN 0 WHEN 'ISCURSORTYPE' THEN 0 WHEN 'ISDETERMINISTIC' THEN CASE WHEN c.is_computed THEN (SELECT tsql_is_fixed(k.computed_definition) FROM __sys_columns k WHERE k.object_id = c.object_id AND k.column_id = c.column_id) END WHEN 'ISPRECISE' THEN CASE WHEN c.is_computed THEN c.system_type_id NOT IN (59, 62) END WHEN 'SYSTEMDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'USERDATAACCESS' THEN CASE WHEN c.is_computed THEN 0 END WHEN 'SCALE' THEN CASE WHEN c.system_type_id NOT IN (165, 167, 173, 175, 231, 239) THEN c.scale END WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'ISHIDDEN' THEN c.is_hidden WHEN 'ISROWGUIDCOL' THEN c.is_rowguidcol WHEN 'ISSPARSE' THEN c.is_sparse WHEN 'GENERATEDALWAYSTYPE' THEN c.generated_always_type WHEN 'CHARMAXLEN' THEN CASE WHEN c.system_type_id NOT IN (34, 35, 99, 165, 167, 173, 175, 231, 239, 241) THEN NULL WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM {cols_src} c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                    arg_sqls[0], arg_sqls[1], arg_sqls[2]
+                ),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "FIRST_VALUE" if ignore_nulls => BoundExpr {
             sql: format!("tsql_first_non_null({})", arg_sqls.join(", ")),
             sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
@@ -2279,7 +2345,7 @@ fn lower_builtin_call(
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
             BoundExpr {
-                sql: super::object_names::object_property(id_e, prop_e, false),
+                sql: super::object_names::object_property(ctx.conn, id_e, prop_e, false),
                 sql_type: SqlType::Int,
                 nullable: true,
             }
@@ -2288,7 +2354,7 @@ fn lower_builtin_call(
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
             BoundExpr {
-                sql: super::object_names::object_property(id_e, prop_e, true),
+                sql: super::object_names::object_property(ctx.conn, id_e, prop_e, true),
                 sql_type: SqlType::SqlVariant,
                 nullable: true,
             }
@@ -2431,11 +2497,18 @@ fn lower_builtin_call(
                     _ => "NULL".into(),
                 };
                 let sub_check = match (sub_sec, sub_cls) {
-                    (Some(_), Some(_)) => format!(
-                        "WHEN a4 IS NOT NULL AND (UPPER(RTRIM(COALESCE(a1, ''))) <> 'OBJECT' OR UPPER(RTRIM(a4)) <> 'COLUMN') THEN NULL
-                         WHEN a4 IS NOT NULL AND a3 IS NULL THEN NULL
-                         WHEN a4 IS NOT NULL THEN EXISTS(SELECT 1 FROM __view_sys_all_columns __c WHERE __c.object_id = ({found}) AND __c.name = a3 COLLATE SQL_Latin1_General_CP1_CI_AS)"
-                    ),
+                    (Some(_), Some(_)) => {
+                        let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                            ctx.conn,
+                            "__view_sys_all_columns",
+                            None,
+                        )?;
+                        format!(
+                            "WHEN a4 IS NOT NULL AND (UPPER(RTRIM(COALESCE(a1, ''))) <> 'OBJECT' OR UPPER(RTRIM(a4)) <> 'COLUMN') THEN NULL
+                             WHEN a4 IS NOT NULL AND a3 IS NULL THEN NULL
+                             WHEN a4 IS NOT NULL THEN EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({found}) AND __c.name = a3 COLLATE SQL_Latin1_General_CP1_CI_AS)"
+                        )
+                    }
                     (Some(_), None) => "WHEN a3 IS NOT NULL THEN NULL".to_string(),
                     _ => String::new(),
                 };
@@ -2459,10 +2532,17 @@ fn lower_builtin_call(
                 };
                 let cur_idx = ctx.push_param(SqlValue::String(cur));
                 let sub_null = match (sub_sec, sub_cls) {
-                    (Some(s3), Some(s4)) => format!(
-                        "WHEN ({s4}) IS NOT NULL AND (UPPER(RTRIM(COALESCE(({cls_expr}), ''))) <> 'OBJECT' OR UPPER(RTRIM(({s4}))) <> 'COLUMN' OR ({s3}) IS NULL) THEN NULL
-                         WHEN ({s4}) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM __view_sys_all_columns __c WHERE __c.object_id = ({obj_lookup}) AND __c.name = ({s3}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 0"
-                    ),
+                    (Some(s3), Some(s4)) => {
+                        let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                            ctx.conn,
+                            "__view_sys_all_columns",
+                            None,
+                        )?;
+                        format!(
+                            "WHEN ({s4}) IS NOT NULL AND (UPPER(RTRIM(COALESCE(({cls_expr}), ''))) <> 'OBJECT' OR UPPER(RTRIM(({s4}))) <> 'COLUMN' OR ({s3}) IS NULL) THEN NULL
+                             WHEN ({s4}) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({obj_lookup}) AND __c.name = ({s3}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 0"
+                        )
+                    }
                     _ => String::new(),
                 };
                 BoundExpr {

@@ -88,8 +88,7 @@ impl Instance {
             return Ok(());
         }
         let canonical = self.resolve_database_name(name)?.ok_or_else(|| SqlError::database_not_found(name))?;
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let _guard = self.catalog_lock.lock();
         crate::schema::retry_locked(|| {
             let tx = rusqlite::Transaction::new_unchecked(&master, rusqlite::TransactionBehavior::Immediate).map_err(storage_error)?;

@@ -1623,22 +1623,32 @@ fn property(value: impl Property) -> Value {
 
 struct DatabaseRow { name: String, collation: Option<String> }
 
+fn inline_databases_view() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| {
+        crate::schema::inline_catalog_view_sql("__view_sys_databases", None)
+            .unwrap_or_else(|| "__view_sys_databases".to_string())
+    })
+}
+
 /// The database that the first argument of DATABASEPROPERTY names.
 fn database_row(ctx: &rusqlite::functions::Context<'_>) -> rusqlite::Result<Option<DatabaseRow>> {
     if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
         return Ok(None);
     }
     let name = value_ref_to_string(ctx.get_raw(0));
+    let view = inline_databases_view();
     // SAFETY: the borrowed connection stays inside this synchronous call.
     unsafe { ctx.get_connection()? }.query_row(
-        "SELECT name, collation_name FROM __view_sys_databases WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        &format!("SELECT name, collation_name FROM {view} WHERE name=?1 COLLATE SQL_Latin1_General_CP1_CI_AS"),
         [name.trim_end_matches(' ')], |r| Ok(DatabaseRow { name: r.get(0)?, collation: r.get(1)? })).optional()
 }
 
 fn database_column<T: rusqlite::types::FromSql>(ctx: &rusqlite::functions::Context<'_>, name: &str, column: &str) -> rusqlite::Result<T> {
+    let view = inline_databases_view();
     // SAFETY: the borrowed connection stays inside this synchronous call.
     unsafe { ctx.get_connection()? }.query_row(
-        &format!("SELECT {column} FROM __view_sys_databases WHERE name=?1"), [name], |r| r.get(0))
+        &format!("SELECT {column} FROM {view} WHERE name=?1"), [name], |r| r.get(0))
 }
 
 fn name_of_property(ctx: &rusqlite::functions::Context<'_>) -> String {

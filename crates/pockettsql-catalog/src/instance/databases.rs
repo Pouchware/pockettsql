@@ -19,8 +19,8 @@ impl Instance {
     /// Existing columns keep their collation.
     pub fn set_database_collation(&self, name: &str, collation: &'static CollationInfo) -> Result<(), SqlError> {
         let canonical = self.resolve_database_name(name)?.ok_or_else(|| SqlError::database_not_found(name))?;
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", Arc::clone(&rt))?;
+        let master = self.open_internal_master_db()?;
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(&canonical, "sa")));
         let _guard = self.catalog_lock.lock();
         let conn = self.open_raw_db(&canonical, rt)?;
         retry_locked(|| store_database_collation(&conn, collation.name))?;
@@ -28,6 +28,7 @@ impl Instance {
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
+        *self.databases_cache.write() = Some((ver, dbs));
         self.initialized_dbs.lock().insert("master".to_string(), ver);
         self.bump_db_schema_version(&canonical);
         Ok(())
@@ -56,8 +57,7 @@ impl Instance {
             return Err(SqlError::new(15048, 16, 1, format!(
                 "Valid values of the database compatibility level are {known}{} or {last}.", if last > 160 { "," } else { "" })));
         }
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let _guard = self.catalog_lock.lock();
         let updated = retry_locked(|| {
             master
@@ -73,6 +73,7 @@ impl Instance {
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
+        *self.databases_cache.write() = Some((ver, dbs));
         self.initialized_dbs.lock().insert("master".to_string(), ver);
         self.bump_db_schema_version(name);
         Ok(())
@@ -106,8 +107,7 @@ impl Instance {
     }
 
     pub fn create_database_with(&self, name: &str, collation: &str) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let _guard = self.catalog_lock.lock();
         let existing: Option<String> = retry_locked(|| {
             master
@@ -153,6 +153,7 @@ impl Instance {
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
+        *self.databases_cache.write() = Some((ver, dbs));
         let mut init_map = self.initialized_dbs.lock();
         init_map.insert(name.to_ascii_lowercase(), ver);
         init_map.insert("master".to_string(), ver);
@@ -172,8 +173,7 @@ impl Instance {
                 "Cannot drop the database '{name}' because it is a system database.")));
         }
         let _restore = self.exclude_restore()?;
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let key = name.to_ascii_lowercase();
         let mut phases = self.restoring_dbs.write();
         if self.has_database_users(&key) {
@@ -230,10 +230,12 @@ impl Instance {
         // Keep the epoch monotonic so shared plans cannot match a recreated database.
         self.storage_keys.write().remove(&key);
         self.initialized_dbs.lock().remove(&key);
+        self.synced_servers_dbs.lock().remove(&key);
         self.mem_anchors.lock().remove(&safe);
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
+        *self.databases_cache.write() = Some((ver, dbs));
         self.initialized_dbs.lock().insert("master".to_string(), ver);
         self.bump_db_schema_version(name);
         for file in files {
@@ -246,8 +248,7 @@ impl Instance {
     }
 
     pub fn set_database_owner(&self, db_name: &str, owner: &str) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let changed = retry_locked(|| {
             master
                 .execute(
@@ -278,8 +279,7 @@ impl Instance {
             return Err(SqlError::invalid_syntax("Invalid new database name."));
         }
         let _restore = self.exclude_restore()?;
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let exists_old: Option<String> = retry_locked(|| {
             master
             .query_row(
@@ -326,6 +326,7 @@ impl Instance {
         self.bump_db_schema_version(&old_key);
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&old_key);
+        self.synced_servers_dbs.lock().remove(&old_key);
 
         let mut keys = self.storage_keys.write();
         let storage = keys.get(&old_key).cloned().ok_or_else(|| SqlError::database_not_found(&canonical_old))?;
@@ -342,9 +343,10 @@ impl Instance {
         drop(keys);
         self.log_backup_watermarks.write().remove(&old_key);
         self.sequences.rename_database(&old_key, &new_key);
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = retry_locked(|| self.list_databases_from(&master))?;
         sync_databases_cache(&master, &dbs)?;
-        self.db_catalog_version.fetch_add(1, Ordering::Release);
+        *self.databases_cache.write() = Some((ver, dbs));
         self.snapshot_manager.retire_database(&old_key, Some(new_key.clone()));
         self.database_options.rename(&old_key, &new_key);
         self.bump_db_schema_version(new_name);
@@ -352,7 +354,7 @@ impl Instance {
     }
 
     /// Continue the counters of a database that this process has not opened.
-    fn load_sequences(&self, db: &str, conn: &Connection) -> Result<(), SqlError> {
+    pub(super) fn load_sequences(&self, db: &str, conn: &Connection) -> Result<(), SqlError> {
         let mut stmt = conn.prepare(
             "SELECT s.name, q.name, q.current_value, q.increment_by, q.min_value, q.max_value, q.is_cycling, q.has_started,
                 iif(q.is_cached, coalesce(q.cache_size, 50), 1)
@@ -394,10 +396,18 @@ impl Instance {
         }
         if prev.is_none() {
             if matches!(self.mode, StorageMode::Directory(_)) {
-                conn.execute_batch("PRAGMA journal_mode = WAL;")
-                    .map_err(storage_error)?;
+                let cur_mode: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .unwrap_or_default();
+                if !cur_mode.eq_ignore_ascii_case("wal") {
+                    conn.execute_batch("PRAGMA journal_mode = WAL;")
+                        .map_err(storage_error)?;
+                }
             }
             self.initialize_storage_catalog(canonical, conn)?;
+            if key == "msdb" {
+                initialize_msdb_agent_tables(conn)?;
+            }
         }
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)?;
@@ -487,7 +497,7 @@ impl Instance {
         let conn = self.open_raw_db(&canonical, runtime)?;
         self.ensure_db_initialized(&canonical, &conn)?;
         self.attach_existing_filegroups(&canonical, &conn)?;
-        let _ = self.sync_connection_servers_cache(&conn);
+        let _ = self.sync_connection_servers_cache_if_stale(&canonical, &conn);
         Ok((canonical, conn))
     }
 
@@ -499,6 +509,11 @@ impl Instance {
         self.linked_server_client.read().clone()
     }
 
+    fn invalidate_linked_servers_cache(&self) {
+        self.linked_servers_version.fetch_add(1, Ordering::AcqRel);
+        *self.linked_servers_cache.write() = None;
+    }
+
     pub fn add_linked_server(
         &self,
         name: &str,
@@ -507,8 +522,7 @@ impl Instance {
         data_source: &str,
         catalog: Option<&str>,
     ) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         retry_locked(|| {
             master
                 .execute(
@@ -517,6 +531,7 @@ impl Instance {
                 )
                 .map_err(storage_error)
         })?;
+        self.invalidate_linked_servers_cache();
         Ok(())
     }
 
@@ -526,8 +541,7 @@ impl Instance {
         rmt_user: Option<&str>,
         rmt_password: Option<&str>,
     ) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let changed = retry_locked(|| {
             master
                 .execute(
@@ -544,12 +558,12 @@ impl Instance {
                 format!("The server '{server_name}' does not exist."),
             ));
         }
+        self.invalidate_linked_servers_cache();
         Ok(())
     }
 
     pub fn drop_linked_server(&self, server_name: &str) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let changed = retry_locked(|| {
             master
                 .execute(
@@ -566,12 +580,12 @@ impl Instance {
                 format!("The server '{server_name}' does not exist."),
             ));
         }
+        self.invalidate_linked_servers_cache();
         Ok(())
     }
 
     pub fn drop_linked_server_login(&self, server_name: &str) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let changed = retry_locked(|| {
             master
                 .execute(
@@ -588,6 +602,7 @@ impl Instance {
                 format!("The server '{server_name}' does not exist."),
             ));
         }
+        self.invalidate_linked_servers_cache();
         Ok(())
     }
 
@@ -597,8 +612,7 @@ impl Instance {
         opt_name: &str,
         opt_value: bool,
     ) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let cur_json: Option<String> = master
             .query_row(
                 "SELECT COALESCE(options_json, '{}') FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
@@ -630,36 +644,21 @@ impl Instance {
                 )
                 .map_err(storage_error)
         })?;
+        self.invalidate_linked_servers_cache();
         Ok(())
     }
 
     pub fn get_linked_server(&self, server_name: &str) -> Result<Option<LinkedServerConfig>, SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
-        master
-            .query_row(
-                "SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                params![server_name],
-                |r| {
-                    Ok(LinkedServerConfig {
-                        server_id: r.get(0)?,
-                        name: r.get(1)?,
-                        product: r.get(2)?,
-                        provider: r.get(3)?,
-                        data_source: r.get(4)?,
-                        catalog: r.get(5)?,
-                        rmt_user: r.get(6)?,
-                        rmt_password: r.get(7)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(storage_error)
+        let linked = self.list_linked_servers()?;
+        Ok(linked
+            .into_iter()
+            .find(|srv| srv.name.eq_ignore_ascii_case(server_name)))
     }
 
-    pub fn list_linked_servers(&self) -> Result<Vec<LinkedServerConfig>, SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+    pub(super) fn list_linked_servers_from(
+        &self,
+        master: &Connection,
+    ) -> Result<Vec<LinkedServerConfig>, SqlError> {
         let mut st = master
             .prepare("SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers ORDER BY server_id")
             .map_err(storage_error)?;
@@ -678,6 +677,37 @@ impl Instance {
             });
         }
         Ok(out)
+    }
+
+    pub fn list_linked_servers(&self) -> Result<Vec<LinkedServerConfig>, SqlError> {
+        let cur_ver = self.linked_servers_version.load(Ordering::Acquire);
+        if let Some((ver, rows)) = self.linked_servers_cache.read().as_ref()
+            && *ver == cur_ver
+        {
+            return Ok(rows.clone());
+        }
+        let master = self.open_internal_master_db()?;
+        let out = retry_locked(|| self.list_linked_servers_from(&master))?;
+        let post_ver = self.linked_servers_version.load(Ordering::Acquire);
+        if post_ver == cur_ver {
+            *self.linked_servers_cache.write() = Some((cur_ver, out.clone()));
+        }
+        Ok(out)
+    }
+
+    fn sync_connection_servers_cache_if_stale(
+        &self,
+        canonical: &str,
+        conn: &Connection,
+    ) -> Result<(), SqlError> {
+        let key = canonical.to_ascii_lowercase();
+        let target_ver = self.linked_servers_version.load(Ordering::Acquire);
+        if self.synced_servers_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(());
+        }
+        self.sync_connection_servers_cache(conn)?;
+        self.synced_servers_dbs.lock().insert(key, target_ver);
+        Ok(())
     }
 
     pub fn sync_connection_servers_cache(&self, conn: &Connection) -> Result<(), SqlError> {

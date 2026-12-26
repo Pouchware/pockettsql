@@ -11,6 +11,7 @@ use chrono::Utc;
 use pockettsql_types::{CollationInfo, ColumnCryptoMeta, ResultSet, SqlError, SqlServerVersion};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -18,7 +19,8 @@ use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
 use crate::functions::sequences::{SequenceState, Sequences, sequence_key};
 use crate::functions::{
-    ServerPrincipalsSnapshot, SessionRuntimeInfo, register_sqlite_extensions,
+    ServerPrincipalsSnapshot, SessionRuntimeInfo, register_collations_only,
+    register_sqlite_extensions,
 };
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
@@ -373,9 +375,15 @@ pub struct Instance {
     wal_reset_epoch: Arc<AtomicU64>,
     db_catalog_caches: RwLock<HashMap<String, Arc<DbCatalogCache>>>,
     query_stores: RwLock<HashMap<String, Arc<DbQueryStore>>>,
+    databases_cache: RwLock<Option<(u64, Vec<DatabaseRow>)>>,
+    linked_servers_version: AtomicU64,
+    linked_servers_cache: RwLock<Option<(u64, Vec<LinkedServerConfig>)>>,
+    synced_servers_dbs: Mutex<HashMap<String, u64>>,
     has_wal_archiver_flag: AtomicBool,
     has_replication_hook_flag: AtomicBool,
-    sa_password: RwLock<Option<String>>,
+    sa_hmac_key: [u8; 32],
+    sa_password: RwLock<Option<[u8; 32]>>,
+    has_user_logins: AtomicBool,
     server_version: RwLock<SqlServerVersion>,
     storage_config: RwLock<StorageConfig>,
     file_io_policy: RwLock<FileIoPolicy>,
@@ -398,6 +406,57 @@ pub struct Instance {
     linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
     next_tx_id: AtomicI64,
     server_principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
+}
+
+fn new_boot_hmac_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    if getrandom::fill(&mut key).is_err() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        key[..16].copy_from_slice(u1.as_bytes());
+        key[16..].copy_from_slice(u2.as_bytes());
+    }
+    key
+}
+
+fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub(super) fn disable_lookaside(conn: &Connection) {
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_db_config(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            0 as std::ffi::c_int,
+            0 as std::ffi::c_int,
+        );
+    }
+}
+
+fn is_system_db_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "master" | "tempdb" | "model" | "msdb"
+    )
 }
 
 fn init_sqlite_global_perf_config() {
@@ -437,9 +496,15 @@ impl Instance {
             wal_reset_epoch,
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
+            databases_cache: RwLock::new(None),
+            linked_servers_version: AtomicU64::new(1),
+            linked_servers_cache: RwLock::new(None),
+            synced_servers_dbs: Mutex::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
             has_replication_hook_flag: AtomicBool::new(false),
+            sa_hmac_key: new_boot_hmac_key(),
             sa_password: RwLock::new(None),
+            has_user_logins: AtomicBool::new(false),
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
             file_io_policy: RwLock::new(FileIoPolicy::default()),
@@ -464,7 +529,6 @@ impl Instance {
             server_principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
         });
         inst.bootstrap()?;
-        inst.refresh_principals_cache();
         Ok(inst)
     }
 
@@ -489,9 +553,15 @@ impl Instance {
             wal_reset_epoch,
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
+            databases_cache: RwLock::new(None),
+            linked_servers_version: AtomicU64::new(1),
+            linked_servers_cache: RwLock::new(None),
+            synced_servers_dbs: Mutex::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
             has_replication_hook_flag: AtomicBool::new(false),
+            sa_hmac_key: new_boot_hmac_key(),
             sa_password: RwLock::new(None),
+            has_user_logins: AtomicBool::new(false),
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
             file_io_policy: RwLock::new(FileIoPolicy::default()),
@@ -516,7 +586,6 @@ impl Instance {
             server_principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
         });
         inst.bootstrap()?;
-        inst.refresh_principals_cache();
         inst.sync_tde_vfs_registry();
         Ok(inst)
     }
@@ -542,8 +611,7 @@ impl Instance {
         if key_opt.is_none() && !crate::aes_vfs::has_registered_encrypted_paths() {
             return;
         }
-        let dummy_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let Ok(master) = self.open_raw_db("master", dummy_rt) else {
+        let Ok(master) = self.open_internal_master_db() else {
             return;
         };
         let Ok(mut stmt) =
@@ -590,8 +658,7 @@ impl Instance {
         ) {
             return Ok(false);
         }
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let flag: Option<i64> = master
             .query_row(
                 "SELECT COALESCE(is_tde_encrypted, 0) FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -689,10 +756,7 @@ impl Instance {
             }
         }
 
-        let master = self.open_raw_db(
-            "master",
-            Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa"))),
-        )?;
+        let master = self.open_internal_master_db()?;
         master
             .execute(
                 "UPDATE __master_databases SET is_tde_encrypted = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -914,8 +978,19 @@ impl Instance {
     }
 
     pub fn set_sa_password(&self, password: Option<String>) {
-        let hashed = password.map(|pw| hash_password_argon2(&pw).unwrap_or(pw));
-        *self.sa_password.write() = hashed;
+        // Ephemeral in-memory `--sa-password` uses a per-boot random 32-byte key + HMAC-SHA256
+        // (constant-time verified) so startup and `sa` logins avoid 4 MiB Argon2id spikes per thread.
+        // Persistent on-disk `__master_logins` remain Argon2id-hashed.
+        let mac = password.map(|pw| hmac_sha256(&self.sa_hmac_key, pw.as_bytes()));
+        *self.sa_password.write() = mac;
+    }
+
+    /// Returns `true` if `msdb` has been initialized in this process or already exists on disk.
+    pub fn has_msdb_initialized(&self) -> bool {
+        if self.initialized_dbs.lock().contains_key("msdb") {
+            return true;
+        }
+        matches!(&self.mode, StorageMode::Directory(dir) if dir.join("msdb.db").exists())
     }
 
     pub fn set_storage_config(&self, cfg: StorageConfig) {
@@ -951,198 +1026,282 @@ impl Instance {
         }
         *self.server_version.write() = version;
         let def_compat = version.default_compat_level();
-        if let Ok(master) = self.open_raw_db("master", Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")))) {
+        if let Ok(master) = self.open_internal_master_db() {
             let _ = master.execute(
                 "UPDATE __master_databases SET compatibility_level = ?1 WHERE name IN ('master', 'tempdb', 'model', 'msdb')",
                 params![def_compat],
             );
+            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
             if let Ok(dbs) = self.list_databases_from(&master) {
                 let _ = sync_databases_cache(&master, &dbs);
+                *self.databases_cache.write() = Some((ver, dbs));
             }
-            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
             self.initialized_dbs.lock().insert("master".to_string(), ver);
         }
     }
 
     fn bootstrap(&self) -> Result<(), SqlError> {
         let _guard = self.catalog_lock.lock();
-        let dummy_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", dummy_rt)?;
+        let master = self.open_internal_master_db()?;
         if matches!(self.mode, StorageMode::Directory(_)) {
-            master
-                .execute_batch("PRAGMA journal_mode = WAL;")
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+            let cur_mode: String = master
+                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                .unwrap_or_default();
+            if !cur_mode.eq_ignore_ascii_case("wal") {
+                master
+                    .execute_batch("PRAGMA journal_mode = WAL;")
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
         }
-        crate::schema::catalog_transaction(&master, |master| {
-        master
-            .execute_batch(
-                r#"
-                CREATE TABLE IF NOT EXISTS __master_databases (
-                    database_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    create_date TEXT NOT NULL,
-                    compatibility_level INTEGER NOT NULL DEFAULT 160,
-                    collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'
-                );
-                CREATE TABLE IF NOT EXISTS __master_logins (
-                    name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    password TEXT NOT NULL,
-                    create_date TEXT NOT NULL,
-                    default_database TEXT NOT NULL DEFAULT 'master'
-                );
-                CREATE TABLE IF NOT EXISTS __master_linked_servers (
-                    server_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    product TEXT NOT NULL DEFAULT '',
-                    provider TEXT NOT NULL DEFAULT 'SQLNCLI',
-                    data_source TEXT NOT NULL DEFAULT '',
-                    catalog TEXT NULL,
-                    rmt_user TEXT NULL,
-                    rmt_password TEXT NULL
-                );
-                CREATE TABLE IF NOT EXISTS __master_server_roles (
-                    principal_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    is_fixed_role INTEGER NOT NULL DEFAULT 0,
-                    owning_principal_id INTEGER NOT NULL DEFAULT 1,
-                    create_date TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS __master_server_role_members (
-                    role_principal_id INTEGER NOT NULL,
-                    member_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    PRIMARY KEY (role_principal_id, member_name)
-                );
-                CREATE TABLE IF NOT EXISTS __master_messages (
-                    message_id INTEGER PRIMARY KEY,
-                    language_id INTEGER NOT NULL DEFAULT 1033,
-                    severity INTEGER NOT NULL DEFAULT 16,
-                    is_event_logged INTEGER NOT NULL DEFAULT 0,
-                    text TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS __master_configurations (
-                    configuration_id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
-                    value INTEGER NOT NULL,
-                    minimum INTEGER NOT NULL,
-                    maximum INTEGER NOT NULL,
-                    value_in_use INTEGER NOT NULL,
-                    description TEXT NOT NULL,
-                    is_dynamic INTEGER NOT NULL DEFAULT 1,
-                    is_advanced INTEGER NOT NULL DEFAULT 0
-                );
-                "#,
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let cur_schema_ver = crate::schema::catalog_schema_version(&master)?;
+        let needs_ddl = cur_schema_ver < crate::schema::CATALOG_SCHEMA_VERSION;
+        if needs_ddl {
+            crate::schema::catalog_transaction(&master, |master| {
+                master
+                    .execute_batch(
+                        r#"
+                        CREATE TABLE IF NOT EXISTS __master_databases (
+                            database_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            create_date TEXT NOT NULL,
+                            compatibility_level INTEGER NOT NULL DEFAULT 160,
+                            collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_logins (
+                            name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            password TEXT NOT NULL,
+                            create_date TEXT NOT NULL,
+                            default_database TEXT NOT NULL DEFAULT 'master'
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_linked_servers (
+                            server_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            product TEXT NOT NULL DEFAULT '',
+                            provider TEXT NOT NULL DEFAULT 'SQLNCLI',
+                            data_source TEXT NOT NULL DEFAULT '',
+                            catalog TEXT NULL,
+                            rmt_user TEXT NULL,
+                            rmt_password TEXT NULL
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_server_roles (
+                            principal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            is_fixed_role INTEGER NOT NULL DEFAULT 0,
+                            owning_principal_id INTEGER NOT NULL DEFAULT 1,
+                            create_date TEXT NOT NULL
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_server_role_members (
+                            role_principal_id INTEGER NOT NULL,
+                            member_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            PRIMARY KEY (role_principal_id, member_name)
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_messages (
+                            message_id INTEGER PRIMARY KEY,
+                            language_id INTEGER NOT NULL DEFAULT 1033,
+                            severity INTEGER NOT NULL DEFAULT 16,
+                            is_event_logged INTEGER NOT NULL DEFAULT 0,
+                            text TEXT NOT NULL
+                        );
+                        CREATE TABLE IF NOT EXISTS __master_configurations (
+                            configuration_id INTEGER PRIMARY KEY,
+                            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            value INTEGER NOT NULL,
+                            minimum INTEGER NOT NULL,
+                            maximum INTEGER NOT NULL,
+                            value_in_use INTEGER NOT NULL,
+                            description TEXT NOT NULL,
+                            is_dynamic INTEGER NOT NULL DEFAULT 1,
+                            is_advanced INTEGER NOT NULL DEFAULT 0
+                        );
+                        "#,
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
 
-        let _ = master.execute(
-            "ALTER TABLE __master_databases ADD COLUMN compatibility_level INTEGER NOT NULL DEFAULT 160",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_databases ADD COLUMN collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_databases ADD COLUMN is_tde_encrypted INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_logins ADD COLUMN default_database TEXT NOT NULL DEFAULT 'master'",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_logins ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_databases ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'sa'",
-            [],
-        );
-        let _ = master.execute(
-            "ALTER TABLE __master_linked_servers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        );
-        self.load_restore_state(master)?;
-        let def_compat = self.sql_version().default_compat_level();
-        let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-        for sys_db in ["master", "tempdb", "model", "msdb"] {
-            master
-                .execute(
-                    "INSERT OR IGNORE INTO __master_databases (name, create_date, compatibility_level) VALUES (?1, ?2, ?3)",
-                    params![sys_db, now, def_compat],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+                let _ = master.execute(
+                    "ALTER TABLE __master_databases ADD COLUMN compatibility_level INTEGER NOT NULL DEFAULT 160",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_databases ADD COLUMN collation_name TEXT NOT NULL DEFAULT 'SQL_Latin1_General_CP1_CI_AS'",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_databases ADD COLUMN is_tde_encrypted INTEGER NOT NULL DEFAULT 0",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_logins ADD COLUMN default_database TEXT NOT NULL DEFAULT 'master'",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_logins ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_databases ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'sa'",
+                    [],
+                );
+                let _ = master.execute(
+                    "ALTER TABLE __master_linked_servers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'",
+                    [],
+                );
+                self.load_restore_state(master)?;
+                let def_compat = self.sql_version().default_compat_level();
+                let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                for sys_db in ["master", "tempdb", "model", "msdb"] {
+                    master
+                        .execute(
+                            "INSERT OR IGNORE INTO __master_databases (name, create_date, compatibility_level) VALUES (?1, ?2, ?3)",
+                            params![sys_db, now, def_compat],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+                master
+                    .execute_batch(database_options::TABLE)
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                self.load_database_options(master)?;
+                self.load_storage_keys(master)?;
+                let fixed_srv_roles: &[(i64, &str)] = &[
+                    (2, "public"),
+                    (3, "sysadmin"),
+                    (4, "securityadmin"),
+                    (5, "serveradmin"),
+                    (6, "setupadmin"),
+                    (7, "processadmin"),
+                    (8, "diskadmin"),
+                    (9, "dbcreator"),
+                    (10, "bulkadmin"),
+                ];
+                for (pid, rname) in fixed_srv_roles {
+                    master
+                        .execute(
+                            "INSERT OR IGNORE INTO __master_server_roles (principal_id, name, is_fixed_role, owning_principal_id, create_date) VALUES (?1, ?2, 1, 1, ?3)",
+                            params![pid, rname, now],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+                master
+                    .execute(
+                        "INSERT OR IGNORE INTO __master_server_role_members (role_principal_id, member_name) VALUES (3, 'sa')",
+                        [],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                type DefaultCfgSeed<'a> = (i32, &'a str, i32, i32, i32, &'a str, i32, i32);
+                let default_cfgs: &[DefaultCfgSeed<'_>] = &[
+                    (518, "show advanced options", 0, 0, 1, "show advanced options", 1, 0),
+                    (1544, "max server memory (MB)", 2147483647, 128, 2147483647, "Maximum size of server memory (MB)", 1, 1),
+                    (1539, "max degree of parallelism", 0, 0, 32767, "maximum degree of parallelism", 1, 1),
+                    (1538, "cost threshold for parallelism", 5, 0, 32767, "cost threshold for parallelism", 1, 1),
+                    (109, "fill factor (%)", 0, 0, 100, "Default fill factor percentage", 0, 1),
+                    (124, "default language", 0, 0, 9999, "default language", 1, 0),
+                    (115, "nested triggers", 1, 0, 1, "Allow triggers to be invoked by other triggers", 1, 0),
+                    (1562, "clr enabled", 0, 0, 1, "CLR user code execution enabled in the server", 1, 0),
+                    (16391, "contained database authentication", 0, 0, 1, "Enables contained databases", 1, 0),
+                    (1576, "remote admin connections", 0, 0, 1, "Dedicated Admin Connections are allowed from remote clients", 1, 0),
+                ];
+                for (cid, cname, val, min_v, max_v, desc, is_dyn, is_adv) in default_cfgs {
+                    master
+                        .execute(
+                            "INSERT OR IGNORE INTO __master_configurations (configuration_id, name, value, minimum, maximum, value_in_use, description, is_dynamic, is_advanced) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6, ?7, ?8)",
+                            params![cid, cname, val, min_v, max_v, desc, is_dyn, is_adv],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+                Ok(())
+            })?;
+            // Ensure master's own catalog tables exist (runs its own transaction and sets user_version).
+            self.initialize_storage_catalog("master", &master)?;
+            let dbs = self.list_databases_from(&master)?;
+            sync_databases_cache(&master, &dbs)?;
+            let ver = self.db_catalog_version.load(Ordering::Acquire);
+            *self.databases_cache.write() = Some((ver, dbs));
+        } else {
+            self.load_restore_state_fast(&master)?;
+            self.load_database_options(&master)?;
+            self.load_storage_keys(&master)?;
+            self.load_sequences("master", &master)?;
+            let dbs = self.list_databases_from(&master)?;
+            let ver = self.db_catalog_version.load(Ordering::Acquire);
+            *self.databases_cache.write() = Some((ver, dbs));
         }
-        master.execute_batch(database_options::TABLE).map_err(|e| SqlError::internal(e.to_string()))?;
-        self.load_database_options(master)?;
-        self.load_storage_keys(master)?;
-        let fixed_srv_roles: &[(i64, &str)] = &[
-            (2, "public"),
-            (3, "sysadmin"),
-            (4, "securityadmin"),
-            (5, "serveradmin"),
-            (6, "setupadmin"),
-            (7, "processadmin"),
-            (8, "diskadmin"),
-            (9, "dbcreator"),
-            (10, "bulkadmin"),
-        ];
-        for (pid, rname) in fixed_srv_roles {
-            master
-                .execute(
-                    "INSERT OR IGNORE INTO __master_server_roles (principal_id, name, is_fixed_role, owning_principal_id, create_date) VALUES (?1, ?2, 1, 1, ?3)",
-                    params![pid, rname, now],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
-        master
-            .execute(
-                "INSERT OR IGNORE INTO __master_server_role_members (role_principal_id, member_name) VALUES (3, 'sa')",
-                [],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        type DefaultCfgSeed<'a> = (i32, &'a str, i32, i32, i32, &'a str, i32, i32);
-        let default_cfgs: &[DefaultCfgSeed<'_>] = &[
-            (518, "show advanced options", 0, 0, 1, "show advanced options", 1, 0),
-            (1544, "max server memory (MB)", 2147483647, 128, 2147483647, "Maximum size of server memory (MB)", 1, 1),
-            (1539, "max degree of parallelism", 0, 0, 32767, "maximum degree of parallelism", 1, 1),
-            (1538, "cost threshold for parallelism", 5, 0, 32767, "cost threshold for parallelism", 1, 1),
-            (109, "fill factor (%)", 0, 0, 100, "Default fill factor percentage", 0, 1),
-            (124, "default language", 0, 0, 9999, "default language", 1, 0),
-            (115, "nested triggers", 1, 0, 1, "Allow triggers to be invoked by other triggers", 1, 0),
-            (1562, "clr enabled", 0, 0, 1, "CLR user code execution enabled in the server", 1, 0),
-            (16391, "contained database authentication", 0, 0, 1, "Enables contained databases", 1, 0),
-            (1576, "remote admin connections", 0, 0, 1, "Dedicated Admin Connections are allowed from remote clients", 1, 0),
-        ];
-        for (cid, cname, val, min_v, max_v, desc, is_dyn, is_adv) in default_cfgs {
-            master
-                .execute(
-                    "INSERT OR IGNORE INTO __master_configurations (configuration_id, name, value, minimum, maximum, value_in_use, description, is_dynamic, is_advanced) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6, ?7, ?8)",
-                    params![cid, cname, val, min_v, max_v, desc, is_dyn, is_adv],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
-
-        Ok(())
-        })?;
-        // Ensure master's own catalog tables exist (runs its own transaction).
-        self.initialize_storage_catalog("master", &master)?;
-        let dbs = self.list_databases_from(&master)?;
-        sync_databases_cache(&master, &dbs)?;
+        let linked = self.list_linked_servers_from(&master)?;
+        let linked_ver = self.linked_servers_version.load(Ordering::Acquire);
+        *self.linked_servers_cache.write() = Some((linked_ver, linked));
+        // Populate principals & has_user_logins from this same master connection without
+        // bumping db_catalog_version (keeping master's initialized_dbs entry valid).
+        self.refresh_principals_from(&master, false);
         let ver = self.db_catalog_version.load(Ordering::Acquire);
         self.initialized_dbs.lock().insert("master".to_string(), ver);
-
-        // Bootstrap msdb database with SQL Agent system tables
-        let msdb_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("msdb", "sa")));
-        let msdb = self.open_raw_db("msdb", msdb_rt)?;
-        if matches!(self.mode, StorageMode::Directory(_)) {
-            let _ = msdb.execute_batch("PRAGMA journal_mode = WAL;");
-        }
-        self.initialize_storage_catalog("msdb", &msdb)?;
-        sync_databases_cache(&msdb, &dbs)?;
-        initialize_msdb_agent_tables(&msdb)?;
-        self.initialized_dbs.lock().insert("msdb".to_string(), ver);
+        // `msdb` is initialized lazily on first access in `ensure_db_initialized`.
         Ok(())
+    }
+
+    /// Lightweight `master` connection for internal catalog metadata reads/writes.
+    /// Skips registering ~400 T-SQL UDFs, uses 0 lookaside, `cache_size = -64`, and `mmap_size = 0`.
+    pub(super) fn open_internal_master_db(&self) -> Result<Connection, SqlError> {
+        let key = "master".to_string();
+        let mut conn = match &self.mode {
+            StorageMode::Memory { instance_tag } => {
+                let uri = memory_db_uri(instance_tag, &key);
+                let mut anchors = self.mem_anchors.lock();
+                if !anchors.contains_key(&key) {
+                    let anchor = Connection::open_with_flags(
+                        &uri,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE
+                            | OpenFlags::SQLITE_OPEN_CREATE
+                            | OpenFlags::SQLITE_OPEN_URI
+                            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(|e| SqlError::internal(format!("Failed to open memory db 'master': {e}")))?;
+                    disable_lookaside(&anchor);
+                    anchor.set_prepared_statement_cache_capacity(0);
+                    anchor
+                        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA cache_size = -16; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    anchors.insert(key.clone(), anchor);
+                }
+                let conn = Connection::open_with_flags(
+                    &uri,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_CREATE
+                        | OpenFlags::SQLITE_OPEN_URI
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| SqlError::internal(format!("Failed to open memory db 'master': {e}")))?;
+                disable_lookaside(&conn);
+                conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -64; PRAGMA temp_store = MEMORY;")
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                conn
+            }
+            StorageMode::Directory(dir) => {
+                let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let path = dir.join("master.db");
+                let c = Connection::open_with_flags(&path, flags)
+                    .map_err(|e| SqlError::internal(format!("Failed to open db 'master': {e}")))?;
+                disable_lookaside(&c);
+                let sc = *self.storage_config.read();
+                let sync_kw = match sc.synchronous {
+                    SyncMode::Full => "FULL",
+                    SyncMode::Normal => "NORMAL",
+                };
+                let pragmas = format!(
+                    "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = -64; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;",
+                    sc.wal_autocheckpoint
+                );
+                c.execute_batch(&pragmas)
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                c
+            }
+        };
+        conn.set_prepared_statement_cache_capacity(8);
+        register_collations_only(&conn)
+            .map_err(|e| SqlError::internal(format!("Failed to register SQLite collations: {e}")))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .and_then(|()| conn.busy_handler(Some(crate::storage_wait::StorageWait::pause as fn(i32) -> bool)))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(conn)
     }
 
     fn open_raw_db(
@@ -1156,6 +1315,7 @@ impl Instance {
     }
 
     fn open_storage_db(&self, db_name: &str, runtime: Arc<RwLock<SessionRuntimeInfo>>, key: String, create: bool) -> Result<Connection, SqlError> {
+        let is_sys_db = is_system_db_name(db_name);
         let mut conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
                 let uri = memory_db_uri(instance_tag, &key);
@@ -1169,11 +1329,10 @@ impl Instance {
                             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
                     .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
-                    let anchor_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
-                    register_sqlite_extensions(&anchor, anchor_rt)
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    disable_lookaside(&anchor);
+                    anchor.set_prepared_statement_cache_capacity(0);
                     anchor
-                        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
+                        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA cache_size = -16; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;")
                         .map_err(|e| SqlError::internal(e.to_string()))?;
                     anchors.insert(key.clone(), anchor);
                 }
@@ -1185,8 +1344,14 @@ impl Instance {
                         | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
                 .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
-                conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                if is_sys_db {
+                    disable_lookaside(&conn);
+                    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -64; PRAGMA temp_store = MEMORY;")
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                } else {
+                    conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
                 conn
             }
             StorageMode::Directory(dir) => {
@@ -1223,19 +1388,25 @@ impl Instance {
                     Connection::open_with_flags(&path, flags)
                 }
                 .map_err(|e| SqlError::internal(format!("Failed to open db '{db_name}': {e}")))?;
+                if is_sys_db {
+                    disable_lookaside(&c);
+                }
                 let sc = *self.storage_config.read();
                 let sync_kw = match sc.synchronous {
                     SyncMode::Full => "FULL",
                     SyncMode::Normal => "NORMAL",
                 };
+                let cache_kb = if is_sys_db { -64 } else { sc.cache_size_kb };
                 let mmap_pragma = if use_aes {
                     ""
+                } else if is_sys_db {
+                    " PRAGMA mmap_size = 0;"
                 } else {
                     " PRAGMA mmap_size = 268435456;"
                 };
                 let pragmas = format!(
-                    "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;{mmap_pragma}",
-                    sc.cache_size_kb, sc.wal_autocheckpoint
+                    "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {cache_kb}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;{mmap_pragma}",
+                    sc.wal_autocheckpoint
                 );
                 c.execute_batch(&pragmas)
                     .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1243,7 +1414,7 @@ impl Instance {
             }
         };
 
-        conn.set_prepared_statement_cache_capacity(32);
+        conn.set_prepared_statement_cache_capacity(16);
 
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
             .and_then(|()| crate::functions::sequences::register(&conn, runtime, Arc::clone(&self.sequences)))
@@ -1269,9 +1440,19 @@ impl Instance {
     }
 
     pub fn list_databases(&self) -> Result<Vec<DatabaseRow>, SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
-        crate::schema::retry_locked(|| self.list_databases_from(&master))
+        let cur_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if let Some((ver, rows)) = self.databases_cache.read().as_ref()
+            && *ver == cur_ver
+        {
+            return Ok(rows.clone());
+        }
+        let master = self.open_internal_master_db()?;
+        let rows = crate::schema::retry_locked(|| self.list_databases_from(&master))?;
+        let post_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if post_ver == cur_ver {
+            *self.databases_cache.write() = Some((cur_ver, rows.clone()));
+        }
+        Ok(rows)
     }
 
     pub fn resolve_database_name(&self, name: &str) -> Result<Option<String>, SqlError> {

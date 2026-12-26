@@ -200,7 +200,15 @@ pub(super) fn table_property(
             }
             return Ok(bound(format!("(CASE ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS{lengths} END)")));
         }
-        return Ok(bound(format!("(SELECT c.max_length FROM {at}__view_sys_all_columns c WHERE c.object_id = {}
+        let db_alias = at
+            .strip_suffix('.')
+            .map(|q| q.trim_matches('"').replace("\"\"", "\""));
+        let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+            ctx.conn,
+            "__view_sys_all_columns",
+            db_alias.as_deref(),
+        )?;
+        return Ok(bound(format!("(SELECT c.max_length FROM {cols_src} c WHERE c.object_id = {}
             AND c.name = ({wanted}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)", id.sql)));
     }
     if let Some(name) = temporary {
@@ -277,7 +285,12 @@ pub(super) fn object_name(schema: bool, args: &[FunctionArg], arg_sqls: &[String
 }
 
 /// Each property has a value for some kinds of objects, and is NULL for the others.
-pub(super) fn object_property(id: &str, property: &str, extended: bool) -> String {
+pub(super) fn object_property(
+    conn: &rusqlite::Connection,
+    id: &str,
+    property: &str,
+    extended: bool,
+) -> String {
     const MODULES: &str = "'V','P','FN','IF','TF','TR'";
     const CONSTRAINTS: &str = "'PK','UQ','D','C','F'";
     let mut branches = String::new();
@@ -333,7 +346,19 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
     ] {
         add(name, has(source, test));
     }
-    add("TABLETEMPORALTYPE", "(SELECT x.temporal_type FROM __view_sys_tables x WHERE x.object_id = id)".into());
+    let tables_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+        conn,
+        "__view_sys_tables",
+        None,
+    )
+    .unwrap_or_else(|_| "__view_sys_tables".to_string());
+    let all_objects_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+        conn,
+        "__view_sys_all_objects",
+        None,
+    )
+    .unwrap_or_else(|_| "__view_sys_all_objects".to_string());
+    add("TABLETEMPORALTYPE", format!("(SELECT x.temporal_type FROM {tables_src} x WHERE x.object_id = id)"));
     add("ISINDEXED", "EXISTS(SELECT 1 FROM __sys_indexes x WHERE x.object_id = id)".into());
     for name in ["EXECISQUOTEDIDENTON", "EXECISANSINULLSON"] {
         add(name, format!("CASE WHEN {} THEN 1 END", is(MODULES)));
@@ -366,5 +391,5 @@ pub(super) fn object_property(id: &str, property: &str, extended: bool) -> Strin
         );
     }
     format!("(SELECT CASE UPPER(TRIM(({property}))){branches} END
-        FROM (SELECT __pql_o.object_id AS id, RTRIM(__pql_o.type) AS kind, __pql_o.schema_id FROM __view_sys_all_objects __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1))")
+        FROM (SELECT __pql_o.object_id AS id, RTRIM(__pql_o.type) AS kind, __pql_o.schema_id FROM {all_objects_src} __pql_o WHERE __pql_o.object_id = ({id}) LIMIT 1))")
 }

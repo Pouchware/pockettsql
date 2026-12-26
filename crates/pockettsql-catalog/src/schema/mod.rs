@@ -19,6 +19,19 @@ mod views_sql;
 pub use crud::*;
 pub use tables_ddl::{bind_foreign_key_index, initialize_msdb_agent_tables};
 pub use views_meta::{resolve_system_view, spt_values};
+pub use views_sql::{
+    catalog_view_sql_for_conn, ensure_catalog_view, ensure_catalog_views, inline_catalog_view_sql,
+};
+
+/// `PRAGMA main.user_version` once catalog tables, migrations, timestamp
+/// normalization, measured-order indexes, and slim core views are installed.
+/// Must stay strictly greater than `timestamps::MEASURED_ORDER` (2).
+pub const CATALOG_SCHEMA_VERSION: i64 = 3;
+
+pub fn catalog_schema_version(conn: &Connection) -> Result<i64, SqlError> {
+    conn.query_row("PRAGMA main.user_version", [], |r| r.get(0))
+        .map_err(storage_error)
+}
 
 #[derive(Debug, Clone)]
 pub struct ModuleMeta {
@@ -238,7 +251,15 @@ pub fn physical_table_name(schema: &str, table: &str) -> String {
 
 
 pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
+    let cur_ver = catalog_schema_version(conn)?;
+    if cur_ver >= CATALOG_SCHEMA_VERSION {
+        return Ok(());
+    }
     catalog_transaction(conn, |conn| {
+        let ver = catalog_schema_version(conn)?;
+        if ver >= CATALOG_SCHEMA_VERSION {
+            return Ok(());
+        }
         timestamps::rebuild_indexes(conn)?;
         tables_ddl::create_catalog_tables(conn)?;
         typed_keys::upgrade(conn)?;
@@ -248,10 +269,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         timestamps::upgrade(conn)?;
         crate::change_tracking::upgrade(conn)?;
         crate::change_capture::upgrade(conn)?;
-        views_sql::create_catalog_views(conn)?;
+        views_sql::create_core_catalog_views(conn, ver > 0)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;
         tables_ddl::seed_principals(conn)?;
+        conn.execute_batch(&format!("PRAGMA main.user_version = {CATALOG_SCHEMA_VERSION};"))
+            .map_err(storage_error)?;
         Ok(())
     })
 }

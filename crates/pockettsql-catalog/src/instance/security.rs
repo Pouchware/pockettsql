@@ -2,8 +2,7 @@ use super::*;
 
 impl Instance {
     pub fn create_login(&self, name: &str, password: &str) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let existing: Option<String> = master
             .query_row(
                 "SELECT name FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -22,6 +21,7 @@ impl Instance {
                 params![name, hashed, now],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+        self.has_user_logins.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -32,8 +32,7 @@ impl Instance {
         enable: Option<bool>,
         default_database: Option<&str>,
     ) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let existing: Option<String> = master
             .query_row(
                 "SELECT name FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -77,8 +76,10 @@ impl Instance {
         if name.eq_ignore_ascii_case("sa") {
             return true;
         }
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let Ok(master) = self.open_raw_db("master", rt) else {
+        if !self.has_user_logins.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(master) = self.open_internal_master_db() else {
             return false;
         };
         master
@@ -94,8 +95,7 @@ impl Instance {
         if name.eq_ignore_ascii_case("sa") {
             return Err(SqlError::internal("Cannot drop the 'sa' login."));
         }
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let deleted = master
             .execute(
                 "DELETE FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -106,6 +106,10 @@ impl Instance {
             return Err(SqlError::new(15151, 16, 1, format!(
                 "Cannot drop the login '{name}', because it does not exist or you do not have permission.")));
         }
+        let remaining: bool = master
+            .query_row("SELECT EXISTS(SELECT 1 FROM __master_logins)", [], |r| r.get(0))
+            .unwrap_or(false);
+        self.has_user_logins.store(remaining, Ordering::Release);
         Ok(())
     }
 
@@ -113,16 +117,27 @@ impl Instance {
         Arc::clone(&self.server_principals)
     }
 
-    pub fn refresh_principals_cache(&self) {
-        let (roles, memberships) = self.server_role_snapshot();
-        let logins = self.login_snapshot();
+    pub(super) fn refresh_principals_from(&self, master: &Connection, bump_version: bool) {
+        let (roles, memberships) = Self::server_role_snapshot_from(master);
+        let (logins, has_any_login) = Self::login_snapshot_from(master);
+        self.has_user_logins.store(has_any_login, Ordering::Release);
         {
             let mut w = self.server_principals.write();
             w.roles = roles;
             w.memberships = memberships;
             w.logins = logins;
         }
-        self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
+        if bump_version {
+            self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn refresh_principals_cache(&self) {
+        if let Ok(master) = self.open_internal_master_db() {
+            self.refresh_principals_from(&master, true);
+        } else {
+            self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn server_principal_rows(&self) -> Vec<(i64, String, i64, String, String)> {
@@ -133,8 +148,10 @@ impl Instance {
             "master".to_string(),
             "2003-04-08 09:10:42.287".to_string(),
         )];
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let Ok(master) = self.open_raw_db("master", rt) else {
+        if !self.has_user_logins.load(Ordering::Acquire) {
+            return out;
+        }
+        let Ok(master) = self.open_internal_master_db() else {
             return out;
         };
         if let Ok(mut stmt) = master.prepare(
@@ -572,11 +589,7 @@ impl Instance {
         Some(is_mem)
     }
 
-    pub fn server_role_snapshot(&self) -> (Vec<String>, Vec<(String, String)>) {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let Ok(master) = self.open_raw_db("master", rt) else {
-            return (Vec::new(), Vec::new());
-        };
+    fn server_role_snapshot_from(master: &Connection) -> (Vec<String>, Vec<(String, String)>) {
         let mut roles = Vec::new();
         if let Ok(mut stmt) = master.prepare("SELECT name FROM __master_server_roles")
             && let Ok(mut rows) = stmt.query([])
@@ -601,17 +614,22 @@ impl Instance {
         (roles, members)
     }
 
-    pub fn login_snapshot(&self) -> Vec<(i32, String, Vec<u8>)> {
-        let mut out = vec![(1, "sa".to_string(), vec![0x01])];
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let Ok(master) = self.open_raw_db("master", rt) else {
-            return out;
+    pub fn server_role_snapshot(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let Ok(master) = self.open_internal_master_db() else {
+            return (Vec::new(), Vec::new());
         };
+        Self::server_role_snapshot_from(&master)
+    }
+
+    fn login_snapshot_from(master: &Connection) -> (Vec<(i32, String, Vec<u8>)>, bool) {
+        let mut out = vec![(1, "sa".to_string(), vec![0x01])];
+        let mut has_any = false;
         if let Ok(mut stmt) = master.prepare("SELECT rowid, name FROM __master_logins ORDER BY rowid")
             && let Ok(mut rows) = stmt.query([])
         {
             while let Ok(Some(r)) = rows.next() {
                 if let (Ok(rid), Ok(name)) = (r.get::<_, i64>(0), r.get::<_, String>(1)) {
+                    has_any = true;
                     if name.eq_ignore_ascii_case("sa") {
                         continue;
                     }
@@ -622,7 +640,14 @@ impl Instance {
                 }
             }
         }
-        out
+        (out, has_any)
+    }
+
+    pub fn login_snapshot(&self) -> Vec<(i32, String, Vec<u8>)> {
+        let Ok(master) = self.open_internal_master_db() else {
+            return vec![(1, "sa".to_string(), vec![0x01])];
+        };
+        Self::login_snapshot_from(&master).0
     }
 
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {
@@ -631,29 +656,31 @@ impl Instance {
         } else {
             username.trim()
         };
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
-        let stored: Option<String> = master
-            .query_row(
-                "SELECT password FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![user],
-                |r| r.get(0),
-            )
-            .ok();
-        if let Some(expected) = stored {
-            if verify_password_stored(password, &expected) {
-                return Ok(());
+        if self.has_user_logins.load(Ordering::Acquire) {
+            let master = self.open_internal_master_db()?;
+            let stored: Option<String> = master
+                .query_row(
+                    "SELECT password FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![user],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(expected) = stored {
+                if verify_password_stored(password, &expected) {
+                    return Ok(());
+                }
+                return Err(SqlError::new(
+                    18456,
+                    14,
+                    1,
+                    format!("Login failed for user '{user}'."),
+                ));
             }
-            return Err(SqlError::new(
-                18456,
-                14,
-                1,
-                format!("Login failed for user '{user}'."),
-            ));
         }
-        let sa_pw = self.sa_password.read().clone();
-        if let Some(expected_sa) = sa_pw {
-            if user.eq_ignore_ascii_case("sa") && verify_password_stored(password, &expected_sa) {
+        let sa_mac = *self.sa_password.read();
+        if let Some(expected_mac) = sa_mac {
+            let candidate_mac = hmac_sha256(&self.sa_hmac_key, password.as_bytes());
+            if user.eq_ignore_ascii_case("sa") && bool::from(candidate_mac.ct_eq(&expected_mac)) {
                 return Ok(());
             }
             return Err(SqlError::new(

@@ -874,13 +874,17 @@ impl<'a> BindContext<'a> {
         }
 
         if let Some((view_name, cols)) = resolve_system_view(schema, table) {
-            let mut sql = sqlite_ident(view_name);
-            if obj.db_name().is_some() {
+            let db_alias = if obj.db_name().is_some() {
                 let alias = attached.ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
-                if alias != "main" {
-                    sql = format!("{}.{sql}", sqlite_ident(&alias));
-                }
-            }
+                (alias != "main").then_some(alias)
+            } else {
+                None
+            };
+            let sql = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                self.conn,
+                view_name,
+                db_alias.as_deref(),
+            )?;
             return Ok(Relation::View(sql, cols));
         }
 
@@ -888,7 +892,12 @@ impl<'a> BindContext<'a> {
             && obj.db_name().map_or_else(|| self.vars.current_database().eq_ignore_ascii_case("master"), |db| db.same_name("master"))
         {
             let (view_name, columns) = pockettsql_catalog::schema::spt_values();
-            return Ok(Relation::View(sqlite_ident(view_name), columns));
+            let sql = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                self.conn,
+                view_name,
+                None,
+            )?;
+            return Ok(Relation::View(sql, columns));
         }
 
         // A failed lookup in an explicit database must never redirect a

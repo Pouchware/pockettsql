@@ -36,6 +36,10 @@ impl Instance {
         if !exists {
             master.execute("ALTER TABLE __master_databases ADD COLUMN restore_phase INTEGER NOT NULL DEFAULT 0 CHECK(restore_phase IN (0,1,2))", []).map_err(catalog_error)?;
         }
+        self.load_restore_state_fast(master)
+    }
+
+    pub(super) fn load_restore_state_fast(&self, master: &Connection) -> Result<(), SqlError> {
         let mut stmt = master
             .prepare("SELECT name, restore_phase FROM __master_databases WHERE restore_phase<>0")
             .map_err(catalog_error)?;
@@ -116,8 +120,7 @@ impl Instance {
     }
 
     fn record_restore_state(&self, db: &str, phase: Option<Phase>) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let master = self.open_internal_master_db()?;
         let key = db.to_ascii_lowercase();
         let mut phases = self.restoring_dbs.write();
         if phase == Some(Phase::Applying) && self.has_database_users(&key) {

@@ -27,7 +27,7 @@ pub use change_tracking::set_database_change_tracking_options;
 pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{
     ClockScope, ContextEntry, SequenceState, ServerPrincipalsSnapshot, SessionClock,
-    SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
+    SessionRuntimeInfo, parse_datetime_any, register_collations_only, register_sqlite_extensions,
 };
 pub use instance::{
     DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,
@@ -44,10 +44,12 @@ pub use schema::{
     SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, create_alias_type,
     create_fulltext_catalog, create_fulltext_index_meta, create_synonym, create_table_type,
     drop_alias_type, drop_extended_property, drop_fulltext_catalog, drop_fulltext_index_meta,
-    drop_module, drop_synonym, drop_table_type, drop_trigger, ensure_schema,
+    drop_module, drop_synonym, drop_table_type, drop_trigger, ensure_catalog_view,
+    ensure_catalog_views, ensure_schema,
     find_active_rls_policies, find_alias_type, find_ddl_triggers, find_fulltext_index,
     find_module, find_synonym, find_table, find_table_type, find_temporal_meta,
-    find_cascades, find_triggers_for_table, CascadeMeta, initialize_db_catalog, load_columns, load_table_indexes,
+    find_cascades, find_triggers_for_table, CascadeMeta, inline_catalog_view_sql,
+    initialize_db_catalog, load_columns, load_table_indexes,
     physical_table_name, record_check_constraint, resolve_sql_type_alias, resolve_system_view,
     set_trigger_disabled, sync_configs_cache, sync_databases_cache, store_database_collation, stored_database_collation, DatabaseRow,
     sync_dm_hadr_replica_states_cache, sync_messages_cache,
@@ -88,6 +90,7 @@ mod tests {
             .unwrap();
         assert_eq!(dec_cmp, 1);
 
+        ensure_catalog_view(&conn, "__view_sys_databases").unwrap();
         let db_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM __view_sys_databases WHERE name = 'TestApp'", [], |r| r.get(0))
             .unwrap();

@@ -57,15 +57,24 @@ fn synonym_base_type(conn: &Connection, object_id: i64) -> Option<String> {
     let parsed = pockettsql_parser::parse_object_name(&base_name).ok()?;
     let schema = parsed.schema_name().unwrap_or("dbo");
     let target = parsed.table_name();
+    let all_objects = {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SQL.get_or_init(|| {
+            crate::schema::inline_catalog_view_sql("__view_sys_all_objects", None)
+                .unwrap_or_else(|| "main.__view_sys_all_objects".to_string())
+        })
+    };
     let ty: Option<String> = conn
         .query_row(
-            "SELECT RTRIM(o.type)
-             FROM main.__view_sys_all_objects o
-             JOIN main.__sys_schemas s ON s.schema_id = o.schema_id
-             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-               AND o.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-               AND RTRIM(o.type) <> 'SN'
-             LIMIT 1",
+            &format!(
+                "SELECT RTRIM(o.type)
+                 FROM {all_objects} o
+                 JOIN main.__sys_schemas s ON s.schema_id = o.schema_id
+                 WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                   AND o.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                   AND RTRIM(o.type) <> 'SN'
+                 LIMIT 1"
+            ),
             params![schema, target],
             |r| r.get(0),
         )

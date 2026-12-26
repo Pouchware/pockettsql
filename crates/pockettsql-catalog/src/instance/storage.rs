@@ -245,11 +245,13 @@ impl Instance {
         }
         let key = canonical.to_ascii_lowercase();
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
-        let master = self.open_raw_db("master", Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa"))))?;
+        let master = self.open_internal_master_db()?;
         self.record_collation(&master, &canonical, stored_database_collation(&dst_conn)?)?;
-        let dbs = self.list_databases()?;
+        let dbs = self.list_databases_from(&master)?;
+        *self.databases_cache.write() = Some((ver, dbs.clone()));
         sync_databases_cache(&dst_conn, &dbs)?;
-        self.initialized_dbs.lock().insert(key, ver);
+        self.initialized_dbs.lock().insert(key.clone(), ver);
+        self.synced_servers_dbs.lock().remove(&key);
         self.clear_query_store(&canonical);
         self.bump_db_schema_version(&canonical);
         Ok(())
@@ -320,9 +322,9 @@ impl Instance {
     /// Shutdown is best effort. A busy reader leaves a recoverable WAL on
     /// disk and must not be reported as a successful truncation.
     pub fn checkpoint_report(&self) -> (usize, Vec<SqlError>) {
-        if !matches!(self.mode, StorageMode::Directory(_)) {
+        let StorageMode::Directory(dir) = &self.mode else {
             return (0, Vec::new());
-        }
+        };
         self.write_coordinator.shutdown_all();
         self.clear_checkpoint_conns();
         let dbs = match self.list_databases() {
@@ -332,6 +334,12 @@ impl Instance {
         let mut count = 0;
         let mut failures = Vec::new();
         for (_, name, ..) in dbs {
+            // Skip lazy system databases (e.g. untouched `msdb`/`model`/`tempdb`) that have no file on disk.
+            if let Some(safe) = self.storage_key(&name)
+                && !dir.join(format!("{safe}.db")).exists()
+            {
+                continue;
+            }
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
             let result = self.pin_database(&name).and_then(|_pin| {
                 let _guard = self.catalog_lock.lock();

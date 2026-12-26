@@ -11,7 +11,7 @@
 
 ## Quick start
 
-Install [stable Rust](https://rustup.rs/) and [Microsoft’s Go version of `sqlcmd`](https://github.com/microsoft/go-sqlcmd#installation). The examples use a POSIX shell. To use Docker instead of Rust, clone the repository below, then follow the [Docker instructions](https://github.com/Pouchware/pockettsql#choose-how-to-run) before running the query.
+Install [stable Rust](https://rustup.rs/) and [Microsoft’s Go version of `sqlcmd`](https://github.com/microsoft/go-sqlcmd#installation). The examples use a POSIX shell. To install a published package instead of building from source (Docker, Cargo, NuGet, or Homebrew), see [Choose how to run](https://github.com/Pouchware/pockettsql#choose-how-to-run).
 
 ### 1. Start a temporary database
 

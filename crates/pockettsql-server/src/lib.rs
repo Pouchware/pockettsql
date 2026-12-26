@@ -1,9 +1,11 @@
 pub mod replication;
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use pockettsql_catalog::{
@@ -16,11 +18,160 @@ use pockettsql_tds::{
     client::tds_query_plain, generate_self_signed_tls_config, handle_connection_with_limits,
     load_tls_config_from_pem,
 };
-use pockettsql_types::{ResultSet, SqlError, SqlServerVersion, stack};
+use pockettsql_types::{ResultSet, SqlError, SqlServerVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tracing::{error, info, warn};
+
+/// Stack size for each I/O shard OS thread and its bounded blocking pool (8 MiB,
+/// down from 64 MiB — keeps huge headroom over 2 MiB debug stacks while cutting
+/// multi-shard virtual address reservations from >1 GiB to ~160 MiB).
+const IO_SHARD_STACK_SIZE: usize = 8 << 20;
+
+/// Cap each shard's `current_thread` Tokio blocking pool (default is 512) so 8 shards
+/// do not accumulate dozens of idle blocking threads and mimalloc thread heaps.
+const IO_SHARD_MAX_BLOCKING_THREADS: usize = 4;
+
+/// Idle interval before an I/O shard with open connections returns burst pages to the OS.
+const IO_SHARD_IDLE_COLLECT_INTERVAL: Duration = Duration::from_secs(2);
+
+static ALLOCATOR_COLLECT_HOOK: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Register an allocator page-collection callback (such as mimalloc's `mi_collect`)
+/// invoked when I/O shards transition to idle or exit. Kept as a hook so library
+/// consumers and tests using a custom `#[global_allocator]` do not force-link
+/// `mimalloc` (`MI_MALLOC_OVERRIDE`).
+pub fn register_allocator_collect(hook: fn(bool)) {
+    let _ = ALLOCATOR_COLLECT_HOOK.set(hook);
+}
+
+#[inline]
+fn collect_allocator_idle(force: bool) {
+    if let Some(hook) = ALLOCATOR_COLLECT_HOOK.get() {
+        hook(force);
+    }
+}
+
+#[derive(Clone)]
+enum TlsProvider {
+    Eager(Arc<rustls::ServerConfig>),
+    LazySelfSigned(Arc<OnceLock<Arc<rustls::ServerConfig>>>),
+}
+
+async fn resolve_tls_config(
+    provider: &TlsProvider,
+    stream: &TcpStream,
+    handshake_timeout: Duration,
+) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
+    match provider {
+        TlsProvider::Eager(cfg) => Ok(Some(Arc::clone(cfg))),
+        TlsProvider::LazySelfSigned(cell) => {
+            if let Some(cfg) = cell.get() {
+                return Ok(Some(Arc::clone(cfg)));
+            }
+            // Peek the initial bytes so plain TDS connections under `TlsPolicy::Optional`
+            // never pay for self-signed certificate generation (`rcgen`).
+            let mut peek_buf = [0u8; 512];
+            let n = match tokio::time::timeout(handshake_timeout, stream.peek(&mut peek_buf)).await
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TDS handshake peek timed out",
+                    ));
+                }
+            };
+            if n == 0 {
+                return Ok(None);
+            }
+            let needs_tls = if peek_buf[0] == 0x16 {
+                // TDS 8.0 direct TLS ClientHello
+                true
+            } else if peek_buf[0] == 0x12 {
+                // TDS 7.4 PRELOGIN packet
+                if n >= 8 {
+                    let pkt_len = u16::from_be_bytes([peek_buf[2], peek_buf[3]]) as usize;
+                    let is_eom = (peek_buf[1] & 0x01) != 0;
+                    if is_eom && pkt_len >= 8 && n >= pkt_len {
+                        let req = pockettsql_tds::prelogin::parse_prelogin(&peek_buf[8..pkt_len]);
+                        !matches!(
+                            req.encryption,
+                            pockettsql_tds::prelogin::ENCRYPT_OFF
+                                | pockettsql_tds::prelogin::ENCRYPT_NOT_SUP
+                        )
+                    } else {
+                        // Fragmented or multi-packet PRELOGIN: generate cert conservatively.
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                // Malformed/unknown initial byte: let `handle_connection_with_limits` reject it.
+                false
+            };
+            if !needs_tls {
+                return Ok(None);
+            }
+            if let Some(cfg) = cell.get() {
+                return Ok(Some(Arc::clone(cfg)));
+            }
+            let generated = generate_self_signed_tls_config()?;
+            let cfg = cell.get_or_init(|| generated);
+            Ok(Some(Arc::clone(cfg)))
+        }
+    }
+}
+
+/// Cheap lock-free snapshot of database write/query activity used to skip
+/// background `spawn_blocking` WAL checkpoints when the server is idle.
+fn wal_activity_fingerprint(
+    eng: &Engine,
+    inst: &Instance,
+    cluster: Option<&ClusterNode>,
+) -> (u64, u64, u64, u64, u64, u64) {
+    let m = eng.metrics();
+    (
+        m.total_queries_count(),
+        m.group_commit_ops.load(Ordering::Relaxed),
+        m.bulk_rows_inserted.load(Ordering::Relaxed),
+        m.total_connections.load(Ordering::Relaxed),
+        inst.db_catalog_version_relaxed(),
+        cluster.map_or(0, |c| c.commit_index()),
+    )
+}
+
+/// RAII guard for per-shard active connection count; reclaims burst pages via
+/// `mi_collect(false)` and wakes the shard loop to disarm its idle timer when
+/// the last connection on the shard disconnects.
+struct ShardConnGuard {
+    active_conns: Rc<Cell<usize>>,
+    idle_notify: Rc<Notify>,
+}
+
+impl ShardConnGuard {
+    fn new(active_conns: Rc<Cell<usize>>, idle_notify: Rc<Notify>) -> Self {
+        active_conns.set(active_conns.get().saturating_add(1));
+        Self {
+            active_conns,
+            idle_notify,
+        }
+    }
+}
+
+impl Drop for ShardConnGuard {
+    fn drop(&mut self) {
+        let remaining = self.active_conns.get().saturating_sub(1);
+        self.active_conns.set(remaining);
+        if remaining == 0 {
+            collect_allocator_idle(false);
+            self.idle_notify.notify_one();
+        }
+    }
+}
 
 struct TdsLinkedServerClient;
 
@@ -161,13 +312,16 @@ pub async fn start_server_with_shutdown(
     } else {
         None
     };
-    let tls_config = match (opts.tls_cert, opts.tls_key) {
+    let tls_provider = match (opts.tls_cert, opts.tls_key) {
         (Some(cert_p), Some(key_p)) => {
             let cert = std::fs::read_to_string(cert_p)?;
             let key = std::fs::read_to_string(key_p)?;
-            load_tls_config_from_pem(&cert, &key)?
+            TlsProvider::Eager(load_tls_config_from_pem(&cert, &key)?)
         }
-        _ => generate_self_signed_tls_config()?,
+        _ if opts.tls_policy == TlsPolicy::Optional => {
+            TlsProvider::LazySelfSigned(Arc::new(OnceLock::new()))
+        }
+        _ => TlsProvider::Eager(generate_self_signed_tls_config()?),
     };
     let engine = Engine::new(Arc::clone(&instance));
     engine
@@ -194,16 +348,26 @@ pub async fn start_server_with_shutdown(
         let cp_inst = Arc::clone(&instance);
         let cp_eng = Arc::clone(&engine);
         let cp_stop = Arc::clone(&shutting_down);
+        let cp_cluster = cluster_node.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
             let mut last_epochs: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
+            let mut last_fp =
+                wal_activity_fingerprint(&cp_eng, &cp_inst, cp_cluster.as_deref());
             loop {
                 ticker.tick().await;
                 if cp_stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let cur_fp = wal_activity_fingerprint(&cp_eng, &cp_inst, cp_cluster.as_deref());
+                if cur_fp == last_fp
+                    && cp_eng.metrics().active_connections.load(Ordering::Relaxed) == 0
+                {
+                    continue;
+                }
+                last_fp = cur_fp;
                 let inst = Arc::clone(&cp_inst);
                 let eng = Arc::clone(&cp_eng);
                 let mut epochs = std::mem::take(&mut last_epochs);
@@ -357,7 +521,10 @@ pub async fn start_server_with_shutdown(
         vec![None; num_shards];
     let mut shard_threads: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(num_shards);
     let shard_eng_base = Arc::clone(&engine);
-    let shard_tls_base = Arc::clone(&tls_config);
+    let shard_tls_base = tls_provider;
+    let mmap_wake = Arc::new(Notify::new());
+    let mp_shutdown_rx = shutdown_rx.clone();
+    let mp_cluster = cluster_node.clone();
 
     let handle = tokio::spawn(async move {
         let _keep_agent = agent_guard;
@@ -365,17 +532,72 @@ pub async fn start_server_with_shutdown(
         let _keep_checkpoint = checkpoint_task;
         let _keep_mmap_promote = if instance.is_directory_mode() {
             let mp_inst = Arc::clone(&instance);
+            let mp_eng = Arc::clone(&engine);
             let mp_stop = Arc::clone(&shutting_down);
+            let mp_wake = Arc::clone(&mmap_wake);
+            let mut mp_shutdown = mp_shutdown_rx;
             Some(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(100));
-                ticker.tick().await;
                 let mut last_epochs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
+                let mut last_fp =
+                    wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref());
+                // Start parked until a client connects (or a cluster node advances), so an
+                // idle server neither wakes 10x/sec nor spawns a Tokio blocking thread.
+                let mut idle_ticks: u8 = 2;
                 loop {
-                    ticker.tick().await;
                     if mp_stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if idle_ticks >= 2
+                        && mp_eng.metrics().active_connections.load(Ordering::Relaxed) == 0
+                        && wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref())
+                            == last_fp
+                    {
+                        if mp_cluster.is_some() {
+                            tokio::select! {
+                                _ = mp_wake.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = mp_shutdown.changed() => {
+                                    if *mp_shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = mp_wake.notified() => {}
+                                _ = mp_shutdown.changed() => {
+                                    if *mp_shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if mp_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        idle_ticks = 0;
+                    }
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        _ = mp_shutdown.changed() => {
+                            if *mp_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    if mp_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let cur_fp =
+                        wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref());
+                    if cur_fp == last_fp {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        continue;
+                    }
+                    last_fp = cur_fp;
+                    idle_ticks = 0;
                     let inst = Arc::clone(&mp_inst);
                     let mut epochs = std::mem::take(&mut last_epochs);
                     if let Ok(updated) = tokio::task::spawn_blocking(move || {
@@ -404,6 +626,7 @@ pub async fn start_server_with_shutdown(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            mmap_wake.notify_one();
                             let permit = match &conn_sem {
                                 Some(sem) => match Arc::clone(sem).try_acquire_owned() {
                                     Ok(p) => Some(p),
@@ -427,32 +650,65 @@ pub async fn start_server_with_shutdown(
                                 let tx = shard_txs[idx].get_or_insert_with(|| {
                                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShardJob>();
                                     let shard_eng = Arc::clone(&shard_eng_base);
-                                    let shard_tls = Arc::clone(&shard_tls_base);
+                                    let shard_tls = shard_tls_base.clone();
                                     if let Ok(jh) = std::thread::Builder::new()
                                         .name(format!("pockettsql-io-{idx}"))
-                                        .stack_size(stack::SIZE)
+                                        .stack_size(IO_SHARD_STACK_SIZE)
                                         .spawn(move || {
-                                            stack::started();
                                             pockettsql_tds::set_dedicated_io_shard(true);
                                             pockettsql_engine::set_shard_conn_pool_enabled(true);
                                             let rt = tokio::runtime::Builder::new_current_thread()
-                                                .thread_stack_size(stack::SIZE)
-                                                .on_thread_start(stack::started)
+                                                .thread_stack_size(IO_SHARD_STACK_SIZE)
+                                                .max_blocking_threads(IO_SHARD_MAX_BLOCKING_THREADS)
                                                 .enable_all()
                                                 .build()
                                                 .expect("build pockettsql I/O shard runtime");
                                             let local = tokio::task::LocalSet::new();
                                             rt.block_on(local.run_until(async move {
-                                                while let Some((std_stream, peer, permit, conn_limits)) = rx.recv().await {
+                                                let active_conns = Rc::new(Cell::new(0usize));
+                                                let idle_notify = Rc::new(Notify::new());
+                                                let mut last_queries =
+                                                    shard_eng.metrics().total_queries_count();
+                                                let mut had_activity = false;
+
+                                                let spawn_conn = |job: ShardJob,
+                                                                  active_conns: &Rc<Cell<usize>>,
+                                                                  idle_notify: &Rc<Notify>| {
+                                                    let (std_stream, peer, permit, conn_limits) = job;
                                                     let _ = std_stream.set_nonblocking(true);
                                                     let Ok(stream) = TcpStream::from_std(std_stream) else {
                                                         drop(permit);
-                                                        continue;
+                                                        return;
                                                     };
                                                     let eng = Arc::clone(&shard_eng);
-                                                    let tls = Some(Arc::clone(&shard_tls));
+                                                    let tls_provider = shard_tls.clone();
+                                                    let guard = ShardConnGuard::new(
+                                                        Rc::clone(active_conns),
+                                                        Rc::clone(idle_notify),
+                                                    );
                                                     tokio::task::spawn_local(async move {
                                                         let _permit = permit;
+                                                        let _guard = guard;
+                                                        let tls = match resolve_tls_config(
+                                                            &tls_provider,
+                                                            &stream,
+                                                            conn_limits.handshake_timeout,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(cfg) => cfg,
+                                                            Err(e) => {
+                                                                if !matches!(
+                                                                    e.kind(),
+                                                                    std::io::ErrorKind::UnexpectedEof
+                                                                        | std::io::ErrorKind::ConnectionReset
+                                                                        | std::io::ErrorKind::TimedOut
+                                                                ) {
+                                                                    error!(%peer, error = %e, "TLS config error");
+                                                                }
+                                                                return;
+                                                            }
+                                                        };
                                                         if let Err(e) = handle_connection_with_limits(
                                                             stream,
                                                             eng,
@@ -466,9 +722,53 @@ pub async fn start_server_with_shutdown(
                                                             error!(%peer, error = %e, "Connection error");
                                                         }
                                                     });
+                                                };
+
+                                                loop {
+                                                    if active_conns.get() == 0 {
+                                                        let Some(job) = rx.recv().await else {
+                                                            break;
+                                                        };
+                                                        had_activity = true;
+                                                        last_queries = shard_eng
+                                                            .metrics()
+                                                            .total_queries_count();
+                                                        spawn_conn(job, &active_conns, &idle_notify);
+                                                    } else {
+                                                        tokio::select! {
+                                                            job = rx.recv() => {
+                                                                let Some(job) = job else {
+                                                                    break;
+                                                                };
+                                                                had_activity = true;
+                                                                last_queries = shard_eng
+                                                                    .metrics()
+                                                                    .total_queries_count();
+                                                                spawn_conn(job, &active_conns, &idle_notify);
+                                                            }
+                                                            _ = idle_notify.notified() => {
+                                                                // Re-evaluate `active_conns == 0` so we
+                                                                // disarm the idle timer when idle.
+                                                                had_activity = false;
+                                                            }
+                                                            _ = tokio::time::sleep(IO_SHARD_IDLE_COLLECT_INTERVAL) => {
+                                                                let cur_q = shard_eng
+                                                                    .metrics()
+                                                                    .total_queries_count();
+                                                                if cur_q != last_queries {
+                                                                    last_queries = cur_q;
+                                                                    had_activity = true;
+                                                                } else if had_activity {
+                                                                    collect_allocator_idle(false);
+                                                                    had_activity = false;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }));
                                             pockettsql_engine::clear_shard_conn_pool();
+                                            collect_allocator_idle(true);
                                         })
                                     {
                                         shard_threads.push(jh);

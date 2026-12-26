@@ -1,3 +1,5 @@
+mod allocator;
+
 use std::fmt as std_fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -8,7 +10,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use clap::Parser;
 use pockettsql_catalog::{FileIoPolicy, StorageConfig, SyncMode};
 use pockettsql_server::{
-    ClusterConfig, ServerOptions, ServerStorage, run_healthcheck_probe, start_server_with_shutdown,
+    ClusterConfig, ServerOptions, ServerStorage, register_allocator_collect,
+    run_healthcheck_probe, start_server_with_shutdown,
 };
 use pockettsql_tds::{FedAuthConfig, TlsPolicy};
 use pockettsql_types::SqlServerVersion;
@@ -220,6 +223,8 @@ where
 // the accept loop, optional health endpoint, and periodic checkpoint timer.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    allocator::configure_startup();
+    register_allocator_collect(allocator::collect);
     let cli = Cli::parse();
     if let Some(url) = cli.healthcheck.as_deref() {
         run_healthcheck_probe(url).await?;
@@ -375,6 +380,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx,
     )
     .await?;
+    // Reclaim startup allocation spikes (collation table build, catalog bootstrap,
+    // Argon2id hashing) immediately so zero-client idle RSS settles at its floor.
+    allocator::collect(true);
     println!("pockettsql-server listening on {bound}");
     if let Some(h) = health {
         println!("pockettsql-server health endpoint on http://{h}/healthz (and /readyz, /metrics)");

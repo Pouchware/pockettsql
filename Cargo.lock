@@ -420,6 +420,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -713,6 +719,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
+ "cty",
 ]
 
 [[package]]
@@ -725,15 +732,6 @@ dependencies = [
  "pkg-config",
  "sqlite-wasm-rs",
  "vcpkg",
-]
-
-[[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
 ]
 
 [[package]]
@@ -893,35 +891,12 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
- "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall 0.5.18",
- "smallvec",
- "windows-link 0.2.1",
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -931,7 +906,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall 0.9.5",
+ "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -1010,7 +985,7 @@ dependencies = [
  "chrono",
  "ctr 0.9.2",
  "getrandom 0.4.4",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pockettsql-parser",
  "pockettsql-types",
  "regex",
@@ -1028,7 +1003,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "chrono",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pockettsql-binder",
  "pockettsql-catalog",
  "pockettsql-parser",
@@ -1075,7 +1050,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "chrono",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pockettsql-binder",
  "pockettsql-catalog",
  "pockettsql-parser",
@@ -1093,7 +1068,7 @@ dependencies = [
  "clap",
  "jsonwebtoken",
  "mimalloc",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pockettsql-catalog",
  "pockettsql-engine",
  "pockettsql-parser",
@@ -1119,7 +1094,7 @@ dependencies = [
  "bytes",
  "chrono",
  "jsonwebtoken",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pockettsql-catalog",
  "pockettsql-engine",
  "pockettsql-types",
@@ -1204,15 +1179,6 @@ dependencies = [
  "rustls-pki-types",
  "time",
  "yasna",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]
@@ -1614,7 +1580,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

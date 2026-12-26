@@ -121,7 +121,7 @@ impl Instance {
                     file: None,
                 });
                 if matches!(self.mode, StorageMode::Memory { .. }) {
-                    let mut dst = self.open_storage_db(name, runtime(), storage, true)?;
+                    let mut dst = self.open_storage_db(name, RuntimeSlot::new(runtime()), storage, true)?;
                     let copy = rusqlite::backup::Backup::new(&tx, &mut dst).map_err(failure)?;
                     copy.run_to_completion(256, Duration::from_millis(5), None)
                         .map_err(failure)?;

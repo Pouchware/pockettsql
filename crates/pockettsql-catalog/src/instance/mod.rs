@@ -19,8 +19,8 @@ use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
 use crate::functions::sequences::{SequenceState, Sequences, sequence_key};
 use crate::functions::{
-    ServerPrincipalsSnapshot, SessionRuntimeInfo, register_collations_only,
-    register_sqlite_extensions,
+    RuntimeSlot, ServerPrincipalsSnapshot, SessionRuntimeInfo, register_collations_only,
+    register_sqlite_extensions, register_sqlite_extensions_with_slot,
 };
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
@@ -466,6 +466,12 @@ fn init_sqlite_global_perf_config() {
         let _ = rusqlite::ffi::sqlite3_config(
             rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS,
             0 as std::ffi::c_int,
+        );
+        // Shrink per-connection SQLite lookaside from default ~120 KiB to 16 KiB (256 B x 64 slots).
+        let _ = rusqlite::ffi::sqlite3_config(
+            rusqlite::ffi::SQLITE_CONFIG_LOOKASIDE,
+            256 as std::ffi::c_int,
+            64 as std::ffi::c_int,
         );
     });
 }
@@ -1309,12 +1315,20 @@ impl Instance {
         db_name: &str,
         runtime: Arc<RwLock<SessionRuntimeInfo>>,
     ) -> Result<Connection, SqlError> {
+        self.open_raw_db_with_slot(db_name, RuntimeSlot::new(runtime))
+    }
+
+    fn open_raw_db_with_slot(
+        &self,
+        db_name: &str,
+        runtime: RuntimeSlot,
+    ) -> Result<Connection, SqlError> {
         let key = self.storage_key(db_name).ok_or_else(|| SqlError::database_not_found(db_name))?;
         let create = matches!(key.as_str(), "master" | "model" | "msdb" | "tempdb");
         self.open_storage_db(db_name, runtime, key, create)
     }
 
-    fn open_storage_db(&self, db_name: &str, runtime: Arc<RwLock<SessionRuntimeInfo>>, key: String, create: bool) -> Result<Connection, SqlError> {
+    fn open_storage_db(&self, db_name: &str, runtime: RuntimeSlot, key: String, create: bool) -> Result<Connection, SqlError> {
         let is_sys_db = is_system_db_name(db_name);
         let mut conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
@@ -1423,7 +1437,7 @@ impl Instance {
 
         conn.set_prepared_statement_cache_capacity(16);
 
-        register_sqlite_extensions(&conn, Arc::clone(&runtime))
+        register_sqlite_extensions_with_slot(&conn, runtime.clone())
             .and_then(|()| crate::functions::sequences::register(&conn, runtime, Arc::clone(&self.sequences)))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")

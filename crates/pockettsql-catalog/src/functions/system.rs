@@ -5,12 +5,12 @@ const FORMAT_FAILURE: &str = "Error: 50000, Severity: -1, State: 1. (Params:). T
 
 pub(super) fn register_system_udfs(
     conn: &Connection,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
     // 7. Runtime / Metadata Context Functions
-    let rt_db = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_db_name", 0, move |_ctx| {
-        Ok(rt_db.read().db_name.clone())
+    let rt_db = runtime.clone();
+    reg_volatile(conn, "tsql_db_name", 0, move |_ctx| {
+        Ok(rt_db.with_read(|rt| rt.db_name.clone()))
     })?;
     reg_det(conn, "tsql_valid_permission", 1, |ctx| {
         if ctx.get_raw(0) == ValueRef::Null {
@@ -73,17 +73,18 @@ pub(super) fn register_system_udfs(
         );
         Ok(Value::Integer(i64::from(valid)))
     })?;
-    let rt_login1 = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_original_login", 0, move |_ctx| {
-        Ok(rt_login1.read().login_name.clone())
+    let rt_login1 = runtime.clone();
+    reg_volatile(conn, "tsql_original_login", 0, move |_ctx| {
+        Ok(rt_login1.with_read(|rt| rt.login_name.clone()))
     })?;
-    let rt_user = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_user_name", 0, move |_ctx| {
-        Ok(rt_user.read().current_user_name.clone())
+    let rt_user = runtime.clone();
+    reg_volatile(conn, "tsql_user_name", 0, move |_ctx| {
+        Ok(rt_user.with_read(|rt| rt.current_user_name.clone()))
     })?;
-    let rt_login2 = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_suser_sname", -1, move |ctx| {
-        let rt = rt_login2.read();
+    let rt_login2 = runtime.clone();
+    reg_volatile(conn, "tsql_suser_sname", -1, move |ctx| {
+        let rt_arc = rt_login2.get();
+        let rt = rt_arc.read();
         if ctx.is_empty() {
             return Ok(Value::Text(rt.login_name.clone()));
         }
@@ -104,15 +105,14 @@ pub(super) fn register_system_udfs(
             _ => Ok(Value::Null),
         }
     })?;
-    let rt_spid = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_spid", 0, move |_ctx| {
-        Ok(rt_spid.read().spid as i64)
+    let rt_spid = runtime.clone();
+    reg_volatile(conn, "tsql_spid", 0, move |_ctx| {
+        Ok(rt_spid.with_read(|rt| rt.spid as i64))
     })?;
-    let rt_sess_prop = Arc::clone(&runtime);
+    let rt_sess_prop = runtime.clone();
     reg_fn(conn, "tsql_session_prop", 1, move |ctx| {
         let key = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
-        let rt = rt_sess_prop.read();
-        let val = match key.as_str() {
+        Ok(rt_sess_prop.with_read(|rt| match key.as_str() {
             "language" => Value::Text(rt.language.clone()),
             "date_format" => Value::Text(rt.dateformat.clone()),
             "date_first" => Value::Integer(rt.datefirst as i64),
@@ -132,12 +132,11 @@ pub(super) fn register_system_udfs(
             "prev_error" => Value::Integer(rt.prev_error as i64),
             "open_transaction_count" => Value::Integer(rt.open_transactions.into()),
             _ => Value::Null,
-        };
-        Ok(val)
+        }))
     })?;
-    let rt_handle = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_sql_handle", 0, move |_| Ok(sql_handle(&rt_handle.read())))?;
-    let rt_text = Arc::clone(&runtime);
+    let rt_handle = runtime.clone();
+    reg_fn(conn, "tsql_sql_handle", 0, move |_| Ok(rt_handle.with_read(sql_handle)))?;
+    let rt_text = runtime.clone();
     // A module and its text, or the batch of this session. An older batch is
     // not kept, so its handle has no text.
     reg_fn(conn, "tsql_sql_text", 1, move |ctx| {
@@ -152,23 +151,25 @@ pub(super) fn register_system_udfs(
                 Ok(Value::Text(serde_json::json!([id, null]).to_string()))
             }
             Some(2) if handle.len() == HANDLE_LENGTH => {
-                Ok(crate::activity::input_with(&rt_text, |input| batch_handle(input) == handle)
+                let rt_arc = rt_text.get();
+                Ok(crate::activity::input_with(&rt_arc, |input| batch_handle(input) == handle)
                     .map_or(Value::Null, |input| Value::Text(serde_json::json!([null, input]).to_string())))
             }
             _ => Err(tsql_udf_err(569, 16, 4, "The handle that was passed to dm_exec_sql_text was invalid.")),
         }
     })?;
-    let rt_input = Arc::clone(&runtime);
+    let rt_input = runtime.clone();
     reg_fn(conn, "tsql_input_buffer", 1, move |ctx| {
+        let rt_arc = rt_input.get();
         Ok(match ctx.get_raw(0) {
-            ValueRef::Integer(id) => u64::try_from(id).ok().and_then(|id| crate::activity::input_of(&rt_input, id)),
+            ValueRef::Integer(id) => u64::try_from(id).ok().and_then(|id| crate::activity::input_of(&rt_arc, id)),
             _ => None,
         })
     })?;
-    let rt_sessions = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_sessions", 0, move |_| Ok(crate::activity::sessions_json(&rt_sessions)))?;
-    let rt_locks = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_locks", 0, move |_| Ok(crate::activity::locks_json(&rt_locks)))?;
+    let rt_sessions = runtime.clone();
+    reg_fn(conn, "tsql_sessions", 0, move |_| Ok(crate::activity::sessions_json(&rt_sessions.get())))?;
+    let rt_locks = runtime.clone();
+    reg_fn(conn, "tsql_locks", 0, move |_| Ok(crate::activity::locks_json(&rt_locks.get())))?;
     reg_det(conn, "tsql_module_dependencies", 1, |ctx| {
         let found = pockettsql_parser::dependencies::module_dependencies(&value_ref_to_string(ctx.get_raw(0)));
         Ok(serde_json::Value::from_iter(found.iter().map(dependency_row)).to_string())
@@ -178,49 +179,50 @@ pub(super) fn register_system_udfs(
         let columns = columns.iter().map(|name| serde_json::json!([0, null, null, null, name, 0, 0]));
         Ok(serde_json::Value::from_iter(found.iter().map(dependency_row).chain(columns)).to_string())
     })?;
-    let rt_sc = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_session_context", 1, move |ctx| {
+    let rt_sc = runtime.clone();
+    reg_volatile(conn, "tsql_session_context", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let key = value_ref_to_string(ctx.get_raw(0));
-        let guard = rt_sc.read();
-        Ok(guard.session_context.get(&key)
-            .map_or(Value::Null, |entry| Value::Text(SqlValue::encode_variant_json(&entry.sql_type, &entry.value))))
+        Ok(rt_sc.with_read(|guard| {
+            guard.session_context.get(&key)
+                .map_or(Value::Null, |entry| Value::Text(SqlValue::encode_variant_json(&entry.sql_type, &entry.value)))
+        }))
     })?;
 
     // A cached expression must see the current session's temp catalog,
     // including objects recreated after statement preparation.
-    let rt_temp = Arc::clone(&runtime);
+    let rt_temp = runtime.clone();
     reg_fn(conn, "tsql_temp_object_id", 1, move |ctx| {
         let name = value_ref_to_string(ctx.get_raw(0)).to_ascii_lowercase();
-        Ok(rt_temp.read().temp_object_ids.get(&name).copied())
+        Ok(rt_temp.with_read(|rt| rt.temp_object_ids.get(&name).copied()))
     })?;
 
-    let rt_temp = Arc::clone(&runtime);
+    let rt_temp = runtime.clone();
     reg_fn(conn, "tsql_temp_object_name", 1, move |ctx| {
         let id = ctx.get::<Option<i64>>(0)?.and_then(|id| i32::try_from(id).ok());
-        Ok(id.and_then(|id| rt_temp.read().temp_object_names.get(&id).map(|name| crate::schema::temp_internal_name(name, id.into()))))
+        Ok(id.and_then(|id| rt_temp.with_read(|rt| rt.temp_object_names.get(&id).map(|name| crate::schema::temp_internal_name(name, id.into())))))
     })?;
 
-    let rt_ci = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_context_info", 0, move |_ctx| {
-        match &rt_ci.read().context_info {
-            Some(bytes) => Ok(Value::Blob(bytes.clone())),
-            None => Ok(Value::Null),
-        }
+    let rt_ci = runtime.clone();
+    reg_volatile(conn, "tsql_context_info", 0, move |_ctx| {
+        Ok(rt_ci.with_read(|rt| match &rt.context_info {
+            Some(bytes) => Value::Blob(bytes.clone()),
+            None => Value::Null,
+        }))
     })?;
-    let rt_hid = Arc::clone(&runtime);
-    let names = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_host_name", 0, move |_ctx| Ok(names.read().host_name.clone()))?;
-    let names = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_app_name", 0, move |_ctx| Ok(names.read().app_name.clone()))?;
-    reg_fn(conn, "tsql_host_id", 0, move |_ctx| {
-        Ok(Value::Text(rt_hid.read().host_id.clone()))
+    let rt_hid = runtime.clone();
+    let names = runtime.clone();
+    reg_volatile(conn, "tsql_host_name", 0, move |_ctx| Ok(names.with_read(|rt| rt.host_name.clone())))?;
+    let names = runtime.clone();
+    reg_volatile(conn, "tsql_app_name", 0, move |_ctx| Ok(names.with_read(|rt| rt.app_name.clone())))?;
+    reg_volatile(conn, "tsql_host_id", 0, move |_ctx| {
+        Ok(Value::Text(rt_hid.with_read(|rt| rt.host_id.clone())))
     })?;
-    let rt_tn = Arc::clone(&runtime);
+    let rt_tn = runtime.clone();
     reg_fn(conn, "tsql_trigger_nestlevel", -1, move |ctx| {
-        let stack = rt_tn.read().trigger_stack.clone();
+        let stack = rt_tn.with_read(|rt| rt.trigger_stack.clone());
         let oid_filter: Option<i64> = if !ctx.is_empty() && !matches!(ctx.get_raw(0), ValueRef::Null) {
             Some(ctx.get::<i64>(0)?)
         } else {
@@ -253,17 +255,17 @@ pub(super) fn register_system_udfs(
         Ok(Value::Integer(count as i64))
     })?;
 
-    let rt_cu = Arc::clone(&runtime);
+    let rt_cu = runtime.clone();
     reg_fn(conn, "tsql_columns_updated", 0, move |_ctx| {
-        let guard = rt_cu.read();
-        let Some((mask, _)) = guard.trigger_updated_cols.last() else {
-            return Ok(Value::Null);
-        };
-        Ok(Value::Blob(mask.clone()))
+        Ok(rt_cu.with_read(|guard| match guard.trigger_updated_cols.last() {
+            Some((mask, _)) => Value::Blob(mask.clone()),
+            None => Value::Null,
+        }))
     })?;
-    let rt_upd = Arc::clone(&runtime);
+    let rt_upd = runtime.clone();
     reg_fn(conn, "tsql_trigger_update_col", 1, move |ctx| {
-        let guard = rt_upd.read();
+        let rt_arc = rt_upd.get();
+        let guard = rt_arc.read();
         if guard.trigger_updated_cols.is_empty() {
             return Err(tsql_udf_err(
                 140,
@@ -282,7 +284,7 @@ pub(super) fn register_system_udfs(
             .is_some_and(|(_, cols)| cols.iter().any(|c| c == &col_name));
         Ok(Value::Integer(if matched { 1 } else { 0 }))
     })?;
-    let rt_cs = Arc::clone(&runtime);
+    let rt_cs = runtime.clone();
     reg_fn(conn, "tsql_cursor_status", 2, move |ctx| {
         let s_raw = ctx.get_raw(0);
         let n_raw = ctx.get_raw(1);
@@ -291,39 +293,37 @@ pub(super) fn register_system_udfs(
         }
         let scope = value_ref_to_string(s_raw).trim().to_ascii_lowercase();
         let name = value_ref_to_string(n_raw).trim().to_ascii_lowercase();
-        let status = rt_cs
-            .read()
-            .cursor_status
-            .get(&(scope, name))
-            .copied()
-            .unwrap_or(-3);
+        let status = rt_cs.with_read(|rt| {
+            rt.cursor_status
+                .get(&(scope, name))
+                .copied()
+                .unwrap_or(-3)
+        });
         Ok(Value::Integer(status as i64))
     })?;
-    let rt_cp = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_connectionproperty", 1, move |ctx| {
+    let rt_cp = runtime.clone();
+    reg_volatile(conn, "tsql_connectionproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let prop = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
-        let rt = rt_cp.read();
-        match prop.as_str() {
-            "net_transport" | "physical_net_transport" => Ok(Value::Text("TCP".into())),
-            "protocol_type" => Ok(Value::Text("TSQL".into())),
-            "auth_scheme" => Ok(Value::Text("SQL".into())),
-            "local_net_address" => Ok(Value::Text(rt.local_net_address.clone())),
-            "local_tcp_port" => Ok(Value::Integer(rt.local_tcp_port as i64)),
-            "client_net_address" => Ok(Value::Text(rt.client_net_address.clone())),
-            _ => Ok(Value::Null),
-        }
+        Ok(rt_cp.with_read(|rt| match prop.as_str() {
+            "net_transport" | "physical_net_transport" => Value::Text("TCP".into()),
+            "protocol_type" => Value::Text("TSQL".into()),
+            "auth_scheme" => Value::Text("SQL".into()),
+            "local_net_address" => Value::Text(rt.local_net_address.clone()),
+            "local_tcp_port" => Value::Integer(rt.local_tcp_port as i64),
+            "client_net_address" => Value::Text(rt.client_net_address.clone()),
+            _ => Value::Null,
+        }))
     })?;
-    let rt_sp = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_sessionproperty", 1, move |ctx| {
+    let rt_sp = runtime.clone();
+    reg_volatile(conn, "tsql_sessionproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let opt = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_uppercase();
-        let rt = rt_sp.read();
-        let flag = match opt.as_str() {
+        let flag = rt_sp.with_read(|rt| match opt.as_str() {
             "ANSI_NULLS" => Some(rt.ansi_nulls),
             "ANSI_PADDING" => Some(rt.ansi_padding),
             "ANSI_WARNINGS" => Some(rt.ansi_warnings),
@@ -332,15 +332,16 @@ pub(super) fn register_system_udfs(
             "NUMERIC_ROUNDABORT" => Some(rt.numeric_roundabort),
             "QUOTED_IDENTIFIER" => Some(rt.quoted_identifier),
             _ => None,
-        };
+        });
         Ok(match flag {
             Some(b) => Value::Text(SqlValue::encode_variant_json(&SqlType::Int, &SqlValue::Int(i32::from(b)))),
             None => Value::Null,
         })
     })?;
-    let rt_sid = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_suser_id", -1, move |ctx| {
-        let rt = rt_sid.read();
+    let rt_sid = runtime.clone();
+    reg_volatile(conn, "tsql_suser_id", -1, move |ctx| {
+        let rt_arc = rt_sid.get();
+        let rt = rt_arc.read();
         let target = if ctx.is_empty() {
             rt.login_name.to_ascii_lowercase()
         } else if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -355,9 +356,10 @@ pub(super) fn register_system_udfs(
             Ok(Value::Null)
         }
     })?;
-    let rt_ssid = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_suser_sid", -1, move |ctx| {
-        let rt = rt_ssid.read();
+    let rt_ssid = runtime.clone();
+    reg_volatile(conn, "tsql_suser_sid", -1, move |ctx| {
+        let rt_arc = rt_ssid.get();
+        let rt = rt_arc.read();
         let target = if ctx.is_empty() {
             rt.login_name.to_ascii_lowercase()
         } else if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -372,13 +374,14 @@ pub(super) fn register_system_udfs(
             Ok(Value::Null)
         }
     })?;
-    let rt_srv = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_is_srvrolemember", -1, move |ctx| {
+    let rt_srv = runtime.clone();
+    reg_volatile(conn, "tsql_is_srvrolemember", -1, move |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let role = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
-        let rt = rt_srv.read();
+        let rt_arc = rt_srv.get();
+        let rt = rt_arc.read();
         let cur_user = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
             Some(value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase())
         } else {
@@ -460,28 +463,30 @@ pub(super) fn register_system_udfs(
             Ok(Value::Text(message::format(&tmpl, &arguments).unwrap_or_else(|_| FORMAT_FAILURE.into())))
         },
     )?;
-    let rt_evdata = Arc::clone(&runtime);
+    let rt_evdata = runtime.clone();
     reg_fn(conn, "tsql_eventdata", 0, move |_ctx| {
-        match &rt_evdata.read().eventdata_xml {
-            Some(xml) => Ok(Value::Text(xml.clone())),
-            None => Ok(Value::Null),
-        }
+        Ok(rt_evdata.with_read(|rt| match &rt.eventdata_xml {
+            Some(xml) => Value::Text(xml.clone()),
+            None => Value::Null,
+        }))
     })?;
-    let rt_appm = Arc::clone(&runtime);
+    let rt_appm = runtime.clone();
     reg_fn(conn, "tsql_applock_mode", 4, move |ctx| {
-        let runtime = rt_appm.read();
+        let rt_arc = rt_appm.get();
+        let runtime = rt_arc.read();
         let Some(call) = lock_call(ctx, &runtime, "applock_mode", ctx.get_raw(2))? else { return Ok(Value::Null) };
         Ok(Value::Text(call.locks.applock_mode(&runtime.db_name, &call.principal, &call.resource, call.owner).into()))
     })?;
-    let rt_appt = Arc::clone(&runtime);
+    let rt_appt = runtime.clone();
     reg_fn(conn, "tsql_applock_test", 5, move |ctx| {
-        let runtime = rt_appt.read();
+        let rt_arc = rt_appt.get();
+        let runtime = rt_arc.read();
         let Some(call) = lock_call(ctx, &runtime, "applock_test", ctx.get_raw(3))? else { return Ok(Value::Null) };
         call.locks.applock_test(&runtime.db_name, &call.principal, &call.resource, &value_ref_to_string(ctx.get_raw(2)), call.owner)
             .map(|free| Value::Integer(free.into()))
             .ok_or_else(|| tsql_udf_err(1225, 16, 3, "An invalid application lock mode was passed to applock_test."))
     })?;
-    reg_fn(conn, "tsql_crypt_gen_random", -1, |ctx| {
+    reg_volatile(conn, "tsql_crypt_gen_random", -1, |ctx| {
         super::note_changing_value();
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
@@ -507,7 +512,7 @@ pub(super) fn register_system_udfs(
         }
         Ok(Value::Blob(buf))
     })?;
-    let rt_enc = Arc::clone(&runtime);
+    let rt_enc = runtime.clone();
     reg_fn(conn, "tsql_encryptbykey", -1, move |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
@@ -521,10 +526,7 @@ pub(super) fn register_system_udfs(
             }
             _ => return Ok(Value::Null),
         };
-        let raw_key = {
-            let g = rt_enc.read();
-            g.open_symmetric_keys.get(&key_guid).copied()
-        };
+        let raw_key = rt_enc.with_read(|g| g.open_symmetric_keys.get(&key_guid).copied());
         let Some(key_bytes) = raw_key else {
             return Ok(Value::Null);
         };
@@ -549,7 +551,7 @@ pub(super) fn register_system_udfs(
             .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
         Ok(Value::Blob(ct))
     })?;
-    let rt_dec = Arc::clone(&runtime);
+    let rt_dec = runtime.clone();
     reg_fn(conn, "tsql_decryptbykey", -1, move |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
@@ -569,11 +571,10 @@ pub(super) fn register_system_udfs(
         } else {
             None
         };
-        let g = rt_dec.read();
-        match crate::tde::decrypt_by_sym_key(&g.open_symmetric_keys, ct, aad.as_deref()) {
-            Some(pt) => Ok(Value::Blob(pt)),
-            None => Ok(Value::Null),
-        }
+        Ok(rt_dec.with_read(|g| match crate::tde::decrypt_by_sym_key(&g.open_symmetric_keys, ct, aad.as_deref()) {
+            Some(pt) => Value::Blob(pt),
+            None => Value::Null,
+        }))
     })?;
     reg_fn(conn, "tsql_signbycert", -1, |ctx| {
         if ctx.len() < 3
@@ -627,17 +628,17 @@ pub(super) fn register_system_udfs(
         let ok = crate::tde::verify_signed_by_cert_mac(thumb, cert_id, &data, sig);
         Ok(Value::Integer(if ok { 1 } else { 0 }))
     })?;
-    let rt_writer = Arc::clone(&runtime);
+    let rt_writer = runtime.clone();
     reg_fn(conn, "tsql_ct_writer", 0, move |_| {
-        Ok(crate::change_tracking::transaction_name(rt_writer.read().current_tx_id))
+        Ok(crate::change_tracking::transaction_name(rt_writer.with_read(|rt| rt.current_tx_id)))
     })?;
     reg_det(conn, "tsql_is_fixed", 1, |ctx| {
         Ok(ctx.get::<Option<String>>(0)?.map(|text| !pockettsql_parser::definition::calls_nondeterministic(&text)))
     })?;
-    let rt_open = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_ct_open", 0, move |_| Ok(rt_open.read().open_transactions > 0))?;
-    let rt_context = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_ct_context", 0, move |_| Ok(rt_context.read().change_context.clone()))?;
+    let rt_open = runtime.clone();
+    reg_fn(conn, "tsql_ct_open", 0, move |_| Ok(rt_open.with_read(|rt| rt.open_transactions > 0)))?;
+    let rt_context = runtime.clone();
+    reg_fn(conn, "tsql_ct_context", 0, move |_| Ok(rt_context.with_read(|rt| rt.change_context.clone())))?;
     // Four empty bytes, then the number of each column.
     reg_det(conn, "tsql_ct_mask", 1, |ctx| {
         let mut columns: Vec<i32> = Vec::new();
@@ -659,9 +660,9 @@ pub(super) fn register_system_udfs(
         Ok(column.map(|column| i32::from(mask.as_chunks::<4>().0.iter().skip(1)
             .any(|id| i64::from(i32::from_le_bytes(*id)) == column))))
     })?;
-    let rt_txid = Arc::clone(&runtime);
+    let rt_txid = runtime.clone();
     reg_fn(conn, "tsql_current_transaction_id", 0, move |_ctx| {
-        Ok(Value::Integer(rt_txid.read().current_tx_id))
+        Ok(Value::Integer(rt_txid.with_read(|rt| rt.current_tx_id)))
     })?;
 
     reg_det(conn, "tsql_string_escape", 2, |ctx| {
@@ -853,7 +854,7 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
-    let version = runtime.read().server_version;
+    let version = runtime.with_read(|rt| rt.server_version);
     reg_det(conn, "tsql_collations", 0, move |_| {
         let rows: Vec<[String; 2]> = pockettsql_types::CollationInfo::all(version).iter()
             .map(|info| [info.name.to_owned(), info.description()]).collect();
@@ -903,12 +904,11 @@ pub(super) fn register_system_udfs(
     )?;
 
     // Check intermediate values before an outer expression can mask overflow.
-    let options = Arc::clone(&runtime);
+    let options = runtime.clone();
     reg_det(conn, "tsql_checked_int", 1, move |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Integer(i) if i32::try_from(i).is_err() => {
-                let mut g = options.write();
-                if g.suppress_arithmetic(8115) {
+                if options.with_write(|g| g.suppress_arithmetic(8115)) {
                     return Ok(Value::Null);
                 }
                 Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."))
@@ -917,12 +917,12 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
-    let options = Arc::clone(&runtime);
+    let options = runtime.clone();
     reg_det(conn, "tsql_checked_small", 2, move |ctx| {
         let (name, range) = if ctx.get::<bool>(1)? { ("tinyint", 0..=255) } else { ("smallint", -32_768..=32_767) };
         match ctx.get_raw(0) {
             ValueRef::Integer(i) if !range.contains(&i) => {
-                if options.write().suppress_arithmetic(8115) {
+                if options.with_write(|g| g.suppress_arithmetic(8115)) {
                     return Ok(Value::Null);
                 }
                 Err(tsql_udf_err(8115, 16, 2, format!("Arithmetic overflow error converting expression to data type {name}.")))
@@ -933,22 +933,20 @@ pub(super) fn register_system_udfs(
 
     // SQLite ABS fails on i64::MIN before the outer result guard can
     // apply SQL Server's session policy. Check the original operand once.
-    let options = Arc::clone(&runtime);
+    let options = runtime.clone();
     reg_det(conn, "tsql_abs_bigint", 1, move |ctx| {
         let Some(value) = ctx.get::<Option<i64>>(0)? else { return Ok(Value::Null) };
         if let Some(n) = value.checked_abs() { return Ok(Value::Integer(n)); }
-        let mut g = options.write();
-        if g.suppress_arithmetic(8115) { return Ok(Value::Null); }
+        if options.with_write(|g| g.suppress_arithmetic(8115)) { return Ok(Value::Null); }
         Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."))
     })?;
 
     // SQLite promotes overflowing integer arithmetic to REAL. Converting that
     // back to i64 would silently clamp the result at an endpoint.
-    let options = Arc::clone(&runtime);
+    let options = runtime.clone();
     reg_det(conn, "tsql_checked_bigint", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Real(_)) {
-            let mut g = options.write();
-            if g.suppress_arithmetic(8115) {
+            if options.with_write(|g| g.suppress_arithmetic(8115)) {
                 return Ok(Value::Null);
             }
             return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."));
@@ -957,7 +955,7 @@ pub(super) fn register_system_udfs(
     })?;
 
     for (name, remainder) in [("tsql_idiv", false), ("tsql_imod", true)] {
-        let options = Arc::clone(&runtime);
+        let options = runtime.clone();
         reg_det(conn, name, -1, move |ctx| {
             let wide = match ctx.len() {
                 2 => true, // Legacy plans omit operand width.
@@ -969,7 +967,7 @@ pub(super) fn register_system_udfs(
             };
             match pockettsql_types::integer_div_rem(a, b, wide, remainder) {
                 Ok(value) => Ok(Value::Integer(value)),
-                Err(e) if options.write().suppress_arithmetic(e.number) => Ok(Value::Null),
+                Err(e) if options.with_write(|g| g.suppress_arithmetic(e.number)) => Ok(Value::Null),
                 Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
             }
         })?;

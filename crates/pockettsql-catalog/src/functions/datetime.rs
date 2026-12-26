@@ -2,26 +2,33 @@ use super::*;
 
 pub(super) fn register_datetime_udfs(
     conn: &Connection,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
     // 2. Date/Time functions
     // GETDATE has the resolution of datetime, SYSDATETIME that of datetime2(7).
-    let clock = Arc::clone(&runtime.read().clock);
     for name in ["tsql_getdate", "tsql_getutcdate"] {
-        let clock = Arc::clone(&clock);
-        reg_fn(conn, name, 0, move |_ctx| {
-            let now = clock.statement_time();
+        let rt = runtime.clone();
+        reg_volatile(conn, name, 0, move |_ctx| {
+            let now = rt.with_read(|r| r.clock.statement_time());
             Ok(round_sql_datetime(now).unwrap_or(now).format("%Y-%m-%d %H:%M:%S%.3f").to_string())
         })?;
     }
-    let now = Arc::clone(&clock);
-    reg_fn(conn, "tsql_sysdatetime", 0, move |_ctx| Ok(datetime2_text(now.statement_time())))?;
-    let now = Arc::clone(&clock);
-    reg_fn(conn, "tsql_sysdatetimeoffset", 0, move |_ctx| Ok(format!("{} +00:00", datetime2_text(now.statement_time()))))?;
+    let rt_sdt = runtime.clone();
+    reg_volatile(conn, "tsql_sysdatetime", 0, move |_ctx| {
+        let now = rt_sdt.with_read(|r| r.clock.statement_time());
+        Ok(datetime2_text(now))
+    })?;
+    let rt_sdto = runtime.clone();
+    reg_volatile(conn, "tsql_sysdatetimeoffset", 0, move |_ctx| {
+        let now = rt_sdto.with_read(|r| r.clock.statement_time());
+        Ok(format!("{} +00:00", datetime2_text(now)))
+    })?;
     // The period columns of a temporal table take the transaction start.
+    let rt_ps = runtime.clone();
     reg_fn(conn, "tsql_period_start", 1, move |ctx| {
         let scale: u32 = ctx.get(0)?;
-        Ok(pockettsql_types::temporal::format_timestamp(crate::tz::round_dt_to_scale(clock.transaction_time(), scale)))
+        let tx_time = rt_ps.with_read(|r| r.clock.transaction_time());
+        Ok(pockettsql_types::temporal::format_timestamp(crate::tz::round_dt_to_scale(tx_time, scale)))
     })?;
     // DATEADD keeps the type of its input, which the fourth argument names.
     reg_det(conn, "tsql_dateadd", 4, move |ctx| {
@@ -188,14 +195,14 @@ pub(super) fn register_datetime_udfs(
         })?;
         Ok(Value::Integer(diff))
     })?;
-    let rt_dp = Arc::clone(&runtime);
+    let rt_dp = runtime.clone();
     reg_det(conn, "tsql_datepart", 2, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let datefirst = rt_dp.read().datefirst;
+        let datefirst = rt_dp.with_read(|r| r.datefirst);
         let (dt, off, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
@@ -213,7 +220,7 @@ pub(super) fn register_datetime_udfs(
         })?;
         Ok(Value::Integer(val))
     })?;
-    let rt_dn = Arc::clone(&runtime);
+    let rt_dn = runtime.clone();
     reg_det(conn, "tsql_datetime_instant", 1, |ctx| {
         let v = ctx.get_raw(0);
         if matches!(v, ValueRef::Null) {
@@ -237,7 +244,7 @@ pub(super) fn register_datetime_udfs(
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let datefirst = rt_dn.read().datefirst;
+        let datefirst = rt_dn.with_read(|r| r.datefirst);
         let (dt, offset, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
@@ -538,13 +545,13 @@ pub(super) fn register_datetime_udfs(
             Ok(Value::Text(format!("{}.{} {off_str}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
         }
     })?;
-    let rt_isdate = Arc::clone(&runtime);
+    let rt_isdate = runtime.clone();
     reg_det(conn, "tsql_isdate", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Integer(0));
         }
         let s = value_ref_to_string(ctx.get_raw(0));
-        let dfmt = rt_isdate.read().dateformat.clone();
+        let dfmt = rt_isdate.with_read(|r| r.dateformat.clone());
         let valid = super::date_input::canonical(&s, true, false, 0, &dfmt).ok()
             .and_then(|(text, order)| parse_datetime_with_dateformat(&text, order))
             .is_some_and(|dt| dt.year() >= 1753);
@@ -553,11 +560,11 @@ pub(super) fn register_datetime_udfs(
     // Text that a date function reads, if SQL Server accepts it. The session
     // decides the order of day and month here, because the date functions
     // also read stored values, which always have the same form.
-    let rt_text = Arc::clone(&runtime);
+    let rt_text = runtime;
     reg_det(conn, "tsql_date_text", 2, move |ctx| {
         if let ValueRef::Text(_) = ctx.get_raw(0) {
             let text = value_ref_to_string(ctx.get_raw(0));
-            let dateformat = rt_text.read().dateformat.clone();
+            let dateformat = rt_text.with_read(|r| r.dateformat.clone());
             if text.trim().is_empty() {
                 return Ok(Value::Text("1900-01-01 00:00:00.000".into()));
             }

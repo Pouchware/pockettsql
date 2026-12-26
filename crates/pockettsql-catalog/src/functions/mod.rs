@@ -277,11 +277,65 @@ impl SessionRuntimeInfo {
     }
 }
 
+/// Swappable per-connection handle to the active session's `SessionRuntimeInfo`.
+///
+/// Allows a pooled `rusqlite::Connection` (with all UDFs already registered) to
+/// be checked out by any session without re-registering UDFs: calling `swap` or
+/// `set` atomically retargets every registered UDF, sequence, clock, null-notice,
+/// and CDC hook on that connection to the new session's runtime.
+#[derive(Clone, Debug)]
+pub struct RuntimeSlot(Arc<RwLock<Arc<RwLock<SessionRuntimeInfo>>>>);
+
+impl RuntimeSlot {
+    pub fn new(runtime: Arc<RwLock<SessionRuntimeInfo>>) -> Self {
+        Self(Arc::new(RwLock::new(runtime)))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Arc<RwLock<SessionRuntimeInfo>> {
+        Arc::clone(&self.0.read())
+    }
+
+    #[inline]
+    pub fn swap(&self, next: Arc<RwLock<SessionRuntimeInfo>>) -> Arc<RwLock<SessionRuntimeInfo>> {
+        std::mem::replace(&mut *self.0.write(), next)
+    }
+
+    #[inline]
+    pub fn set(&self, next: Arc<RwLock<SessionRuntimeInfo>>) {
+        *self.0.write() = next;
+    }
+
+    #[inline]
+    pub fn with_read<R>(&self, f: impl FnOnce(&SessionRuntimeInfo) -> R) -> R {
+        let outer = self.0.read();
+        let inner = outer.read();
+        f(&inner)
+    }
+
+    #[inline]
+    pub fn with_write<R>(&self, f: impl FnOnce(&mut SessionRuntimeInfo) -> R) -> R {
+        let outer = self.0.read();
+        let mut inner = outer.write();
+        f(&mut inner)
+    }
+}
+
 /// The binder gives this function to an aggregate in place of a NULL. It is not
 /// deterministic, so SQLite calls it only when there is one.
 pub fn register_null_notice(conn: &Connection, seen: Arc<std::sync::atomic::AtomicBool>) -> rusqlite::Result<()> {
     conn.create_scalar_function("tsql_null_seen", 0, FunctionFlags::SQLITE_UTF8, move |_| {
         seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(Value::Null)
+    })
+}
+
+fn register_null_notice_slot(conn: &Connection, runtime: RuntimeSlot) -> rusqlite::Result<()> {
+    conn.create_scalar_function("tsql_null_seen", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+        runtime.with_read(|rt| {
+            rt.null_eliminated
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         Ok(Value::Null)
     })
 }
@@ -302,34 +356,46 @@ pub fn register_sqlite_extensions(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
+    register_sqlite_extensions_with_slot(conn, RuntimeSlot::new(runtime))
+}
+
+pub fn register_sqlite_extensions_with_slot(
+    conn: &Connection,
+    runtime: RuntimeSlot,
+) -> rusqlite::Result<()> {
     stamps::register(conn)?;
-    register_null_notice(conn, Arc::clone(&runtime.read().null_eliminated))?;
-    let capture = Arc::clone(&runtime);
+    register_null_notice_slot(conn, runtime.clone())?;
+    let capture = runtime.clone();
     conn.create_scalar_function("__pql_candidate", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if !ctx.is_empty()
             && let ValueRef::Integer(token) = ctx.get_raw(0)
-            && let Some(row) = capture.write().write_candidates.iter_mut().rev().find(|r| r.token == token)
-            && ctx.len() == row.columns.len() + 1
         {
-            row.attempts = row.attempts.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
-            row.values.clear();
-            row.values.extend((1..ctx.len()).map(|i| value_ref_to_owned(ctx.get_raw(i))));
+            capture.with_write(|rt| {
+                if let Some(row) = rt.write_candidates.iter_mut().rev().find(|r| r.token == token)
+                    && ctx.len() == row.columns.len() + 1
+                {
+                    row.attempts = row.attempts.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+                    row.values.clear();
+                    row.values.extend((1..ctx.len()).map(|i| value_ref_to_owned(ctx.get_raw(i))));
+                }
+                Ok::<(), rusqlite::Error>(())
+            })?;
         }
         Ok(0)
     })?;
     // 1. Collations
     register_collations_only(conn)?;
 
-    datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
-    string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;
-    system::register_system_udfs(conn, Arc::clone(&runtime))?;
-    visibility::register_visibility_udfs(conn, Arc::clone(&runtime))?;
+    datetime::register_datetime_udfs(conn, runtime.clone())?;
+    string_convert::register_string_and_convert_udfs(conn, runtime.clone())?;
+    system::register_system_udfs(conn, runtime.clone())?;
+    visibility::register_visibility_udfs(conn, runtime.clone())?;
     metadata::register_metadata_udfs(conn)?;
     computed::register(conn)?;
     checksum::register(conn)?;
     bits::register(conn)?;
-    json_vector::register_json_format_udfs(conn, Arc::clone(&runtime))?;
-    json_vector::register_sql2025_udfs(conn, Arc::clone(&runtime))?;
+    json_vector::register_json_format_udfs(conn, runtime.clone())?;
+    json_vector::register_sql2025_udfs(conn, runtime.clone())?;
 
     crate::fts::register_fts_udfs(conn)?;
     crate::xml::register_xml_udfs(conn)?;
@@ -338,11 +404,10 @@ pub fn register_sqlite_extensions(
     crate::tz::register_timezone_udfs(conn)?;
     system::register_variant_udfs(conn)?;
     system::register_ddm_udf(conn)?;
-    crypto_agg::register_batch3_udfs(conn, Arc::clone(&runtime))?;
+    crypto_agg::register_batch3_udfs(conn, runtime.clone())?;
     series::register(conn)?;
     system_objects::register(conn)?;
-    let changes = Arc::clone(&runtime.read().capture);
-    crate::change_capture::register_functions(conn, changes)?;
+    crate::change_capture::register_functions(conn, runtime)?;
 
     Ok(())
 }
@@ -460,7 +525,7 @@ pub(super) fn value_ref_to_decimal(v: ValueRef<'_>) -> rusqlite::Result<SqlDecim
     }
 }
 
-pub(super) fn dec_bin_op<F>(runtime: &RwLock<SessionRuntimeInfo>, v1: ValueRef<'_>, v2: ValueRef<'_>, f: F) -> rusqlite::Result<Value>
+pub(super) fn dec_bin_op<F>(runtime: &RuntimeSlot, v1: ValueRef<'_>, v2: ValueRef<'_>, f: F) -> rusqlite::Result<Value>
 where
     F: FnOnce(SqlDecimal, SqlDecimal) -> Result<SqlDecimal, pockettsql_types::SqlError>,
 {
@@ -471,7 +536,7 @@ where
     let d2 = value_ref_to_decimal(v2)?;
     match f(d1, d2) {
         Ok(d) => Ok(Value::Text(d.to_string())),
-        Err(e) if matches!(e.number, 8115 | 8134) && runtime.write().suppress_arithmetic(e.number) => Ok(Value::Null),
+        Err(e) if matches!(e.number, 8115 | 8134) && runtime.with_write(|rt| rt.suppress_arithmetic(e.number)) => Ok(Value::Null),
         Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
     }
 }
@@ -556,12 +621,12 @@ where
 /// the session suppresses arithmetic errors.
 pub(super) fn reg_math(
     conn: &Connection,
-    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: &RuntimeSlot,
     name: &str,
     n_arg: i32,
     f: impl Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<Value> + Send + 'static,
 ) -> rusqlite::Result<()> {
-    let runtime = Arc::clone(runtime);
+    let runtime = runtime.clone();
     reg_det(conn, name, n_arg, move |ctx| {
         let result = match f(ctx) {
             Ok(Value::Real(x)) if x.is_infinite() =>
@@ -570,7 +635,7 @@ pub(super) fn reg_math(
         };
         result.or_else(|error| {
             let number = pockettsql_types::SqlError::from_storage_function(&error.to_string()).map_or(0, |fault| fault.number);
-            if matches!(number, 3623 | 8115 | 8134) && runtime.write().suppress_arithmetic(number) {
+            if matches!(number, 3623 | 8115 | 8134) && runtime.with_write(|rt| rt.suppress_arithmetic(number)) {
                 Ok(Value::Null)
             } else {
                 Err(error)
@@ -636,6 +701,9 @@ pub fn generated_expression(conn: &Connection, sql: &str, row_column: Option<&st
     Ok(out)
 }
 
+/// Register a non-deterministic SQLite UDF without creating a `generated_*`
+/// deterministic twin. Use `reg_volatile` only for user-callable T-SQL functions
+/// that can legitimately appear in computed/generated column expressions.
 pub(crate) fn reg_fn<F, T>(
     conn: &Connection,
     name: &str,
@@ -643,8 +711,8 @@ pub(crate) fn reg_fn<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + Sync + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
     T: rusqlite::types::ToSql,
 {
-    reg_volatile(conn, name, n_arg, f)
+    conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, f)
 }

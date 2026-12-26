@@ -84,10 +84,10 @@ fn target_name(runtime: &SessionRuntimeInfo, table: &str) -> String {
 
 pub(super) fn register_string_and_convert_udfs(
     conn: &Connection,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
     // 3. GUID
-    reg_fn(conn, "tsql_newid", 0, |_ctx| {
+    reg_volatile(conn, "tsql_newid", 0, |_ctx| {
         super::note_changing_value();
         Ok(Uuid::new_v4().as_bytes().to_vec())
     })?;
@@ -919,7 +919,7 @@ pub(super) fn register_string_and_convert_udfs(
         };
         ctx.get::<Value>(if cond { 1 } else { 2 })
     })?;
-    let rt_parse = Arc::clone(&runtime);
+    let rt_parse = runtime.clone();
     reg_det(conn, "tsql_parse", -1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
@@ -929,7 +929,8 @@ pub(super) fn register_string_and_convert_udfs(
             _ if matches!(ctx.get_raw(3), ValueRef::Null) => Some("NULL".to_owned()),
             _ => Some(value_ref_to_string(ctx.get_raw(3))),
         };
-        let runtime = rt_parse.read();
+        let rt_arc = rt_parse.get();
+        let runtime = rt_arc.read();
         let culture = Culture::named(given.as_deref().unwrap_or_else(|| Culture::of_language(&runtime.language)), runtime.server_version)
             .ok_or_else(|| tsql_udf_err(9818, 16, 1, format!(
                 "The culture parameter '{}' provided in the function call is not supported.", given.as_deref().unwrap_or_default())))?;
@@ -967,16 +968,15 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
     // The value, the format, the type of the value and an optional culture.
     // Computed columns of older files have no type.
-    let rt_format = Arc::clone(&runtime);
+    let rt_format = runtime.clone();
     reg_det(conn, "tsql_format", -1, move |ctx| {
         let given = match ctx.len() {
             ..=3 => None,
             _ => Some(match ctx.get_raw(3) { ValueRef::Null => "NULL".to_owned(), text => value_ref_to_string(text) }),
         };
-        let culture = {
-            let runtime = rt_format.read();
+        let culture = rt_format.with_read(|runtime| {
             Culture::named(given.as_deref().unwrap_or_else(|| Culture::of_language(&runtime.language)), runtime.server_version)
-        }
+        })
         .ok_or_else(|| tsql_udf_err(9818, 16, 1, format!(
             "The culture parameter '{}' provided in the function call is not supported.", given.unwrap_or_default())))?;
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
@@ -992,7 +992,7 @@ pub(super) fn register_string_and_convert_udfs(
             .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))?;
         Ok(shown.map_or(Value::Null, Value::Text))
     })?;
-    let rt_conv = Arc::clone(&runtime);
+    let rt_conv = runtime.clone();
     reg_det(conn, "tsql_convert", -1, move |ctx| {
         if ctx.len() < 2 {
             return Err(rusqlite::Error::UserFunctionError("tsql_convert requires >= 2 args".into()));
@@ -1016,8 +1016,8 @@ pub(super) fn register_string_and_convert_udfs(
         convert_from(&rt_conv, target, val, style, is_try, source)
     })?;
 
-    let approx_runtime = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_approx", 4, move |ctx| {
+    let approx_runtime = runtime.clone();
+    reg_volatile(conn, "tsql_approx", 4, move |ctx| {
         let Some((a, b)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
             return Ok(Value::Null);
         };
@@ -1034,7 +1034,7 @@ pub(super) fn register_string_and_convert_udfs(
         let value = narrow(result);
         if !value.is_finite() {
             let div_zero = b == 0.0 && matches!(ctx.get_raw(2), ValueRef::Text(b"/"));
-            if approx_runtime.write().suppress_arithmetic(if div_zero { 8134 } else { 8115 }) {
+            if approx_runtime.with_write(|rt| rt.suppress_arithmetic(if div_zero { 8134 } else { 8115 })) {
                 return Ok(Value::Null);
             }
             if div_zero {
@@ -1047,7 +1047,7 @@ pub(super) fn register_string_and_convert_udfs(
 
     // Persisted views may still use the two-argument forms.
     for name in ["tsql_dec_add", "tsql_dec_sub", "tsql_dec_mul", "tsql_dec_div", "tsql_dec_mod"] {
-        let options = Arc::clone(&runtime);
+        let options = runtime.clone();
         reg_det(conn, name, -1, move |ctx| {
             let shape = match ctx.len() {
                 2 => None,
@@ -1068,7 +1068,7 @@ pub(super) fn register_string_and_convert_udfs(
             })
         })?;
     }
-    let options = Arc::clone(&runtime);
+    let options = runtime.clone();
     reg_det(conn, "tsql_money", 5, move |ctx| {
         let op = ctx.get::<String>(2)?.chars().next().unwrap_or(' ');
         let small = ctx.get::<bool>(3)?;
@@ -1078,13 +1078,13 @@ pub(super) fn register_string_and_convert_udfs(
             if !small && wide && let ValueRef::Integer(n) = ctx.get_raw(i)
                 && !(-922_337_203_685_477..=922_337_203_685_477).contains(&n)
             {
-                if options.write().suppress_arithmetic(8115) {
+                if options.with_write(|rt| rt.suppress_arithmetic(8115)) {
                     return Ok(Value::Null);
                 }
                 return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type money."));
             }
             if small && let ValueRef::Integer(n) = ctx.get_raw(i) && !(-214_748..=214_748).contains(&n) {
-                if options.write().suppress_arithmetic(8115) {
+                if options.with_write(|rt| rt.suppress_arithmetic(8115)) {
                     return Ok(Value::Null);
                 }
                 if wide {
@@ -1122,7 +1122,7 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // Text in the code page of a `varchar` value.
-    reg_fn(conn, "tsql_fit", 2, |ctx| {
+    reg_volatile(conn, "tsql_fit", 2, |ctx| {
         let ValueRef::Text(text) = ctx.get_raw(0) else { return Ok(ScalarResult::Arg(0)) };
         if text.is_ascii() {
             return Ok(ScalarResult::Arg(0));
@@ -1135,35 +1135,41 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // Variables that an UPDATE assigns keep their value from row to row.
-    let running = Arc::clone(&runtime);
+    let running = runtime.clone();
     reg_fn(conn, "tsql_running", 2, move |ctx| {
         let slot = usize::from(ctx.get::<u16>(0)?);
-        match running.read().running_values.get(slot) {
-            Some(Some(value)) => Ok(value.clone()),
-            _ => ctx.get::<Value>(1),
+        let existing = running.with_read(|rt| rt.running_values.get(slot).and_then(|v| v.clone()));
+        match existing {
+            Some(value) => Ok(value),
+            None => ctx.get::<Value>(1),
         }
     })?;
-    let running = Arc::clone(&runtime);
+    let running = runtime.clone();
     reg_fn(conn, "tsql_running_set", 2, move |ctx| {
         let slot = usize::from(ctx.get::<u16>(0)?);
         let value = ctx.get::<Value>(1)?;
-        if let Some(target) = running.write().running_values.get_mut(slot) {
-            *target = Some(value.clone());
-        }
+        running.with_write(|rt| {
+            if let Some(target) = rt.running_values.get_mut(slot) {
+                *target = Some(value.clone());
+            }
+        });
         Ok(value)
     })?;
 
-    let skipped = Arc::clone(&runtime);
+    let skipped = runtime.clone();
     reg_fn(conn, "tsql_row_free", 2, move |ctx| {
-        let runtime = skipped.read();
-        let Some(rows) = runtime.skipped_rows.get(&ctx.get::<i64>(0)?) else { return Ok(true) };
-        Ok(ctx.get::<Option<i64>>(1)?.is_none_or(|row| !rows.every && !rows.rows.contains(&row)))
+        let obj = ctx.get::<i64>(0)?;
+        let row = ctx.get::<Option<i64>>(1)?;
+        Ok(skipped.with_read(|runtime| {
+            let Some(rows) = runtime.skipped_rows.get(&obj) else { return true };
+            row.is_none_or(|row| !rows.every && !rows.rows.contains(&row))
+        }))
     })?;
 
     use ScalarResult::{Arg, Owned};
     // Arg(0) asks SQLite to return the original value. Do not build owned
     // strings or fetch the database name just to prove that a value fits.
-    let rt_width = Arc::clone(&runtime);
+    let rt_width = runtime.clone();
     reg_fn(conn, "tsql_check_str_len", 8, move |ctx| {
         let raw = ctx.get_raw(0);
         if matches!(raw, ValueRef::Null) {
@@ -1190,11 +1196,12 @@ pub(super) fn register_string_and_convert_udfs(
         let assigned = match checked {
             Ok(text) => text,
             // ANSI_WARNINGS OFF cuts the text.
-            Err(trunc) if !rt_width.read().ansi_warnings => return Ok(Owned(Value::Text(trunc.to_owned()))),
+            Err(trunc) if !rt_width.with_read(|rt| rt.ansi_warnings) => return Ok(Owned(Value::Text(trunc.to_owned()))),
             Err(trunc) => {
-                let table = target_name(&rt_width.read(), &value_ref_to_string(ctx.get_raw(2)));
+                let raw_tbl = value_ref_to_string(ctx.get_raw(2));
                 let col = value_ref_to_string(ctx.get_raw(3));
-                let compat = rt_width.read().truncation_level(ctx.get(4)?);
+                let lvl = ctx.get(4)?;
+                let (table, compat) = rt_width.with_read(|rt| (target_name(rt, &raw_tbl), rt.truncation_level(lvl)));
                 let e = if wide && compat < 170 {
                     pockettsql_types::SqlError::new(8152, 16, 31, "String or binary data would be truncated.")
                 } else {
@@ -1235,13 +1242,15 @@ pub(super) fn register_string_and_convert_udfs(
                 ValueRef::Null => return Ok(Arg(0)),
             };
 
-            if bytes.len() > max_len && !runtime.read().ansi_warnings {
+            if bytes.len() > max_len && !runtime.with_read(|rt| rt.ansi_warnings) {
                 bytes.truncate(max_len);
             }
             if bytes.len() > max_len {
-                let table = target_name(&runtime.read(), &value_ref_to_string(ctx.get_raw(3)));
+                let raw_tbl = value_ref_to_string(ctx.get_raw(3));
                 let col = value_ref_to_string(ctx.get_raw(4));
-                let e = pockettsql_types::SqlError::truncation(runtime.read().truncation_level(ctx.get(5)?), &table, &col, "");
+                let lvl = ctx.get(5)?;
+                let (table, compat) = runtime.with_read(|rt| (target_name(rt, &raw_tbl), rt.truncation_level(lvl)));
+                let e = pockettsql_types::SqlError::truncation(compat, &table, &col, "");
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
             if is_fixed && bytes.len() < max_len {
@@ -1326,7 +1335,7 @@ fn format_value(val: ValueRef<'_>, spec: &str, format: &str, culture: &Culture) 
 
 /// The conversion of a value that is not NULL.
 pub(super) fn convert_from(
-    runtime: &RwLock<SessionRuntimeInfo>, target: &str, val: ValueRef<'_>, style: i64, is_try: bool, source: &str,
+    runtime: &RuntimeSlot, target: &str, val: ValueRef<'_>, style: i64, is_try: bool, source: &str,
 ) -> rusqlite::Result<Value> {
     // `=TYPE` carries an explicit style, `~TYPE` none and `^TYPE` asks for
     // the FOR XML and FOR JSON form.
@@ -1334,15 +1343,12 @@ pub(super) fn convert_from(
         let text_target = matches!(target.split('(').next(),
             Some("NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT"));
         if !text_target {
-            let (dateformat, round_abort) = {
-                let guard = runtime.read();
-                (guard.dateformat.clone(), guard.numeric_roundabort)
-            };
+            let (dateformat, round_abort) = runtime.with_read(|guard| (guard.dateformat.clone(), guard.numeric_roundabort));
             return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
                 Ok(value) => Ok(value),
                 Err(e) if is_try && e.number != 529 => Ok(Value::Null),
                 Err(e) if matches!(e.number, 220 | 232 | 237 | 242 | 244 | 248 | 294 | 8115)
-                    && runtime.write().suppress_arithmetic(8115) => Ok(if target == "REAL" && spec == "FLOAT" { Value::Real(0.0) } else { Value::Null }),
+                    && runtime.with_write(|rt| rt.suppress_arithmetic(8115)) => Ok(if target == "REAL" && spec == "FLOAT" { Value::Real(0.0) } else { Value::Null }),
                 Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
             };
         }
@@ -1354,7 +1360,7 @@ pub(super) fn convert_from(
         return match typed_text(target, val, spec, style) {
             Ok(text) => Ok(Value::Text(text)),
             Err(e) if is_try && !pockettsql_types::clr::is_truncation(&e) => Ok(Value::Null),
-            Err(e) if matches!(e.number, 232 | 8115) && runtime.write().suppress_arithmetic(8115) => Ok(Value::Null),
+            Err(e) if matches!(e.number, 232 | 8115) && runtime.with_write(|rt| rt.suppress_arithmetic(8115)) => Ok(Value::Null),
             Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, e.message)),
         };
     }
@@ -1362,13 +1368,13 @@ pub(super) fn convert_from(
         return Ok(midnight);
     }
     // Without a source type the value has its stored form.
-    let num_ra = runtime.read().numeric_roundabort;
+    let num_ra = runtime.with_read(|rt| rt.numeric_roundabort);
     match convert_value_with_style_fmt(target, val, style, "ymd", num_ra, source) {
         Ok(v) => Ok(v),
         Err(_) if is_try => Ok(Value::Null),
         Err(e) if pockettsql_types::SqlError::from_storage_function(&e)
             .is_some_and(|fault| matches!(fault.number, 220 | 248 | 8115)
-                && runtime.write().suppress_arithmetic(fault.number)) => Ok(Value::Null),
+                && runtime.with_write(|rt| rt.suppress_arithmetic(fault.number))) => Ok(Value::Null),
         Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
     }
 }

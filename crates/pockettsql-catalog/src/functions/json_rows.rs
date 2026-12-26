@@ -2,7 +2,6 @@
 //! A virtual table, so that the rows before a damage of the text reach the client.
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_int};
-use std::sync::Arc;
 
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::vtab::{
@@ -10,12 +9,10 @@ use rusqlite::vtab::{
 };
 use rusqlite::{Connection, Error, Result, ffi};
 
-use parking_lot::RwLock;
-
 use super::json_path::{PathGrammar, Row, Rows, WHOLE, Wanted, parse, read};
 use super::json_vector::openjson_binary;
 use super::string_convert::convert_from;
-use super::{SessionRuntimeInfo, tsql_udf_err, value_ref_to_string};
+use super::{RuntimeSlot, tsql_udf_err, value_ref_to_string};
 
 const FIELD: char = '\u{1}';
 const COLUMN: char = '\u{2}';
@@ -52,12 +49,12 @@ pub fn json_columns(columns: &[JsonColumn]) -> String {
 #[derive(Clone)]
 struct Settings {
     grammar: PathGrammar,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 }
 // The lock of `parking_lot` has no poisoned state.
 impl std::panic::RefUnwindSafe for Settings {}
 
-pub(super) fn register(conn: &Connection, grammar: PathGrammar, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> Result<()> {
+pub(super) fn register(conn: &Connection, grammar: PathGrammar, runtime: RuntimeSlot) -> Result<()> {
     const MODULE: Module<Table> = Module::eponymous_only_module();
     conn.create_module(c"tsql_openjson", &MODULE, Some(Settings { grammar, runtime }))
 }

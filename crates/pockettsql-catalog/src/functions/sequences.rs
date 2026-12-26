@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rusqlite::Connection;
 
-use super::{SessionRuntimeInfo, tsql_udf_err};
+use super::{RuntimeSlot, tsql_udf_err};
 
 /// The size that SQL Server uses for CACHE without a number.
 pub const DEFAULT_CACHE: i64 = 50;
@@ -194,12 +194,12 @@ struct RowValue {
 /// `tsql_next_seq(schema, name, site, row [, rank])`. Every reference in a
 /// row gets the same value. A site that comes again belongs to the next row,
 /// and so does another row of VALUES. With OVER the rank selects the value.
-pub fn register(conn: &Connection, runtime: Arc<RwLock<SessionRuntimeInfo>>, sequences: Arc<Sequences>) -> rusqlite::Result<()> {
+pub fn register(conn: &Connection, runtime: RuntimeSlot, sequences: Arc<Sequences>) -> rusqlite::Result<()> {
     let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
     let states = Arc::clone(&sequences);
-    let session = Arc::clone(&runtime);
+    let session = runtime.clone();
     conn.create_scalar_function("tsql_sequence", 3, flags, move |ctx| {
-        let key = sequence_key(&session.read().db_name, &ctx.get::<String>(0)?, &ctx.get::<String>(1)?);
+        let key = session.with_read(|rt| sequence_key(&rt.db_name, &ctx.get::<String>(0).unwrap_or_default(), &ctx.get::<String>(1).unwrap_or_default()));
         let state = states.get(&key);
         Ok(state.and_then(|s| match ctx.get::<String>(2).as_deref() {
             Ok("current") => Some(s.current),
@@ -210,13 +210,13 @@ pub fn register(conn: &Connection, runtime: Arc<RwLock<SessionRuntimeInfo>>, seq
     let rows: Mutex<HashMap<SequenceKey, RowValue>> = Mutex::default();
     conn.create_scalar_function("tsql_next_seq", -1, flags, move |ctx| {
         let name: String = ctx.get(1)?;
-        let (key, statement) = {
-            let runtime = runtime.read();
+        let schema_str = ctx.get_raw(0).as_str()?;
+        let (key, statement) = runtime.with_read(|runtime| {
             if runtime.database_options.is_on(&runtime.db_name, "is_read_only") {
                 return Err(tsql_udf_err(3906, 16, 1, format!("Failed to update database \"{}\" because the database is read-only.", runtime.db_name)));
             }
-            (sequence_key(&runtime.db_name, ctx.get_raw(0).as_str()?, &name), runtime.clock.statement_id())
-        };
+            Ok((sequence_key(&runtime.db_name, schema_str, &name), runtime.clock.statement_id()))
+        })?;
         if ctx.len() < 4 {
             return sequences.next(&key, &name);
         }

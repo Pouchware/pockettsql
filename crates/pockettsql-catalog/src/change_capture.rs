@@ -1,7 +1,6 @@
 //! Change data capture. Triggers of the storage write each changed row to the
 //! log of its table. When the transaction ends, `flush` moves the log to the
 //! change tables, and all rows of the transaction get one LSN.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use pockettsql_types::{SqlError, sqlite_ident};
@@ -94,16 +93,21 @@ fn mask_of(digits: &str) -> Option<Vec<u8>> {
     mask.iter().any(|byte| *byte != 0).then_some(mask)
 }
 
-pub(crate) fn register_functions(conn: &Connection, statement: Arc<CaptureStatement>) -> rusqlite::Result<()> {
+pub(crate) fn register_functions(conn: &Connection, runtime: crate::functions::RuntimeSlot) -> rusqlite::Result<()> {
     use crate::functions::{reg_det, reg_fn};
-    let number = Arc::clone(&statement);
+    let rt_num = runtime.clone();
     reg_fn(conn, "tsql_cdc_statement", 0, move |_| {
-        number.logged.store(true, Ordering::Relaxed);
-        Ok(number.number.load(Ordering::Relaxed))
+        rt_num.with_read(|rt| {
+            rt.capture.logged.store(true, Ordering::Relaxed);
+            Ok(rt.capture.number.load(Ordering::Relaxed))
+        })
     })?;
     reg_fn(conn, "tsql_cdc_mode", 1, move |ctx| {
-        let written = statement.table.load(Ordering::Relaxed) == ctx.get::<i64>(0)?;
-        Ok(if written { statement.mode.load(Ordering::Relaxed) } else { 0 })
+        let tid = ctx.get::<i64>(0)?;
+        Ok(runtime.with_read(|rt| {
+            let written = rt.capture.table.load(Ordering::Relaxed) == tid;
+            if written { rt.capture.mode.load(Ordering::Relaxed) } else { 0 }
+        }))
     })?;
     reg_det(conn, "tsql_cdc_mask", 1, |ctx| Ok(mask_of(&ctx.get::<String>(0)?)))?;
     reg_det(conn, "tsql_cdc_lsn_step", 2, |ctx| {

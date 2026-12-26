@@ -126,7 +126,7 @@ impl Instance {
         let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let def_compat = self.sql_version().default_compat_level();
         let storage = retry_locked(|| self.allocate_storage_key(&master, name))?;
-        let db_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
+        let db_rt = RuntimeSlot::new(Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa"))));
         let conn = self.open_storage_db(name, db_rt, storage.clone(), true)?;
         if matches!(self.mode, StorageMode::Directory(_)) {
             conn.execute_batch("PRAGMA journal_mode = WAL;")
@@ -456,6 +456,14 @@ impl Instance {
         db_name: &str,
         runtime: Arc<RwLock<SessionRuntimeInfo>>,
     ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, RuntimeSlot::new(runtime), false)
+    }
+
+    pub fn open_database_connection_with_slot(
+        &self,
+        db_name: &str,
+        runtime: RuntimeSlot,
+    ) -> Result<(String, Connection), SqlError> {
         self.open_database_connection_inner(db_name, runtime, false)
     }
 
@@ -464,13 +472,21 @@ impl Instance {
         db_name: &str,
         runtime: Arc<RwLock<SessionRuntimeInfo>>,
     ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, RuntimeSlot::new(runtime), true)
+    }
+
+    pub fn open_database_connection_bypass_restoring_with_slot(
+        &self,
+        db_name: &str,
+        runtime: RuntimeSlot,
+    ) -> Result<(String, Connection), SqlError> {
         self.open_database_connection_inner(db_name, runtime, true)
     }
 
     fn open_database_connection_inner(
         &self,
         db_name: &str,
-        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+        runtime: RuntimeSlot,
         bypass_restoring: bool,
     ) -> Result<(String, Connection), SqlError> {
         let dbs = self.list_databases()?;
@@ -487,15 +503,14 @@ impl Instance {
             ));
         }
         self.require_online(&canonical)?;
-        {
-            let mut rt_w = runtime.write();
+        runtime.with_write(|rt_w| {
             rt_w.db_name = canonical.clone();
             rt_w.database_options = Arc::clone(&self.database_options);
             rt_w.server_version = self.sql_version();
             rt_w.compat_level = compat;
             rt_w.collation = CollationInfo::find(&collation).unwrap_or_else(CollationInfo::server);
-        }
-        let conn = self.open_raw_db(&canonical, runtime)?;
+        });
+        let conn = self.open_raw_db_with_slot(&canonical, runtime)?;
         self.ensure_db_initialized(&canonical, &conn)?;
         self.attach_existing_filegroups(&canonical, &conn)?;
         let _ = self.sync_connection_servers_cache_if_stale(&canonical, &conn);

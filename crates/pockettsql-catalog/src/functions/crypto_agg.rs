@@ -671,7 +671,7 @@ fn value_as_i64(raw: ValueRef<'_>) -> Option<i64> {
     }
 }
 
-pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> rusqlite::Result<()> {
+pub(super) fn register_batch3_udfs(conn: &Connection, runtime: RuntimeSlot) -> rusqlite::Result<()> {
     let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
     conn.create_scalar_function("tsql_str", -1, det, |ctx| {
@@ -712,7 +712,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
     let state = std::sync::Mutex::new(Generator::new(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as i64 % 2_147_483_561 + 1),
     ));
-    reg_fn(conn, "tsql_rand", -1, move |ctx| {
+    reg_volatile(conn, "tsql_rand", -1, move |ctx| {
         super::note_changing_value();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if !ctx.is_empty() {
@@ -840,7 +840,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<Sessio
         ("tsql_avg_int", ExactAggregate::IntAverage),
         ("tsql_avg_bigint", ExactAggregate::BigIntAverage),
     ] {
-        conn.create_window_function(name, 1, det, aggregate.with_runtime(Arc::clone(&runtime)))?;
+        conn.create_window_function(name, 1, det, aggregate.with_runtime(runtime.clone()))?;
     }
     conn.create_window_function("tsql_first_non_null", 1, det, IgnoreNullsWindow { take_first: true })?;
     conn.create_window_function("tsql_last_non_null", 1, det, IgnoreNullsWindow { take_first: false })?;

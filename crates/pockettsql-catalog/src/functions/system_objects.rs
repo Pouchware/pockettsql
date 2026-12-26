@@ -2,7 +2,7 @@
 //! `master.dbo.spt_values`, as read-only virtual tables. The lists were read
 //! from SQL Server 2022.
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cmp::Ordering;
 use std::ffi::{CStr, c_int};
 use std::sync::LazyLock;
 
@@ -16,99 +16,197 @@ use super::{reg_det, value_ref_to_string};
 
 struct SystemObject {
     id: i64,
-    schema_id: i64,
-    kind: &'static str,
     parent: i64,
+    col_start: u32,
+    col_len: u16,
+    schema_id: u8,
     /// `sys.objects` shows it, and not `sys.system_objects`.
     in_database: bool,
+    kind: &'static str,
     name: &'static str,
-    /// The type and the name.
-    columns: Vec<(usize, &'static str)>,
 }
 
 struct SystemObjects {
     /// system_type_id, user_type_id, max_length, precision, scale, collation,
     /// nullable, ANSI padded, identity, computed.
-    types: Vec<Vec<&'static str>>,
+    types: Box<[[&'static str; 10]]>,
     /// In the order of the ids.
-    objects: Vec<SystemObject>,
-    /// The schema and the name in lower case.
-    names: HashMap<(i64, String), usize>,
+    objects: Box<[SystemObject]>,
+    /// Flattened `(type_idx, column_name)` for all system objects.
+    columns: Box<[(u16, &'static str)]>,
+    /// Indices into `objects` sorted by `(schema_id, ascii_lowercase(name))`.
+    names: Box<[u16]>,
 }
 
 fn number(text: &str) -> i64 {
     text.parse().unwrap_or_default()
 }
 
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn split_fixed<const N: usize>(line: &'static str, delim: char) -> Option<[&'static str; N]> {
+    let mut out = [""; N];
+    let mut parts = line.splitn(N, delim);
+    for slot in &mut out {
+        *slot = parts.next()?;
+    }
+    Some(out)
+}
+
 static SYSTEM: LazyLock<SystemObjects> = LazyLock::new(|| {
     let mut lines = include_str!("../schema/system_objects.txt").lines();
-    let count = lines.next().map_or(0, number);
-    let types = lines.by_ref().take(count as usize).map(|line| line.split('|').collect()).collect();
-    let mut objects = Vec::new();
+    let count = lines.next().map_or(0, number) as usize;
+    let mut types = Vec::with_capacity(count);
+    for line in lines.by_ref().take(count) {
+        if let Some(arr) = split_fixed::<10>(line, '|') {
+            types.push(arr);
+        }
+    }
+    let mut objects = Vec::with_capacity(2_650);
+    let mut columns: Vec<(u16, &'static str)> = Vec::with_capacity(10_200);
     for line in lines {
         let mut fields = line.split('\t');
-        let head: Vec<&str> = fields.next().unwrap_or_default().splitn(6, '|').collect();
-        let [id, schema, kind, parent, place, name] = head[..] else { continue };
-        let columns = fields.filter_map(|field| {
-            let (ty, name) = field.split_once(':')?;
-            Some((number(ty) as usize, name))
-        }).collect();
+        let Some(head_str) = fields.next() else { continue };
+        let Some([id, schema, kind, parent, place, name]) = split_fixed::<6>(head_str, '|') else {
+            continue;
+        };
+        let col_start = columns.len() as u32;
+        for field in fields {
+            if let Some((ty, col_name)) = field.split_once(':') {
+                columns.push((number(ty) as u16, col_name));
+            }
+        }
+        let col_len = (columns.len() as u32 - col_start) as u16;
         let raw_id = number(id);
         let in_database = place == "d";
         let final_id = if in_database { raw_id.abs() } else { raw_id };
         objects.push(SystemObject {
-            id: final_id, schema_id: number(schema), kind, parent: number(parent), in_database, name, columns,
+            id: final_id,
+            parent: number(parent),
+            col_start,
+            col_len,
+            schema_id: number(schema) as u8,
+            in_database,
+            kind,
+            name,
         });
     }
     objects.sort_by_key(|o| o.id);
-    let names = objects.iter().enumerate().map(|(i, o)| ((o.schema_id, o.name.to_ascii_lowercase()), i)).collect();
-    SystemObjects { types, objects, names }
+    let mut names: Vec<u16> = (0..objects.len() as u16).collect();
+    names.sort_by(|&a, &b| {
+        let oa = &objects[a as usize];
+        let ob = &objects[b as usize];
+        oa.schema_id
+            .cmp(&ob.schema_id)
+            .then_with(|| cmp_ascii_ci(oa.name, ob.name))
+    });
+    SystemObjects {
+        types: types.into_boxed_slice(),
+        objects: objects.into_boxed_slice(),
+        columns: columns.into_boxed_slice(),
+        names: names.into_boxed_slice(),
+    }
 });
+
+/// Number of synthetic `"P"` rows generated lazily in `master.dbo.spt_values`.
+const SPT_P_COUNT: usize = 2048;
 
 /// type, number, low, high, status and name.
 type SptValue = (&'static str, i64, Option<i64>, Option<i64>, Option<i64>, Option<&'static str>);
 
-static SPT_VALUES: LazyLock<Vec<SptValue>> = LazyLock::new(|| {
+static SPT_STATIC: LazyLock<Box<[SptValue]>> = LazyLock::new(|| {
     let optional = |text: &str| (text != "?").then(|| number(text));
-    let listed = include_str!("../schema/spt_values.txt").lines().filter_map(|line| {
-        let mut fields = line.rsplitn(6, '|');
-        let (status, high, low) = (fields.next()?, fields.next()?, fields.next()?);
-        let (kind, value, name) = (fields.next()?, fields.next()?, fields.next()?);
-        Some((kind, number(value), optional(low), optional(high), optional(status), (name != "?NULL").then_some(name)))
-    });
-    listed.chain((0..2048).map(|n| ("P", n, Some(n / 8 + 1), Some(1 << (n % 8)), Some(0), None))).collect()
+    include_str!("../schema/spt_values.txt")
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.rsplitn(6, '|');
+            let (status, high, low) = (fields.next()?, fields.next()?, fields.next()?);
+            let (kind, value, name) = (fields.next()?, fields.next()?, fields.next()?);
+            Some((
+                kind,
+                number(value),
+                optional(low),
+                optional(high),
+                optional(status),
+                (name != "?NULL").then_some(name),
+            ))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 });
 
 /// id, authority, id of the authority, unit, meters in a unit, and text.
-static REFERENCE_SYSTEMS: LazyLock<Vec<[&'static str; 6]>> = LazyLock::new(|| {
-    include_str!("../schema/spatial_reference_systems.txt").lines()
-        .filter_map(|line| line.splitn(6, '|').collect::<Vec<_>>().try_into().ok()).collect()
+static REFERENCE_SYSTEMS: LazyLock<Box<[[&'static str; 6]]>> = LazyLock::new(|| {
+    include_str!("../schema/spatial_reference_systems.txt")
+        .lines()
+        .filter_map(|line| split_fixed::<6>(line, '|'))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 });
 
-const DBO: i64 = 1;
-const INFORMATION_SCHEMA: i64 = 3;
-const SYS: i64 = 4;
+const DBO: u8 = 1;
+const INFORMATION_SCHEMA: u8 = 3;
+const SYS: u8 = 4;
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
 
 /// The object with this name. Without a schema and in `dbo`, only some system
 /// objects are found.
 fn find(schema: Option<&str>, name: &str) -> Option<&'static SystemObject> {
-    let name = name.to_ascii_lowercase();
-    let schema_id = match schema.map(str::to_ascii_lowercase).as_deref() {
-        Some("sys") => SYS,
-        Some("information_schema") => INFORMATION_SCHEMA,
-        Some("dbo") if name.starts_with("sp_") || name.starts_with("sys") => DBO,
-        None if ["sp_", "sys", "xp_", "fn_"].iter().any(|start| name.starts_with(start)) => DBO,
+    let schema_id = match schema {
+        Some(s) if s.eq_ignore_ascii_case("sys") => SYS,
+        Some(s) if s.eq_ignore_ascii_case("information_schema") => INFORMATION_SCHEMA,
+        Some(s)
+            if s.eq_ignore_ascii_case("dbo")
+                && (starts_with_ignore_ascii_case(name, "sp_")
+                    || starts_with_ignore_ascii_case(name, "sys")) =>
+        {
+            DBO
+        }
+        None if ["sp_", "sys", "xp_", "fn_"]
+            .iter()
+            .any(|start| starts_with_ignore_ascii_case(name, start)) =>
+        {
+            DBO
+        }
         _ => return None,
     };
     let in_dbo = schema_id == DBO;
-    let object = &SYSTEM.objects[*SYSTEM.names.get(&(if in_dbo { SYS } else { schema_id }, name))?];
+    let target_schema = if in_dbo { SYS } else { schema_id };
+    let sys = &*SYSTEM;
+    let pos = sys
+        .names
+        .binary_search_by(|&idx| {
+            let obj = &sys.objects[idx as usize];
+            obj.schema_id
+                .cmp(&target_schema)
+                .then_with(|| cmp_ascii_ci(obj.name, name))
+        })
+        .ok()?;
+    let object = &sys.objects[sys.names[pos] as usize];
     // Only the views of old versions, not `sys.system_objects`.
-    let hidden = object.in_database || object.name.starts_with("system_") || object.name == "syscscontainers";
+    let hidden = object.in_database
+        || object.name.starts_with("system_")
+        || object.name == "syscscontainers";
     (!in_dbo || !hidden).then_some(object)
 }
 
 fn by_id(id: i64) -> Option<&'static SystemObject> {
-    SYSTEM.objects.binary_search_by_key(&id, |object| object.id).ok().map(|at| &SYSTEM.objects[at])
+    SYSTEM
+        .objects
+        .binary_search_by_key(&id, |object| object.id)
+        .ok()
+        .map(|at| &SYSTEM.objects[at])
 }
 
 pub(super) fn register(conn: &Connection) -> Result<()> {
@@ -222,7 +320,10 @@ struct ListingCursor {
 
 impl ListingCursor {
     fn skip_objects_without_columns(&mut self) {
-        while self.kind == Kind::Columns && self.at < self.end && self.column >= SYSTEM.objects[self.at].columns.len() {
+        while self.kind == Kind::Columns
+            && self.at < self.end
+            && self.column >= SYSTEM.objects[self.at].col_len as usize
+        {
             self.at += 1;
             self.column = 0;
         }
@@ -234,7 +335,7 @@ unsafe impl VTabCursor for ListingCursor {
     fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
         (self.at, self.column, self.row) = (0, 0, 1);
         self.end = match self.kind {
-            Kind::SptValues => SPT_VALUES.len(),
+            Kind::SptValues => SPT_STATIC.len() + SPT_P_COUNT,
             Kind::ReferenceSystems => REFERENCE_SYSTEMS.len(),
             Kind::Objects | Kind::Columns => SYSTEM.objects.len(),
         };
@@ -278,38 +379,51 @@ unsafe impl VTabCursor for ListingCursor {
             };
         }
         if self.kind == Kind::SptValues {
-            let (kind, number, low, high, status, name) = &SPT_VALUES[self.at];
+            let static_len = SPT_STATIC.len();
+            if self.at < static_len {
+                let (kind, number, low, high, status, name) = &SPT_STATIC[self.at];
+                return match column {
+                    0 => ctx.set_result(kind),
+                    1 => ctx.set_result(number),
+                    2 => ctx.set_result(low),
+                    3 => ctx.set_result(high),
+                    4 => ctx.set_result(status),
+                    _ => ctx.set_result(name),
+                };
+            }
+            let n = (self.at - static_len) as i64;
             return match column {
-                0 => ctx.set_result(kind),
-                1 => ctx.set_result(number),
-                2 => ctx.set_result(low),
-                3 => ctx.set_result(high),
-                4 => ctx.set_result(status),
-                _ => ctx.set_result(name),
+                0 => ctx.set_result("P"),
+                1 => ctx.set_result(n),
+                2 => ctx.set_result(n / 8 + 1),
+                3 => ctx.set_result(1i64 << (n % 8)),
+                4 => ctx.set_result(0i64),
+                _ => ctx.set_result(Null),
             };
         }
-        let object = &SYSTEM.objects[self.at];
+        let sys = &*SYSTEM;
+        let object = &sys.objects[self.at];
         if self.kind == Kind::Objects {
             return match column {
                 0 => ctx.set_result(object.id),
-                1 => ctx.set_result(object.schema_id),
+                1 => ctx.set_result(i64::from(object.schema_id)),
                 2 => ctx.set_result(object.kind),
                 3 => ctx.set_result(object.name),
                 4 => ctx.set_result(object.parent),
                 _ => ctx.set_result(object.in_database),
             };
         }
-        let (ty, name) = object.columns[self.column];
+        let (ty, name) = sys.columns[object.col_start as usize + self.column];
         match column {
             0 => ctx.set_result(object.id),
             1 => ctx.set_result(self.column as i64 + 1),
             2 => ctx.set_result(name),
             3 => ctx.set_result(object.in_database),
-            9 => match SYSTEM.types[ty][5] {
+            9 => match sys.types[ty as usize][5] {
                 "-" => ctx.set_result(Null),
                 collation => ctx.set_result(collation),
             },
-            _ => ctx.set_result(number(SYSTEM.types[ty][column as usize - 4])),
+            _ => ctx.set_result(number(sys.types[ty as usize][column as usize - 4])),
         }
     }
 

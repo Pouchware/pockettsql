@@ -27,8 +27,9 @@ pub use change_capture::{encode_lsn, prune_expired_retention};
 pub use change_tracking::set_database_change_tracking_options;
 pub use functions::sequences::DEFAULT_CACHE as DEFAULT_SEQUENCE_CACHE;
 pub use functions::{
-    ClockScope, ContextEntry, SequenceState, ServerPrincipalsSnapshot, SessionClock,
+    ClockScope, ContextEntry, RuntimeSlot, SequenceState, ServerPrincipalsSnapshot, SessionClock,
     SessionRuntimeInfo, parse_datetime_any, register_collations_only, register_sqlite_extensions,
+    register_sqlite_extensions_with_slot,
 };
 pub use instance::{
     DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,
@@ -130,5 +131,51 @@ mod tests {
         assert_eq!(c_name, "db#test?1");
         assert_eq!(crate::mem_vfs::path_on_disk(&c_conn), None);
         assert!(!c_conn.path().unwrap().contains(['#', '?']));
+    }
+
+    #[test]
+    fn runtime_slot_swap_retargets_udfs_and_null_notice() {
+        let inst = Instance::in_memory().unwrap();
+        let mut rt1 = SessionRuntimeInfo::new("master", "sa");
+        rt1.spid = 101;
+        let rt1 = Arc::new(RwLock::new(rt1));
+        let slot = RuntimeSlot::new(Arc::clone(&rt1));
+        let (_, conn) = inst
+            .open_database_connection_with_slot("master", slot.clone())
+            .unwrap();
+
+        let spid1: i64 = conn
+            .query_row("SELECT tsql_spid()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spid1, 101);
+
+        let mut rt2 = SessionRuntimeInfo::new("master", "alice");
+        rt2.spid = 202;
+        let rt2 = Arc::new(RwLock::new(rt2));
+        let prev = slot.swap(Arc::clone(&rt2));
+        assert!(Arc::ptr_eq(&prev, &rt1));
+
+        let spid2: i64 = conn
+            .query_row("SELECT tsql_spid()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spid2, 202);
+        let login2: String = conn
+            .query_row("SELECT tsql_original_login()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(login2, "alice");
+
+        let _: Option<i64> = conn
+            .query_row("SELECT tsql_null_seen()", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            !rt1.read()
+                .null_eliminated
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            rt2.read()
+                .null_eliminated
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }

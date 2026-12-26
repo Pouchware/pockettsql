@@ -6,9 +6,9 @@ use rusqlite::OptionalExtension;
 
 pub(super) fn register_json_format_udfs(
     conn: &Connection,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
-    let grammar = match runtime.read().server_version {
+    let grammar = match runtime.with_read(|r| r.server_version) {
         pockettsql_types::SqlServerVersion::Sql2025 => json_path::PathGrammar::Sql2025,
         _ => json_path::PathGrammar::Legacy,
     };
@@ -106,7 +106,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(eo.format("%Y-%m-%d").to_string()))
     })?;
 
-    let rt_dt = Arc::clone(&runtime);
+    let rt_dt = runtime.clone();
     reg_det(conn, "tsql_datetrunc", -1, move |ctx| {
         if ctx.len() < 2
             || matches!(ctx.get_raw(0), ValueRef::Null)
@@ -207,7 +207,7 @@ pub(super) fn register_json_format_udfs(
             }
             _ => {}
         }
-        let datefirst = rt_dt.read().datefirst;
+        let datefirst = rt_dt.with_read(|r| r.datefirst);
         let is_time_only = if let ValueRef::Text(b) = v {
             let s = std::str::from_utf8(b).unwrap_or("").trim();
             s.contains(':') && !s.contains('-') && !s.contains('/') && parse_tsql_time_flex(s).is_some()
@@ -334,12 +334,12 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    let rt_sp = Arc::clone(&runtime);
+    let rt_sp = runtime.clone();
     reg_det(conn, "tsql_serverproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let ver = rt_sp.read().server_version;
+        let ver = rt_sp.with_read(|r| r.server_version);
         let latest = ver == pockettsql_types::SqlServerVersion::Sql2025;
         let prop = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
         let val = match prop.as_str() {
@@ -376,9 +376,9 @@ pub(super) fn register_json_format_udfs(
         Ok(val)
     })?;
 
-    let rt_dbp = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_databasepropertyex", 2, move |ctx| {
-        let version = rt_dbp.read().server_version.db_internal_version() as i32;
+    let rt_dbp = runtime.clone();
+    reg_volatile(conn, "tsql_databasepropertyex", 2, move |ctx| {
+        let version = rt_dbp.with_read(|r| r.server_version.db_internal_version() as i32);
         let Some(DatabaseRow { name, collation, .. }) = database_row(ctx)? else { return Ok(Value::Null) };
         let info = collation.map(|name| pockettsql_types::CollationInfo::find(&name).unwrap_or_else(pockettsql_types::CollationInfo::server));
         let text = |column: &str| database_column::<String>(ctx, &name, column).map(|text| property(text.as_str()));
@@ -401,9 +401,9 @@ pub(super) fn register_json_format_udfs(
         })
     })?;
 
-    let rt_dbo = Arc::clone(&runtime);
-    reg_fn(conn, "tsql_databaseproperty", 2, move |ctx| {
-        let version = rt_dbo.read().server_version.db_internal_version() as i32;
+    let rt_dbo = runtime.clone();
+    reg_volatile(conn, "tsql_databaseproperty", 2, move |ctx| {
+        let version = rt_dbo.with_read(|r| r.server_version.db_internal_version() as i32);
         let Some(DatabaseRow { name, .. }) = database_row(ctx)? else { return Ok(None) };
         let is = |column: &str, value: i32| Ok(Some(i32::from(database_column::<i32>(ctx, &name, column)? == value)));
         match name_of_property(ctx).as_str() {
@@ -420,28 +420,28 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    let rt_opt = Arc::clone(&runtime);
+    let rt_opt = runtime.clone();
     reg_fn(conn, "tsql_db_option", 3, move |ctx| {
-        let value = rt_opt.read().database_options.get(&ctx.get::<String>(0)?, &ctx.get::<String>(1)?);
+        let db = ctx.get::<String>(0)?;
+        let key = ctx.get::<String>(1)?;
+        let value = rt_opt.with_read(|r| r.database_options.get(&db, &key));
         Ok(match value.and_then(|value| value.parse().ok()) {
             Some(value) => Value::Integer(value),
             None => ctx.get(2)?,
         })
     })?;
 
-    let rt_groups = Arc::clone(&runtime);
+    let rt_groups = runtime.clone();
     reg_fn(conn, "tsql_filegroups", 0, move |_| {
-        let runtime = rt_groups.read();
-        Ok(serde_json::Value::from(runtime.database_options.filegroups(&runtime.db_name)).to_string())
+        let groups = rt_groups.with_read(|runtime| runtime.database_options.filegroups(&runtime.db_name));
+        Ok(serde_json::Value::from(groups).to_string())
     })?;
 
     // A configuration of the current database: its key, the value of a new database and the type.
-    let rt_scoped = Arc::clone(&runtime);
+    let rt_scoped = runtime.clone();
     reg_fn(conn, "tsql_scoped_option", 3, move |ctx| {
-        let value = {
-            let runtime = rt_scoped.read();
-            runtime.database_options.get(&runtime.db_name, &ctx.get::<String>(0)?)
-        };
+        let key = ctx.get::<String>(0)?;
+        let value = rt_scoped.with_read(|runtime| runtime.database_options.get(&runtime.db_name, &key));
         let value = match value.filter(|value| value != "PRIMARY") {
             Some(value) => Some(value),
             None => ctx.get::<Option<String>>(1)?,
@@ -453,12 +453,13 @@ pub(super) fn register_json_format_udfs(
         }))
     })?;
 
-    let rt_dup = Arc::clone(&runtime);
+    let rt_dup = runtime.clone();
     reg_fn(conn, "tsql_ignore_duplicate", 0, move |_| {
-        let mut rt = rt_dup.write();
-        let ignore = rt.ignore_duplicates;
-        rt.duplicates_ignored += u64::from(ignore);
-        Ok(ignore)
+        Ok(rt_dup.with_write(|rt| {
+            let ignore = rt.ignore_duplicates;
+            rt.duplicates_ignored += u64::from(ignore);
+            ignore
+        }))
     })?;
 
     // Rows of a table, or of the part that a filtered index covers.
@@ -1036,10 +1037,10 @@ pub(super) fn register_json_format_udfs(
 
 pub(super) fn register_sql2025_udfs(
     conn: &Connection,
-    _runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    _runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
     // 11. SQL Server 2025 functions (CURRENT_DATE, REGEXP_*, JSON/VECTOR, JSON_*AGG)
-    reg_fn(conn, "tsql_current_date", 0, |_ctx| {
+    reg_volatile(conn, "tsql_current_date", 0, |_ctx| {
         Ok(Value::Text(Utc::now().date_naive().format("%Y-%m-%d").to_string()))
     })?;
 

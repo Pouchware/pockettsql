@@ -21,7 +21,7 @@ pub(super) struct Accumulator {
 
 pub(super) struct SessionAggregate {
     kind: ExactAggregate,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 }
 
 impl ExactAggregate {
@@ -35,7 +35,7 @@ impl ExactAggregate {
         tsql_udf_err(8115, 16, 2, format!("Arithmetic overflow error converting expression to data type {name}."))
     }
 
-    pub(super) fn with_runtime(self, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> SessionAggregate {
+    pub(super) fn with_runtime(self, runtime: RuntimeSlot) -> SessionAggregate {
         SessionAggregate { kind: self, runtime }
     }
 
@@ -114,7 +114,9 @@ impl SessionAggregate {
     fn noted(&self, state: Option<&Accumulator>) -> rusqlite::Result<Value> {
         let value = self.kind.result(state)?;
         if value == Value::Null && state.is_some_and(|s| s.null_on_error && s.count > 0) {
-            self.runtime.write().suppress_arithmetic(8115);
+            self.runtime.with_write(|rt| {
+                rt.suppress_arithmetic(8115);
+            });
         }
         Ok(value)
     }
@@ -125,7 +127,7 @@ impl Aggregate<Accumulator, Value> for SessionAggregate {
         Ok(Accumulator {
             sum: SqlDecimal::zero(0),
             count: 0,
-            null_on_error: self.runtime.read().arithmetic_returns_null(),
+            null_on_error: self.runtime.with_read(|rt| rt.arithmetic_returns_null()),
             overflowed: false,
         })
     }

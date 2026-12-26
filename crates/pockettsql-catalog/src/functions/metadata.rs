@@ -9,7 +9,7 @@ use pockettsql_types::collation::Name;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::reg_volatile;
+use super::reg_fn;
 
 /// Recursively determine whether a module definition (`WITH SCHEMABINDING`) is deterministic.
 fn is_deterministic_def(conn: &Connection, def: &str, visited: &mut HashSet<String>) -> bool {
@@ -223,7 +223,7 @@ fn view_identity_table(conn: &Connection, object_id: i64) -> Option<i64> {
 }
 
 pub(super) fn register_metadata_udfs(conn: &Connection) -> rusqlite::Result<()> {
-    reg_volatile(conn, "tsql_module_is_deterministic", 1, |ctx| {
+    reg_fn(conn, "tsql_module_is_deterministic", 1, |ctx| {
         let ValueRef::Integer(oid) = ctx.get_raw(0) else {
             return Ok(Value::Null);
         };
@@ -243,7 +243,7 @@ pub(super) fn register_metadata_udfs(conn: &Connection) -> rusqlite::Result<()> 
         Ok(Value::Integer(i64::from(is_deterministic_def(&conn, &def, &mut visited))))
     })?;
 
-    reg_volatile(conn, "tsql_synonym_base_type", 1, |ctx| {
+    reg_fn(conn, "tsql_synonym_base_type", 1, |ctx| {
         let ValueRef::Integer(oid) = ctx.get_raw(0) else {
             return Ok(Value::Null);
         };
@@ -255,7 +255,7 @@ pub(super) fn register_metadata_udfs(conn: &Connection) -> rusqlite::Result<()> 
         })
     })?;
 
-    reg_volatile(conn, "tsql_view_identity_table", 1, |ctx| {
+    reg_fn(conn, "tsql_view_identity_table", 1, |ctx| {
         let ValueRef::Integer(oid) = ctx.get_raw(0) else {
             return Ok(Value::Null);
         };

@@ -3,13 +3,11 @@
 //! and system procedures (`sp_help`, `sp_helptext`, `sp_tables`, `sp_columns`, `sp_rename`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 
-use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite::types::ValueRef;
 
-use super::{SessionRuntimeInfo, reg_volatile};
+use super::{RuntimeSlot, reg_fn};
 
 /// Fast path: `dbo` and `sa` see every catalog row unconditionally.
 #[inline]
@@ -483,14 +481,14 @@ pub fn can_see_principal(conn: &Connection, user: &str, principal_id: i64) -> bo
 
 pub(super) fn register_visibility_udfs(
     conn: &Connection,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime: RuntimeSlot,
 ) -> rusqlite::Result<()> {
-    let rt_obj = Arc::clone(&runtime);
-    reg_volatile(conn, "tsql_can_see_object", 1, move |ctx| {
+    let rt_obj = runtime.clone();
+    reg_fn(conn, "tsql_can_see_object", 1, move |ctx| {
         let ValueRef::Integer(oid) = ctx.get_raw(0) else {
             return Ok(0i64);
         };
-        let user = rt_obj.read().current_user_name.clone();
+        let user = rt_obj.with_read(|rt| rt.current_user_name.clone());
         if oid < 0 || is_privileged_name(&user) {
             return Ok(1i64);
         }
@@ -499,12 +497,12 @@ pub(super) fn register_visibility_udfs(
         Ok(i64::from(can_see_object(&conn_ref, &user, oid)))
     })?;
 
-    let rt_def = Arc::clone(&runtime);
-    reg_volatile(conn, "tsql_can_see_def", 1, move |ctx| {
+    let rt_def = runtime.clone();
+    reg_fn(conn, "tsql_can_see_def", 1, move |ctx| {
         let ValueRef::Integer(oid) = ctx.get_raw(0) else {
             return Ok(0i64);
         };
-        let user = rt_def.read().current_user_name.clone();
+        let user = rt_def.with_read(|rt| rt.current_user_name.clone());
         if oid < 0 || is_privileged_name(&user) {
             return Ok(1i64);
         }
@@ -513,8 +511,8 @@ pub(super) fn register_visibility_udfs(
         Ok(i64::from(can_see_definition(&conn_ref, &user, oid)))
     })?;
 
-    let rt_type = Arc::clone(&runtime);
-    reg_volatile(conn, "tsql_can_see_type", 3, move |ctx| {
+    let rt_type = runtime.clone();
+    reg_fn(conn, "tsql_can_see_type", 3, move |ctx| {
         let ValueRef::Integer(tid) = ctx.get_raw(0) else {
             return Ok(0i64);
         };
@@ -525,7 +523,7 @@ pub(super) fn register_visibility_udfs(
         if !is_ud {
             return Ok(1i64);
         }
-        let user = rt_type.read().current_user_name.clone();
+        let user = rt_type.with_read(|rt| rt.current_user_name.clone());
         if is_privileged_name(&user) {
             return Ok(1i64);
         }
@@ -534,15 +532,15 @@ pub(super) fn register_visibility_udfs(
         Ok(i64::from(can_see_type(&conn_ref, &user, tid, sid, is_ud)))
     })?;
 
-    let rt_prin = Arc::clone(&runtime);
-    reg_volatile(conn, "tsql_can_see_principal", 1, move |ctx| {
+    let rt_prin = runtime;
+    reg_fn(conn, "tsql_can_see_principal", 1, move |ctx| {
         let ValueRef::Integer(pid) = ctx.get_raw(0) else {
             return Ok(0i64);
         };
         if pid <= 4 || pid >= 16384 {
             return Ok(1i64);
         }
-        let user = rt_prin.read().current_user_name.clone();
+        let user = rt_prin.with_read(|rt| rt.current_user_name.clone());
         if is_privileged_name(&user) {
             return Ok(1i64);
         }

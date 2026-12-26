@@ -63,9 +63,9 @@ The demo password and unencrypted connection are for loopback testing only. Use 
 
 ### Install from a package
 
-**Coming with v0.1.0.** Until the packages are published, use the [source quick start](#quick-start) or [build the Docker image](#build-with-docker). These POSIX examples use the same temporary login and port as the quick start. Choose one, then [run the query](#2-run-a-t-sql-query).
+These POSIX examples use the same temporary login and port as the quick start. Choose one, then [run the query](#2-run-a-t-sql-query).
 
-<!-- packages: pending -->
+<!-- packages: live -->
 
 #### Docker
 

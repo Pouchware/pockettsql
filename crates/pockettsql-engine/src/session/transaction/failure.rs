@@ -154,7 +154,7 @@ impl Session {
         let ends_batch = matches!(error.number, 0 | 1088 | 4701 | 50000..);
         let in_scope = matches!(error.origin, ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::ConstraintCreation { .. })
             || error.number == 1752;
-        if self.try_depth > 0 || (self.archiving_suppressed && self.replication_suppressed) || !in_scope || ends_batch {
+        if self.cold().try_depth > 0 || (self.archiving_suppressed && self.replication_suppressed) || !in_scope || ends_batch {
             return false;
         }
         // A text that does not compile never ends the transaction of its caller.
@@ -166,7 +166,7 @@ impl Session {
     pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
         // Replay must stop before a later COMMIT can expose a failed entry's prefix.
         // An error in a function ends the statement that calls it.
-        self.try_depth == 0 && self.function_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
+        self.cold().try_depth == 0 && self.cold().function_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
             && failure.disposition == Disposition::Continue
     }
 
@@ -180,7 +180,7 @@ impl Session {
     }
 
     pub(in crate::session) fn apply_uncaught_failure(&mut self, failure: StatementFailure) -> Result<(), SqlError> {
-        if self.try_depth == 0 && self.transaction.depth() > 0 && failure.disposition == Disposition::Rollback {
+        if self.cold().try_depth == 0 && self.transaction.depth() > 0 && failure.disposition == Disposition::Rollback {
             self.rollback_after_error()?;
         }
         Ok(())

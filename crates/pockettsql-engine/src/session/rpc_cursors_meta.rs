@@ -48,7 +48,7 @@ impl Session {
             .map(|p| p.value.to_display_string())
             .unwrap_or_default();
 
-        let prepared = is_prepexec.then(|| super::rpc_dispatch::reserve_handle(&mut self.next_prep_handle)).transpose()?;
+        let prepared = is_prepexec.then(|| super::rpc_dispatch::reserve_handle(&mut self.cold_mut().next_prep_handle)).transpose()?;
         let mut query_out = Vec::new();
         if !pdef.is_empty() {
             let mut synth = vec![
@@ -80,8 +80,8 @@ impl Session {
 
         let rs = cursor_result(query_out)?;
         let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
-        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.next_api_cursor_handle)?;
-        self.api_cursors.insert(
+        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.cold_mut().next_api_cursor_handle)?;
+        self.cold_mut().api_cursors.insert(
             cursor_handle,
             ApiCursorState {
                 stmt_sql: stmt_sql.clone(),
@@ -98,7 +98,7 @@ impl Session {
             value: SqlValue::Int(0),
         });
         if let Some(prep_handle) = prepared {
-            self.api_prepared_cursors.insert(prep_handle, (pdef, stmt_sql));
+            self.cold_mut().api_prepared_cursors.insert(prep_handle, (pdef, stmt_sql));
             let hname = params
                 .first()
                 .and_then(|p| p.name.clone())
@@ -144,7 +144,7 @@ impl Session {
         let nrows = usize::try_from(cursor_int(params,"nrows",3,Some(1))?)
             .map_err(|_| SqlError::invalid_syntax("Negative cursor fetch count."))?;
 
-        let Some(st) = self.api_cursors.get_mut(&cursor_handle) else {
+        let Some(st) = self.cold_mut().api_cursors.get_mut(&cursor_handle) else {
             return Err(SqlError::new(
                 16943,
                 16,
@@ -223,7 +223,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let handle = cursor_int(params,"cursor",0,None)?;
-        if self.api_cursors.remove(&handle).is_none() {
+        if self.cold_mut().api_cursors.remove(&handle).is_none() {
             return Err(SqlError::new(16943,16,1,"Cursor handle does not exist."));
         }
         outputs.push(ExecOutput::ReturnValue {
@@ -249,8 +249,8 @@ impl Session {
             .value
             .to_display_string();
         let _ = parse_batch(&stmt_sql)?;
-        let handle = super::rpc_dispatch::reserve_handle(&mut self.next_prep_handle)?;
-        self.api_prepared_cursors.insert(handle, (pdef, stmt_sql));
+        let handle = super::rpc_dispatch::reserve_handle(&mut self.cold_mut().next_prep_handle)?;
+        self.cold_mut().api_prepared_cursors.insert(handle, (pdef, stmt_sql));
         outputs.push(ExecOutput::ReturnValue {
             name: "RETURN_VALUE".into(),
             sql_type: SqlType::Int,
@@ -276,6 +276,7 @@ impl Session {
         // sp_cursorexecute(@prepared_handle, @cursor OUT [, @scrollopt [, @ccopt [, @rowcount OUT [, @p...]]]])
         let prep_handle = cursor_int(params,"prepared_handle",0,None)?;
         let (pdef, stmt_sql) = self
+            .cold()
             .api_prepared_cursors
             .get(&prep_handle)
             .cloned()
@@ -312,8 +313,8 @@ impl Session {
         }
         let rs = cursor_result(query_out)?;
         let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
-        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.next_api_cursor_handle)?;
-        self.api_cursors.insert(
+        let cursor_handle = super::rpc_dispatch::reserve_handle(&mut self.cold_mut().next_api_cursor_handle)?;
+        self.cold_mut().api_cursors.insert(
             cursor_handle,
             ApiCursorState {
                 stmt_sql,
@@ -355,7 +356,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let handle = cursor_int(params,"prepared_handle",0,None)?;
-        if self.api_prepared_cursors.remove(&handle).is_none() {
+        if self.cold_mut().api_prepared_cursors.remove(&handle).is_none() {
             return Err(SqlError::new(16943,16,1,"Cursor handle does not exist."));
         }
         outputs.push(ExecOutput::ReturnValue {
@@ -396,7 +397,7 @@ impl Session {
                 "Optimistic concurrency check failed or row is out of range.",
             )
         };
-        let st = self.api_cursors.get(&cursor_handle).ok_or_else(|| {
+        let st = self.cold().api_cursors.get(&cursor_handle).ok_or_else(|| {
             SqlError::new(
                 16943,
                 16,
@@ -549,7 +550,7 @@ impl Session {
                     return Err(stale());
                 }
                 let row = rows.remove(0);
-                let st = self.api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?;
+                let st = self.cold_mut().api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?;
                 match optype {
                     1 => st.rows[row_idx] = row,
                     2 => {
@@ -559,7 +560,7 @@ impl Session {
                 }
             }
             32 if row_idx < st.rows.len() => {
-                self.api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?.pos = row_idx;
+                self.cold_mut().api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?.pos = row_idx;
             }
             32 => return Err(stale()),
             _ => return Err(unsupported()),
@@ -578,7 +579,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let mut rows = Vec::new();
-        for (name, c) in &self.cursors {
+        for (name, c) in &self.cold().cursors {
             rows.push(vec![
                 SqlValue::String(name.clone()),
                 SqlValue::String(name.clone()),
@@ -589,14 +590,14 @@ impl Session {
                 SqlValue::SmallInt(1),
                 SqlValue::SmallInt(if c.is_open { 1 } else { 0 }),
                 SqlValue::Int(c.row_count()),
-                SqlValue::SmallInt(self.fetch_status as i16),
+                SqlValue::SmallInt(self.cold().fetch_status as i16),
                 SqlValue::SmallInt(c.columns.len() as i16),
                 SqlValue::Int(c.row_count()),
                 SqlValue::SmallInt(0),
                 SqlValue::Int(0),
             ]);
         }
-        for (handle, ac) in &self.api_cursors {
+        for (handle, ac) in &self.cold().api_cursors {
             rows.push(vec![
                 SqlValue::String(format!("API_{handle}")),
                 SqlValue::String(format!("API_{handle}")),
@@ -653,7 +654,7 @@ impl Session {
             .unwrap_or_default();
         let mut rows = Vec::new();
         if let Ok(handle) = identity.trim().parse::<i32>()
-            && let Some(ac) = self.api_cursors.get(&handle)
+            && let Some(ac) = self.cold().api_cursors.get(&handle)
         {
             rows.push(vec![
                 SqlValue::String(format!("API_{handle}")),
@@ -664,6 +665,7 @@ impl Session {
                 SqlValue::Int(handle),
             ]);
         } else if let Some((name, c)) = self
+            .cold()
             .cursors
             .iter()
             .find(|(k, _)| k.same_name(identity.trim()))
@@ -1189,9 +1191,9 @@ impl Session {
         }
         let prolog = given("xpath_namespaces", 2).map_or(Ok(String::new()), |text| pockettsql_catalog::xml::namespaces_of(&text))
             .map_err(|reason| SqlError::new(6602, 16, 2, format!("The error description is '{reason}'.")))?;
-        let handle = self.next_xml_doc;
-        self.next_xml_doc += 1;
-        self.xml_docs.insert(handle, (xml_text.unwrap_or_default(), prolog));
+        let handle = self.cold().next_xml_doc;
+        self.cold_mut().next_xml_doc += 1;
+        self.cold_mut().xml_docs.insert(handle, (xml_text.unwrap_or_default(), prolog));
         outputs.push(ExecOutput::ReturnValue {
             name: h_name,
             sql_type: SqlType::Int,
@@ -1209,7 +1211,7 @@ impl Session {
         let handle = find_param(params, "hdoc", 0)
             .and_then(|p| p.value.as_i64().ok().flatten())
             .unwrap_or(0) as i32;
-        match self.xml_docs.remove(&handle) {
+        match self.cold_mut().xml_docs.remove(&handle) {
             Some(_) => Ok(()),
             None => Err(SqlError::new(6607, 16, 3, "sp_xml_removedocument: The value supplied for parameter number 1 is invalid.")),
         }

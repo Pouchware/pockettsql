@@ -75,17 +75,17 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let mut attempts = Some(0);
-        self.failed_in_trigger = false;
+        self.cold_mut().failed_in_trigger = false;
         let result = self.observed_insert(ins, target, allocate, &mut attempts, outputs);
         let Err(mut error) = result else { return Ok(()) };
         // Every row was stored before the trigger ran.
-        if self.finds_bad_row || self.failed_in_trigger { return Err(error) }
-        if matches!(ins.source, InsertSource::Exec(_)) && self.source_failed { return Err(error) }
+        if self.cold().finds_bad_row || self.cold().failed_in_trigger { return Err(error) }
+        if matches!(ins.source, InsertSource::Exec(_)) && self.cold().source_failed { return Err(error) }
         if fails_on_a_row(&error) && let Some(first) = self.source_error(ins) { return Err(first) }
         let table = match target {
             Some(table) if ins.table.db_name().is_none() => Some(table.clone()),
             Some(_) => None,
-            None => self.temp_tables.get(&ins.table.table_name().name_key()).cloned(),
+            None => self.cold().temp_tables.get(&ins.table.table_name().name_key()).cloned(),
         };
         if let (Some(table), Some(attempts)) = (table, attempts)
             && fails_on_a_row(&error)
@@ -111,7 +111,7 @@ impl Session {
 
     /// A row that fails has used its identity value, like the rows before it.
     pub(super) fn retain_failed_identity(&mut self, table: &TableMeta, attempts: i64) -> Result<(), SqlError> {
-        if self.identity_insert_table.is_some() || !table.columns.iter().any(|c| c.is_identity)
+        if self.cold().identity_insert_table.is_some() || !table.columns.iter().any(|c| c.is_identity)
             || table.object_id > 0 && self.triggers_for_table_cached(table.object_id)?.iter().any(|t| t.is_instead_of)
         {
             return Ok(());
@@ -131,7 +131,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
         if target.is_none() && !pockettsql_binder::binder::simple_insert_operands(ins)
-            && let Some(table) = self.temp_tables.get(&ins.table.table_name().name_key()).cloned()
+            && let Some(table) = self.cold().temp_tables.get(&ins.table.table_name().name_key()).cloned()
             && !self.temp_key_columns(&table).0.is_empty()
         {
             // Observe the rows, so that the error can name the duplicate value.
@@ -154,7 +154,7 @@ impl Session {
         let retain = if let Some(table) = local
             && !matches!(ins.source, InsertSource::Exec(_))
             && ins.output.as_ref().is_none_or(|o| o.into_table.is_none())
-            && self.identity_insert_table.is_none()
+            && self.cold().identity_insert_table.is_none()
             && table.columns.iter().any(|c| {
                 c.is_identity && !ins.columns.iter().any(|n| n.same_name(&c.name))
             })

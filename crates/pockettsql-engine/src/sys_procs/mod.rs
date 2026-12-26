@@ -318,7 +318,7 @@ impl Session {
             let (schema_opt, name) = split_two_part_name(&clean);
             let schema = schema_opt.unwrap_or("dbo");
             let temporary = name.starts_with('#') && self.current_db().same_name("tempdb");
-            let mut tm = if temporary { self.temp_tables.get(&name.name_key()).cloned() } else { find_table(&self.conn, schema, name)? }
+            let mut tm = if temporary { self.cold().temp_tables.get(&name.name_key()).cloned() } else { find_table(&self.conn, schema, name)? }
                 .ok_or_else(|| self.unknown_object(&obj_raw, "sp_spaceused"))?;
             if temporary {
                 tm.table_name = pockettsql_catalog::schema::temp_internal_name(&tm.table_name, tm.object_id);

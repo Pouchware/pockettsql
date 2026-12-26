@@ -428,7 +428,7 @@ impl Session {
     pub(super) fn write_target_exists(&self, name: &ObjectName) -> bool {
         let table = name.table_name();
         if is_temp_or_var_obj(name) && (!table.starts_with("##") || self.is_own_temp(table)) {
-            return table.starts_with('@') || self.temp_tables.contains_key(&table.name_key());
+            return table.starts_with('@') || self.cold().temp_tables.contains_key(&table.name_key());
         }
         self.resolve_user_table(name).is_ok()
     }

@@ -106,7 +106,7 @@ impl Session {
             Stmt::UpdateStatistics { .. } => 13,
             _ => 1,
         };
-        let statement_only = self.transaction.depth() == 0 || self.try_depth > 0;
+        let statement_only = self.transaction.depth() == 0 || self.cold().try_depth > 0;
         let refused = || {
             let error = read_only(database, state);
             match stmt {

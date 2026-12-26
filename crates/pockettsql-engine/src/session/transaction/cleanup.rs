@@ -122,7 +122,7 @@ impl Counter {
 }
 
 impl Cleanup {
-    pub(super) fn new(conn: &Connection) -> Result<Self> {
+    pub(in crate::session) fn new(conn: &Connection) -> Result<Self> {
         Ok(Self {
             rewind: Program::prepare(conn, c"ROLLBACK TO __pql_tx_root")?,
             commit: Program::prepare(conn, c"COMMIT")?,
@@ -163,7 +163,7 @@ impl Cleanup {
         self.commit.execute(conn, &[])
     }
 
-    pub(super) fn refresh(&mut self, conn: &Connection) -> Result<()> {
+    pub(in crate::session) fn refresh(&mut self, conn: &Connection) -> Result<()> {
         let tables = self.tables(conn)?;
         if !tables.contains("__pql_temp_identity_state") {
             self.identity = None;

@@ -86,22 +86,26 @@ impl Session {
     // table. Retain only storage names until the transaction ends, never
     // user-visible metadata that reconciliation could republish.
     fn purge_retired_temp_storage(&mut self) -> Result<(), SqlError> {
-        for physical in &self.retired_temp_storage {
+        for physical in &self.cold().retired_temp_storage {
             self.conn.execute(
                 &format!("DROP TABLE IF EXISTS temp.{}", sqlite_ident(physical)), [],
             ).map_err(|e| self.map_sqlite_err(e))?;
         }
         if !self.transaction.storage_active() {
-            self.retired_temp_storage.clear();
+            self.cold_mut().retired_temp_storage.clear();
         }
         Ok(())
     }
 
     fn reset_session_storage(&mut self) -> Result<(), SqlError> {
         self.runtime.write().temp_object_ids.clear();
-        self.retired_temp_storage.extend(self.temp_tables.drain().map(|(_, meta)| meta.physical_name));
-        self.retired_temp_storage.extend(self.dropped_temps.drain().map(|(name, _)| name));
-        self.temp_definitions.clear();
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.retired_temp_storage
+                .extend(c.temp_tables.drain().map(|(_, meta)| meta.physical_name));
+            c.retired_temp_storage
+                .extend(c.dropped_temps.drain().map(|(name, _)| name));
+            c.temp_definitions.clear();
+        }
         self.purge_retired_temp_storage()?;
 
         self.detach_databases()
@@ -110,16 +114,20 @@ impl Session {
     /// SQLite owns attachments until DETACH or connection close. Preserve
     /// the mapping while a retained transaction may still use them.
     pub(super) fn detach_databases(&mut self) -> Result<(), SqlError> {
-        if !self.transaction.storage_active() && !self.attached_dbs.borrow().is_empty() {
-            self.fast_stmts.clear();
+        if !self.transaction.storage_active() && self.has_attached_dbs() {
+            self.conn.clear_fast_stmts();
             self.conn.flush_prepared_statement_cache();
-            let mut attached = self.attached_dbs.borrow_mut();
-            while let Some((key, (alias, _))) = attached.iter().next() {
-                self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(alias)), [])
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let key = key.clone();
-                attached.remove(&key);
+            let mut attached_opt = self.attached_dbs.borrow_mut();
+            if let Some(attached) = attached_opt.as_deref_mut() {
+                while let Some((key, (alias, _))) = attached.iter().next() {
+                    self.conn
+                        .execute(&format!("DETACH DATABASE {}", sqlite_ident(alias)), [])
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let key = key.clone();
+                    attached.remove(&key);
+                }
             }
+            *attached_opt = None;
         }
         Ok(())
     }
@@ -134,8 +142,10 @@ impl Session {
         // prepared-statement invalidation, and PRAGMA shrink_memory.
         if self.reset_clean && self.transaction.depth() == 0 && !self.transaction.storage_active() {
             self.rowcount = 0;
-            self.last_identity = None;
-            self.scope_identity = None;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.last_identity = None;
+                c.scope_identity = None;
+            }
             self.last_error = 0;
             self.maybe_sync_db_cache();
             return Ok(None);
@@ -153,11 +163,13 @@ impl Session {
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
             self.instance.lock_manager.release_all(self.session_id);
-            if self.cursor_close_on_commit {
-                for cs in self.cursors.values_mut() {
+            if self.cursor_close_on_commit
+                && let Some(c) = self.cold.as_deref_mut()
+            {
+                for cs in c.cursors.values_mut() {
                     cs.is_open = false;
                 }
-                for cs in self.global_cursors.values_mut() {
+                for cs in c.global_cursors.values_mut() {
                     cs.is_open = false;
                 }
                 self.sync_cursor_status();
@@ -166,21 +178,11 @@ impl Session {
         self.reset_session_storage()?;
         self.instance.app_locks.release_all_for_owner(LockOwner::Session(self.session_id));
         let retain_transaction = skip_tran && self.transaction.depth() > 0;
-        self.vars.clear();
-        self.prepared.clear();
         self.rowcount = 0;
-        self.last_identity = None;
-        self.scope_identity = None;
         self.last_error = 0;
-        self.try_depth = 0;
         self.nocount = false;
         self.xact_abort = false;
-        self.last_catch_error = None;
-        self.identity_insert_table = None;
         self.runtime.write().session_context.clear();
-        self.pending_bulk = None;
-        self.nestlevel = 0;
-        self.xml_docs.clear();
         self.fmtonly = false;
         self.noexec = false;
         self.stats_io = false;
@@ -189,17 +191,6 @@ impl Session {
         self.showplan_xml = false;
         self.showplan_all = false;
         self.textsize = 2_147_483_647;
-        self.cursors.clear();
-        self.global_cursors.clear();
-        self.cursor_vars.clear();
-        self.cursor_output_handoff.clear();
-        self.last_cursor_rows = 0;
-        self.api_cursors.clear();
-        self.api_prepared_cursors.clear();
-        self.fetch_status = 0;
-        self.proc_id_stack.clear();
-        self.user_stack.clear();
-        self.app_role_cookie = None;
         {
             let mut rt = self.runtime.write();
             rt.proc_id = 0;
@@ -209,11 +200,9 @@ impl Session {
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
         }
-        self.language = "us_english".into();
         self.implicit_transactions = false;
         self.rowcount_limit = 0;
         self.datefirst = 7;
-        self.dateformat = "mdy".into();
         self.ansi_nulls = true;
         self.concat_null_yields_null = true;
         self.quoted_identifier = true;
@@ -229,16 +218,45 @@ impl Session {
         self.lock_timeout_ms = -1;
         self.numeric_roundabort = false;
         self.parseonly = false;
-        self.context_info = None;
-        self.proc_stack.clear();
-        self.module_name = None;
-        self.module_schema = None;
-        self.last_catch_procedure = None;
-        self.active_trigger_stack.clear();
-        self.ownership_chain_schema = None;
         self.deadlock_priority = 0;
-        self.in_ddl_trigger = false;
-        self.ddl_trigger_rolled_back = false;
+        // Reclaim all lazily allocated cold state on connection reset!
+        if !retain_transaction {
+            self.cold = None;
+            self.tx_resources = None;
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.vars.clear();
+            c.prepared.clear();
+            c.last_identity = None;
+            c.scope_identity = None;
+            c.try_depth = 0;
+            c.last_catch_error = None;
+            c.identity_insert_table = None;
+            c.pending_bulk = None;
+            c.nestlevel = 0;
+            c.xml_docs.clear();
+            c.cursors.clear();
+            c.global_cursors.clear();
+            c.cursor_vars.clear();
+            c.cursor_output_handoff.clear();
+            c.last_cursor_rows = 0;
+            c.api_cursors.clear();
+            c.api_prepared_cursors.clear();
+            c.fetch_status = 0;
+            c.proc_id_stack.clear();
+            c.user_stack.clear();
+            c.app_role_cookie = None;
+            c.language = "us_english".into();
+            c.dateformat = "mdy".into();
+            c.context_info = None;
+            c.proc_stack.clear();
+            c.module_name = None;
+            c.module_schema = None;
+            c.last_catch_procedure = None;
+            c.active_trigger_stack.clear();
+            c.ownership_chain_schema = None;
+            c.in_ddl_trigger = false;
+            c.ddl_trigger_rolled_back = false;
+        }
         self.instance.lock_manager.clear_session(self.session_id);
         self.record_input("");
         self.activity.end();
@@ -251,32 +269,29 @@ impl Session {
             let (canonical, conn) = self
                 .instance
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
-            self.fast_stmts.clear();
+            self.conn.clear_fast_stmts();
             self.conn.replace(conn);
             self.db_collation = self.runtime.read().collation;
             self.default_collation = self.db_collation.name == pockettsql_types::DEFAULT_COLLATION;
             self.db_pin = Some(pin);
             self.attach_scalar_udf_hook();
             self.transaction.finish();
-            self.tx_resources.staged_ops.clear();
-            self.tx_resources.bulk_untrusted.clear();
+            self.tx_resources = None;
             self.refresh_db_schema_handle(&canonical);
             self.reset_clean = true;
             return Ok(Some((cur, canonical)));
         }
         if !skip_tran {
             let completed = self.transaction.finish();
-            self.tx_resources.staged_ops.clear();
-            self.tx_resources.bulk_untrusted.clear();
+            self.tx_resources = None;
             if completed.ddl {
                 let cur_db = self.current_db();
                 self.instance.bump_db_schema_version(&cur_db);
-                self.fast_stmts.clear();
+                self.conn.clear_fast_stmts();
                 self.conn.flush_prepared_statement_cache();
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
-                self.local_plan_l1.clear();
-                self.local_write_l1.clear();
+                clear_thread_plan_l1_caches();
             }
             self.reset_clean = true;
         }
@@ -314,7 +329,9 @@ impl Session {
     }
 
     pub fn cancel_pending_bulk(&mut self) {
-        self.pending_bulk = None;
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.pending_bulk = None;
+        }
     }
 
     pub fn execute_bulk_rows(
@@ -334,7 +351,7 @@ impl Session {
             .and_then(|()| self.require_committable())
             .and_then(|()| self.check_attention()).and_then(|()| {
             if self.transaction.depth() == 0 && !self.in_execute_batch && self.replay_enabled()
-                && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
+                && self.cold().pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
             {
                 self.with_replica_boundary(|s| s.apply_bulk_rows(wire_col_names, rows))
             } else {
@@ -382,14 +399,17 @@ impl Session {
         }
         for (present, catalog) in [(checks, "__sys_check_constraints"), (keys, "__sys_fks")] {
             if !present { continue; }
-            let mut stmt = self.conn.prepare(&format!(
-                "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND is_disabled=0 RETURNING object_id"
-            )).map_err(|e| self.map_sqlite_err(e))?;
-            let ids = stmt.query_map([oid], |r| r.get::<_, i64>(0)).map_err(|e| self.map_sqlite_err(e))?;
-            for id in ids {
-                let key = (catalog, oid, id.map_err(|e| self.map_sqlite_err(e))?);
-                if self.transaction.depth() > 0 && !self.tx_resources.bulk_untrusted.contains(&key) {
-                    self.tx_resources.bulk_untrusted.push(key);
+            let found_ids: Vec<i64> = {
+                let mut stmt = self.conn.prepare(&format!(
+                    "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND is_disabled=0 RETURNING object_id"
+                )).map_err(|e| self.map_sqlite_err(e))?;
+                let ids = stmt.query_map([oid], |r| r.get::<_, i64>(0)).map_err(|e| self.map_sqlite_err(e))?;
+                ids.collect::<Result<Vec<_>, _>>().map_err(|e| self.map_sqlite_err(e))?
+            };
+            for id in found_ids {
+                let key = (catalog, oid, id);
+                if self.transaction.depth() > 0 && !self.tx_res_mut().bulk_untrusted.contains(&key) {
+                    self.tx_res_mut().bulk_untrusted.push(key);
                 }
             }
         }
@@ -397,7 +417,8 @@ impl Session {
     }
 
     fn retain_bulk_trust_loss(&self) -> Result<(), SqlError> {
-        self.retain_bulk_trust_loss_on(&self.conn, &self.tx_resources.bulk_untrusted)
+        let Some(r) = self.tx_res() else { return Ok(()) };
+        self.retain_bulk_trust_loss_on(&self.conn, &r.bulk_untrusted)
     }
 
     fn retain_bulk_trust_loss_on(&self, conn: &Connection, untrusted: &[(&'static str, i64, i64)]) -> Result<(), SqlError> {
@@ -440,7 +461,7 @@ impl Session {
         wire_col_names: &[String],
         mut rows: Vec<Vec<SqlValue>>,
     ) -> Result<BulkOutcome, SqlError> {
-        let pending = self.pending_bulk.take().ok_or_else(|| {
+        let pending = self.cold_mut().pending_bulk.take().ok_or_else(|| {
             SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
         })?;
         if !self.in_execute_batch
@@ -459,7 +480,7 @@ impl Session {
             ));
         }
         let tm = &pending.target;
-        if pending.database != self.current_db_cached {
+        if pending.database.as_str() != &*self.current_db_cached {
             return Err(SqlError::invalid_object(&pending.table_name));
         }
         // SqlBulkCopy omits the identity from INSERT BULK unless the caller
@@ -518,15 +539,15 @@ impl Session {
         let mut conflict = None;
         let mut rejected = None;
         let prev_dml_oid = if pending.fire_triggers && !pending.is_temp {
-            self.current_dml_target_oid.replace(tm.object_id)
+            self.cold_mut().current_dml_target_oid.replace(tm.object_id)
         } else {
-            self.current_dml_target_oid
+            self.cold().current_dml_target_oid
         };
         let scope_result = self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
             // Read the live catalog inside the statement transaction. The
             // caller may have spent minutes sending rows after INSERT BULK.
             let current = if pending.is_temp {
-                session.temp_tables.get(&obj.table_name().name_key()).cloned()
+                session.cold().temp_tables.get(&obj.table_name().name_key()).cloned()
             } else {
                 find_table(&session.conn, &tm.schema_name, &tm.table_name)?
             };
@@ -536,7 +557,7 @@ impl Session {
             if !pending.is_temp && !session.is_current_principal_sysadmin() {
                 crate::security::check_object_permission_with_chain(
                     &session.conn, &pending.database, session.current_user_name(), tm.object_id,
-                    "INSERT", session.ownership_chain_schema.as_deref(),
+                    "INSERT", session.cold().ownership_chain_schema.as_deref(),
                 )?;
             }
             if pending.fire_triggers && !pending.is_temp && !rows.is_empty()
@@ -626,7 +647,7 @@ impl Session {
                 other => other,
             }
         });
-        self.current_dml_target_oid = prev_dml_oid;
+        self.cold_mut().current_dml_target_oid = prev_dml_oid;
         scope_result?;
         if let Some(error) = rejected {
             return Ok(BulkOutcome::Conflict(error));
@@ -706,7 +727,7 @@ impl Session {
             let db_now = self.current_db();
             self.journal_request(&db_now, &replay_sql, true)?;
         }
-        self.metrics
+        self.shared.metrics
             .bulk_rows_inserted
             .fetch_add(count, Ordering::Relaxed);
         self.rowcount = rowcount;
@@ -724,7 +745,7 @@ impl Session {
     // COMMIT or ROLLBACK in an attempt to restore the caller's depth.
     pub(super) fn check_execution_depth(&self, entry_trancount: i32) -> Result<(), SqlError> {
         // A trigger that ends the transaction gives 3609.
-        let ended = self.trigger_depth > 0 && self.transaction.depth() == 0;
+        let ended = self.cold().trigger_depth > 0 && self.transaction.depth() == 0;
         if !self.implicit_transactions && !ended && self.transaction.depth() != entry_trancount {
             return Err(SqlError::new(
                 266,
@@ -781,9 +802,11 @@ impl Session {
             let snapshot = (self.isolation_level == IsolationLevel::Snapshot
                 || (self.isolation_level == IsolationLevel::ReadCommitted && rcsi))
                 .then(|| self.instance.snapshot_manager.begin_snapshot(&db_now));
-            self.tx_resources.touched_rows.clear();
-            self.tx_resources.staged_ops.clear();
-            self.tx_resources.bulk_untrusted.clear();
+            if let Some(r) = self.tx_resources.as_deref_mut() {
+                r.touched_rows.clear();
+                r.staged_ops.clear();
+                r.bulk_untrusted.clear();
+            }
             // Other levels lock the rows that they read.
             if self.isolation_level == IsolationLevel::Snapshot {
                 self.begin_storage(false, false)
@@ -797,8 +820,11 @@ impl Session {
             runtime.current_tx_id = id;
             runtime.clock.begin_transaction();
             drop(runtime);
-            self.tx_resources.snapshot_ver = snapshot;
-            self.tx_resources.queued_as_writer = false;
+            if snapshot.is_some() || self.tx_resources.is_some() {
+                let r = self.tx_res_mut();
+                r.snapshot_ver = snapshot;
+                r.queued_as_writer = false;
+            }
             self.record_transaction(transaction_events::Change::Begin);
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
@@ -821,11 +847,13 @@ impl Session {
         if self.transaction.depth() > 0 {
             let _ = self.rollback_tx(None);
         }
-        for mut enlisted in std::mem::take(&mut self.tx_resources.enlisted_dbs).into_values() {
-            if enlisted.storage_active && !enlisted.conn.is_autocommit() {
-                let _ = enlisted.conn.execute_batch("ROLLBACK");
+        if let Some(r) = self.tx_resources.as_deref_mut() {
+            for mut enlisted in std::mem::take(&mut r.enlisted_dbs).into_values() {
+                if enlisted.storage_active && !enlisted.conn.is_autocommit() {
+                    let _ = enlisted.conn.execute_batch("ROLLBACK");
+                }
+                enlisted.storage_active = false;
             }
-            enlisted.storage_active = false;
         }
         if self.transaction.storage_active() || !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
@@ -838,20 +866,20 @@ impl Session {
     }
 
     pub(super) fn has_staged_ops(&self) -> bool {
-        !self.tx_resources.staged_ops.is_empty()
+        self.tx_res().is_some_and(|r| !r.staged_ops.is_empty())
     }
 
     pub(super) fn stage_write(&mut self, write: StagedWrite) {
-        self.tx_resources.staged_ops.push(StagedTxOp::Write(write));
+        self.tx_res_mut().staged_ops.push(StagedTxOp::Write(write));
         self.transaction.mark_write();
     }
 
     pub(super) fn can_retry_as_writer(&self) -> bool {
         self.transaction.can_restart_storage()
             // The statement still needs its savepoint.
-            && self.open_boundaries == 0
+            && self.cold().open_boundaries == 0
             && !self.has_staged_ops()
-            && self.tx_resources.enlisted_dbs.is_empty()
+            && self.tx_res().is_none_or(|r| r.enlisted_dbs.is_empty())
             && self.isolation_level == IsolationLevel::ReadCommitted
     }
 
@@ -871,7 +899,7 @@ impl Session {
     // SQL Server aborts the shared transaction on a conflicting
     // physical commit, SAVE or rollback to a named savepoint.
     fn require_exclusive_transaction(&mut self, state: u8) -> Result<(), SqlError> {
-        if let Some(id) = self.pending_mars_transaction
+        if let Some(id) = self.cold().pending_mars_transaction
             && self.transaction_descriptor() == id
         {
             self.rollback_tx(None)?;
@@ -888,10 +916,10 @@ impl Session {
         }
         self.require_committable()?;
         if self.transaction.depth() == 1 {
-            if !self.transaction.storage_active() && !self.tx_resources.staged_ops.is_empty() {
+            if !self.transaction.storage_active() && self.has_staged_ops() {
                 self.materialize_tx_to_sqlite()?;
             }
-            if let Some(checkpoint) = self.checkpoint_at_commit.take() {
+            if let Some(checkpoint) = self.cold_mut().checkpoint_at_commit.take() {
                 self.materialize_tx_to_sqlite()?;
                 self.record_checkpoint(checkpoint)?;
             }
@@ -900,14 +928,17 @@ impl Session {
                 self.finish_replica_vote(false)?;
                 return Err(err);
             }
-            if !self.tx_resources.enlisted_dbs.is_empty()
-                && self.tx_resources.enlisted_dbs.values().any(|e| e.storage_active && e.conn.is_autocommit())
-            {
+            if self.tx_res().is_some_and(|r| {
+                !r.enlisted_dbs.is_empty()
+                    && r.enlisted_dbs
+                        .values()
+                        .any(|e| e.storage_active && e.conn.is_autocommit())
+            }) {
                 self.transaction.doom();
                 return Err(SqlError::internal("An enlisted database transaction rolled back unexpectedly."));
             }
             if self.transaction.storage_active() {
-                let publishing = self.tx_resources.archive.is_some() || self.replica_vote.is_some();
+                let publishing = self.tx_res().is_some_and(|r| r.archive.is_some()) || self.cold().replica_vote.is_some();
                 if let Err(err) = self.commit_storage(publication::Boundary::Explicit) {
                     if publishing {
                         self.transaction.doom();
@@ -923,8 +954,12 @@ impl Session {
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
             let mut enlisted_err: Option<SqlError> = None;
-            if !self.tx_resources.enlisted_dbs.is_empty() {
-                let enlisted = std::mem::take(&mut self.tx_resources.enlisted_dbs);
+            if let Some(enlisted) = self
+                .tx_resources
+                .as_deref_mut()
+                .filter(|r| !r.enlisted_dbs.is_empty())
+                .map(|r| std::mem::take(&mut r.enlisted_dbs))
+            {
                 for mut db in enlisted.into_values() {
                     if db.storage_active {
                         let commit_res = retry_busy_cancellable(&self.cancel_flag, || db.conn.execute_batch("COMMIT"))
@@ -950,31 +985,41 @@ impl Session {
                     }
                 }
             }
-            self.tx_resources.altered_sequences.clear();
+            if let Some(r) = self.tx_resources.as_deref_mut() {
+                r.altered_sequences.clear();
+            }
             self.record_transaction(transaction_events::Change::Commit);
             let completed = self.transaction.finish();
-            if completed.writes || !self.tx_resources.touched_rows.is_empty() {
+            if completed.writes || self.tx_res().is_some_and(|r| !r.touched_rows.is_empty()) {
                 let db_now = self.current_db();
-                self.instance
-                    .snapshot_manager
-                    .record_commit(&db_now, &self.tx_resources.touched_rows);
+                let touched = self
+                    .tx_res()
+                    .map(|r| r.touched_rows.as_slice())
+                    .unwrap_or(&[]);
+                self.instance.snapshot_manager.record_commit(&db_now, touched);
             }
-            self.tx_resources.touched_rows.clear();
-            self.tx_resources.staged_ops.clear();
-            self.tx_resources.bulk_untrusted.clear();
-            self.tx_resources.snapshot_ver = None;
-            self.tx_resources.committed_reader = None;
-            self.dropped_temps.clear();
-            self.retired_temp_storage.clear();
+            if let Some(r) = self.tx_resources.as_deref_mut() {
+                r.touched_rows.clear();
+                r.staged_ops.clear();
+                r.bulk_untrusted.clear();
+                r.snapshot_ver = None;
+                r.committed_reader = None;
+            }
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.dropped_temps.clear();
+                c.retired_temp_storage.clear();
+            }
             self.publish_globals()?;
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
-            if self.cursor_close_on_commit {
-                for cs in self.cursors.values_mut() {
+            if self.cursor_close_on_commit
+                && let Some(c) = self.cold.as_deref_mut()
+            {
+                for cs in c.cursors.values_mut() {
                     cs.is_open = false;
                 }
-                for cs in self.global_cursors.values_mut() {
+                for cs in c.global_cursors.values_mut() {
                     cs.is_open = false;
                 }
                 self.sync_cursor_status();
@@ -982,16 +1027,15 @@ impl Session {
             if completed.ddl {
                 let db_now = self.current_db();
                 self.instance.bump_db_schema_version(&db_now);
-                self.fast_stmts.clear();
+                self.conn.clear_fast_stmts();
                 self.conn.flush_prepared_statement_cache();
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
-                self.local_plan_l1.clear();
-                self.local_write_l1.clear();
+                clear_thread_plan_l1_caches();
             }
             // Wake schema waiters only after publishing the committed catalog version.
             self.instance.lock_manager.release_all(self.session_id);
-            if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+            if self.conn.is_autocommit() && self.has_attached_dbs() {
                 let _ = self.detach_databases();
             }
             if let Some(err) = enlisted_err {
@@ -1011,13 +1055,15 @@ impl Session {
         let slot = self.transaction.mark_count();
         if self.transaction.storage_active() {
             self.create_storage_mark(slot)?;
-        } else if self.tx_resources.enlisted_dbs.is_empty() {
-            self.tx_resources.staged_ops.push(StagedTxOp::Savepoint(slot));
+        } else if self.tx_res().is_none_or(|r| r.enlisted_dbs.is_empty()) {
+            self.tx_res_mut().staged_ops.push(StagedTxOp::Savepoint(slot));
         }
-        for enlisted in self.tx_resources.enlisted_dbs.values() {
-            if enlisted.storage_active {
-                enlisted.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
-                    .map_err(|e| self.map_sqlite_err(e))?;
+        if let Some(r) = self.tx_res() {
+            for enlisted in r.enlisted_dbs.values() {
+                if enlisted.storage_active {
+                    enlisted.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
             }
         }
         self.instance.app_locks.mark_savepoint(self.session_id, slot as u64);
@@ -1028,7 +1074,7 @@ impl Session {
     pub(crate) fn sync_runtime_user(&mut self) {
         let cur = self.current_user_name().to_string();
         self.runtime.write().current_user_name = cur;
-        self.user_schema = self.default_schema_of_user().ok().flatten();
+        self.cold_mut().user_schema = self.default_schema_of_user().ok().flatten();
     }
 
     fn persistent_allocation_counters(
@@ -1067,14 +1113,17 @@ impl Session {
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
     fn allocation_counters(&mut self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
+        static EMPTY_ATTACHED: std::sync::LazyLock<HashMap<String, (String, Arc<()>)>> =
+            std::sync::LazyLock::new(HashMap::new);
         let mut snapshots: Vec<AllocationSnapshot> = {
-            let attached = self.attached_dbs.borrow();
-            Self::persistent_allocation_counters(&self.conn, &attached)?
+            let attached_guard = self.attached_dbs.borrow();
+            let attached = attached_guard.as_deref().unwrap_or(&EMPTY_ATTACHED);
+            Self::persistent_allocation_counters(&self.conn, attached)?
                 .into_iter()
                 .map(AllocationSnapshot::Persistent)
                 .collect()
         };
-        if !self.temp_tables.is_empty() || !self.dropped_temps.is_empty() {
+        if !self.cold().temp_tables.is_empty() || !self.cold().dropped_temps.is_empty() {
             let (conn, cleanup) = self.prepare_cleanup()?;
             let snapshot = cleanup.snapshot(conn)?;
             if !snapshot.is_empty() {
@@ -1085,7 +1134,7 @@ impl Session {
     }
 
     pub(super) fn temp_storage_names(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
-        if let Some(cleanup) = &self.conn.cleanup {
+        if let Some(cleanup) = self.conn.cleanup() {
             return cleanup.tables(&self.conn);
         }
         let mut stmt = self.conn.prepare("SELECT name FROM sqlite_temp_master WHERE type='table'")?;
@@ -1093,17 +1142,11 @@ impl Session {
     }
 
     fn prepare_cleanup(&mut self) -> rusqlite::Result<(&rusqlite::Connection, &cleanup::Cleanup)> {
-        let conn = self.conn.raw.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-        let programs = match &mut self.conn.cleanup {
-            Some(programs) => programs,
-            slot => slot.insert(cleanup::Cleanup::new(conn)?),
-        };
-        programs.refresh(conn)?;
-        Ok((conn, programs))
+        self.conn.prepare_cleanup()
     }
 
     fn rollback_root(&self) -> rusqlite::Result<()> {
-        match &self.conn.cleanup {
+        match self.conn.cleanup() {
             Some(cleanup) => cleanup.rollback(&self.conn),
             None => self.conn.execute_batch("ROLLBACK"),
         }
@@ -1227,28 +1270,28 @@ impl Session {
     fn rollback_storage(&mut self, publish: bool) -> Result<(), SqlError> {
         let result = (|| {
             let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-            if snapshot.is_empty() && self.tx_resources.bulk_untrusted.is_empty() {
+            if snapshot.is_empty() && self.tx_res().is_none_or(|r| r.bulk_untrusted.is_empty()) {
                 return self.rollback_root().map_err(|e| self.map_sqlite_err(e));
             };
-            match &self.conn.cleanup {
+            match self.conn.cleanup() {
                 Some(cleanup) => cleanup.rewind(&self.conn),
                 None => self.conn.execute_batch("ROLLBACK TO __pql_tx_root"),
             }.map_err(|e| self.map_sqlite_err(e))?;
             // A transaction rollback discards the ordinary journal. Only
             // counters actually advanced on surviving objects can be replayed.
             let mut replay = String::new();
-            let record = publish && self.replay_enabled() && !self.replica_boundary;
+            let record = publish && self.replay_enabled() && !self.cold().replica_boundary;
             self.retain_allocation_counters(snapshot, record.then_some(&mut replay))?;
             self.retain_bulk_trust_loss()?;
             if !replay.is_empty() {
-                self.replica_boundary = true;
+                self.cold_mut().replica_boundary = true;
                 let result = self.publish_write(&self.current_db(), &replay);
-                self.replica_boundary = false;
+                self.cold_mut().replica_boundary = false;
                 result?;
             }
             self.commit_storage(publication::Boundary::Retention)
         })();
-        let completion = if publish && !self.replica_boundary {
+        let completion = if publish && !self.cold().replica_boundary {
             self.finish_replica_vote(result.is_ok())
         } else { Ok(()) };
         if result.is_err() && !self.conn.is_autocommit() {
@@ -1261,18 +1304,20 @@ impl Session {
     // Retry only acquisition. Once BEGIN succeeds, a failure to establish
     // the root mark must be unwound before another BEGIN can be attempted.
     fn begin_storage(&mut self, immediate: bool, cancellable: bool) -> rusqlite::Result<()> {
-        if !self.tx_resources.enlisted_dbs.is_empty() && !self.attached_dbs.borrow().is_empty() {
-            self.fast_stmts.clear();
+        if self.tx_res().is_some_and(|r| !r.enlisted_dbs.is_empty()) && self.has_attached_dbs() {
+            self.conn.clear_fast_stmts();
             self.conn.flush_prepared_statement_cache();
-            let mut attached = self.attached_dbs.borrow_mut();
-            let to_detach: Vec<(String, String)> = attached
-                .iter()
-                .filter(|(k, _)| self.tx_resources.enlisted_dbs.contains_key(*k))
-                .map(|(k, (alias, _))| (k.clone(), alias.clone()))
-                .collect();
-            for (k, alias) in to_detach {
-                self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(&alias)), [])?;
-                attached.remove(&k);
+            let mut attached_opt = self.attached_dbs.borrow_mut();
+            if let Some(attached) = attached_opt.as_deref_mut() {
+                let to_detach: Vec<(String, String)> = attached
+                    .iter()
+                    .filter(|(k, _)| self.tx_res().is_some_and(|r| r.enlisted_dbs.contains_key(*k)))
+                    .map(|(k, (alias, _))| (k.clone(), alias.clone()))
+                    .collect();
+                for (k, alias) in to_detach {
+                    self.conn.execute(&format!("DETACH DATABASE {}", sqlite_ident(&alias)), [])?;
+                    attached.remove(&k);
+                }
             }
         }
         let acquire = || self.conn.execute_batch(if immediate { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" });
@@ -1316,7 +1361,7 @@ impl Session {
             let db = self.current_db();
             let state = self.instance.sequence(&db, schema, name);
             let mark = self.transaction.mark_count();
-            self.tx_resources.altered_sequences.push((mark, db, schema.to_owned(), name.to_owned(), state, restarted));
+            self.tx_res_mut().altered_sequences.push((mark, db, schema.to_owned(), name.to_owned(), state, restarted));
         }
     }
 
@@ -1337,11 +1382,12 @@ impl Session {
                 return Err(SqlError::new(3931, 16, 1,
                     "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));
             }
-            if !self.transaction.storage_active() && self.tx_resources.enlisted_dbs.is_empty() {
-                let index = self.tx_resources.staged_ops.iter()
+            if !self.transaction.storage_active() && self.tx_res().is_none_or(|r| r.enlisted_dbs.is_empty()) {
+                let staged = &mut self.tx_res_mut().staged_ops;
+                let index = staged.iter()
                     .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
                     .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
-                self.tx_resources.staged_ops.truncate(index);
+                staged.truncate(index);
                 self.transaction.rolled_back_to(slot);
             } else {
                 if self.transaction.storage_active() {
@@ -1352,8 +1398,11 @@ impl Session {
                     self.conn.execute_batch(&format!("RELEASE SAVEPOINT __pql_user_{slot}")).map_err(|e| self.map_sqlite_err(e))?;
                     // The savepoints of the statements that began after the mark
                     // are gone, but a trigger can roll back while they still run.
-                    let kept = self.tx_resources.mark_boundaries.borrow().get(&slot).copied().unwrap_or(self.open_boundaries);
-                    for _ in kept..self.open_boundaries {
+                    let kept = self
+                        .tx_res()
+                        .and_then(|r| r.mark_boundaries.borrow().get(&slot).copied())
+                        .unwrap_or(self.cold().open_boundaries);
+                    for _ in kept..self.cold().open_boundaries {
                         self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
                     }
                     let restored = self.restore_table_vars(tv_snap)
@@ -1367,15 +1416,19 @@ impl Session {
                         return Err(err);
                     }
                 }
-                if !self.tx_resources.enlisted_dbs.is_empty() {
-                    let mut enlisted = std::mem::take(&mut self.tx_resources.enlisted_dbs);
+                if let Some(mut enlisted) = self
+                    .tx_resources
+                    .as_deref_mut()
+                    .filter(|r| !r.enlisted_dbs.is_empty())
+                    .map(|r| std::mem::take(&mut r.enlisted_dbs))
+                {
                     let mut err = None;
                     for db in enlisted.values_mut() {
                         if let Err(e) = self.rollback_enlisted_savepoint(db, slot) && err.is_none() {
                             err = Some(e);
                         }
                     }
-                    self.tx_resources.enlisted_dbs = enlisted;
+                    self.tx_res_mut().enlisted_dbs = enlisted;
                     if let Some(e) = err {
                         self.transaction.rolled_back_to(slot);
                         self.transaction.doom();
@@ -1384,8 +1437,12 @@ impl Session {
                 }
                 self.transaction.rolled_back_to(slot);
             }
-            while self.tx_resources.altered_sequences.last().is_some_and(|e| e.0 > slot) {
-                let (_, db, schema, name, prev, restarted) = self.tx_resources.altered_sequences.pop().unwrap();
+            while self
+                .tx_res()
+                .and_then(|r| r.altered_sequences.last())
+                .is_some_and(|e| e.0 > slot)
+            {
+                let (_, db, schema, name, prev, restarted) = self.tx_res_mut().altered_sequences.pop().unwrap();
                 let restored = prev.map(|mut old| {
                     if !restarted
                         && let Some(cur) = self.instance.sequence(&db, &schema, &name)
@@ -1426,8 +1483,13 @@ impl Session {
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }
-        if !self.tx_resources.enlisted_dbs.is_empty() {
-            for mut db in std::mem::take(&mut self.tx_resources.enlisted_dbs).into_values() {
+        if let Some(enlisted) = self
+            .tx_resources
+            .as_deref_mut()
+            .filter(|r| !r.enlisted_dbs.is_empty())
+            .map(|r| std::mem::take(&mut r.enlisted_dbs))
+        {
+            for mut db in enlisted.into_values() {
                 let res = self.rollback_enlisted_db(&mut db, keep_allocations);
                 retained = retained.and(res);
                 if db.has_ddl {
@@ -1435,44 +1497,54 @@ impl Session {
                 }
             }
         }
-        for (_, db, schema, name, prev, restarted) in std::mem::take(&mut self.tx_resources.altered_sequences).into_iter().rev() {
-            let restored = prev.map(|mut old| {
-                if keep_allocations
-                    && !restarted
-                    && let Some(cur) = self.instance.sequence(&db, &schema, &name)
-                    && cur.started
-                {
-                    old.current = cur.current;
-                    old.started = true;
-                }
-                old
-            });
-            self.instance.update_sequence_cache(&db, &schema, &name, restored);
+        if let Some(seqs) = self
+            .tx_resources
+            .as_deref_mut()
+            .filter(|r| !r.altered_sequences.is_empty())
+            .map(|r| std::mem::take(&mut r.altered_sequences))
+        {
+            for (_, db, schema, name, prev, restarted) in seqs.into_iter().rev() {
+                let restored = prev.map(|mut old| {
+                    if keep_allocations
+                        && !restarted
+                        && let Some(cur) = self.instance.sequence(&db, &schema, &name)
+                        && cur.started
+                    {
+                        old.current = cur.current;
+                        old.started = true;
+                    }
+                    old
+                });
+                self.instance.update_sequence_cache(&db, &schema, &name, restored);
+            }
         }
         self.record_transaction(transaction_events::Change::Rollback);
         let completed = self.transaction.finish();
-        self.tx_resources.touched_rows.clear();
-        self.tx_resources.staged_ops.clear();
-        self.tx_resources.bulk_untrusted.clear();
-        self.tx_resources.snapshot_ver = None;
-        self.tx_resources.committed_reader = None;
-        self.dropped_temps.clear();
-        self.journal = replay::Journal::default();
+        if let Some(r) = self.tx_resources.as_deref_mut() {
+            r.touched_rows.clear();
+            r.staged_ops.clear();
+            r.bulk_untrusted.clear();
+            r.snapshot_ver = None;
+            r.committed_reader = None;
+        }
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.dropped_temps.clear();
+            c.journal = replay::Journal::default();
+        }
         if completed.ddl {
             let db_now = self.current_db();
             self.instance.bump_db_schema_version(&db_now);
-            self.fast_stmts.clear();
+            self.conn.clear_fast_stmts();
             self.conn.flush_prepared_statement_cache();
             let ver = self.db_schema_ver.load(Ordering::Acquire);
             self.catalog_cache.clear(ver);
-            self.local_plan_l1.clear();
-            self.local_write_l1.clear();
+            clear_thread_plan_l1_caches();
         }
         self.instance
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
-        if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+        if self.conn.is_autocommit() && self.has_attached_dbs() {
             let _ = self.detach_databases();
         }
         retained
@@ -1482,12 +1554,12 @@ impl Session {
         if !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
         {
-            if self.replica_boundary {
-                if self.replica_vote.is_some() {
+            if self.cold().replica_boundary {
+                if self.cold().replica_vote.is_some() {
                     return Err(SqlError::internal("Multiple replication votes for one local commit"));
                 }
                 if let Some(index) = hook.replicate_pending(db, sql)? {
-                    self.replica_vote = Some((hook, index));
+                    self.cold_mut().replica_vote = Some((hook, index));
                 }
             } else {
                 hook.replicate_write(db, sql)?;
@@ -1531,10 +1603,10 @@ impl Session {
     }
 
     pub(super) fn finish_transaction_request(&mut self, outputs: &[ExecOutput]) -> Result<(), SqlError> {
-        if self.transaction.depth() == 0 || !self.transaction.doomed() || self.try_depth > 0 || self.in_execute_batch {
+        if self.transaction.depth() == 0 || !self.transaction.doomed() || self.cold().try_depth > 0 || self.in_execute_batch {
             return Ok(());
         }
-        if let Some(trace) = &mut self.transaction_trace {
+        if let Some(trace) = &mut self.cold_mut().transaction_trace {
             trace.position = outputs.len();
         }
         self.rollback_tx(None)?;
@@ -1564,9 +1636,9 @@ impl Session {
 
     fn execute_batch_request(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         self.cancel_pending_bulk();
-        self.batch_temp_mark = self.temp_counter;
+        self.cold_mut().batch_temp_mark = self.cold().temp_counter;
         let started = std::time::Instant::now();
-        self.metrics.inc_queries_for_session(self.session_id);
+        self.shared.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
         self.record_input(sql);
         let parsed = match self.parse_client_text(sql) {
@@ -1581,8 +1653,8 @@ impl Session {
                 {
                     let _ = self.rollback_tx(None);
                 }
-                self.metrics.record_error(e.number);
-                self.metrics
+                self.shared.metrics.record_error(e.number);
+                self.shared.metrics
                     .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                 return (vec![ExecOutput::Error(e.clone())], Some(e));
             }
@@ -1591,7 +1663,7 @@ impl Session {
             let result = self.with_replica_boundary(|session| {
                 let (out, fatal) = session.execute_parsed_batch(sql, &parsed, started);
                 match fatal {
-                    Some(error) if !session.approved_prefix => Err(error),
+                    Some(error) if !session.cold().approved_prefix => Err(error),
                     _ => Ok((out, fatal)),
                 }
             });
@@ -1608,13 +1680,13 @@ impl Session {
     pub(super) fn with_replica_boundary<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T, SqlError>) -> Result<T, SqlError> {
         self.begin_storage(true, true)
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.replica_boundary = true;
+        self.cold_mut().replica_boundary = true;
         let result = action(self).and_then(|value| {
             self.commit_storage(publication::Boundary::Request)?;
             Ok(value)
         });
-        self.replica_boundary = false;
-        self.approved_prefix = false;
+        self.cold_mut().replica_boundary = false;
+        self.cold_mut().approved_prefix = false;
         let completion = self.finish_replica_vote(result.is_ok());
         if result.is_err() && !self.conn.is_autocommit() {
             let cleanup = if self.archiving_suppressed && self.replication_suppressed {
@@ -1632,8 +1704,8 @@ impl Session {
     }
 
     fn finish_replica_vote(&mut self, committed: bool) -> Result<(), SqlError> {
-        let publication = self.tx_resources.archive.take();
-        if let Some((hook, index)) = self.replica_vote.take() {
+        let publication = self.tx_resources.as_deref_mut().and_then(|r| r.archive.take());
+        if let Some((hook, index)) = self.cold.as_deref_mut().and_then(|c| c.replica_vote.take()) {
             hook.finish_local_commit(index, committed)?;
         }
         if let Some(publication::Record::Failed(error)) = publication {
@@ -1663,7 +1735,7 @@ impl Session {
                     self.current_db()
                 ),
             );
-            self.metrics.record_error(err.number);
+            self.shared.metrics.record_error(err.number);
             return (vec![ExecOutput::Error(err.clone())], Some(err));
         }
         let mentions_query_store = contains_ascii_ignore_case(sql, "query_store");
@@ -1687,13 +1759,13 @@ impl Session {
         for batch in batches.iter() {
             // Ad hoc requests share the connection's outer identity scope.
             // Nested execution starts empty and restores its caller on every exit.
-            let parent_identity = prev_in_batch.then(|| self.scope_identity.take());
+            let parent_identity = prev_in_batch.then(|| self.cold_mut().scope_identity.take());
             // LOCAL cursor names and cursor variables have batch lifetime.
             // Preserve a nested caller even on RETURN, GOTO and errors.
             let outer = self.enter_cursor_scope(HashMap::new());
             let tables = prev_in_batch.then(|| self.enter_table_scope());
             let mut batch_vars = HashMap::new();
-            std::mem::swap(&mut self.vars, &mut batch_vars);
+            std::mem::swap(&mut self.cold_mut().vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
             let parsing = self.parseonly;
             self.parseonly = batch.parse_only.unwrap_or(parsing);
@@ -1712,9 +1784,9 @@ impl Session {
                 Some(tables) => self.leave_table_scope(tables),
                 None => self.cleanup_table_vars(),
             }
-            self.vars = batch_vars;
+            self.cold_mut().vars = batch_vars;
             self.leave_cursor_scope(outer, &[]);
-            if let Some(saved) = parent_identity { self.scope_identity = saved; }
+            if let Some(saved) = parent_identity { self.cold_mut().scope_identity = saved; }
             match res {
                 Ok(FlowSignal::Goto(label)) => {
                     self.in_execute_batch = prev_in_batch;
@@ -1727,8 +1799,8 @@ impl Session {
                             "A GOTO statement references the label '{label}' but the label has not been declared."
                         ),
                     );
-                    self.metrics.record_error(err.number);
-                    self.metrics
+                    self.shared.metrics.record_error(err.number);
+                    self.shared.metrics
                         .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                     outputs.push(ExecOutput::Error(err.clone()));
                     return (outputs, Some(err));
@@ -1742,8 +1814,8 @@ impl Session {
                             .err().unwrap_or(e)
                     } else { e };
                     self.last_error = e.number;
-                    self.metrics.record_error(e.number);
-                    self.metrics
+                    self.shared.metrics.record_error(e.number);
+                    self.shared.metrics
                         .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                     outputs.push(ExecOutput::Error(e.clone()));
                     return (outputs, Some(e));
@@ -1799,6 +1871,7 @@ impl Session {
             self.query_store.record_fast(sql, elapsed_us, now_ms);
         }
         if self
+            .shared
             .metrics
             .record_query_duration_for_session(self.session_id, elapsed_us)
         {
@@ -2063,8 +2136,8 @@ impl Session {
         if self.transaction.depth() == 0 || !self.transaction.storage_active()
             || self.isolation_level != IsolationLevel::ReadCommitted
             || self.has_staged_ops() || self.transaction.schema_changed()
-            || !self.tx_resources.enlisted_dbs.is_empty()
-            || !self.attached_dbs.borrow().is_empty()
+            || self.tx_res().is_some_and(|r| !r.enlisted_dbs.is_empty())
+            || self.has_attached_dbs()
             || self.conn.transaction_state(Some("main")).map_err(|e| self.map_sqlite_err(e))?
                 == rusqlite::TransactionState::Write
             || self.conn.transaction_state(Some("temp")).map_err(|e| self.map_sqlite_err(e))?
@@ -2082,7 +2155,7 @@ impl Session {
             || name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys"))) {
             return Ok(None);
         }
-        if let Some((version, reader)) = self.tx_resources.committed_reader.take()
+        if let Some((version, reader)) = self.tx_resources.as_deref_mut().and_then(|r| r.committed_reader.take())
             && version == self.db_schema_ver.load(Ordering::Acquire)
         {
             return Ok(Some(reader));
@@ -2097,7 +2170,7 @@ impl Session {
             .map_err(|e| self.map_sqlite_err(e))?;
         reader.pragma_update(None, "query_only", true).map_err(|e| self.map_sqlite_err(e))?;
         super::udf_vm::register_scalar_udf_hook(
-            &reader, self.session_id, Arc::clone(&self.runtime), self.parse_cache.clone(),
+            &reader, self.session_id, Arc::clone(&self.runtime), self.shared.parse_cache.clone(),
         );
         Ok(Some(reader))
     }
@@ -2108,7 +2181,8 @@ impl Session {
             && reader.is_autocommit()
             && matches!(reader.transaction_state(None::<&str>), Ok(rusqlite::TransactionState::None))
         {
-            self.tx_resources.committed_reader = Some((self.db_schema_ver.load(Ordering::Acquire), reader));
+            let ver = self.db_schema_ver.load(Ordering::Acquire);
+            self.tx_res_mut().committed_reader = Some((ver, reader));
         }
     }
 
@@ -2130,11 +2204,11 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        let has_triggers = match self.current_dml_target_oid {
-            Some(oid) if oid > 0 && !self.finds_bad_row => !self.triggers_for_table_cached(oid)?.is_empty() || self.cascade_fires_triggers(oid)?,
+        let has_triggers = match self.cold().current_dml_target_oid {
+            Some(oid) if oid > 0 && !self.cold().finds_bad_row => !self.triggers_for_table_cached(oid)?.is_empty() || self.cascade_fires_triggers(oid)?,
             _ => false,
         };
-        let captured = || match self.current_dml_target_oid {
+        let captured = || match self.cold().current_dml_target_oid {
             Some(oid) if oid > 0 => pockettsql_catalog::change_capture::is_captured(&self.conn, oid),
             _ => Ok(false),
         };
@@ -2203,7 +2277,8 @@ impl Session {
         if !reserve_writer {
             self.prepare_cleanup().map(|_| ()).map_err(|e| self.map_sqlite_err(e))?;
         }
-        let immediate = reserve_writer || self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
+        let immediate = reserve_writer
+            || self.tx_res().is_some_and(|r| r.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_))));
         if immediate {
             self.take_writer()?;
         }
@@ -2212,7 +2287,7 @@ impl Session {
         self.transaction.storage_started();
         // Catch up any user savepoints already established in the logical transaction
         // (for instance, a database enlisted after SAVE TRAN ran in another DB).
-        if self.tx_resources.staged_ops.is_empty() && self.transaction.mark_count() > 0 {
+        if !self.has_staged_ops() && self.transaction.mark_count() > 0 {
             for slot in 0..self.transaction.mark_count() {
                 if let Err(error) = self.create_storage_mark(slot) {
                     if !self.conn.is_autocommit() {
@@ -2236,26 +2311,37 @@ impl Session {
             self.transaction.storage_ended();
             return Err(error);
         }
-        self.tx_resources.staged_ops.clear();
+        if let Some(r) = self.tx_resources.as_deref_mut() {
+            r.staged_ops.clear();
+        }
         Ok(())
     }
 
-    fn create_storage_mark(&self, slot: usize) -> Result<(), SqlError> {
+    fn create_storage_mark(&mut self, slot: usize) -> Result<(), SqlError> {
         self.conn.execute_batch(&format!("SAVEPOINT __pql_user_{slot}"))
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.tx_resources.mark_boundaries.borrow_mut().insert(slot, self.open_boundaries);
+        let open = self.cold().open_boundaries;
+        self.tx_res_mut().mark_boundaries.borrow_mut().insert(slot, open);
         Ok(())
     }
 
-    fn replay_staged_ops(&self) -> Result<(), SqlError> {
-        for op in &self.tx_resources.staged_ops {
-            match op {
-                StagedTxOp::Savepoint(slot) => self.create_storage_mark(*slot)?,
-                StagedTxOp::Write(w) => {
-                    retry_busy_cancellable(&self.cancel_flag, || {
-                        self.conn.execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
-                    }).map_err(|e| self.map_sqlite_err_for_write(e, &w.bound))?;
-                }
+    fn replay_staged_ops(&mut self) -> Result<(), SqlError> {
+        let len = self.tx_res().map_or(0, |r| r.staged_ops.len());
+        for i in 0..len {
+            let slot_opt = match &self.tx_res().unwrap().staged_ops[i] {
+                StagedTxOp::Savepoint(slot) => Some(*slot),
+                StagedTxOp::Write(_) => None,
+            };
+            if let Some(slot) = slot_opt {
+                self.create_storage_mark(slot)?;
+            } else {
+                let StagedTxOp::Write(w) = &self.tx_res().unwrap().staged_ops[i] else {
+                    unreachable!()
+                };
+                retry_busy_cancellable(&self.cancel_flag, || {
+                    self.conn.execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
+                })
+                .map_err(|e| self.map_sqlite_err_for_write(e, &w.bound))?;
             }
         }
         Ok(())
@@ -2266,18 +2352,18 @@ impl Session {
         if !bound.assignments_fit || bound.has_volatile_sysvar
             || self.transaction.depth() <= 0
             || self.transaction.storage_active()
-            || self.trigger_depth > 0
+            || self.cold().trigger_depth > 0
             || !bound.output_columns.is_empty()
             || bound.track_identity
             || bound.sql.contains(" RETURNING ")
-            || !self.attached_dbs.borrow().is_empty()
-            || !self.tx_resources.enlisted_dbs.is_empty()
+            || self.has_attached_dbs()
+            || self.tx_res().is_some_and(|r| !r.enlisted_dbs.is_empty())
             || bound.sql.contains("\"__temp_")
             || bound.sql.contains("\"#")
         {
             return None;
         }
-        let oid = self.current_dml_target_oid?;
+        let oid = self.cold().current_dml_target_oid?;
         // Any unproven precondition falls back to execution on this connection.
         let target = self.simple_write_target(oid).ok()??;
         if target.has_foreign_keys || !target.filegroup.eq_ignore_ascii_case("PRIMARY") {
@@ -2330,9 +2416,8 @@ impl Session {
         // write is an UPDATE/DELETE, materialize first so predicates observe uncommitted rows.
         if (is_update || is_delete)
             && self
-                .tx_resources.staged_ops
-                .iter()
-                .any(|op| matches!(op, StagedTxOp::Write(w) if w.target_oid == oid))
+                .tx_res()
+                .is_some_and(|r| r.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(w) if w.target_oid == oid)))
         {
             return None;
         }
@@ -2609,14 +2694,14 @@ mod tests {
         let engine = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch("CREATE TABLE Replay(v INT); BEGIN TRAN; INSERT Replay VALUES(1); INSERT Replay VALUES(2)").unwrap();
-        assert_eq!(s.tx_resources.staged_ops.len(), 2);
-        let StagedTxOp::Write(second) = &mut s.tx_resources.staged_ops[1] else { panic!() };
+        assert_eq!(s.tx_res().unwrap().staged_ops.len(), 2);
+        let StagedTxOp::Write(second) = &mut s.tx_res_mut().staged_ops[1] else { panic!() };
         let original = std::mem::replace(&mut second.bound.sql, "INSERT INTO missing VALUES(2)".into());
         assert!(s.commit_tx().is_err());
         assert_eq!(s.trancount(), 1);
         assert!(s.conn.is_autocommit());
         assert!(s.commit_tx().is_err());
-        let StagedTxOp::Write(second) = &mut s.tx_resources.staged_ops[1] else { panic!() };
+        let StagedTxOp::Write(second) = &mut s.tx_res_mut().staged_ops[1] else { panic!() };
         second.bound.sql = original;
         s.commit_tx().unwrap();
         let out = s.execute_batch("SELECT v FROM Replay ORDER BY v").unwrap();
@@ -2642,7 +2727,7 @@ mod bulk_attention {
                 }
                 s.execute_batch("INSERT INTO #dest VALUES (9)").unwrap();
                 s.execute_batch("INSERT BULK #dest (id INT)").unwrap();
-                let table = sqlite_ident(&s.pending_bulk.as_ref().unwrap().target.physical_name);
+                let table = sqlite_ident(&s.cold().pending_bulk.as_ref().unwrap().target.physical_name);
                 let (_, flag) = s.interrupt_handle();
                 flag.store(interrupt_at == 0, Ordering::Release);
                 // Inject attention synchronously after a real write, without a timing race.
@@ -2663,7 +2748,7 @@ mod bulk_attention {
                 let rows = vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]];
                 let err = s.execute_bulk_rows(&["id".into()], rows).unwrap_err();
                 assert!(err.is_attention(), "{err:?}");
-                assert!(s.pending_bulk.is_none());
+                assert!(s.cold().pending_bulk.is_none());
                 assert!(!flag.load(Ordering::Acquire));
                 if explicit {
                     s.execute_batch("COMMIT").unwrap();

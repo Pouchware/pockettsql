@@ -6,12 +6,12 @@ use crate::engine::SignatureKey;
 impl Session {
     pub(super) fn signature_key(&self, module: Option<i64>, sql: &str, definition: &str) -> SignatureKey {
         SignatureKey {
-            db: self.current_db_lower.as_str().into(),
+            db: (&*self.current_db_lower).into(),
             epoch: self.db_schema_ver.load(std::sync::atomic::Ordering::Acquire),
             options: self.options_bitmask() & (8 | 16 | 32 | 64 | 128 | 256 | 1024 | 4096 | 8192),
             date_first: self.datefirst,
-            date_format: self.dateformat.as_str().into(),
-            language: self.language.as_str().into(),
+            date_format: self.cold().dateformat.as_str().into(),
+            language: self.cold().language.as_str().into(),
             module,
             sql: sql.into(),
             definition: definition.into(),

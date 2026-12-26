@@ -130,7 +130,7 @@ impl Session {
         execute: impl FnOnce(&mut Self) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
-        if !self.variable_write {
+        if !self.cold().variable_write {
             self.require_committable()?;
         }
         let outer = reserve_writer && self.conn.is_autocommit();
@@ -140,11 +140,11 @@ impl Session {
         } else {
             self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
         }
-        self.open_boundaries += 1;
-        self.failed_in_trigger = false;
+        self.cold_mut().open_boundaries += 1;
+        self.cold_mut().failed_in_trigger = false;
         let ended = self.transaction.ended_count();
         let result = execute(self);
-        self.open_boundaries -= 1;
+        self.cold_mut().open_boundaries -= 1;
         // A trigger can end the transaction and begin another one, which does not have the savepoint.
         if !outer && self.transaction.ended_count() != ended && self.transaction.depth() > 0 {
             if result.is_err() {
@@ -165,7 +165,7 @@ impl Session {
         if result.is_err() && !self.conn.is_autocommit() {
             // The values that the statement and its triggers took stay used. A
             // write whose own row fails counts its values itself.
-            let counters = if outer || !self.failed_in_trigger { None } else { self.allocation_counters().ok() };
+            let counters = if outer || !self.cold().failed_in_trigger { None } else { self.allocation_counters().ok() };
             let unwind = if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" };
             if let Err(error) = self.conn.execute_batch(unwind) {
                 self.note_failed_cleanup();

@@ -177,7 +177,7 @@ impl Session {
 
     fn rename_target(&self, name: &ObjectName, class: Option<&str>) -> Result<Option<Target>, SqlError> {
         let own = |database: Option<&str>| database.is_none_or(|d| d.same_name(&self.current_db()));
-        let default_schema = self.user_schema.as_ref().map_or("dbo", |(s, _)| s.as_ref());
+        let default_schema = self.cold().user_schema.as_ref().map_or("dbo", |(s, _)| s.as_ref());
         if matches!(class, None | Some("OBJECT")) && own(name.db_name()) {
             let primary = name.schema_name().unwrap_or(default_schema);
             if let Some(target) = self.rename_object(primary, name.table_name())? {

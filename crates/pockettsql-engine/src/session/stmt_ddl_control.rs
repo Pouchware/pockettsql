@@ -57,10 +57,10 @@ impl Session {
                     }
                 }
                 let checks = planned.as_ref().map_or(&[][..], |p| p.base.checks.as_slice());
-                let prev_verb = self.current_dml_verb;
-                let prev_oid = self.current_dml_target_oid;
-                self.current_dml_verb = "MERGE";
-                self.current_dml_target_oid = target_oid;
+                let prev_verb = self.cold().current_dml_verb;
+                let prev_oid = self.cold().current_dml_target_oid;
+                self.cold_mut().current_dml_verb = "MERGE";
+                self.cold_mut().current_dml_target_oid = target_oid;
                 let skips = std::mem::replace(&mut self.runtime.write().ignore_duplicates, false);
                 self.announce_write(Some(&target), |s, table| s.merge_mode(table, m))?;
                 let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
@@ -68,8 +68,8 @@ impl Session {
                         |s, out| crate::merge::execute_merge(s, m, &target, planned.as_ref(), out))
                 });
                 self.runtime.write().ignore_duplicates = skips;
-                self.current_dml_verb = prev_verb;
-                self.current_dml_target_oid = prev_oid;
+                self.cold_mut().current_dml_verb = prev_verb;
+                self.cold_mut().current_dml_target_oid = prev_oid;
                 res?;
                 Ok(FlowSignal::None)
             }
@@ -138,14 +138,14 @@ impl Session {
                     let meta = self
                         .find_temp_table(tbl)
                         .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
-                    if ci.drop_existing && !self.temp_definitions.get(&meta.physical_name)
+                    if ci.drop_existing && !self.cold().temp_definitions.get(&meta.physical_name)
                         .is_some_and(|known| known.indexes.iter().any(|index| index.name.same_name(&ci.name)))
                     {
                         return Err(SqlError::new(7999, 16, 9, format!(
                             "Could not find any index named '{}' for table '{}'.", ci.name, ci.table.display())));
                     }
                     execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
-                    if let Some(definition) = self.temp_definitions.get_mut(&meta.physical_name) {
+                    if let Some(definition) = self.cold_mut().temp_definitions.get_mut(&meta.physical_name) {
                         definition.indexes.push(ci.clone());
                     }
                     if ci.ignore_dup_key {
@@ -186,7 +186,7 @@ impl Session {
                         if let Some(meta) = self.find_temp_table(tbl) {
                             execute_drop_index_on_meta(&self.conn, &meta, name, false)?;
                             // The other indexes are found by their storage.
-                            if let Some(known) = self.temp_definitions.get_mut(&meta.physical_name) {
+                            if let Some(known) = self.cold_mut().temp_definitions.get_mut(&meta.physical_name) {
                                 known.indexes.retain(|index| index.kind == IndexKind::Rows || !index.name.same_name(name));
                             }
                             self.refresh_temp_ignored_keys(&meta)?;
@@ -587,7 +587,7 @@ impl Session {
                     ));
                 }
                 let caller = self.current_user_name();
-                let can_impersonate = (self.user_stack.is_empty()
+                let can_impersonate = (self.cold().user_stack.is_empty()
                     && (self.is_sysadmin_login || self.is_current_principal_sysadmin()))
                     || caller.eq_ignore_ascii_case("dbo")
                     || caller.same_name(user)
@@ -602,7 +602,7 @@ impl Session {
                         ),
                     ));
                 }
-                self.user_stack.push(user.clone());
+                self.cold_mut().user_stack.push(user.clone());
                 self.sync_runtime_user();
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
@@ -644,7 +644,7 @@ impl Session {
             }
             Stmt::XmlModifyVar { var, dml } => {
                 let key = var.name_key();
-                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                let Some((ty, cur)) = self.cold().vars.get(&key).cloned() else {
                     return Err(SqlError::undeclared_variable(&format!("@{var}")));
                 };
                 if !cur.is_null() {
@@ -655,7 +655,7 @@ impl Session {
                         &vars_map,
                     )
                     .map_err(|e| SqlError::from_storage_function(&e).unwrap_or_else(|| SqlError::internal(e)))?;
-                    self.vars.insert(key, (ty, SqlValue::String(next_xml)));
+                    self.cold_mut().vars.insert(key, (ty, SqlValue::String(next_xml)));
                 }
                 Ok(FlowSignal::None)
             }
@@ -951,8 +951,8 @@ impl Session {
                             } else {
                                 SqlValue::Null
                             };
-                            self.vars.insert(d.name.name_key(), (base_ty, val));
-                        } else if !self.temp_tables.contains_key(&format!("@{}", d.name.trim_start_matches('@').to_ascii_lowercase())) {
+                            self.cold_mut().vars.insert(d.name.name_key(), (base_ty, val));
+                        } else if !self.cold().temp_tables.contains_key(&format!("@{}", d.name.trim_start_matches('@').to_ascii_lowercase())) {
                             self.create_var_from_table_type(&d.name, tt_obj)?;
                         }
                     } else {
@@ -962,38 +962,38 @@ impl Session {
                         } else {
                             SqlValue::Null
                         };
-                        self.vars.insert(d.name.name_key(), (eff_ty, val));
+                        self.cold_mut().vars.insert(d.name.name_key(), (eff_ty, val));
                     }
                 }
                 Ok(FlowSignal::None)
             }
             Stmt::SetVar { name, value } => {
                 let key = name.name_key();
-                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                let Some((ty, _)) = self.cold().vars.get(&key).cloned() else {
                     return Err(undeclared_target(name));
                 };
                 let next = self.eval_expr_typed(value, Some(&ty))?;
-                self.vars.insert(key, (ty, next));
+                self.cold_mut().vars.insert(key, (ty, next));
                 Ok(FlowSignal::None)
             }
             Stmt::SelectAssign(sa) => {
                 // A storage lock repeats the statement, so earlier assignments
                 // of the failed attempt must not accumulate.
                 let before: Vec<_> = sa.assignments.iter()
-                    .filter_map(|(name, _)| self.vars.get_key_value(&name.name_key()))
+                    .filter_map(|(name, _)| self.cold().vars.get_key_value(&name.name_key()))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
                 let result = self.exec_select_assign_stmt(sa);
                 if matches!(&result, Err(e) if e.origin == ErrorOrigin::StorageLock) {
-                    self.vars.extend(before);
+                    self.cold_mut().vars.extend(before);
                 }
                 result
             }
             Stmt::SetOption(opt) => {
                 let signal = self.exec_set_option_stmt(opt)?;
-                if opt.option.eq_ignore_ascii_case("LANGUAGE") && self.try_depth == 0 {
+                if opt.option.eq_ignore_ascii_case("LANGUAGE") && self.cold().try_depth == 0 {
                     outputs.push(ExecOutput::info(5703, 0, 1,
-                        format!("Changed language setting to {}.", self.language)));
+                        format!("Changed language setting to {}.", self.cold().language)));
                 }
                 Ok(signal)
             }
@@ -1002,7 +1002,7 @@ impl Session {
                 then_branch,
                 else_branch,
             } => {
-                let holds = if let Some(label) = &self.entering {
+                let holds = if let Some(label) = &self.cold().entering {
                     label_place(then_branch, label).is_some()
                 } else {
                     let holds = self.eval_condition(condition)?;
@@ -1024,7 +1024,7 @@ impl Session {
                     self.check_attention()?;
                     self.lock_reads(&stmt.read_queries())?;
                     self.store_writes_for(stmt)?;
-                    if self.entering.is_none() {
+                    if self.cold().entering.is_none() {
                         let holds = self.eval_condition(condition)?;
                         self.note_condition(outputs);
                         self.rowcount = 0;
@@ -1048,11 +1048,11 @@ impl Session {
                 try_body,
                 catch_body,
             } => {
-                self.try_depth += 1;
+                self.cold_mut().try_depth += 1;
                 self.rowcount = 0;
                 self.last_error = 0;
                 let try_res = self.exec_stmt_list(try_body, outputs);
-                self.try_depth -= 1;
+                self.cold_mut().try_depth -= 1;
                 match try_res {
                     Err(err) if err.is_attention() || err.is_local_compile_error() || matches!(err.origin,
                         ErrorOrigin::ConstraintCreation { local_binding: true, .. }
@@ -1062,7 +1062,7 @@ impl Session {
                         Ok(sig)
                     }
                     Err(err) => {
-                        self.wrong_definition = false;
+                        self.cold_mut().wrong_definition = false;
                         // CATCH observes the final diagnostic in an
                         // error chain. Uncaught failures retain the entire chain.
                         let keeps_transaction = err.number == 1752 && !err.xact_abort.unwrap_or(self.xact_abort);
@@ -1075,11 +1075,11 @@ impl Session {
                             self.apply_caught_failure(&err);
                         }
                         let caught_proc = err.procedure.as_deref().map(str::to_owned);
-                        let prev = self.last_catch_error.replace(err);
-                        let prev_proc = std::mem::replace(&mut self.last_catch_procedure, caught_proc);
+                        let prev = self.cold_mut().last_catch_error.replace(err);
+                        let prev_proc = std::mem::replace(&mut self.cold_mut().last_catch_procedure, caught_proc);
                         let res = self.exec_stmt_list(catch_body, outputs);
-                        self.last_catch_error = prev;
-                        self.last_catch_procedure = prev_proc;
+                        self.cold_mut().last_catch_error = prev;
+                        self.cold_mut().last_catch_procedure = prev_proc;
                         if res.is_ok() {
                             self.rowcount = 0;
                         }
@@ -1100,7 +1100,7 @@ impl Session {
                     let _ = self.resolve_tran_name(n)?;
                 }
                 // COMMIT can end an inner level, but not the transaction of INSERT.
-                if matches!(self.trancount_shown, TranCount::Execute(_)) && self.transaction.depth() <= 1 {
+                if matches!(self.cold().trancount_shown, TranCount::Execute(_)) && self.transaction.depth() <= 1 {
                     return Err(SqlError::new(3916, 16, 0,
                         "Cannot use the COMMIT statement within an INSERT-EXEC statement unless BEGIN TRANSACTION is used first."));
                 }
@@ -1108,7 +1108,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::RollbackTran { name } => {
-                if matches!(self.trancount_shown, TranCount::Execute(_)) {
+                if matches!(self.cold().trancount_shown, TranCount::Execute(_)) {
                     return Err(SqlError::new(3915, 16, 0,
                         "Cannot use the ROLLBACK statement within an INSERT-EXEC statement."));
                 }
@@ -1116,8 +1116,8 @@ impl Session {
                     Some(n) => self.resolve_tran_name(n)?,
                     None => None,
                 };
-                if self.in_ddl_trigger && resolved.is_none() {
-                    self.ddl_trigger_rolled_back = true;
+                if self.cold().in_ddl_trigger && resolved.is_none() {
+                    self.cold_mut().ddl_trigger_rolled_back = true;
                     return Err(SqlError::new(
                         3609,
                         16,
@@ -1148,11 +1148,11 @@ impl Session {
                     let value = self.eval_expr_typed(e, None)?;
                     let status_of_null = |name: &str| SqlError::new(282, 0, 1,
                         format!("The '{name}' procedure attempted to return a status of NULL, which is not allowed. A status of 0 will be returned instead."));
-                    if value.is_null() && let Some(name) = self.proc_stack.last() {
+                    if value.is_null() && let Some(name) = self.cold().proc_stack.last() {
                         outputs.push(ExecOutput::Message(Box::new(status_of_null(name))));
                     }
                     Some(coerce_value(value, &SqlType::Int).map_err(|mut error| {
-                        if error.number == 8115 && let Some(name) = self.proc_stack.last() {
+                        if error.number == 8115 && let Some(name) = self.cold().proc_stack.last() {
                             error.trailing_info = Some(Box::new(status_of_null(name)));
                         }
                         error
@@ -1221,7 +1221,7 @@ impl Session {
                     }
                     Err(SqlError::user_error(num_i64 as i32, 16, (state % 256) as u8, message::throw_text(msg))
                         .with_origin(ErrorOrigin::Throw))
-                } else if let Some(err) = self.last_catch_error.clone() {
+                } else if let Some(err) = self.cold().last_catch_error.clone() {
                     Err(SqlError { xact_abort: None, ..err.with_origin(ErrorOrigin::Throw) })
                 } else {
                     Err(SqlError::new(
@@ -1240,7 +1240,7 @@ impl Session {
                 set_error,
                 log,
             } => {
-                self.raised_number = None;
+                self.cold_mut().raised_number = None;
                 let raw_val = self.eval_expr_typed(message, None)?;
                 let (err_num, is_msg_id, raw_msg) = match &raw_val {
                     SqlValue::TinyInt(n) => (*n as i32, true, String::new()),
@@ -1254,7 +1254,7 @@ impl Session {
                 let mut values = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
                     if let Expr::Var(name) = arg
-                        && let Some((ty, _)) = self.vars.get(&name.name_key())
+                        && let Some((ty, _)) = self.cold().vars.get(&name.name_key())
                         && !message::accepts(ty)
                     {
                         return Err(pockettsql_binder::ddl::refused_substitution(ty, i));
@@ -1302,9 +1302,9 @@ impl Session {
                 let msg = match text {
                     Ok(text) => text,
                     // A TRY block only sees what has the severity of an error.
-                    Err(_) if sev < 11 && self.try_depth > 0 => return Ok(FlowSignal::None),
+                    Err(_) if sev < 11 && self.cold().try_depth > 0 => return Ok(FlowSignal::None),
                     Err(error) => {
-                        self.raised_number = (sev >= 11).then_some(err_num);
+                        self.cold_mut().raised_number = (sev >= 11).then_some(err_num);
                         return Err(error.with_origin(ErrorOrigin::RaiseError));
                     }
                 };
@@ -1325,7 +1325,7 @@ impl Session {
     }
 
     fn is_integer_variable(&self, value: &Expr) -> bool {
-        matches!(value, Expr::Var(name) if self.vars.get(&name.name_key()).is_some_and(|(ty, _)| ty.is_integer()))
+        matches!(value, Expr::Var(name) if self.cold().vars.get(&name.name_key()).is_some_and(|(ty, _)| ty.is_integer()))
     }
 
     fn resolve_tran_name(&self, name: &pockettsql_parser::TransactionName) -> Result<Option<String>, SqlError> {
@@ -1333,7 +1333,7 @@ impl Session {
         match name {
             TransactionName::Identifier(id) => Ok(Some(id.clone())),
             TransactionName::Variable(var) => {
-                let (ty, val) = self.vars.get(&var.name_key())
+                let (ty, val) = self.cold().vars.get(&var.name_key())
                     .ok_or_else(|| SqlError::undeclared_variable(&format!("@{var}")))?;
                 if !ty.is_string() {
                     return Err(SqlError::new(3914, 16, 0, format!(
@@ -1405,16 +1405,19 @@ impl Session {
             // The client gets the columns before the error.
             return Ok((ResultSet { columns: bound.columns.clone(), rows: Vec::new() }, Some(error)));
         }
+        {
+            let scratch = &mut self.cold_mut().param_scratch;
+            scratch.clear();
+            for p in &bound.params {
+                scratch.push(sql_value_to_sqlite_param(p));
+            }
+        }
         let mut stmt = reader.unwrap_or(&self.conn)
             .prepare_cached(&bound.sql)
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.param_scratch.clear();
-        for p in &bound.params {
-            self.param_scratch.push(sql_value_to_sqlite_param(p));
-        }
 
         let mut rows_iter = stmt
-            .query(rusqlite::params_from_iter(self.param_scratch.iter()))
+            .query(rusqlite::params_from_iter(self.cold().param_scratch.iter()))
             .map_err(|e| self.map_sqlite_err(e))?;
 
         let mut rows = Vec::new();
@@ -1477,7 +1480,7 @@ impl Session {
 
         self.evaluate_constants(bound.startup.as_deref(), &bound.params, &self.conn)?;
         let autocommit = self.transaction.depth() == 0;
-        let touched = std::mem::take(&mut self.statement_rows);
+        let touched = std::mem::take(&mut self.cold_mut().statement_rows);
         if self.cancel_flag.load(Ordering::Acquire) {
             return Err(SqlError::cancelled());
         }
@@ -1625,7 +1628,7 @@ impl Session {
             }
         }
 
-        if autocommit && self.rowcount > 0 && let Some(oid) = self.current_dml_target_oid {
+        if autocommit && self.rowcount > 0 && let Some(oid) = self.cold().current_dml_target_oid {
             let touched = if touched.is_empty() { vec![(oid, "__table__".into())] } else { touched };
             self.instance.snapshot_manager.record_commit(&self.current_db(), &touched);
         }
@@ -1641,8 +1644,8 @@ impl Session {
         if self.transaction.depth() != 0
             || pockettsql_types::collation::other_database_collation().is_some()
             || !self.conn.is_autocommit()
-            || self.trigger_depth > 0
-            || self.identity_insert_table.is_some()
+            || self.cold().trigger_depth > 0
+            || self.cold().identity_insert_table.is_some()
             || !bound.output_columns.is_empty()
             || bound.sql.contains(" RETURNING ")
             || self.instance.storage_config().group_commit_window_us == 0
@@ -1651,12 +1654,12 @@ impl Session {
         {
             return None;
         }
-        let oid = self.current_dml_target_oid?;
+        let oid = self.cold().current_dml_target_oid?;
         // Skip writes that reference temp tables, attached cross-DB tables, stateful sequences, or session vars.
         if bound.sql.contains("\"__temp_")
             || bound.sql.contains("\"__tmp_")
             || bound.sql.contains("\"#")
-            || !self.attached_dbs.borrow().is_empty()
+            || self.has_attached_dbs()
             || bound.sql.contains("tsql_next_seq")
             || bound.sql.contains("tsql_get_var")
         {
@@ -1694,11 +1697,11 @@ impl Session {
             exec_sql,
             sqlite_params.to_vec(),
         );
-        self.metrics.group_commit_batches.fetch_max(
+        self.shared.metrics.group_commit_batches.fetch_max(
             self.instance.write_coordinator.batches_committed.load(Ordering::Acquire),
             Ordering::AcqRel,
         );
-        self.metrics.group_commit_ops.fetch_max(
+        self.shared.metrics.group_commit_ops.fetch_max(
             self.instance.write_coordinator.ops_committed.load(Ordering::Acquire),
             Ordering::AcqRel,
         );
@@ -1890,7 +1893,7 @@ impl Session {
         let SetExpr::Query(query) = &mut typed.body else { return None };
         let mut changed = false;
         for (((name, _), column), item) in assign.assignments.iter().zip(columns).zip(&mut query.projection) {
-            if let Some((ty, _)) = self.vars.get(&name.name_key())
+            if let Some((ty, _)) = self.cold().vars.get(&name.name_key())
                 && takes_type(&column.sql_type, ty)
                 && let SelectItem::Expr { expr, .. } = item
             {
@@ -1915,7 +1918,7 @@ impl Session {
                 .any(|(_, e)| expr_references_any_var(e, &assigned_names));
         if is_self_ref {
             for (var_name, _) in &sa.assignments {
-                if !self.vars.contains_key(&var_name.name_key()) {
+                if !self.cold().vars.contains_key(&var_name.name_key()) {
                     return Err(undeclared_target(var_name));
                 }
             }
@@ -1977,23 +1980,23 @@ impl Session {
                             SqlType::Null => val.default_type(),
                             ty => ty.clone(),
                         };
-                        self.vars.insert(tk, (ty, val));
+                        self.cold_mut().vars.insert(tk, (ty, val));
                     }
                     for ((var_name, _), rw_e) in
                         sa.assignments.iter().zip(rewritten_rhs.iter())
                     {
                         let key = var_name.name_key();
-                        let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                        let Some((ty, _)) = self.cold().vars.get(&key).cloned() else {
                             return Err(undeclared_target(var_name));
                         };
                         let next = self.eval_expr_typed(rw_e, Some(&ty))?;
-                        self.vars.insert(key, (ty, next));
+                        self.cold_mut().vars.insert(key, (ty, next));
                     }
                 }
                 Ok(())
             })();
             for idx in 0..temp_count {
-                self.vars.remove(&format!("__sa_{idx}"));
+                self.cold_mut().vars.remove(&format!("__sa_{idx}"));
             }
             loop_res?;
             return Ok(FlowSignal::None);
@@ -2004,7 +2007,7 @@ impl Session {
         let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
         let bound = bind_select(eff_sel, &self.conn, self).and_then(|bound| {
             for ((name, _), column) in sa.assignments.iter().zip(&bound.columns) {
-                if let Some((ty, _)) = self.vars.get(&name.name_key()) {
+                if let Some((ty, _)) = self.cold().vars.get(&name.name_key()) {
                     column.sql_type.validate_assignment_pair(ty)?;
                 }
             }
@@ -2020,11 +2023,11 @@ impl Session {
         for row in rs.rows {
             for (((var_name, _), val), column) in sa.assignments.iter().zip(row).zip(&rs.columns) {
                 let key = var_name.name_key();
-                let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                let Some((ty, _)) = self.cold().vars.get(&key).cloned() else {
                     return Err(undeclared_target(var_name));
                 };
                 let next = assigned_value(val, &column.sql_type, &ty)?;
-                self.vars.insert(key, (ty, next));
+                self.cold_mut().vars.insert(key, (ty, next));
             }
         }
         Ok(FlowSignal::None)
@@ -2120,7 +2123,7 @@ impl Session {
             self.datefirst = df;
         } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
             let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
-                self.vars
+                self.cold().vars
                     .get(&var_name.name_key())
                     .filter(|(_, v)| !v.is_null())
                     .map(|(_, v)| v.to_display_string())
@@ -2141,12 +2144,12 @@ impl Session {
                     format!("The dateformat value '{resolved}' is invalid."),
                 ));
             }
-            self.dateformat = resolved;
+            self.cold_mut().dateformat = resolved;
         } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
             let expr = opt.value_expr.as_ref().ok_or_else(|| SqlError::invalid_syntax("Missing CONTEXT_INFO value."))?;
             let bound = self.bind_scalar_expression(expr)?;
             let value = self.eval_bound_scalar(&bound, None)?;
-            self.context_info = value.into_context_info(&bound.columns[0].sql_type)?;
+            self.cold_mut().context_info = value.into_context_info(&bound.columns[0].sql_type)?;
         } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
             self.stats_io = on;
         } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
@@ -2189,7 +2192,7 @@ impl Session {
             }
             let canon_key = self.identity_insert_key(tm, target.attached_catalog.as_deref())?;
             if on {
-                if let Some(ref existing) = self.identity_insert_table
+                if let Some(ref existing) = self.cold().identity_insert_table
                     && existing != &canon_key
                 {
                     return Err(SqlError::new(
@@ -2201,9 +2204,9 @@ impl Session {
                         ),
                     ));
                 }
-                self.identity_insert_table = Some(canon_key);
-            } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
-                self.identity_insert_table = None;
+                self.cold_mut().identity_insert_table = Some(canon_key);
+            } else if self.cold().identity_insert_table.as_deref() == Some(canon_key.as_str()) {
+                self.cold_mut().identity_insert_table = None;
             }
         } else if opt.option.eq_ignore_ascii_case("MAX_CONNECTIONS") {
             return Err(SqlError::new(
@@ -2300,7 +2303,7 @@ impl Session {
             self.lock_timeout_ms = ms;
         } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
             let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
-                self.vars
+                self.cold().vars
                     .get(&var_name.name_key())
                     .filter(|(_, v)| !v.is_null())
                     .map(|(_, v)| v.to_display_string())
@@ -2317,13 +2320,17 @@ impl Session {
                     .optional().map_err(|e| self.map_sqlite_err(e))?;
                 let Some(language) = found else {
                     // TRY hides this error, but CATCH does not run.
-                    if self.try_depth > 0 {
+                    if self.cold().try_depth > 0 {
                         return Ok(FlowSignal::None);
                     }
                     return Err(SqlError::new(2740, 16, 1, format!(
                         "SET LANGUAGE failed because '{resolved}' is not an official language name or a language alias on this SQL Server.")));
                 };
-                (self.language, self.datefirst, self.dateformat) = language;
+                let (lang, df, dfmt) = language;
+                self.datefirst = df;
+                let c = self.cold_mut();
+                c.language = lang;
+                c.dateformat = dfmt;
             }
         }
         self.sync_runtime_set_options();
@@ -2405,7 +2412,7 @@ impl Session {
                     let (_, new_conn) = self
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
-                    self.fast_stmts.clear();
+                    self.conn.clear_fast_stmts();
                     self.conn.replace(new_conn);
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
@@ -2443,7 +2450,7 @@ impl Session {
                     let (_, new_conn) = self
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
-                    self.fast_stmts.clear();
+                    self.conn.clear_fast_stmts();
                     self.conn.replace(new_conn);
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
@@ -2461,7 +2468,7 @@ impl Session {
         let Stmt::DbccCheckIdent { table, reseed, noreseed, no_infomsgs, last_value } = stmt else { unreachable!() };
         let table = match table.parts.as_slice() {
             [name] if name.starts_with('@') => {
-                let value = self.vars.get(&name[1..].name_key()).map(|(_, v)| v.to_display_string()).unwrap_or_default();
+                let value = self.cold().vars.get(&name[1..].name_key()).map(|(_, v)| v.to_display_string()).unwrap_or_default();
                 let parts: Vec<String> = value
                     .split('.')
                     .map(|p| p.trim().trim_matches(|c| matches!(c, '[' | ']' | '"')).to_string())

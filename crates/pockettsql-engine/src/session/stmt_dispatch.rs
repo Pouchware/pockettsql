@@ -177,11 +177,11 @@ impl Session {
         for s in stmts {
             match s {
                 Stmt::Declare(decls) => {
-                    let user_sch = self.user_schema.as_ref().map(|(s, _)| s.as_ref());
+                    let user_sch = self.cold().user_schema.as_ref().map(|(s, _)| Arc::clone(s));
                     for d in decls {
                         if let Some(tt_obj) = &d.table_type {
                             let resolved = if tt_obj.parts.len() == 1
-                                && let Some(sch) = user_sch
+                                && let Some(sch) = user_sch.as_deref()
                                 && !sch.eq_ignore_ascii_case("dbo")
                             {
                                 let qual = ObjectName::from(vec![sch.to_owned(), tt_obj.table_name().to_owned()]);
@@ -191,7 +191,7 @@ impl Session {
                                 resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten()
                             };
                             if let Some(base_ty) = resolved {
-                                self.vars
+                                self.cold_mut().vars
                                     .entry(d.name.name_key())
                                     .or_insert_with(|| (base_ty, SqlValue::Null));
                             }
@@ -199,7 +199,7 @@ impl Session {
                             let base_ty = resolve_sql_type_alias(&self.conn, &d.sql_type)
                                 .map(|(t, _)| t)
                                 .unwrap_or_else(|_| d.sql_type.clone());
-                            self.vars
+                            self.cold_mut().vars
                                 .entry(d.name.name_key())
                                 .or_insert_with(|| (base_ty, SqlValue::Null));
                         }
@@ -243,9 +243,9 @@ impl Session {
     // projection sent a prefix. Binding failures preserve the previous count.
     // Batch continuation is a separate decision (e.g. column count errors).
     pub(super) fn record_statement_error(&mut self, error: &SqlError) {
-        self.last_error = self.raised_number.take().unwrap_or_else(|| error.last_number());
+        self.last_error = self.cold_mut().raised_number.take().unwrap_or_else(|| error.last_number());
         if !error.left_scope {
-            self.worst_severity = self.worst_severity.max(error.severity);
+            self.cold_mut().worst_severity = self.cold().worst_severity.max(error.severity);
         }
         if failed_at_run_time(error)
             || (error.number != 266 && super::transaction::failure::is_statement_terminating_error(error.number, false))
@@ -264,7 +264,7 @@ impl Session {
             Stmt::Exec(call) if error.origin == pockettsql_types::error::ErrorOrigin::ParameterBinding =>
                 error.locate(0, Some(&call.proc_name.display().into())),
             // A single-statement dynamic FETCH whose cursor does not exist reports line 0 on SQL Server.
-            Stmt::FetchCursor { .. } if error.number == 16916 && self.nestlevel > 0 && self.module_name.is_none() && single_stmt =>
+            Stmt::FetchCursor { .. } if error.number == 16916 && self.cold().nestlevel > 0 && self.cold().module_name.is_none() && single_stmt =>
                 error.locate(0, None),
             _ => {
                 let Some(line) = line else { return };
@@ -278,7 +278,7 @@ impl Session {
                     Stmt::CreateView(stmt) => module(&stmt.name),
                     _ => None,
                 };
-                error.locate(line, created.as_ref().or(self.module_name.as_ref()));
+                error.locate(line, created.as_ref().or(self.cold().module_name.as_ref()));
             }
         }
     }
@@ -290,13 +290,13 @@ impl Session {
         progress: &mut usize,
         sources: Option<&[String]>,
     ) -> Result<FlowSignal, SqlError> {
-        let enter_froid = !self.froid_in_scope;
+        let enter_froid = !self.cold().froid_in_scope;
         let froid_emitted = if enter_froid {
-            self.froid_in_scope = true;
+            self.cold_mut().froid_in_scope = true;
             match self.run_froid_prepass(stmts, outputs) {
                 Ok(emitted) => emitted,
                 Err(e) => {
-                    self.froid_in_scope = false;
+                    self.cold_mut().froid_in_scope = false;
                     return Err(e);
                 }
             }
@@ -305,7 +305,7 @@ impl Session {
         };
         let res = self.exec_stmt_list_inner(stmts, outputs, progress, sources, froid_emitted);
         if enter_froid {
-            self.froid_in_scope = false;
+            self.cold_mut().froid_in_scope = false;
         }
         res
     }
@@ -320,9 +320,9 @@ impl Session {
     ) -> Result<FlowSignal, SqlError> {
         // Consume once at the outer list, never inside a trigger. RPC
         // parameter declarations must run before the captured registers.
-        let inputs = self.replay_inputs.take();
-        let mut pc = match self.entering.take() {
-            Some(label) => label_place(stmts, &label).inspect(|_| self.entering = Some(label)).unwrap_or_default(),
+        let inputs = self.cold_mut().replay_inputs.take();
+        let mut pc = match self.cold_mut().entering.take() {
+            Some(label) => label_place(stmts, &label).inspect(|_| self.cold_mut().entering = Some(label)).unwrap_or_default(),
             None => 0,
         };
         while pc < stmts.len() {
@@ -331,7 +331,7 @@ impl Session {
             }
             let cur_stmt = &stmts[pc];
             if matches!(cur_stmt, Stmt::Label(_)) {
-                self.entering = None;
+                self.cold_mut().entering = None;
             }
             let first_output = outputs.len();
             let outcome = if let Some(parts) = sources
@@ -386,23 +386,23 @@ impl Session {
                         e.trailing_info = None;
                     }
                     self.locate_error(&mut e, cur_stmt, stmts.line(pc), single_stmt);
-                    self.metrics.record_error(e.number);
+                    self.shared.metrics.record_error(e.number);
                     let is_dml = matches!(
                         cur_stmt,
                         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                     ) || matches!(cur_stmt, Stmt::Select(select) if select.body.into_target().is_some());
-                    let failure = self.statement_failure(&e, is_dml).in_trigger(self.trigger_depth > 0, &e);
+                    let failure = self.statement_failure(&e, is_dml).in_trigger(self.cold().trigger_depth > 0, &e);
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
                     // TRY hides the error, but not the end of the statement.
-                    if is_dml && self.try_depth > 0 && !self.nocount && (matches!(e.number, 217 | 547 | 3906 | 3930) || (e.number == 2714 && e.state == 6) || failed_at_run_time(&e))
+                    if is_dml && self.cold().try_depth > 0 && !self.nocount && (matches!(e.number, 217 | 547 | 3906 | 3930) || (e.number == 2714 && e.state == 6) || failed_at_run_time(&e))
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
-                    } else if self.try_depth > 0 && !self.nocount && matches!(cur_stmt, Stmt::Select(_))
+                    } else if self.cold().try_depth > 0 && !self.nocount && matches!(cur_stmt, Stmt::Select(_))
                         && outputs.len() > first_output && matches!(outputs.last(), Some(ExecOutput::ResultSet(_)))
                     {
                         outputs.push(ExecOutput::RowCount { count: 0, is_select: true });
-                    } else if self.try_depth > 0 && matches!(outputs.last(), Some(ExecOutput::Unfinished(_))) {
+                    } else if self.cold().try_depth > 0 && matches!(outputs.last(), Some(ExecOutput::Unfinished(_))) {
                         outputs.push(ExecOutput::Uncounted);
                     }
                     let ends_scope = matches!(cur_stmt, Stmt::Exec(_)) && self.ends_scope_only(&e);
@@ -419,8 +419,8 @@ impl Session {
                         pc += 1;
                         continue;
                     }
-                    self.wrong_definition |= self.nestlevel == 0 && self.trigger_depth == 0 && defines_wrongly(cur_stmt, &e);
-                    if self.try_depth == 0 && std::mem::take(&mut self.wrong_definition) {
+                    self.cold_mut().wrong_definition |= self.cold().nestlevel == 0 && self.cold().trigger_depth == 0 && defines_wrongly(cur_stmt, &e);
+                    if self.cold().try_depth == 0 && std::mem::take(&mut self.cold_mut().wrong_definition) {
                         self.apply_uncaught_failure(failure.with_rollback())?;
                     } else {
                         self.apply_uncaught_failure(failure)?;
@@ -447,7 +447,7 @@ impl Session {
                     | Stmt::RaisError { set_error: true, .. }
             ) && !runs_a_module(cur_stmt) {
                 // An error in a trigger that goes on is the one of the statement.
-                self.last_error = std::mem::take(&mut self.trigger_error);
+                self.last_error = std::mem::take(&mut self.cold_mut().trigger_error);
             }
             match sig {
                 FlowSignal::None => {
@@ -458,7 +458,7 @@ impl Session {
                         if self.cancel_flag.load(Ordering::Relaxed) {
                             return Err(SqlError::cancelled());
                         }
-                        self.entering = Some(target);
+                        self.cold_mut().entering = Some(target);
                         pc = pos;
                     } else {
                         return Ok(FlowSignal::Goto(target));
@@ -485,7 +485,7 @@ impl Session {
             | Stmt::Break | Stmt::Continue => return,
             Stmt::Declare(variables) if variables.iter().all(|v| v.init.is_none()) => return,
             Stmt::Declare(_) | Stmt::SetVar { .. } | Stmt::Return(Some(_)) => 1,
-            Stmt::FetchCursor { .. } => i32::from(self.fetch_status != -1),
+            Stmt::FetchCursor { .. } => i32::from(self.cold().fetch_status != -1),
             _ => 0,
         };
     }
@@ -501,7 +501,7 @@ impl Session {
     }
 
     pub(super) fn default_schema_of_user(&self) -> Result<Option<(Arc<str>, bool)>, SqlError> {
-        let Some(user) = self.user_stack.last() else { return Ok(None) };
+        let Some(user) = self.cold().user_stack.last() else { return Ok(None) };
         self.conn.prepare_cached(
             "SELECT p.default_schema_name, EXISTS(SELECT 1 FROM main.__sys_schemas s WHERE s.name = p.default_schema_name)
              FROM main.__sys_principals p WHERE p.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
@@ -521,13 +521,13 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         pockettsql_types::stack::check()?;
-        if !self.user_stack.is_empty() || self.user_schema.is_some() {
-            self.user_schema = self.default_schema_of_user()?;
+        if !self.cold().user_stack.is_empty() || self.cold().user_schema.is_some() {
+            self.cold_mut().user_schema = self.default_schema_of_user()?;
         }
-        let own = match &self.user_schema {
-            Some((schema, exists)) if self.module_schema.is_none() =>
+        let own = match &self.cold().user_schema {
+            Some((schema, exists)) if self.cold().module_schema.is_none() =>
                 Some(pockettsql_binder::binder::user_statement(stmt, schema, *exists, &self.conn, self)?),
-            _ => module_statement(stmt, self.module_schema.as_deref(), &self.conn, self),
+            _ => module_statement(stmt, self.cold().module_schema.as_deref(), &self.conn, self),
         };
         let stmt = own.as_ref().unwrap_or(stmt);
         let result = match self.home_of(stmt)? {
@@ -537,7 +537,7 @@ impl Session {
         if self.transaction.depth() > 0
             && !self.transaction.storage_active()
             && self.conn.is_autocommit()
-            && !self.attached_dbs.borrow().is_empty()
+            && self.has_attached_dbs()
         {
             let _ = self.detach_databases();
         }
@@ -581,7 +581,7 @@ impl Session {
     /// Database-scoped impersonation (`EXECUTE AS USER` / application role) cannot
     /// cross into another database without server-level trust (SQL Server error 916).
     pub(super) fn require_cross_db_access(&self, target_db: &str) -> Result<(), SqlError> {
-        if !self.user_stack.is_empty() || self.app_role_cookie.is_some() {
+        if !self.cold().user_stack.is_empty() || self.cold().app_role_cookie.is_some() {
             return Err(SqlError::new(
                 916,
                 14,
@@ -614,7 +614,9 @@ impl Session {
     /// database is already enlisted, and avoids `ATTACH DATABASE` inside an active
     /// SQLite transaction (or locking an unrelated DB on `BEGIN IMMEDIATE`).
     fn enlisted_read_home(&self, stmt: &Stmt) -> Result<Option<String>, SqlError> {
-        if self.transaction.depth() == 0 && self.tx_resources.enlisted_dbs.is_empty() {
+        if self.transaction.depth() == 0
+            && self.tx_res().is_none_or(|r| r.enlisted_dbs.is_empty())
+        {
             return Ok(None);
         }
         if !matches!(stmt, Stmt::Select(_) | Stmt::SelectAssign(_) | Stmt::SetVar { .. } | Stmt::Declare(_)) {
@@ -639,7 +641,7 @@ impl Session {
             // unless `tempdb` itself has active uncommitted storage in `enlisted_dbs`.
             if db.eq_ignore_ascii_case("tempdb")
                 && table.name.schema_name().is_some_and(|s| s.eq_ignore_ascii_case("sys"))
-                && !self.tx_resources.enlisted_dbs.get("tempdb").is_some_and(|e| e.storage_active)
+                && !self.tx_res().and_then(|r| r.enlisted_dbs.get("tempdb")).is_some_and(|e| e.storage_active)
             {
                 return Ok(None);
             }
@@ -655,7 +657,7 @@ impl Session {
         if let Some(canon) = target {
             let key = canon.to_ascii_lowercase();
             if self.transaction.storage_active()
-                || self.tx_resources.enlisted_dbs.get(&key).is_some_and(|e| e.storage_active)
+                || self.tx_res().and_then(|r| r.enlisted_dbs.get(&key)).is_some_and(|e| e.storage_active)
             {
                 return Ok(Some(canon));
             }
@@ -672,7 +674,7 @@ impl Session {
                         if let Ok(Some(canon)) = self.instance.resolve_database_name(db) {
                             let key = canon.to_ascii_lowercase();
                             if self.transaction.storage_active()
-                                || self.tx_resources.enlisted_dbs.get(&key).is_some_and(|e| e.storage_active)
+                                || self.tx_res().and_then(|r| r.enlisted_dbs.get(&key)).is_some_and(|e| e.storage_active)
                             {
                                 match &meta_db {
                                     None => meta_db = Some(canon),
@@ -809,8 +811,8 @@ impl Session {
         if !matches!(self.execution_mode().dispatch(stmt), Dispatch::Execute) {
             return Ok(None);
         }
-        let can_move = !self.moved && !self.replica_boundary
-            && self.user_stack.is_empty() && self.app_role_cookie.is_none();
+        let can_move = !self.cold().moved && !self.cold().replica_boundary
+            && self.cold().user_stack.is_empty() && self.cold().app_role_cookie.is_none();
         if self.transaction.depth() > 0 || self.implicit_transactions {
             if !can_move {
                 if let Some(home) = pockettsql_binder::binder::statement_home(stmt, &self.conn, self)?
@@ -838,9 +840,9 @@ impl Session {
         let own = self.current_db();
         let stmt = pockettsql_binder::binder::moved_statement(stmt, &self.conn, self);
         self.switch_database_internal(database)?;
-        self.moved = true;
+        self.cold_mut().moved = true;
         let result = self.exec_stmt_or_wait(&stmt, outputs);
-        self.moved = false;
+        self.cold_mut().moved = false;
         self.switch_database_internal(&own).and(result)
     }
 
@@ -926,7 +928,7 @@ impl Session {
         }
         let _clock = self.hold_clock(!matches!(stmt, Stmt::If { .. } | Stmt::While { .. }
             | Stmt::BeginEnd(_) | Stmt::TryCatch { .. } | Stmt::Exec(_)));
-        self.sent_rows = None;
+        self.cold_mut().sent_rows = None;
         self.failed_at_start.set(false);
         let mut result = self.exec_stmt_once(stmt, outputs);
         for attempt in 0..DEADLOCKS {
@@ -960,7 +962,7 @@ impl Session {
     /// Every reading of the clock in a statement returns the same time.
     #[inline]
     pub(super) fn hold_clock(&self, hold: bool) -> pockettsql_catalog::ClockScope {
-        if self.transaction.depth() == 0 && self.trigger_depth == 0 {
+        if self.transaction.depth() == 0 && self.cold().trigger_depth == 0 {
             self.clock.end_transaction();
         }
         self.clock.enter(hold)
@@ -1007,7 +1009,7 @@ impl Session {
         use super::execution_mode::Dispatch;
         self.runtime.read().capture.begin();
         let _reads = self.runtime.read().clock.attempt(matches!(stmt, Stmt::Select(select) if select.body.into_target().is_none()));
-        if let Some(trace) = &mut self.transaction_trace {
+        if let Some(trace) = &mut self.cold_mut().transaction_trace {
             trace.position = trace.base + outputs.len();
         }
         let executes = match self.execution_mode().dispatch(stmt) {
@@ -1047,8 +1049,8 @@ impl Session {
         };
         if self.transaction.doomed() {
             // A table variable is outside the transaction.
-            self.variable_write = writes_table_variable(stmt);
-            let writes_log = !self.variable_write && matches!(
+            self.cold_mut().variable_write = writes_table_variable(stmt);
+            let writes_log = !self.cold().variable_write && matches!(
                 stmt,
                 Stmt::Insert(_)
                     | Stmt::Update(_)
@@ -1278,21 +1280,21 @@ impl Session {
             return Err(SqlError::new(911, 16, 1, format!(
                 "Database '{name}' does not exist. Make sure that the name is entered correctly.")));
         }
-        if self.own_execute
+        if self.cold().own_execute
             && self.transaction.depth() == 1
             && !self.transaction.storage_active()
-            && self.tx_resources.enlisted_dbs.is_empty()
+            && self.tx_res().is_none_or(|r| r.enlisted_dbs.is_empty())
             && self.conn.is_autocommit()
         {
             // The module has not written yet.
-            self.own_execute = false;
+            self.cold_mut().own_execute = false;
             self.commit_tx()?;
         }
         if self.db_pin.is_none() {
             return Err(SqlError::internal("Cannot change databases during archive replay"));
         }
         if self.transaction.depth() > 0 {
-            if self.replica_boundary {
+            if self.cold().replica_boundary {
                 return Err(SqlError::new(50000, 16, 1,
                     "Switching databases inside a replication boundary is not supported by PocketTSQL."));
             }
@@ -1310,7 +1312,7 @@ impl Session {
         };
         let opened = (|| {
             let (canonical, mut conn) = self.instance.open_database_connection(name, Arc::clone(&self.runtime))?;
-            if !self.temp_tables.is_empty() {
+            if !self.cold().temp_tables.is_empty() {
                 // Copy the schema as one consistent image, including generated
                 // triggers, indexes, identity counters and rowversion state.
                 let backup = rusqlite::backup::Backup::new_with_names(&self.conn, "temp", &mut conn, "temp")
@@ -1323,19 +1325,22 @@ impl Session {
         })();
         let (canonical, conn) = opened.inspect_err(|_| {
             let mut rt = self.runtime.write();
-            rt.db_name.clone_from(&self.current_db_cached);
+            rt.db_name.clear();
+            rt.db_name.push_str(&self.current_db_cached);
             rt.compat_level = previous;
             rt.collation = collation;
         })?;
-        self.fast_stmts.clear();
+        self.conn.clear_fast_stmts();
         self.conn.replace(conn);
         self.db_pin = Some(pin);
         self.attach_scalar_udf_hook();
-        self.attached_dbs.borrow_mut().clear();
-        if reset_security {
-            self.user_stack.clear();
-            self.app_role_cookie = None;
-            self.user_schema = None;
+        *self.attached_dbs.borrow_mut() = None;
+        if reset_security
+            && let Some(c) = self.cold.as_deref_mut()
+        {
+            c.user_stack.clear();
+            c.app_role_cookie = None;
+            c.user_schema = None;
         }
         {
             let mut rt = self.runtime.write();
@@ -1357,13 +1362,15 @@ impl Session {
     fn switch_database_in_tx(&mut self, name: &str, reset_security: bool) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
         self.release_read_snapshot();
-        if !self.tx_resources.staged_ops.is_empty() {
-            if self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_))) {
+        if self.has_staged_ops() {
+            if self.tx_res().is_some_and(|r| r.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)))) {
                 self.materialize_tx_to_sqlite()?;
             } else {
                 // Savepoint-only queue: `transaction.mark_count()` tracks all active
                 // savepoints and any DB that later starts storage will catch them up.
-                self.tx_resources.staged_ops.clear();
+                if let Some(r) = self.tx_resources.as_deref_mut() {
+                    r.staged_ops.clear();
+                }
             }
         }
         let canonical = self.instance.resolve_database_name(name)?.ok_or_else(|| {
@@ -1375,14 +1382,21 @@ impl Session {
             let rt = self.runtime.read();
             (rt.compat_level, rt.collation)
         };
-        let already_enlisted = self.tx_resources.enlisted_dbs.contains_key(&target_lower);
+        let already_enlisted = self
+            .tx_res()
+            .is_some_and(|r| r.enlisted_dbs.contains_key(&target_lower));
         let new_target = if already_enlisted {
             None
         } else {
             // Never open a second connection to a database that an active SQLite
             // transaction in this same session still holds via `ATTACH DATABASE`
             // (which would self-deadlock on SQLite's RESERVED/WRITE lock).
-            if self.attached_dbs.borrow().contains_key(&target_lower) {
+            if self
+                .attached_dbs
+                .borrow()
+                .as_deref()
+                .is_some_and(|m| m.contains_key(&target_lower))
+            {
                 if self.conn.is_autocommit() {
                     self.detach_databases()?;
                 } else {
@@ -1392,8 +1406,10 @@ impl Session {
                     )));
                 }
             }
-            if let Some(holder) = self.tx_resources.enlisted_dbs.values().find(|e| {
-                e.storage_active && e.attached_dbs.contains_key(&target_lower)
+            if let Some(holder) = self.tx_res().and_then(|r| {
+                r.enlisted_dbs.values().find(|e| {
+                    e.storage_active && e.attached_dbs.contains_key(&target_lower)
+                })
             }) {
                 return Err(SqlError::internal(format!(
                     "Database '{canonical}' is already attached inside the active storage transaction of '{}'.",
@@ -1407,7 +1423,7 @@ impl Session {
                 // transaction on `self.conn` (SQLite's backup API rejects locked TEMP pages).
                 let temp_locked = self.conn.transaction_state(Some("temp")).ok()
                     == Some(rusqlite::TransactionState::Write);
-                if !self.temp_tables.is_empty() && !temp_locked {
+                if !self.cold().temp_tables.is_empty() && !temp_locked {
                     let backup = rusqlite::backup::Backup::new_with_names(&self.conn, "temp", &mut conn, "temp")
                         .map_err(|e| self.map_sqlite_err(e))?;
                     if !matches!(backup.step(-1).map_err(|e| self.map_sqlite_err(e))?, rusqlite::backup::StepResult::Done) {
@@ -1418,7 +1434,8 @@ impl Session {
             })();
             let (canon, conn) = opened.inspect_err(|_| {
                 let mut rt = self.runtime.write();
-                rt.db_name.clone_from(&self.current_db_cached);
+                rt.db_name.clear();
+                rt.db_name.push_str(&self.current_db_cached);
                 rt.compat_level = prev_compat;
                 rt.collation = prev_collation;
             })?;
@@ -1426,29 +1443,44 @@ impl Session {
         };
 
         // Swap current connection into `enlisted_dbs`.
-        self.fast_stmts.clear();
-        self.tx_resources.committed_reader = None;
+        self.conn.clear_fast_stmts();
         let prev_conn = std::mem::replace(&mut self.conn, SessionConn::detached());
+        let attached_map = self
+            .attached_dbs
+            .borrow_mut()
+            .take()
+            .map(|b| *b)
+            .unwrap_or_default();
+        let (touched_rows, bulk_untrusted) = {
+            let res = self.tx_res_mut();
+            res.committed_reader = None;
+            (
+                std::mem::take(&mut res.touched_rows),
+                std::mem::take(&mut res.bulk_untrusted),
+            )
+        };
         let prev_enlisted = super::transaction::EnlistedDb {
-            canonical_db: self.current_db_cached.clone(),
-            db_lower: self.current_db_lower.clone(),
+            canonical_db: self.current_db_cached.to_string(),
+            db_lower: self.current_db_lower.to_string(),
             conn: prev_conn,
             db_pin: self.db_pin.take(),
-            attached_dbs: std::mem::take(&mut *self.attached_dbs.borrow_mut()),
+            attached_dbs: attached_map,
             storage_active: self.transaction.storage_active(),
             has_writes: self.transaction.has_writes(),
             has_ddl: self.transaction.schema_changed(),
-            touched_rows: std::mem::take(&mut self.tx_resources.touched_rows),
-            bulk_untrusted: std::mem::take(&mut self.tx_resources.bulk_untrusted),
+            touched_rows,
+            bulk_untrusted,
             collation: prev_collation,
             compat_level: prev_compat,
         };
-        self.tx_resources.enlisted_dbs.insert(prev_enlisted.db_lower.clone(), prev_enlisted);
+        self.tx_res_mut()
+            .enlisted_dbs
+            .insert(prev_enlisted.db_lower.clone(), prev_enlisted);
 
         if let Some((canon, raw_conn, pin)) = new_target {
             self.conn.replace(raw_conn);
             self.db_pin = Some(pin);
-            self.attached_dbs.borrow_mut().clear();
+            *self.attached_dbs.borrow_mut() = None;
             self.transaction.set_storage_active(false);
             self.transaction.set_writes(false);
             self.attach_scalar_udf_hook();
@@ -1460,13 +1492,23 @@ impl Session {
             }
             self.refresh_db_schema_handle(&canon);
         } else {
-            let enlisted = self.tx_resources.enlisted_dbs.remove(&target_lower)
+            let enlisted = self
+                .tx_res_mut()
+                .enlisted_dbs
+                .remove(&target_lower)
                 .expect("checked enlisted_dbs.contains_key");
             self.conn = enlisted.conn;
             self.db_pin = enlisted.db_pin;
-            *self.attached_dbs.borrow_mut() = enlisted.attached_dbs;
-            self.tx_resources.touched_rows = enlisted.touched_rows;
-            self.tx_resources.bulk_untrusted = enlisted.bulk_untrusted;
+            *self.attached_dbs.borrow_mut() = if enlisted.attached_dbs.is_empty() {
+                None
+            } else {
+                Some(Box::new(enlisted.attached_dbs))
+            };
+            {
+                let res = self.tx_res_mut();
+                res.touched_rows = enlisted.touched_rows;
+                res.bulk_untrusted = enlisted.bulk_untrusted;
+            }
             self.transaction.set_storage_active(enlisted.storage_active);
             self.transaction.set_writes(enlisted.has_writes);
             {
@@ -1483,9 +1525,9 @@ impl Session {
             self.transaction.set_ddl(enlisted.has_ddl);
         }
         if reset_security {
-            self.user_stack.clear();
-            self.app_role_cookie = None;
-            self.user_schema = None;
+            self.cold_mut().user_stack.clear();
+            self.cold_mut().app_role_cookie = None;
+            self.cold_mut().user_schema = None;
             let mut rt = self.runtime.write();
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
@@ -1528,9 +1570,9 @@ impl Session {
     /// INSERT ... EXECUTE is one unit with everything that the module writes.
     fn exec_insert_from_module(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         self.begin_tx()?;
-        self.own_execute = true;
+        self.cold_mut().own_execute = true;
         let result = self.with_trancount(TranCount::Write, |s| s.exec_checked_stmt(stmt, outputs));
-        if std::mem::take(&mut self.own_execute) && self.transaction.depth() > 0 {
+        if std::mem::take(&mut self.cold_mut().own_execute) && self.transaction.depth() > 0 {
             if result.is_ok() && !self.transaction.doomed() {
                 self.commit_tx()?;
             } else {
@@ -1647,8 +1689,8 @@ impl Session {
         if let Some(dest_db) = self.resolve_other_db(&ins.table)? {
             self.require_cross_db_access(&dest_db)?;
             if self.transaction.depth() > 0
-                && !self.moved
-                && !self.replica_boundary
+                && !self.cold().moved
+                && !self.cold().replica_boundary
                 && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
             {
                 return self.exec_cross_db_insert_select(ins, sel, &dest_db, outputs);
@@ -1656,8 +1698,8 @@ impl Session {
         } else if self.transaction.depth() > 0
             && !self.transaction.storage_active()
             && self.conn.is_autocommit()
-            && !self.moved
-            && !self.replica_boundary
+            && !self.cold().moved
+            && !self.cold().replica_boundary
             && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
             && self.reads_other_db(&Stmt::Select((**sel).clone()).reads())
         {
@@ -1689,20 +1731,20 @@ impl Session {
                         self.current_user_name(),
                         tm.object_id,
                         "INSERT",
-                        self.ownership_chain_schema.as_deref(),
+                        self.cold().ownership_chain_schema.as_deref(),
                     )?;
                 }
                 target_meta_opt = Some(tm);
             }
         }
-        let prev_verb = self.current_dml_verb;
-        let prev_oid = self.current_dml_target_oid;
-        self.current_dml_verb = "INSERT";
-        self.current_dml_target_oid = target_oid;
+        let prev_verb = self.cold().current_dml_verb;
+        let prev_oid = self.cold().current_dml_target_oid;
+        self.cold_mut().current_dml_verb = "INSERT";
+        self.cold_mut().current_dml_target_oid = target_oid;
         let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some())
             || ins.table.db_name().is_some()
             || ins.table.table_name().starts_with("##")
-            || self.temp_tables.get(&ins.table.table_name().name_key())
+            || self.cold().temp_tables.get(&ins.table.table_name().name_key())
                 .is_some_and(|t| t.custom_identity().is_some());
         let res = self.skipping_duplicates(outputs, |s, out| {
             match &through {
@@ -1711,8 +1753,8 @@ impl Session {
                 _ => s.guarded_insert(ins, target_meta_opt.as_ref(), allocate, out),
             }
         });
-        self.current_dml_verb = prev_verb;
-        self.current_dml_target_oid = prev_oid;
+        self.cold_mut().current_dml_verb = prev_verb;
+        self.cold_mut().current_dml_target_oid = prev_oid;
         res?;
         if self.stats_io {
             self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
@@ -1736,11 +1778,11 @@ impl Session {
         let tname = table.table_name().to_string();
         let is_temp = tname.starts_with('#') && !tname.starts_with("##");
         let target = if is_temp {
-            self.temp_tables.get(&tname.to_ascii_lowercase()).cloned()
+            self.cold().temp_tables.get(&tname.to_ascii_lowercase()).cloned()
         } else {
             find_table(&self.conn, &schema, &tname)?
         }.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
-        self.pending_bulk = Some(PendingBulkInsert {
+        self.cold_mut().pending_bulk = Some(PendingBulkInsert {
             database: self.current_db(),
             target,
             source_types: columns.iter()
@@ -1822,7 +1864,7 @@ impl Session {
                 }
                 self.switch_database(name)?;
                 let new = self.database_collation();
-                if !self.quiet_database_change {
+                if !self.cold().quiet_database_change {
                     outputs.push(ExecOutput::EnvDbChange {
                         old_db,
                         new_db: self.current_db(),
@@ -2132,7 +2174,7 @@ impl Session {
                                 next_pending.push(*name);
                             }
                             // The first error of a table goes to CATCH at once.
-                            Err(e) if self.try_depth > 0 => return Err(e),
+                            Err(e) if self.cold().try_depth > 0 => return Err(e),
                             Err(e) if matches!(e.number, 3701 | 3705) => failed = Some(match failed.take() {
                                 Some(first) => first.followed_by(e),
                                 None => e,
@@ -2366,7 +2408,7 @@ impl Session {
                 // The client knows the columns before the function runs.
                 if let Some(columns) = self.columns_without_functions(sel) {
                     outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows: Vec::new() }));
-                    if self.try_depth == 0 {
+                    if self.cold().try_depth == 0 {
                         return Err(error.with_origin(pockettsql_types::error::ErrorOrigin::Projection));
                     }
                 }
@@ -2402,7 +2444,7 @@ impl Session {
             maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
             trancount: self.transaction.depth(),
             force_for_showplan: false,
-            work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+            work_mem_bytes: self.shared.metrics.work_mem_bytes.load(Ordering::Relaxed),
         };
 
         if !self.fmtonly
@@ -2485,9 +2527,9 @@ impl Session {
         }.map(|(name, ty)| vec![ColumnMeta::new(name, ty, true, false)]);
         // The client knows the column of the document before a row fails.
         let mut fail = |err: SqlError| {
-            if let Some(columns) = document.as_ref().filter(|_| !self.feeds_insert && failed_at_run_time(&err)) {
+            if let Some(columns) = document.as_ref().filter(|_| !self.cold().feeds_insert && failed_at_run_time(&err)) {
                 outputs.push(ExecOutput::ResultSet(ResultSet { columns: columns.clone(), rows: Vec::new() }));
-                if self.try_depth == 0 {
+                if self.cold().try_depth == 0 {
                     return err.with_origin(pockettsql_types::error::ErrorOrigin::Projection);
                 }
             }
@@ -2498,7 +2540,7 @@ impl Session {
         }
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {
-            if self.feeds_insert {
+            if self.cold().feeds_insert {
                 return Err(SqlError::new(13602, 16, 5, "The FOR JSON clause is not allowed in a INSERT statement."));
             }
             let mut rows = Vec::new();
@@ -2512,7 +2554,7 @@ impl Session {
             // The completion counts source rows, not the single document.
             self.rowcount = count as i32;
         } else if let Some(fx) = &sel.for_xml {
-            if self.feeds_insert && !fx.type_directive {
+            if self.cold().feeds_insert && !fx.type_directive {
                 return Err(SqlError::new(6819, 16, 5, "The FOR XML clause is not allowed in a INSERT statement."));
             }
             let xml = format_resultset_as_xml(sel, &rs, fx, &semantics).map_err(&mut fail)?;
@@ -2556,7 +2598,7 @@ impl Session {
         outputs.push(ExecOutput::ResultSet(rs));
         if let Some(err) = read_error {
             // CATCH consumes this error and starts a separate result stream.
-            return Err(if self.try_depth == 0 {
+            return Err(if self.cold().try_depth == 0 {
                 err.with_origin(pockettsql_types::error::ErrorOrigin::Projection)
             } else {
                 err
@@ -2607,8 +2649,8 @@ impl Session {
             })?;
         }
         self.announce_write(local, |s, table| s.update_mode(table, upd))?;
-        let verb = std::mem::replace(&mut self.current_dml_verb, "UPDATE");
-        let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
+        let verb = std::mem::replace(&mut self.cold_mut().current_dml_verb, "UPDATE");
+        let oid = std::mem::replace(&mut self.cold_mut().current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(local, upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
             let run = |session: &mut Self, out: &mut Vec<ExecOutput>| if let Some(meta) = &target.table {
                 session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_rows(upd, &target, o))
@@ -2620,8 +2662,8 @@ impl Session {
                 None => run(session, out),
             }
         });
-        self.current_dml_verb = verb;
-        self.current_dml_target_oid = oid;
+        self.cold_mut().current_dml_verb = verb;
+        self.cold_mut().current_dml_target_oid = oid;
         result?;
         self.report_written_table(&target, &upd.target, outputs);
         if let Some(position) = position {
@@ -2658,13 +2700,13 @@ impl Session {
                 filter: del.where_clause.as_ref(), top: del.top.as_ref(), hints: &del.hints,
             })?;
         }
-        let verb = std::mem::replace(&mut self.current_dml_verb, "DELETE");
-        let oid = std::mem::replace(&mut self.current_dml_target_oid, local.map(|t| t.object_id));
+        let verb = std::mem::replace(&mut self.cold_mut().current_dml_verb, "DELETE");
+        let oid = std::mem::replace(&mut self.cold_mut().current_dml_target_oid, local.map(|t| t.object_id));
         let result = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {
             session.exec_delete_rows(del, &target, out)
         });
-        self.current_dml_verb = verb;
-        self.current_dml_target_oid = oid;
+        self.cold_mut().current_dml_verb = verb;
+        self.cold_mut().current_dml_target_oid = oid;
         result?;
         self.report_written_table(&target, &del.target, outputs);
         Ok(FlowSignal::None)
@@ -2907,7 +2949,7 @@ impl Session {
                         self.db_collation = info;
                         self.default_collation = info.name == pockettsql_types::DEFAULT_COLLATION;
                         pockettsql_types::collation::DatabaseCollation::change(info);
-                        self.fast_stmts.clear();
+                        self.conn.clear_fast_stmts();
                     }
                     let _ = self.instance.sync_connection_db_cache(&self.conn);
                 }
@@ -2977,7 +3019,7 @@ impl Session {
                             detached.execute_batch("PRAGMA query_only=ON")
                                 .map_err(|e| self.map_sqlite_err(e))?;
                             self.release_read_snapshot();
-                            self.fast_stmts.clear();
+                            self.conn.clear_fast_stmts();
                             self.conn.replace(detached);
                             let change = self.instance.set_live_database_encryption(&target_db, *enc_on);
                             let (_, reopened) = self.instance.open_database_connection(

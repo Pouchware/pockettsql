@@ -16,21 +16,21 @@ impl Session {
     /// Hide the table variables of the caller. `leave_table_scope` must follow
     /// on every path.
     pub(super) fn enter_table_scope(&mut self) -> TableScope {
-        let names: Vec<String> = self.temp_tables.keys().filter(|k| k.starts_with('@')).cloned().collect();
+        let names: Vec<String> = self.cold().temp_tables.keys().filter(|k| k.starts_with('@')).cloned().collect();
         TableScope {
-            variables: names.into_iter().filter_map(|name| self.temp_tables.remove_entry(&name)).collect(),
-            temporary: self.temp_tables.keys().filter(|k| is_local_temp(k)).cloned().collect(),
+            variables: names.into_iter().filter_map(|name| self.cold_mut().temp_tables.remove_entry(&name)).collect(),
+            temporary: self.cold().temp_tables.keys().filter(|k| is_local_temp(k)).cloned().collect(),
         }
     }
 
     pub(super) fn leave_table_scope(&mut self, scope: TableScope) {
         self.cleanup_table_vars();
-        let created: Vec<String> = self.temp_tables.keys()
+        let created: Vec<String> = self.cold().temp_tables.keys()
             .filter(|k| is_local_temp(k) && !scope.temporary.contains(*k)).cloned().collect();
         for name in created {
             let _ = self.drop_temp_table(&name, true);
         }
-        self.temp_tables.extend(scope.variables);
+        self.cold_mut().temp_tables.extend(scope.variables);
     }
 
     /// Create a table-valued parameter and fill it with the rows of the caller.

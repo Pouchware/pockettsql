@@ -401,11 +401,12 @@ impl Session {
 
         let key = handle_var.name_key();
         let ty = self
+            .cold()
             .vars
             .get(&key)
             .map(|(t, _)| t.clone())
             .unwrap_or(SqlType::UniqueIdentifier);
-        self.vars.insert(key, (ty, SqlValue::Guid(guid)));
+        self.cold_mut().vars.insert(key, (ty, SqlValue::Guid(guid)));
         Ok(())
     }
 

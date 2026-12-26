@@ -51,15 +51,8 @@ pub(super) struct Compiled {
     private: std::cell::Cell<bool>,
 }
 
-/// The texts without a compile error, for one state of the catalog.
-#[derive(Default)]
-pub(super) struct KnownTexts {
-    epoch: u64,
-    keys: HashSet<u64>,
-}
-
 /// Brings the variables of an outer check back.
-struct Scope<'a>(&'a RefCell<Option<Compiled>>, Option<Compiled>);
+struct Scope<'a>(&'a RefCell<Option<Box<Compiled>>>, Option<Box<Compiled>>);
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
@@ -260,19 +253,22 @@ impl Session {
     ) -> Result<(), SqlError> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
-        (text, self.current_db_cached.as_str(), temps).hash(&mut hasher);
+        (text, &*self.current_db_cached, temps).hash(&mut hasher);
         let key = hasher.finish();
-        let epoch = self.parse_cache.epoch();
+        let epoch = self.shared.parse_cache.epoch();
         {
-            let mut known = self.known_texts.borrow_mut();
-            if known.epoch != epoch || known.keys.len() >= 4096 {
-                *known = KnownTexts { epoch, keys: HashSet::new() };
-            } else if known.keys.contains(&key) {
+            let known = self.shared.known_texts.read();
+            if known.epoch == epoch && known.keys.contains(&key) {
                 return Ok(());
             }
         }
         if !self.check_compiled(statements, parameters, temps, schema, false)? {
-            self.known_texts.borrow_mut().keys.insert(key);
+            let mut known = self.shared.known_texts.write();
+            if known.epoch != epoch || known.keys.len() >= 4096 {
+                known.epoch = epoch;
+                known.keys.clear();
+            }
+            known.keys.insert(key);
         }
         Ok(())
     }
@@ -295,7 +291,7 @@ impl Session {
                 variables.insert(name.trim_start_matches('@').name_key(), ty);
             }
         }
-        let compiled = Compiled { created, variables, declared, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) };
+        let compiled = Box::new(Compiled { created, variables, declared, schema: schema.map(Arc::from), temps, private: std::cell::Cell::new(false) });
         let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
         let mut errors = Vec::new();
         self.check_statements(statements, &mut errors);
@@ -322,14 +318,14 @@ impl Session {
                 variables.insert(name.trim_start_matches('@').name_key(), ty);
             }
         }
-        let compiled = Compiled {
+        let compiled = Box::new(Compiled {
             created: false,
             variables,
             declared,
             schema: Some(Arc::from(schema)),
             temps: false,
             private: std::cell::Cell::new(false),
-        };
+        });
         let _scope = Scope(&self.compiled, self.compiled.replace(Some(compiled)));
         body()
     }
@@ -364,7 +360,7 @@ impl Session {
         for (i, stmt) in statements.iter().enumerate() {
             let start = errors.len();
             let schema = self.compiled.borrow().as_ref().and_then(|c| c.schema.clone());
-            let own = match &self.user_schema {
+            let own = match &self.cold().user_schema {
                 // An error comes when the statement runs.
                 Some((name, exists)) if schema.is_none() =>
                     pockettsql_binder::binder::user_statement(stmt, name, *exists, &self.conn, self).ok(),

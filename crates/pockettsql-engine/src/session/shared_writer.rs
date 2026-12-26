@@ -56,7 +56,7 @@ impl Session {
     pub(super) fn has_writer_settings(&self) -> bool {
         let runtime = self.runtime.read();
         runtime.ansi_warnings && !runtime.numeric_roundabort && runtime.dateformat == "mdy"
-            && self.language.eq_ignore_ascii_case("us_english")
+            && self.cold().language.eq_ignore_ascii_case("us_english")
             && !self.instance.database_options.is_on(&runtime.db_name, "is_read_only")
     }
 }

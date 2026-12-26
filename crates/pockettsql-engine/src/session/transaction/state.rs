@@ -13,10 +13,15 @@ enum Phase {
 }
 
 #[derive(Debug, Default)]
-pub(in crate::session) struct State {
-    phase: Phase,
+struct TxNames {
     name: Option<String>,
     marks: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::session) struct State {
+    phase: Phase,
+    names: Option<Box<TxNames>>,
     storage: bool,
     writes: bool,
     ddl: bool,
@@ -75,7 +80,7 @@ impl State {
         self.ddl = ddl;
     }
     pub(in crate::session) fn mark_count(&self) -> usize {
-        self.marks.len()
+        self.names.as_deref().map_or(0, |n| n.marks.len())
     }
 
     pub(in crate::session) fn mark_write(&mut self) {
@@ -144,7 +149,11 @@ impl State {
                     depth: 1,
                     doomed: false,
                 };
-                self.name = name.map(str::to_owned);
+                if let Some(tx_name) = name {
+                    self.names.get_or_insert_with(Default::default).name = Some(tx_name.to_owned());
+                } else if let Some(n) = self.names.as_deref_mut() {
+                    n.name = None;
+                }
             }
             Phase::Active { depth, .. } => {
                 *depth = depth.checked_add(1).ok_or_else(|| {
@@ -182,8 +191,7 @@ impl State {
             ddl: self.ddl,
         };
         self.phase = Phase::Idle;
-        self.name = None;
-        self.marks.clear();
+        self.names = None;
         self.ended += u64::from(self.storage);
         self.storage = false;
         self.writes = false;
@@ -192,16 +200,21 @@ impl State {
     }
 
     pub(super) fn save(&mut self, name: &str) {
-        self.marks.push(super::savepoint_key(name));
+        self.names
+            .get_or_insert_with(Default::default)
+            .marks
+            .push(super::savepoint_key(name));
     }
 
     pub(super) fn resolve(&self, name: &str) -> Result<RollbackTarget, SqlError> {
-        if !name.is_empty() {
+        if !name.is_empty()
+            && let Some(n) = self.names.as_deref()
+        {
             let key = super::savepoint_key(name);
-            if let Some(slot) = self.marks.iter().rposition(|mark| mark == &key) {
+            if let Some(slot) = n.marks.iter().rposition(|mark| mark == &key) {
                 return Ok(RollbackTarget::Mark(slot));
             }
-            if self.name.as_deref() == Some(name) {
+            if n.name.as_deref() == Some(name) {
                 return Ok(RollbackTarget::Root);
             }
         }
@@ -216,7 +229,9 @@ impl State {
     /// A rollback ends its savepoint. The next one with the same name goes to
     /// the savepoint before, or fails.
     pub(super) fn rolled_back_to(&mut self, slot: usize) {
-        self.marks.truncate(slot);
+        if let Some(n) = self.names.as_deref_mut() {
+            n.marks.truncate(slot);
+        }
     }
 }
 
@@ -270,7 +285,11 @@ impl State {
     }
 
     pub(super) fn can_restart_storage(&self) -> bool {
-        self.storage && self.xact_state() == 1 && !self.writes && !self.ddl && self.marks.is_empty()
+        self.storage
+            && self.xact_state() == 1
+            && !self.writes
+            && !self.ddl
+            && self.mark_count() == 0
     }
 }
 

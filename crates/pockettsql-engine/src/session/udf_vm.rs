@@ -12,7 +12,7 @@ impl Session {
             &self.conn,
             self.session_id,
             Arc::clone(&self.runtime),
-            self.parse_cache.clone(),
+            self.shared.parse_cache.clone(),
         );
     }
 }

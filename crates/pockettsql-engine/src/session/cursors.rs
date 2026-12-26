@@ -111,7 +111,7 @@ impl CursorState {
     fn new(definition: &CursorDefinition, session: &Session) -> Self {
         Self {
             definition: Some(Arc::new(definition.clone())),
-            vars: session.vars.clone(),
+            vars: session.cold().vars.clone(),
             pos: -1,
             ..Self::default()
         }
@@ -292,18 +292,19 @@ impl Session {
     fn find_cursor(&mut self, name: &str, is_global: bool, is_var: bool) -> Result<&mut CursorState, SqlError> {
         let key = name.name_key();
         if is_var {
-            return self.cursor_vars.get_mut(&key)
+            return self.cold_mut().cursor_vars.get_mut(&key)
                 .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
                 .as_mut()
                 .ok_or_else(|| error(16950, 2, format!(
                     "The variable '@{name}' does not currently have a cursor allocated to it.")));
         }
-        let local = if is_global { None } else { self.cursors.get_mut(&key) };
-        match local {
-            Some(cursor) => Ok(cursor),
-            None => self.global_cursors.get_mut(&key)
-                .ok_or_else(|| error(16916, 1, format!("A cursor with the name '{name}' does not exist."))),
+        let cold = self.cold_mut();
+        if !is_global && let Some(cursor) = cold.cursors.get_mut(&key) {
+            return Ok(cursor);
         }
+        cold.global_cursors
+            .get_mut(&key)
+            .ok_or_else(|| error(16916, 1, format!("A cursor with the name '{name}' does not exist.")))
     }
 
     /// Run with the cursor outside its registry, so that it can use the session.
@@ -325,7 +326,7 @@ impl Session {
                 let is_global = is_global.unwrap_or_else(||
                     !self.instance.database_options.is_on(&self.current_db_cached, "is_local_cursor_default"));
                 let is_global = &(is_global && !own);
-                let scope = if *is_global { &self.global_cursors } else { &self.cursors };
+                let scope = if *is_global { &self.cold().global_cursors } else { &self.cold().cursors };
                 if scope.contains_key(&name.name_key()) {
                     return Err(error(16915, 1, format!("A cursor with the name '{name}' already exists.")));
                 }
@@ -336,19 +337,19 @@ impl Session {
                     return Err(error);
                 }
                 let state = CursorState::new(cursor, self);
-                let scope = if *is_global { &mut self.global_cursors } else { &mut self.cursors };
+                let scope = if *is_global { &mut self.cold_mut().global_cursors } else { &mut self.cold_mut().cursors };
                 scope.insert(name.name_key(), state);
             }
             Stmt::DeclareCursorVar(var) => {
-                self.cursor_vars.insert(var.name_key(), None);
+                self.cold_mut().cursor_vars.insert(var.name_key(), None);
             }
             Stmt::SetCursorVar { var, cursor } => {
                 let key = var.name_key();
-                if !self.cursor_vars.contains_key(&key) {
+                if !self.cold().cursor_vars.contains_key(&key) {
                     return Err(SqlError::undeclared_variable(&format!("@{var}")));
                 }
                 let state = CursorState::new(cursor, self);
-                self.cursor_vars.insert(key, Some(state));
+                self.cold_mut().cursor_vars.insert(key, Some(state));
             }
             Stmt::OpenCursor { name, is_global, is_var } => {
                 let count = self.with_cursor((name, *is_global, *is_var), |session, cursor| {
@@ -358,7 +359,7 @@ impl Session {
                     session.open_cursor(cursor)?;
                     Ok(cursor.row_count())
                 })?;
-                self.last_cursor_rows = count;
+                self.cold_mut().last_cursor_rows = count;
                 self.runtime.write().cursor_rows = i64::from(count);
             }
             Stmt::FetchCursor { orientation, name, is_global, is_var, into_vars } => {
@@ -378,11 +379,11 @@ impl Session {
                 self.find_cursor(name, *is_global, *is_var)?;
                 let key = name.name_key();
                 if *is_var {
-                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
+                    if let Some(slot) = self.cold_mut().cursor_vars.get_mut(&key) {
                         *slot = None;
                     }
-                } else if *is_global || self.cursors.remove(&key).is_none() {
-                    self.global_cursors.remove(&key);
+                } else if *is_global || self.cold_mut().cursors.remove(&key).is_none() {
+                    self.cold_mut().global_cursors.remove(&key);
                 }
                 self.forget_cursor_rows();
             }
@@ -395,8 +396,8 @@ impl Session {
     /// A batch, a module and a text do not see the local cursors of their caller.
     pub(super) fn enter_cursor_scope(&mut self, variables: CursorVariables) -> CursorScope {
         let outer = CursorScope {
-            cursors: std::mem::take(&mut self.cursors),
-            variables: std::mem::replace(&mut self.cursor_vars, variables),
+            cursors: std::mem::take(&mut self.cold_mut().cursors),
+            variables: std::mem::replace(&mut self.cold_mut().cursor_vars, variables),
         };
         if !outer.cursors.is_empty() || !outer.variables.is_empty() {
             self.sync_cursor_status();
@@ -406,10 +407,10 @@ impl Session {
 
     /// The end of the scope closes its cursors. The caller gets the variables in `returned`.
     pub(super) fn leave_cursor_scope(&mut self, outer: CursorScope, returned: &[String]) -> CursorVariables {
-        let changed = [&self.cursors, &outer.cursors].iter().any(|c| !c.is_empty())
-            || [&self.cursor_vars, &outer.variables].iter().any(|v| !v.is_empty());
-        let mut own = std::mem::replace(&mut self.cursor_vars, outer.variables);
-        let closed = std::mem::replace(&mut self.cursors, outer.cursors);
+        let changed = [&self.cold().cursors, &outer.cursors].iter().any(|c| !c.is_empty())
+            || [&self.cold().cursor_vars, &outer.variables].iter().any(|v| !v.is_empty());
+        let mut own = std::mem::replace(&mut self.cold_mut().cursor_vars, outer.variables);
+        let closed = std::mem::replace(&mut self.cold_mut().cursors, outer.cursors);
         let returned: CursorVariables = returned.iter().filter_map(|name| own.remove_entry(name)).collect();
         if closed.values().chain(own.values().flatten()).any(|cursor| cursor.is_open) {
             self.forget_cursor_rows();
@@ -421,7 +422,7 @@ impl Session {
     }
 
     fn forget_cursor_rows(&mut self) {
-        self.last_cursor_rows = 0;
+        self.cold_mut().last_cursor_rows = 0;
         self.runtime.write().cursor_rows = 0;
     }
 
@@ -492,9 +493,9 @@ impl Session {
     }
 
     fn with_cursor_vars<T>(&mut self, cursor: &CursorState, run: impl FnOnce(&mut Self) -> T) -> T {
-        let saved = std::mem::replace(&mut self.vars, cursor.vars.clone());
+        let saved = std::mem::replace(&mut self.cold_mut().vars, cursor.vars.clone());
         let result = run(self);
-        self.vars = saved;
+        self.cold_mut().vars = saved;
         result
     }
 
@@ -539,12 +540,12 @@ impl Session {
 
     /// The last column tells the client whether the row still exists.
     fn send_row(&mut self, mut columns: Vec<ColumnMeta>, row: Option<Vec<SqlValue>>, outputs: &mut Vec<ExecOutput>) {
-        if !self.feeds_insert {
+        if !self.cold().feeds_insert {
             let mut state = ColumnMeta::new(ColumnMeta::ROW_STATE, SqlType::Int, false, false);
             state.hidden = true;
             columns.push(state);
         } else {
-            self.fetch_result_indices.push(outputs.len());
+            self.cold_mut().fetch_result_indices.push(outputs.len());
         }
         let width = columns.len();
         let rows: Vec<_> = row.into_iter().map(|mut row| { row.truncate(width); row }).collect();
@@ -565,20 +566,20 @@ impl Session {
             _ => 0,
         };
         if let Err(error) = self.find_cursor(target.0, target.1, target.2) {
-            self.fetch_status = -1;
+            self.cold_mut().fetch_status = -1;
             return Err(error);
         }
         let fetched = self.with_cursor(target, |session, cursor| {
             if !cursor.is_open {
-                session.fetch_status = -1;
+                session.cold_mut().fetch_status = -1;
                 return Err(error(16917, 2, "Cursor is not open."));
             }
             if !into_vars.is_empty() && into_vars.len() != cursor.columns.len() {
-                session.fetch_status = -1;
+                session.cold_mut().fetch_status = -1;
                 return Err(error(16924, 1,
                     "Cursorfetch: The number of variables declared in the INTO list must match that of selected columns."));
             }
-            check_orientation(cursor, orientation).inspect_err(|_| session.fetch_status = -1)?;
+            check_orientation(cursor, orientation).inspect_err(|_| session.cold_mut().fetch_status = -1)?;
             let fetched = session.move_cursor(cursor, orientation, offset)?;
             Ok((fetched, if into_vars.is_empty() { cursor.columns.clone() } else { Vec::new() }))
         })?;
@@ -586,7 +587,7 @@ impl Session {
             (Fetched::Row(values), columns) => (0, values, columns),
             (Fetched::Missing(values), columns) => (-2, values, columns),
             (Fetched::End, columns) => {
-                self.fetch_status = -1;
+                self.cold_mut().fetch_status = -1;
                 if into_vars.is_empty() {
                     self.send_row(columns, None, outputs);
                 }
@@ -600,13 +601,13 @@ impl Session {
         } else {
             for (name, value) in into_vars.iter().zip(values) {
                 let key = name.name_key();
-                if let Some((ty, _)) = self.vars.get(&key).cloned() {
+                if let Some((ty, _)) = self.cold().vars.get(&key).cloned() {
                     let value = coerce_value(value, &ty)?;
-                    self.vars.insert(key, (ty, value));
+                    self.cold_mut().vars.insert(key, (ty, value));
                 }
             }
         }
-        self.fetch_status = status;
+        self.cold_mut().fetch_status = status;
         Ok(FlowSignal::None)
     }
 

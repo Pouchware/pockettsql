@@ -156,9 +156,9 @@ impl Session {
     /// Runs statements of a system procedure.
     fn run_internal(&mut self, sql: &str, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
         let batch = parse_batch(sql)?;
-        let outer = std::mem::replace(&mut self.in_ddl_trigger, true);
+        let outer = std::mem::replace(&mut self.cold_mut().in_ddl_trigger, true);
         let result = self.exec_stmt_list(&batch.statements, outputs);
-        self.in_ddl_trigger = outer;
+        self.cold_mut().in_ddl_trigger = outer;
         result.map(drop)
     }
 

@@ -120,12 +120,13 @@ pub(super) struct StatementInputs {
 
 impl StatementInputs {
     pub(super) fn capture(s: &Session) -> Self {
-        Self { scope: s.scope_identity, identity: s.last_identity, rows: s.rowcount, error: s.last_error }
+        Self { scope: s.cold().scope_identity, identity: s.cold().last_identity, rows: s.rowcount, error: s.last_error }
     }
 
     pub(super) fn restore(self, s: &mut Session) {
-        s.scope_identity = self.scope;
-        s.last_identity = self.identity;
+        let c = s.cold_mut();
+        c.scope_identity = self.scope;
+        c.last_identity = self.identity;
         s.rowcount = self.rows;
         s.last_error = self.error;
     }
@@ -238,7 +239,7 @@ impl Session {
         let _collation = self.enter_database_collation();
         if !self.archiving_suppressed
             || !self.replication_suppressed
-            || self.pending_bulk.is_some()
+            || self.cold().pending_bulk.is_some()
             || self.transaction.depth() != 0
             || !self.conn.is_autocommit()
         {
@@ -262,9 +263,9 @@ impl Session {
         let result = if self.local_replay(parsed) {
             let previous = inputs.map(|_| StatementInputs::capture(self));
             let outcome = self.with_replica_boundary(|s| {
-                s.replay_inputs = inputs;
+                s.cold_mut().replay_inputs = inputs;
                 let result = s.execute_unit(sql, restore);
-                let missed = s.replay_inputs.take().is_some();
+                let missed = s.cold_mut().replay_inputs.take().is_some();
                 result?;
                 if missed {
                     return Err(SqlError::internal("Replay did not consume statement inputs"));
@@ -280,9 +281,9 @@ impl Session {
             && self.terminal_replay(parsed)
         {
             // Only a terminal outer COMMIT can safely acknowledge the entry.
-            self.checkpoint_at_commit = Some(checkpoint);
+            self.cold_mut().checkpoint_at_commit = Some(checkpoint);
             let outcome = self.execute_unit(sql, None);
-            let skipped = self.checkpoint_at_commit.take().is_some();
+            let skipped = self.cold_mut().checkpoint_at_commit.take().is_some();
             if outcome.is_ok() && skipped {
                 Err(SqlError::internal(
                     "Restore did not reach the expected COMMIT",
@@ -313,8 +314,8 @@ impl Session {
             }
         }
         if self.transaction.depth() != 0
-            || self.conn.is_autocommit() == self.replica_boundary
-            || self.pending_bulk.is_some()
+            || self.conn.is_autocommit() == self.cold().replica_boundary
+            || self.cold().pending_bulk.is_some()
         {
             return Err(SqlError::internal(
                 "Incomplete transaction or bulk payload in replay entry",
@@ -343,8 +344,8 @@ impl Session {
         let mut replay = Self::new_replay_session(
             self.instance.clone(),
             canonical,
-            self.metrics.clone(),
-            self.parse_cache.clone(),
+            self.shared.metrics.clone(),
+            self.shared.parse_cache.clone(),
         )?;
         for entry in entries {
             // Consecutive units may originate from unrelated connections.
@@ -390,7 +391,7 @@ impl Session {
         }
         let mut record = String::new();
         for name in names {
-            if let Some((ty, value)) = self.vars.get(&name) {
+            if let Some((ty, value)) = self.cold().vars.get(&name) {
                 record.push_str(&format!(
                     "DECLARE @{name} {} = {};\n",
                     ty.serialize_spec(),
@@ -477,10 +478,10 @@ impl Session {
         {
             return false;
         }
-        if (self.journal.writes || parsed.has_write)
+        if (self.cold().journal.writes || parsed.has_write)
             && self.has_terminal_commit(parsed, read_only_tail)
         {
-            self.journal.final_request = Some(sql.to_owned());
+            self.cold_mut().journal.final_request = Some(sql.to_owned());
             return true;
         }
         false
@@ -508,32 +509,32 @@ impl Session {
     }
 
     pub(super) fn disarm_terminal_commit(&mut self, armed: bool) -> bool {
-        armed && self.journal.final_request.take().is_none()
+        armed && self.cold_mut().journal.final_request.take().is_none()
     }
 
     pub(super) fn vote_explicit_commit(&mut self) -> Result<(), SqlError> {
         if !self.replay_enabled()
-            || self.trigger_depth > 0
+            || self.cold().trigger_depth > 0
         {
             return Ok(());
         }
-        let ending = if let Some(sql) = self.journal.final_request.take() {
+        let ending = if let Some(sql) = self.cold_mut().journal.final_request.take() {
             sql
-        } else if !self.in_execute_batch && self.journal.writes {
+        } else if !self.in_execute_batch && self.cold().journal.writes {
             "COMMIT TRANSACTION;".to_owned()
         } else {
             return Ok(());
         };
-        let mut ready = std::mem::take(&mut self.journal);
+        let mut ready = std::mem::take(&mut self.cold_mut().journal);
         if ready.sql.is_empty() {
             ready.db = self.current_db();
         } else {
             ready.sql.push_str("\nGO\n");
         }
         ready.sql.push_str(&ending);
-        self.replica_boundary = true;
+        self.cold_mut().replica_boundary = true;
         let result = self.publish_write(&ready.db, &ready.sql);
-        self.replica_boundary = false;
+        self.cold_mut().replica_boundary = false;
         result
     }
 
@@ -554,7 +555,7 @@ impl Session {
         let statements = || parsed.batches.iter().flat_map(|b| b.statements.iter());
         // Only approve a local commit when the failing statement itself
         // cannot have changed storage. A failed vote never sets the flag.
-        if self.replica_boundary && !matches!(statements().nth(completed), Some(Stmt::Throw(_))) {
+        if self.cold().replica_boundary && !matches!(statements().nth(completed), Some(Stmt::Throw(_))) {
             return Ok(());
         }
         let mut prefix = statements().take(completed);
@@ -587,8 +588,8 @@ impl Session {
             }
             self.journal_request(db, &format!("{prelude}{source}"), writes)
         })();
-        if result.is_ok() && self.replica_boundary && writes {
-            self.approved_prefix = true;
+        if result.is_ok() && self.cold().replica_boundary && writes {
+            self.cold_mut().approved_prefix = true;
         } else if result.is_err() && self.transaction.depth() > 0 {
             self.journal_failed();
         }
@@ -601,7 +602,7 @@ impl Session {
         sql: &str,
         writes: bool,
     ) -> Result<(), SqlError> {
-        if self.transaction.depth() == 0 && self.journal.sql.is_empty() {
+        if self.transaction.depth() == 0 && self.cold().journal.sql.is_empty() {
             return if writes {
                 self.publish_write(db, sql)
             } else {
@@ -609,7 +610,7 @@ impl Session {
             };
         }
         let exit_mode = self.execution_mode();
-        let pending = &mut self.journal;
+        let pending = &mut self.cold_mut().journal;
         if pending.sql.is_empty() {
             pending.db = db.to_owned();
         } else {
@@ -619,7 +620,7 @@ impl Session {
         exit_mode.reset_after_request(&mut pending.sql);
         pending.writes |= writes;
         if self.transaction.depth() == 0 {
-            let ready = std::mem::take(&mut self.journal);
+            let ready = std::mem::take(&mut self.cold_mut().journal);
             if ready.writes {
                 self.publish_write(&ready.db, &ready.sql)?;
             }

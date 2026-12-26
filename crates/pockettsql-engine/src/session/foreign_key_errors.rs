@@ -73,7 +73,7 @@ impl Session {
     /// SQLite does not name the foreign key that a statement breaks. Repeat the
     /// write with deferred checks, look for new orphans and undo it.
     pub(super) fn foreign_key_conflict(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
-        self.broken_reference(sql, params, &self.references(self.current_dml_target_oid).ok()?)
+        self.broken_reference(sql, params, &self.references(self.cold().current_dml_target_oid).ok()?)
     }
 
     fn broken_reference(&self, sql: &str, params: &[Value], references: &[Reference]) -> Option<SqlError> {
@@ -99,12 +99,12 @@ impl Session {
         self.conn.execute_batch("ROLLBACK TO __pql_references; RELEASE __pql_references")
             .and(self.conn.pragma_update(None, "defer_foreign_keys", false)).ok()?;
         let reference = &references[found.ok()??];
-        let stored = match self.current_dml_verb {
+        let stored = match self.cold().current_dml_verb {
             "DELETE" => false,
             "UPDATE" => reference.child.columns.iter().any(|c| sql.contains(&format!("{} =", sqlite_ident(c)))),
             _ => true,
         };
-        Some(reference.error(self.current_dml_verb, &self.current_db(), self.current_dml_target_oid, stored))
+        Some(reference.error(self.cold().current_dml_verb, &self.current_db(), self.cold().current_dml_target_oid, stored))
     }
 
     pub(super) fn has_foreign_key(&self, table: &TableMeta) -> Result<bool, SqlError> {
@@ -126,7 +126,7 @@ impl Session {
     /// look for a foreign key that a row before the failed one breaks. The
     /// references of the table to itself wait for all rows on the server too.
     pub(super) fn earlier_foreign_key(&self, sql: &str, params: &[Value]) -> Option<SqlError> {
-        let target = self.current_dml_target_oid?;
+        let target = self.cold().current_dml_target_oid?;
         let mut references = self.references(Some(target)).ok()?;
         references.retain(|r| r.child.oid == target && r.parent.oid != target);
         if references.is_empty() { return None }
@@ -183,10 +183,10 @@ impl Session {
         if open == 0 {
             return Ok(());
         }
-        let references = self.references(self.current_dml_target_oid).map_err(|e| self.map_sqlite_err(e))?;
+        let references = self.references(self.cold().current_dml_target_oid).map_err(|e| self.map_sqlite_err(e))?;
         for reference in &references {
             if reference.orphans(&self.conn).map_err(|e| self.map_sqlite_err(e))? > 0 {
-                return Err(reference.error(self.current_dml_verb, &self.current_db(), self.current_dml_target_oid, stored));
+                return Err(reference.error(self.cold().current_dml_verb, &self.current_db(), self.cold().current_dml_target_oid, stored));
             }
         }
         Err(SqlError::fk_violation("The statement conflicted with a FOREIGN KEY constraint."))

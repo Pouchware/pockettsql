@@ -478,7 +478,216 @@ pub struct ParallelGroupByPlan {
     pub ops: Box<[ParallelAggOp]>,
     pub has_group_by: bool,
     pub raw_int_scan: Option<ParallelRawIntScan>,
-    pub ro_conns: parking_lot::Mutex<Vec<rusqlite::Connection>>,
+}
+
+/// Shared compile-check known texts cache across all sessions of an `Engine`.
+#[derive(Default)]
+pub(crate) struct SharedKnownTexts {
+    pub epoch: u64,
+    pub keys: std::collections::HashSet<u64>,
+}
+
+struct PooledRoConn {
+    db_path: std::path::PathBuf,
+    conn: rusqlite::Connection,
+    has_extensions: bool,
+    last_used: Instant,
+}
+
+/// Bounded instance-level pool of read-only SQLite connections for parallel GROUP BY scans.
+/// Replaces per-plan `ParallelGroupByPlan::ro_conns` (which previously allocated 8 × 2 MiB
+/// connections *per distinct cached GROUP BY plan* and held them forever).
+pub(crate) struct ParallelRoConnPool {
+    entries: Mutex<Vec<PooledRoConn>>,
+}
+
+impl Default for ParallelRoConnPool {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ParallelRoConnPool {
+    const MAX_CONNS: usize = 8;
+    const IDLE_TTL: Duration = Duration::from_secs(30);
+
+    pub(crate) fn acquire(
+        &self,
+        db_path: &std::path::Path,
+        count: usize,
+        needs_extensions: bool,
+        runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    ) -> Option<Vec<(rusqlite::Connection, bool)>> {
+        let now = Instant::now();
+        let mut taken: Vec<(rusqlite::Connection, bool)> = Vec::with_capacity(count);
+        {
+            let mut pool = self.entries.lock();
+            // Evict expired idle connections first so unused RO handles release memory.
+            let mut idx = 0;
+            while idx < pool.len() {
+                if now.duration_since(pool[idx].last_used) >= Self::IDLE_TTL {
+                    let old = pool.swap_remove(idx);
+                    Self::release_conn_memory(&old.conn);
+                } else {
+                    idx += 1;
+                }
+            }
+            // Prefer exact `has_extensions` match for `db_path`, then any matching `db_path`.
+            let mut i = 0;
+            while i < pool.len() && taken.len() < count {
+                if pool[i].db_path == db_path && pool[i].has_extensions == needs_extensions {
+                    let e = pool.swap_remove(i);
+                    taken.push((e.conn, e.has_extensions));
+                } else {
+                    i += 1;
+                }
+            }
+            let mut i = 0;
+            while i < pool.len() && taken.len() < count {
+                if pool[i].db_path == db_path {
+                    let e = pool.swap_remove(i);
+                    taken.push((e.conn, e.has_extensions));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // Upgrade borrowed connections that lack extensions if this query needs them.
+        if needs_extensions {
+            for (conn, has_ext) in &mut taken {
+                if !*has_ext {
+                    if pockettsql_catalog::register_sqlite_extensions(conn, Arc::clone(runtime))
+                        .is_err()
+                    {
+                        self.release(db_path, taken);
+                        return None;
+                    }
+                    *has_ext = true;
+                }
+            }
+        }
+
+        while taken.len() < count {
+            let Ok(c) = rusqlite::Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                self.release(db_path, taken);
+                return None;
+            };
+            let _ = c.execute_batch(
+                "PRAGMA query_only = ON; PRAGMA mmap_size = 0; PRAGMA cache_size = -128; PRAGMA temp_store = MEMORY;",
+            );
+            if needs_extensions
+                && pockettsql_catalog::register_sqlite_extensions(&c, Arc::clone(runtime)).is_err()
+            {
+                self.release(db_path, taken);
+                return None;
+            }
+            taken.push((c, needs_extensions));
+        }
+
+        Some(taken)
+    }
+
+    pub(crate) fn release(
+        &self,
+        db_path: &std::path::Path,
+        conns: Vec<(rusqlite::Connection, bool)>,
+    ) {
+        let now = Instant::now();
+        let mut pool = self.entries.lock();
+        // Prune expired entries first.
+        let mut idx = 0;
+        while idx < pool.len() {
+            if now.duration_since(pool[idx].last_used) >= Self::IDLE_TTL {
+                let old = pool.swap_remove(idx);
+                Self::release_conn_memory(&old.conn);
+            } else {
+                idx += 1;
+            }
+        }
+        for (conn, has_extensions) in conns {
+            if pool.len() >= Self::MAX_CONNS {
+                // Evict oldest entry.
+                if let Some((oldest_idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    let old = pool.swap_remove(oldest_idx);
+                    Self::release_conn_memory(&old.conn);
+                }
+            }
+            pool.push(PooledRoConn {
+                db_path: db_path.to_path_buf(),
+                conn,
+                has_extensions,
+                last_used: now,
+            });
+        }
+    }
+
+    pub(crate) fn prune_idle(&self) {
+        let now = Instant::now();
+        let mut pool = self.entries.lock();
+        let mut idx = 0;
+        while idx < pool.len() {
+            if now.duration_since(pool[idx].last_used) >= Self::IDLE_TTL {
+                let old = pool.swap_remove(idx);
+                Self::release_conn_memory(&old.conn);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn release_conn_memory(conn: &rusqlite::Connection) {
+        conn.flush_prepared_statement_cache();
+        unsafe {
+            rusqlite::ffi::sqlite3_db_release_memory(conn.handle());
+        }
+    }
+}
+
+/// Immutable bundle of engine-wide shared caches and metrics so every `Session`
+/// carries a single `Arc<EngineShared>` (8 B) instead of 7 separate `Arc`s / maps.
+pub(crate) struct EngineShared {
+    pub metrics: Arc<EngineMetrics>,
+    pub parse_cache: ParseCache,
+    pub pdef_cache: Arc<SharedPdefCache>,
+    pub plan_cache: Arc<SharedPlanCache>,
+    pub write_plan_cache: Arc<SharedWritePlanCache>,
+    pub known_texts: RwLock<SharedKnownTexts>,
+    /// Scalar UDFs whose nested child UDF failed Froid inlining in this catalog
+    /// epoch `(parse_cache_epoch, (db_hash, object_id))`, shared across sessions.
+    pub froid_non_inlineable: RwLock<(u64, std::collections::HashSet<(u64, i64)>)>,
+    pub par_ro_pool: ParallelRoConnPool,
+}
+
+impl EngineShared {
+    pub(crate) fn new(
+        metrics: Arc<EngineMetrics>,
+        parse_cache: ParseCache,
+        pdef_cache: Arc<SharedPdefCache>,
+        plan_cache: Arc<SharedPlanCache>,
+        write_plan_cache: Arc<SharedWritePlanCache>,
+    ) -> Self {
+        Self {
+            metrics,
+            parse_cache,
+            pdef_cache,
+            plan_cache,
+            write_plan_cache,
+            known_texts: RwLock::new(SharedKnownTexts::default()),
+            froid_non_inlineable: RwLock::new((0, std::collections::HashSet::new())),
+            par_ro_pool: ParallelRoConnPool::default(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1021,11 +1230,7 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
 
 pub struct Engine {
     instance: Arc<Instance>,
-    metrics: Arc<EngineMetrics>,
-    parse_cache: ParseCache,
-    pdef_cache: Arc<SharedPdefCache>,
-    plan_cache: Arc<SharedPlanCache>,
-    write_plan_cache: Arc<SharedWritePlanCache>,
+    shared: Arc<EngineShared>,
     agent_last_runs: Mutex<HashMap<Vec<u8>, Instant>>,
 }
 
@@ -1049,13 +1254,16 @@ impl Engine {
         let _ = metrics
             .write_coordinator
             .set(Arc::clone(&instance.write_coordinator));
+        let shared = Arc::new(EngineShared::new(
+            metrics,
+            Arc::new(SharedParseCache::default()),
+            Arc::new(SharedPdefCache::default()),
+            Arc::new(SharedPlanCache::default()),
+            Arc::new(SharedWritePlanCache::default()),
+        ));
         Arc::new(Self {
             instance,
-            metrics,
-            parse_cache: Arc::new(SharedParseCache::default()),
-            pdef_cache: Arc::new(SharedPdefCache::default()),
-            plan_cache: Arc::new(SharedPlanCache::default()),
-            write_plan_cache: Arc::new(SharedWritePlanCache::default()),
+            shared,
             agent_last_runs: Mutex::new(HashMap::new()),
         })
     }
@@ -1065,22 +1273,23 @@ impl Engine {
     }
 
     pub fn metrics(&self) -> &Arc<EngineMetrics> {
-        &self.metrics
+        &self.shared.metrics
     }
 
     pub fn set_work_mem_bytes(&self, bytes: usize) {
-        self.metrics
+        self.shared
+            .metrics
             .work_mem_bytes
             .store(bytes.max(4096), Ordering::Relaxed);
     }
 
     pub fn work_mem_bytes(&self) -> usize {
-        self.metrics.work_mem_bytes.load(Ordering::Relaxed)
+        self.shared.metrics.work_mem_bytes.load(Ordering::Relaxed)
     }
 
     pub fn parse_batches_cached(&self, sql: &str) -> Result<Arc<Vec<Batch>>, SqlError> {
         if sql.len() <= 8192
-            && let Some(cached) = self.parse_cache.get(sql)
+            && let Some(cached) = self.shared.parse_cache.get(sql)
         {
             return Ok(cached.batches);
         }
@@ -1088,7 +1297,7 @@ impl Engine {
         let entry = build_parsed_batch_entry(parsed);
         let batches = Arc::clone(&entry.batches);
         if sql.len() <= 8192 {
-            self.parse_cache.insert(sql, entry);
+            self.shared.parse_cache.insert(sql, entry);
         }
         Ok(batches)
     }
@@ -1096,21 +1305,67 @@ impl Engine {
     /// Another session may hold the catalog while this one reads it.
     pub fn open_session(&self, db_name: &str, login_name: &str) -> Result<Session, SqlError> {
         let sid = self.instance.allocate_session_id();
-        pockettsql_catalog::schema::retry_locked(|| Session::new_with_shared(
-            Arc::clone(&self.instance),
-            sid,
-            db_name,
-            login_name,
-            Arc::clone(&self.metrics),
-            Arc::clone(&self.parse_cache),
-            Arc::clone(&self.pdef_cache),
-            Arc::clone(&self.plan_cache),
-            Arc::clone(&self.write_plan_cache),
-        ))
+        pockettsql_catalog::schema::retry_locked(|| {
+            Session::new_with_engine_shared(
+                Arc::clone(&self.instance),
+                sid,
+                db_name,
+                login_name,
+                Arc::clone(&self.shared),
+                false,
+            )
+        })
+    }
+
+    /// Heap-allocated variant of [`Engine::open_session`] used by TDS connection handlers so
+    /// `Session` is never placed by value inside async state machines.
+    pub fn open_session_boxed(
+        &self,
+        db_name: &str,
+        login_name: &str,
+    ) -> Result<Box<Session>, SqlError> {
+        self.open_session(db_name, login_name).map(Box::new)
     }
 
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {
         self.instance.verify_login(username, password)
+    }
+
+    /// Lightweight read-only probe used at startup so an idle server does not open a full
+    /// `msdb` connection (with 400 UDFs + system views) when no enabled SQL Agent jobs exist.
+    fn msdb_has_enabled_jobs_on_disk(&self) -> bool {
+        if !self.instance.is_directory_mode() {
+            return false;
+        }
+        let Some(msdb_path) = self.instance.parallel_read_db_path("msdb") else {
+            return false;
+        };
+        if !msdb_path.exists() {
+            return false;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &msdb_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return false;
+        };
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA mmap_size = 0; PRAGMA cache_size = -16;");
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dbo__sysjobs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table {
+            return false;
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dbo__sysjobs WHERE enabled = 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
     }
 
     pub fn run_due_agent_jobs(&self) -> Result<usize, SqlError> {
@@ -1205,33 +1460,49 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let eng = Arc::clone(self);
-        let handle = pockettsql_types::stack::spawn(move || {
-            let msdb_epoch = eng.instance.db_write_epoch_handle("msdb");
-            // An existing database can already contain scheduled jobs at startup.
-            let mut last_msdb_ep = None;
-            let mut has_active_jobs = false;
-            let mut last_retention = Instant::now();
-            while !stop_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
+        let handle = std::thread::Builder::new()
+            .name("pockettsql-agent".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let msdb_epoch = eng.instance.db_write_epoch_handle("msdb");
+                let initial_ep = msdb_epoch.load(Ordering::Acquire);
+                // Skip waking/opening full `msdb` (with 400 UDFs + views) on boot when no
+                // jobs exist. If `msdb` was already written before `spawn_agent_scheduler`
+                // (`initial_ep > 0`) or persisted jobs exist on disk, run immediately.
+                let has_boot_jobs = initial_ep > 0 || eng.msdb_has_enabled_jobs_on_disk();
+                let mut last_msdb_ep = if has_boot_jobs { None } else { Some(initial_ep) };
+                let mut has_active_jobs = false;
+                let mut last_catalog_ver = eng.instance.db_catalog_version();
+                let mut last_retention = Instant::now();
+                let mut last_ro_prune = Instant::now();
+                while !stop_flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last_ro_prune.elapsed() >= Duration::from_secs(10) {
+                        last_ro_prune = Instant::now();
+                        eng.shared.par_ro_pool.prune_idle();
+                    }
+                    let cur_ep = msdb_epoch.load(Ordering::Acquire);
+                    let cur_cat = eng.instance.db_catalog_version();
+                    let retention_due = last_retention.elapsed() >= Duration::from_secs(30)
+                        && (cur_cat != last_catalog_ver || has_active_jobs);
+                    // Avoid opening `msdb` + registering SQLite UDFs when idle and no
+                    // schedules exist; wake up immediately whenever `msdb` is written.
+                    if !has_active_jobs && Some(cur_ep) == last_msdb_ep && !retention_due {
+                        continue;
+                    }
+                    if retention_due {
+                        last_retention = Instant::now();
+                        last_catalog_ver = cur_cat;
+                    }
+                    if let Ok(ran) = eng.run_due_agent_jobs() {
+                        last_msdb_ep = Some(cur_ep);
+                        has_active_jobs |= ran > 0;
+                    }
                 }
-                let cur_ep = msdb_epoch.load(Ordering::Acquire);
-                let retention_due = last_retention.elapsed() >= Duration::from_secs(30);
-                // Avoid opening `msdb` + registering SQLite UDFs 4x/sec when idle and no
-                // schedules exist; wake up immediately whenever `msdb` is written or every 30s.
-                if !has_active_jobs && Some(cur_ep) == last_msdb_ep && !retention_due {
-                    continue;
-                }
-                if retention_due {
-                    last_retention = Instant::now();
-                }
-                if let Ok(ran) = eng.run_due_agent_jobs() {
-                    last_msdb_ep = Some(cur_ep);
-                    has_active_jobs |= ran > 0;
-                }
-            }
-        });
+            });
         AgentSchedulerGuard {
             stop,
             handle: handle.ok(),

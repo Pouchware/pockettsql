@@ -26,7 +26,7 @@ impl Session {
 
     fn require(&self, object_id: i64, permission: &str, columns: Columns<'_>) -> Result<(), SqlError> {
         check_columns(&self.conn, &self.current_db(), self.current_user_name(), object_id, permission, columns,
-            self.ownership_chain_schema.as_deref())
+            self.cold().ownership_chain_schema.as_deref())
     }
 
     /// Check everything that the statement reads. A write also reports the

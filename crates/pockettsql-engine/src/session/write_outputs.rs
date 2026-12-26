@@ -45,9 +45,9 @@ impl Session {
             Stmt::Merge(m) => (&m.output, None),
             _ => return Ok(error),
         };
-        if self.finds_bad_row || !fails_on_a_row(&error) || self.transaction.doomed() { return Ok(error) }
+        if self.cold().finds_bad_row || !fails_on_a_row(&error) || self.transaction.doomed() { return Ok(error) }
         let sends = sends_rows(output);
-        if sends && self.sent_rows.is_none() || !sends && !stops_at_constraint(&error) && !self.failed_at_start.get()
+        if sends && self.cold().sent_rows.is_none() || !sends && !stops_at_constraint(&error) && !self.failed_at_start.get()
             && match target {
                 Some(name) if name.parts.len() < 3 => match self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())? {
                     Some(table) => self.has_constraint(&table)?,
@@ -59,7 +59,7 @@ impl Session {
             let (_, first) = self.rows_until_error(stmt, None, &error)?;
             if let Some(first) = first { error = first }
         }
-        if let Some(set) = self.sent_rows.take().filter(|_| sends) {
+        if let Some(set) = self.cold_mut().sent_rows.take().filter(|_| sends) {
             outputs.push(ExecOutput::Unfinished(set));
         }
         Ok(error)
@@ -102,9 +102,9 @@ impl Session {
         let reference = |e: &SqlError| e.number == 547 && e.message.contains("FOREIGN KEY SAME TABLE");
         if rows == 1 && !sends { return Ok((1, None)) }
         let (mut first, mut sent) = (None, None);
-        let identity = (self.last_identity, self.scope_identity);
+        let identity = (self.cold().last_identity, self.cold().scope_identity);
         let starts = self.failed_at_start.get();
-        self.finds_bad_row = true;
+        self.cold_mut().finds_bad_row = true;
         let mut fails = |count: i64| -> Result<bool, SqlError> {
             let mut part = stmt.clone();
             if let Some(top) = top_of(&mut part) {
@@ -144,10 +144,13 @@ impl Session {
             }
             Ok(bad)
         })();
-        self.finds_bad_row = false;
+        self.cold_mut().finds_bad_row = false;
         self.failed_at_start.set(starts);
-        (self.last_identity, self.scope_identity) = identity;
-        self.sent_rows = sent.filter(|_| sends);
+        let (last_id, scope_id) = identity;
+        let c = self.cold_mut();
+        c.last_identity = last_id;
+        c.scope_identity = scope_id;
+        self.cold_mut().sent_rows = sent.filter(|_| sends);
         let count = found?;
         Ok((count.max(1), first.filter(|e| count > 0 && if moves_keys { e.number == 547 } else { fails_on_a_row(e) })))
     }
@@ -207,7 +210,7 @@ impl Session {
             let start = outputs.len();
             if let Err(error) = s.exec_stmt_inner(&stmt, outputs) {
                 // The first list is not for the client.
-                if let Some(set) = &mut s.sent_rows && let Some(at) = set.columns.iter().position(|c| c.name == BETWEEN) {
+                if let Some(set) = &mut s.cold_mut().sent_rows && let Some(at) = set.columns.iter().position(|c| c.name == BETWEEN) {
                     set.columns.drain(..=at);
                     set.rows.iter_mut().for_each(|row| drop(row.drain(..=at)));
                 }
@@ -245,9 +248,9 @@ impl Session {
         }
         self.with_write_scope(true, outputs, |s, outputs| {
             let mut inner = Vec::new();
-            let outer = std::mem::replace(&mut s.nested_write, true);
+            let outer = std::mem::replace(&mut s.cold_mut().nested_write, true);
             let result = s.exec_stmt_inner(&written.stmt, &mut inner);
-            s.nested_write = outer;
+            s.cold_mut().nested_write = outer;
             let mut rows = None;
             for out in inner {
                 match out {

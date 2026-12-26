@@ -583,8 +583,8 @@ impl Session {
         } else {
             Vec::new()
         };
-        self.app_role_cookie = Some((rolename.clone(), cookie_bytes.clone()));
-        self.user_stack.push(rolename);
+        self.cold_mut().app_role_cookie = Some((rolename.clone(), cookie_bytes.clone()));
+        self.cold_mut().user_stack.push(rolename);
         self.sync_runtime_user();
 
         if f_create_cookie {
@@ -606,7 +606,7 @@ impl Session {
             SqlValue::Binary(b) => b.clone(),
             other => other.to_display_string().into_bytes(),
         });
-        let Some((role_name, expected)) = self.app_role_cookie.as_ref() else {
+        let Some((role_name, expected)) = self.cold().app_role_cookie.as_ref() else {
             return Err(SqlError::new(
                 15423,
                 16,
@@ -623,13 +623,14 @@ impl Session {
             ));
         }
         if let Some(pos) = self
+            .cold()
             .user_stack
             .iter()
             .rposition(|u| u.same_name(role_name))
         {
-            self.user_stack.remove(pos);
+            self.cold_mut().user_stack.remove(pos);
         }
-        self.app_role_cookie = None;
+        self.cold_mut().app_role_cookie = None;
         self.sync_runtime_user();
         Ok(())
     }

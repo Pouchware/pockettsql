@@ -13,7 +13,7 @@ pub(super) fn is_global(name: &str) -> bool {
 impl Session {
     /// A temporary table that lives in this session.
     pub(super) fn is_own_temp(&self, name: &str) -> bool {
-        name.starts_with('#') && (!is_global(name) || self.temp_tables.contains_key(&name.name_key()))
+        name.starts_with('#') && (!is_global(name) || self.cold().temp_tables.contains_key(&name.name_key()))
     }
 
     pub(super) fn tempdb(&self) -> Result<Connection, SqlError> {
@@ -35,7 +35,7 @@ impl Session {
 
     /// A table that this transaction has dropped or moved.
     pub(super) fn is_dropped_global(&self, name: &str) -> bool {
-        self.drops_globals && self.dropped_globals().iter().any(|dropped| dropped.same_name(name))
+        self.cold().drops_globals && self.dropped_globals().iter().any(|dropped| dropped.same_name(name))
     }
 
     /// A rollback removes the names together with the storage.
@@ -48,7 +48,7 @@ impl Session {
         self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS __pql_dropped_globals(name TEXT PRIMARY KEY)")
             .and_then(|()| self.conn.execute("INSERT OR IGNORE INTO temp.__pql_dropped_globals VALUES(?1)", [name]))
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.drops_globals = true;
+        self.cold_mut().drops_globals = true;
         Ok(())
     }
 
@@ -96,7 +96,7 @@ impl Session {
         for index in indexes {
             let Some(Stmt::CreateIndex(index)) = parsed(&index)? else { continue };
             execute_create_index_on_meta(&self.conn, &own, &index, false)?;
-            if let Some(known) = self.temp_definitions.get_mut(&own.physical_name) {
+            if let Some(known) = self.cold_mut().temp_definitions.get_mut(&own.physical_name) {
                 known.indexes.push(index);
             }
         }
@@ -220,12 +220,12 @@ impl Session {
 
     /// Give the tables of a committed transaction to all sessions.
     pub(super) fn publish_globals(&mut self) -> Result<(), SqlError> {
-        let own: Vec<TableMeta> = self.temp_tables.iter().filter(|(name, _)| is_global(name)).map(|(_, table)| table.clone()).collect();
-        if own.is_empty() && !self.drops_globals {
+        let own: Vec<TableMeta> = self.cold().temp_tables.iter().filter(|(name, _)| is_global(name)).map(|(_, table)| table.clone()).collect();
+        if own.is_empty() && !self.cold().drops_globals {
             return Ok(());
         }
         self.release_read_snapshot();
-        let dropped = if std::mem::take(&mut self.drops_globals) { self.dropped_globals() } else { Vec::new() };
+        let dropped = if std::mem::take(&mut self.cold_mut().drops_globals) { self.dropped_globals() } else { Vec::new() };
         self.conn.execute_batch("DROP TABLE IF EXISTS temp.__pql_dropped_globals").map_err(|e| self.map_sqlite_err(e))?;
         let mut waiting = Vec::with_capacity(own.len());
         for table in own {

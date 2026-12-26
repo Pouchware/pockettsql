@@ -1065,13 +1065,13 @@ impl Session {
 
     /// The columns of a query whose function has failed.
     pub(super) fn columns_without_functions(&mut self, sel: &SelectStmt) -> Option<Vec<ColumnMeta>> {
-        let before = std::mem::replace(&mut self.skips_functions, true);
+        let before = std::mem::replace(&mut self.cold_mut().skips_functions, true);
         let columns = self.materialize_mstvfs_in_select(sel).and_then(|(rewritten, temps)| {
             let bound = bind_select(rewritten.as_ref().unwrap_or(sel), &self.conn, self);
             self.drop_mstvf_temps(&temps);
             bound
         }).map(|bound| bound.columns).ok();
-        self.skips_functions = before;
+        self.cold_mut().skips_functions = before;
         columns.filter(|_| sel.for_json.is_none() && sel.for_xml.is_none())
     }
 
@@ -1264,8 +1264,8 @@ impl Session {
                         encrypted_with: None,
                     })
                     .collect();
-                self.temp_counter += 1;
-                let tmp_name = format!("#__linked_{}", self.temp_counter);
+                self.cold_mut().temp_counter += 1;
+                let tmp_name = format!("#__linked_{}", self.cold().temp_counter);
                 self.create_temp_snapshot(&tmp_name, &col_defs)?;
                 let col_names: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
                 let meta = self.resolve_user_table(&ObjectName::single(&tmp_name))?;
@@ -1352,8 +1352,8 @@ impl Session {
                             encrypted_with: None,
                         })
                         .collect();
-                    self.temp_counter += 1;
-                    let tmp_name = format!("#__openquery_{}", self.temp_counter);
+                    self.cold_mut().temp_counter += 1;
+                    let tmp_name = format!("#__openquery_{}", self.cold().temp_counter);
                     let meta = self.create_temp_snapshot(&tmp_name, &col_defs)?;
                     let cnames: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
                     if !rs.rows.is_empty() {
@@ -1438,8 +1438,8 @@ impl Session {
                         masking_function: None,
                         encrypted_with: None,
                     };
-                    self.temp_counter += 1;
-                    let tmp_name = format!("#__openrowset_{}", self.temp_counter);
+                    self.cold_mut().temp_counter += 1;
+                    let tmp_name = format!("#__openrowset_{}", self.cold().temp_counter);
                     let meta = self.create_temp_table(&tmp_name, &[cdef], &[], false)?;
                     self.insert_rows_into_physical(
                         &meta.physical_name,
@@ -1470,7 +1470,7 @@ impl Session {
                 let Some(m) = m_opt else {
                     return Ok((tf.clone(), false));
                 };
-                if self.nestlevel >= 32 {
+                if self.cold().nestlevel >= 32 {
                     return Err(SqlError::new(
                         217,
                         16,
@@ -1504,6 +1504,7 @@ impl Session {
                 }
 
                 let at_keys: Vec<String> = self
+                    .cold()
                     .temp_tables
                     .keys()
                     .filter(|k| k.starts_with('@'))
@@ -1511,7 +1512,7 @@ impl Session {
                     .collect();
                 let mut saved_at = HashMap::new();
                 for k in at_keys {
-                    if let Some(tm) = self.temp_tables.remove(&k) {
+                    if let Some(tm) = self.cold_mut().temp_tables.remove(&k) {
                         saved_at.insert(k, tm);
                     }
                 }
@@ -1520,15 +1521,15 @@ impl Session {
                 let (mut columns, mut constraints) = (columns.clone(), constraints.clone());
                 super::function_tables::name_constraints(tbl, &mut columns, &mut constraints, &self.conn);
                 self.create_temp_table(&ret_key, &columns, &constraints, false)?;
-                std::mem::swap(&mut self.vars, &mut tf_vars);
+                std::mem::swap(&mut self.cold_mut().vars, &mut tf_vars);
                 self.hoist_declares(body);
-                self.nestlevel += 1;
-                self.function_depth += 1;
+                self.cold_mut().nestlevel += 1;
+                self.cold_mut().function_depth += 1;
                 let mut discard = Vec::new();
-                let schema = self.module_schema.replace(m.schema_name.as_str().into());
-                let prev_chain = self.ownership_chain_schema.replace(m.schema_name.clone());
+                let schema = self.cold_mut().module_schema.replace(m.schema_name.as_str().into());
+                let prev_chain = self.cold_mut().ownership_chain_schema.replace(m.schema_name.clone());
                 let cursors = self.enter_cursor_scope(HashMap::new());
-                let body_res = if self.skips_functions {
+                let body_res = if self.cold().skips_functions {
                     Ok(FlowSignal::None)
                 } else {
                     self.enter_module_users(m.object_id, cf.execute_as.as_ref()).and_then(|users| {
@@ -1538,16 +1539,16 @@ impl Session {
                     })
                 };
                 self.leave_cursor_scope(cursors, &[]);
-                self.ownership_chain_schema = prev_chain;
-                self.module_schema = schema;
-                self.function_depth -= 1;
-                self.nestlevel -= 1;
-                std::mem::swap(&mut self.vars, &mut tf_vars);
+                self.cold_mut().ownership_chain_schema = prev_chain;
+                self.cold_mut().module_schema = schema;
+                self.cold_mut().function_depth -= 1;
+                self.cold_mut().nestlevel -= 1;
+                std::mem::swap(&mut self.cold_mut().vars, &mut tf_vars);
 
-                let ret_meta = self.temp_tables.remove(&ret_key);
+                let ret_meta = self.cold_mut().temp_tables.remove(&ret_key);
                 self.cleanup_table_vars();
                 for (k, tm) in saved_at {
-                    self.temp_tables.insert(k, tm);
+                    self.cold_mut().temp_tables.insert(k, tm);
                 }
 
                 match body_res {
@@ -1582,11 +1583,11 @@ impl Session {
                     }
                 }
 
-                self.temp_counter += 1;
-                let tmp_name = format!("#__mstvf_{}", self.temp_counter);
+                self.cold_mut().temp_counter += 1;
+                let tmp_name = format!("#__mstvf_{}", self.cold().temp_counter);
                 if let Some(mut rm) = ret_meta {
                     rm.table_name = tmp_name.clone();
-                    self.temp_tables.insert(tmp_name.name_key(), rm);
+                    self.cold_mut().temp_tables.insert(tmp_name.name_key(), rm);
                     temps.push(tmp_name.clone());
                 }
                 Ok((

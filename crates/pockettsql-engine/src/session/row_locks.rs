@@ -106,10 +106,10 @@ impl Session {
     pub(super) fn with_statement_locks<T>(
         &mut self, stmt: &Stmt, run: impl FnOnce(&mut Self) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
-        let outer = std::mem::take(&mut self.statement_locks);
+        let outer = std::mem::take(&mut self.cold_mut().statement_locks);
         let skipped = std::mem::take(&mut self.runtime.write().skipped_rows);
         let result = self.lock_statement(stmt).and_then(|()| run(self));
-        let locked = std::mem::replace(&mut self.statement_locks, outer);
+        let locked = std::mem::replace(&mut self.cold_mut().statement_locks, outer);
         self.runtime.write().skipped_rows = skipped;
         if locked && self.transaction.depth() == 0 {
             self.instance.lock_manager.release_all(self.session_id);
@@ -150,7 +150,7 @@ impl Session {
             let wait = wait.map_or_else(|| s.lock_wait(), LockWait::from).giving_way(gives_way);
             s.instance.lock_manager.hold(s.session_id, key.clone(), mode, wait)
         })?;
-        self.statement_locks = true;
+        self.cold_mut().statement_locks = true;
         Ok(waited)
     }
 
@@ -179,7 +179,9 @@ impl Session {
         match wait(self, reserved || self.runs_again()) {
             Err(error) if reserved && error.number == 1205 => {
                 self.instance.lock_manager.release(self.session_id, &writer);
-                self.tx_resources.queued_as_writer = false;
+            if let Some(r) = self.tx_resources.as_deref_mut() {
+                r.queued_as_writer = false;
+            }
                 wait(self, false).map(|_| true)
             }
             result => result,
@@ -193,7 +195,7 @@ impl Session {
 
     /// Whether a statement can release its locks and start again.
     pub(super) fn runs_again(&self) -> bool {
-        self.transaction.depth() == 0 && self.trigger_depth == 0 && self.open_boundaries == 0
+        self.transaction.depth() == 0 && self.cold().trigger_depth == 0 && self.cold().open_boundaries == 0
     }
 
     /// Wait to be the only writer. The lock manager then sees who waits for
@@ -201,7 +203,7 @@ impl Session {
     pub(super) fn take_writer(&mut self) -> Result<(), SqlError> {
         let wait = LockWait::interruptible(self.storage_limit().as_millis() as i64, &self.cancel_flag).giving_way(self.runs_again());
         self.instance.lock_manager.hold(self.session_id, LockKey::writer(&self.current_db_cached), LockMode::Exclusive, wait)?;
-        self.statement_locks = true;
+        self.cold_mut().statement_locks = true;
         Ok(())
     }
 
@@ -209,12 +211,12 @@ impl Session {
     /// rows. It waits while the others make progress. A transaction that stays
     /// open can be independent, and then this one goes on without its turn.
     fn queue_as_writer(&mut self) -> Result<(), SqlError> {
-        if self.transaction.depth() == 0 || self.tx_resources.queued_as_writer
+        if self.transaction.depth() == 0 || self.tx_res().is_some_and(|r| r.queued_as_writer)
             || !self.instance.lock_manager.others_have_locks(self.session_id)
         {
             return Ok(());
         }
-        self.tx_resources.queued_as_writer = true;
+        self.tx_res_mut().queued_as_writer = true;
         let locks = &self.instance.lock_manager;
         let writer = LockKey::writer(&self.current_db_cached);
         let limit = self.storage_limit();
@@ -650,16 +652,16 @@ impl Session {
             None => vec![(table.object_id, "__table__".to_owned())],
         };
         if self.isolation_level == IsolationLevel::Snapshot
-            && let Some(version) = &self.tx_resources.snapshot_ver
+            && let Some(version) = self.tx_res().and_then(|r| r.snapshot_ver.as_ref())
         {
             for (oid, row) in &rows {
                 self.instance.snapshot_manager.check_write_conflict(&self.current_db_cached, *oid, row, version, &table.table_name)?;
             }
         }
         if self.transaction.depth() > 0 {
-            self.tx_resources.touched_rows.extend(rows);
+            self.tx_res_mut().touched_rows.extend(rows);
         } else {
-            self.statement_rows = rows;
+            self.cold_mut().statement_rows = rows;
         }
         Ok(())
     }

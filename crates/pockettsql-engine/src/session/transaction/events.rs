@@ -29,27 +29,37 @@ impl Session {
         header: Option<([u8; 8], u32)>,
         execute: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let previous = self.pending_mars_transaction;
-        self.pending_mars_transaction =
+        let previous = self.cold().pending_mars_transaction;
+        self.cold_mut().pending_mars_transaction =
             header.and_then(|(id, count)| (count > 1 && id != [0; 8]).then_some(id));
         let result = execute(self);
-        self.pending_mars_transaction = previous;
+        self.cold_mut().pending_mars_transaction = previous;
         result
     }
 
     pub fn observe_transactions(&mut self) {
-        self.transaction_trace = Some(Trace {
+        self.cold_mut().transaction_trace = Some(Trace {
             initially_active: self.transaction.depth() != 0,
             ..Trace::default()
         });
     }
 
     pub fn take_transaction_trace(&mut self) -> Trace {
-        Trace { collation: Some(self.database_collation()), database: self.current_db_cached.clone(), ..self.transaction_trace.take().unwrap_or_default() }
+        Trace {
+            collation: Some(self.database_collation()),
+            database: self.current_db_cached.to_string(),
+            ..self
+                .cold
+                .as_deref_mut()
+                .and_then(|c| c.transaction_trace.take())
+                .unwrap_or_default()
+        }
     }
 
     pub(in crate::session) fn record_transaction(&mut self, change: Change) {
-        if let Some(trace) = &mut self.transaction_trace {
+        if let Some(c) = self.cold.as_deref_mut()
+            && let Some(trace) = &mut c.transaction_trace
+        {
             let descriptor = self.runtime.read().current_tx_id.to_le_bytes();
             trace.events.push((trace.position, change, descriptor));
         }
@@ -71,7 +81,7 @@ impl Session {
             Some(super::ExecOutput::Error(error)) if error.is_attention() => Some(error),
             _ => None,
         };
-        if let Some(trace) = &mut self.transaction_trace {
+        if let Some(trace) = &mut self.cold_mut().transaction_trace {
             trace.position = position;
         }
         self.rollback_tx(None)?;

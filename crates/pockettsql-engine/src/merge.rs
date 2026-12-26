@@ -175,7 +175,7 @@ impl<'a> Target<'a> {
     fn projection(&self, sess: &Session) -> Result<String, SqlError> {
         let alias = sqlite_ident(self.alias);
         let mut list = vec![format!("{alias}.{}", self.table.storage_rowid()?)];
-        list.extend(sess.merge_images.iter().map(|c| if c == "NULL" { c.clone() } else { format!("{alias}.{c}") }));
+        list.extend(sess.cold().merge_images.iter().map(|c| if c == "NULL" { c.clone() } else { format!("{alias}.{c}") }));
         if let Some(capture) = &self.capture {
             list.extend((0..self.computed.len()).map(|i| format!("{capture}.c{i}")));
         }
@@ -289,9 +289,9 @@ pub fn execute_merge(
     let source = read_source(sess, m)?;
     let target = Target::new(sess, tgt_meta, &tgt_alias, planned)?;
     let images = sess.image_columns(tgt_meta, m, "")?;
-    let outer = std::mem::replace(&mut sess.merge_images, images);
+    let outer = std::mem::replace(&mut sess.cold_mut().merge_images, images);
     let result = execute_merge_inner(sess, m, &target, &source, outputs);
-    sess.merge_images = outer;
+    sess.cold_mut().merge_images = outer;
     result?;
     target.drop_capture(sess)
 }
@@ -1013,7 +1013,7 @@ fn apply_merge_update(
     // Read back updated row (captures ROWVERSION / triggers too)
     let read_sql = format!(
         "SELECT {key}, {} FROM {} WHERE {key} = ?1",
-        sess.merge_images.join(", "),
+        sess.cold().merge_images.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;
@@ -1130,7 +1130,7 @@ fn apply_merge_insert(
 
     let read_sql = format!(
         "SELECT {key}, {} FROM {} WHERE {key} = ?1",
-        sess.merge_images.join(", "),
+        sess.cold().merge_images.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;

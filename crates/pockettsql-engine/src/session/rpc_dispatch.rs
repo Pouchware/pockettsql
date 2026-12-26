@@ -41,7 +41,7 @@ impl Session {
     // Compare database identity, not its schema version. DDL invalidates
     // plans, while USE only makes a handle temporarily ineligible.
     pub(super) fn prepared_sql(&self, handle: i32) -> Result<(&str, &str), SqlError> {
-        let statement = self.prepared.get(&handle).ok_or_else(|| missing_handle(handle, 4))?;
+        let statement = self.cold().prepared.get(&handle).ok_or_else(|| missing_handle(handle, 4))?;
         if !Arc::ptr_eq(&statement.database, &self.db_schema_ver)
             || self.ansi_nulls != statement.ansi_nulls
             || self.quoted_identifier != statement.quoted_identifier
@@ -117,7 +117,7 @@ impl Session {
         out_vec: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let started = std::time::Instant::now();
-        self.metrics.inc_queries_for_session(self.session_id);
+        self.shared.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
         let name_upper = match call.proc_id {
             Some(1) => "SP_CURSOR".to_string(),
@@ -211,7 +211,7 @@ impl Session {
                 "SP_PREPEXEC" | "DBO.SP_PREPEXEC" => {
                     // A given handle is one to replace.
                     if call.proc_id.is_none() && let Ok(handle) = prepared_handle(&call.params)
-                        && handle > 0 && !self.prepared.contains_key(&handle)
+                        && handle > 0 && !self.cold().prepared.contains_key(&handle)
                     {
                         return Err(missing_handle(handle, 6));
                     }
@@ -282,7 +282,7 @@ impl Session {
                     let returned = match result {
                         Ok(code) => code,
                         // The procedure goes on after the error and returns.
-                        Err(error) if error.number != 201 && self.try_depth == 0 && !self.xact_abort => {
+                        Err(error) if error.number != 201 && self.cold().try_depth == 0 && !self.xact_abort => {
                             outputs.push(ExecOutput::Error(error));
                             -999
                         }
@@ -950,7 +950,7 @@ impl Session {
                                 self.current_user_name(),
                                 m.object_id,
                                 "EXECUTE",
-                                self.ownership_chain_schema.as_deref(),
+                                self.cold().ownership_chain_schema.as_deref(),
                             )
                             .map_err(|error| error.in_module(Some(call.proc_name.as_str().into())))?;
                         }
@@ -980,7 +980,7 @@ impl Session {
                                 self.current_user_name(),
                                 fn_mod.object_id,
                                 "EXECUTE",
-                                self.ownership_chain_schema.as_deref(),
+                                self.cold().ownership_chain_schema.as_deref(),
                             )?;
                         }
                         if self.has_staged_ops() {
@@ -1010,6 +1010,7 @@ impl Session {
         })();
         let elapsed_us = started.elapsed().as_micros() as u64;
         if self
+            .shared
             .metrics
             .record_query_duration_for_session(self.session_id, elapsed_us)
         {
@@ -1032,7 +1033,7 @@ impl Session {
             out_vec.extend(outputs);
         }
         if let Err(e) = rpc_res {
-            self.metrics.record_error(e.number);
+            self.shared.metrics.record_error(e.number);
             return Err(e);
         }
         Ok(())
@@ -1041,7 +1042,7 @@ impl Session {
 
     /// The procedure that `EXEC @name` runs.
     fn named_procedure(&self, variable: &str) -> Result<ObjectName, SqlError> {
-        let (sql_type, value) = self.vars.get(&variable.name_key())
+        let (sql_type, value) = self.cold().vars.get(&variable.name_key())
             .ok_or_else(|| SqlError::undeclared_variable(variable))?;
         if !matches!(sql_type, SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)) {
             return Err(ends_batch(SqlError::new(8199, 16, 1,
@@ -1087,11 +1088,11 @@ impl Session {
         }
         if let Some(user) = &exec_stmt.as_user {
             // The user lasts as long as the batch, also when it fails.
-            let depth = self.user_stack.len();
+            let depth = self.cold().user_stack.len();
             self.exec_stmt(&Stmt::ExecuteAsUser(user.clone()), &mut Vec::new())?;
             let batch = ExecStmt { as_user: None, ..exec_stmt.clone() };
             let result = self.run_exec_stmt(&batch, outputs);
-            self.user_stack.truncate(depth);
+            self.cold_mut().user_stack.truncate(depth);
             self.sync_runtime_user();
             return result;
         }
@@ -1166,7 +1167,7 @@ impl Session {
             return Ok(());
         }
         if let Some(rv) = &exec_stmt.return_var
-            && !self.vars.contains_key(&rv.name_key())
+            && !self.cold().vars.contains_key(&rv.name_key())
         {
             return Err(SqlError::undeclared_variable(rv));
         }
@@ -1177,7 +1178,7 @@ impl Session {
         for (idx, arg) in exec_stmt.args.iter().enumerate() {
             if let Expr::Var(v) = &arg.value {
                 let vkey = v.name_key();
-                if self.cursor_vars.contains_key(&vkey) {
+                if self.cold().cursor_vars.contains_key(&vkey) {
                     cursor_arguments.push((idx, vkey.clone()));
                     if arg.is_output {
                         cursor_out_targets.push((
@@ -1195,7 +1196,7 @@ impl Session {
                     continue;
                 }
                 let tv_key = format!("@{vkey}");
-                if let Some(tm) = self.temp_tables.get(&tv_key).cloned() {
+                if let Some(tm) = self.cold().temp_tables.get(&tv_key).cloned() {
                     let rows = self.read_all_table_rows(&tm)?;
                     let cols = tm
                         .columns
@@ -1234,7 +1235,7 @@ impl Session {
                     caller_var_refs.push((idx, v.clone()));
                 }
             let sql_type = match value {
-                Expr::Var(name) => self.vars.get(&name.name_key()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
+                Expr::Var(name) => self.cold().vars.get(&name.name_key()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
                 _ => argument_type(value).unwrap_or_else(|| val.default_type()),
             };
             rpc_params.push(RpcParam::simple(
@@ -1255,7 +1256,7 @@ impl Session {
         } else {
             0
         };
-        if levels > 0 && self.nestlevel + levels > 32 {
+        if levels > 0 && self.cold().nestlevel + levels > 32 {
             return Err(SqlError::new(217, 16, 1,
                 "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32)."))
                 .map_err(|e: SqlError| if levels == 2 { e.with_line(1).in_module(Some("sp_executesql".into())) } else { e });
@@ -1266,15 +1267,15 @@ impl Session {
             self.require_cross_db_access(&other)?;
             self.switch_database_internal(&other)?;
         }
-        self.cursor_output_handoff.clear();
+        self.cold_mut().cursor_output_handoff.clear();
         let mut rpc_outputs = Vec::new();
         // EXEC accumulates results in a child vector before appending them
         // to its caller. Keep lifecycle events relative to the outer stream.
-        let parent_base = self.transaction_trace.as_mut().map(|trace| {
+        let parent_base = self.cold_mut().transaction_trace.as_mut().map(|trace| {
             std::mem::replace(&mut trace.base, trace.position)
         });
-        self.cursor_arguments = if levels == 2 { cursor_arguments } else { Vec::new() };
-        self.nestlevel += levels;
+        self.cold_mut().cursor_arguments = if levels == 2 { cursor_arguments } else { Vec::new() };
+        self.cold_mut().nestlevel += levels;
         let rpc_res = if exec_stmt.dynamic {
             self.enter_module_users(0, None).and_then(|users| {
                 let res = self.execute_rpc_into(
@@ -1298,18 +1299,18 @@ impl Session {
                 &mut rpc_outputs,
             )
         };
-        self.nestlevel -= levels;
+        self.cold_mut().nestlevel -= levels;
         let returned = if self.current_db() != database {
             self.switch_database_internal(&database)
         } else {
             Ok(())
         };
-        if let (Some(trace), Some(base)) = (&mut self.transaction_trace, parent_base) {
+        if let (Some(trace), Some(base)) = (&mut self.cold_mut().transaction_trace, parent_base) {
             trace.base = base;
             trace.position = base + outputs.len() + rpc_outputs.len();
         }
         returned?;
-        let handoff = std::mem::take(&mut self.cursor_output_handoff);
+        let handoff = std::mem::take(&mut self.cold_mut().cursor_output_handoff);
         if !handoff.is_empty() && !cursor_out_targets.is_empty() {
             let mut pos_cur_idx = 0usize;
             for (param_key, cur_state) in handoff {
@@ -1330,7 +1331,7 @@ impl Session {
                         res
                     });
                 if let Some(vk) = target_vkey {
-                    self.cursor_vars.insert(vk, Some(cur_state));
+                    self.cold_mut().cursor_vars.insert(vk, Some(cur_state));
                 }
             }
             self.sync_cursor_status();
@@ -1365,7 +1366,7 @@ impl Session {
                 result
             };
             if let Some((_, source, value)) = slot
-                && let Some((target, current)) = self.vars.get_mut(&caller.name_key())
+                && let Some((target, current)) = self.cold_mut().vars.get_mut(&caller.name_key())
             {
                 *current = super::rpc_arguments::convert_parameter(value.clone(), source, target, 2)
                     // The procedure has run, so the error ends the batch and its transaction.
@@ -1376,7 +1377,7 @@ impl Session {
         // value unchanged. Never store the source in a differently typed slot.
         let assign_return = |session: &mut Self, status: Option<SqlValue>| -> Result<(), SqlError> {
             if let Some(rv) = &exec_stmt.return_var {
-                let (ty, current) = session.vars.get_mut(&rv.name_key())
+                let (ty, current) = session.cold_mut().vars.get_mut(&rv.name_key())
                     .ok_or_else(|| SqlError::undeclared_variable(rv))?;
                 match coerce_value(status.or(return_val).unwrap_or(SqlValue::Int(0)), ty) {
                     Ok(value) => *current = value,
@@ -1459,7 +1460,7 @@ impl Session {
             let result = self.with_replica_boundary(|session| {
                 let outcome = session.run_parsed_rpc(params, outputs, stmt_sql, &parsed);
                 match outcome {
-                    Err(error) if !session.approved_prefix => Err(error),
+                    Err(error) if !session.cold().approved_prefix => Err(error),
                     _ => Ok(outcome),
                 }
             });
@@ -1482,7 +1483,7 @@ impl Session {
 
     fn run_parsed_rpc(&mut self, params: &[RpcParam], outputs: &mut Vec<ExecOutput>, stmt_sql: String, parsed: &ParsedBatchEntry) -> Result<(), SqlError> {
         let start = outputs.len();
-        let cursor_arguments = std::mem::take(&mut self.cursor_arguments);
+        let cursor_arguments = std::mem::take(&mut self.cold_mut().cursor_arguments);
         let batches = &parsed.batches;
         let has_write = parsed.has_write;
         if has_write
@@ -1519,7 +1520,7 @@ impl Session {
         if !pdef_trimmed.is_empty() || !arguments.is_empty() && !stmt_sql.trim().is_empty() {
             use crate::engine::BoundSignature;
             let key = self.signature_key(None, &stmt_sql, pdef_trimmed);
-            let (decls, cached) = match self.pdef_cache.signature(&key) {
+            let (decls, cached) = match self.shared.pdef_cache.signature(&key) {
                 Some(BoundSignature::Dynamic(decls)) => (decls, true),
                 _ if pdef_trimmed.is_empty() => (Arc::default(), false),
                 _ => (self.parse_pdef_shared(pdef_trimmed)?, false),
@@ -1538,7 +1539,7 @@ impl Session {
                     let given = bindings.position(i).and_then(|pos| cursor_arguments.iter().find(|(at, _)| *at == pos + 2));
                     if let Some((at, variable)) = given {
                         let is_output = params[*at].is_output;
-                        if is_output && matches!(self.cursor_vars.get(variable), Some(Some(_))) {
+                        if is_output && matches!(self.cold().cursor_vars.get(variable), Some(Some(_))) {
                             return Err(SqlError::new(16951, 16, 1, format!(
                                 "The variable '@{variable}' cannot be used as a parameter because a CURSOR OUTPUT parameter must not have a cursor allocated to it before execution of the procedure.")));
                         }
@@ -1602,7 +1603,7 @@ impl Session {
                 );
             }
             if !cached && !self.transaction.schema_changed() {
-                self.pdef_cache.publish_signature(key, BoundSignature::Dynamic(decls));
+                self.shared.pdef_cache.publish_signature(key, BoundSignature::Dynamic(decls));
             }
         }
 
@@ -1618,16 +1619,16 @@ impl Session {
             std::borrow::Cow::Owned(format!("{}\n{replay_sql}", decl_inits.join("\n")))
         } else { replay_sql };
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
-        let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let saved_vars = std::mem::replace(&mut self.cold_mut().vars, child_vars);
         let own_cursors = cursor_params.iter().map(|(name, variable, is_output)| {
-            let cursor = if *is_output { None } else { self.cursor_vars.get_mut(variable).and_then(Option::take) };
+            let cursor = if *is_output { None } else { self.cold_mut().cursor_vars.get_mut(variable).and_then(Option::take) };
             (name.clone(), cursor)
         }).collect();
         let cursors = self.enter_cursor_scope(own_cursors);
-        let caller = self.module_name.take();
-        let module_schema = self.module_schema.take();
-        let saved_scope_id = self.scope_identity.take();
-        let saved_chain = self.ownership_chain_schema.take();
+        let caller = self.cold_mut().module_name.take();
+        let module_schema = self.cold_mut().module_schema.take();
+        let saved_scope_id = self.cold_mut().scope_identity.take();
+        let saved_chain = self.cold_mut().ownership_chain_schema.take();
         let entry_trancount = self.transaction.depth();
         let mut progress = 0;
         let parent_batch = self.in_execute_batch;
@@ -1636,14 +1637,16 @@ impl Session {
         // USE lasts until the end of the batch that has it. The client does
         // not see the change.
         let database = self.current_db();
-        let nested = std::mem::replace(&mut self.quiet_database_change, true);
+        let nested = std::mem::replace(&mut self.cold_mut().quiet_database_change, true);
         let last_res = self.with_module_options(|session| {
             for (name, table_type, argument) in table_params {
                 session.bind_table_parameter(&name, &table_type, argument)?;
             }
             let mut last_res = Ok(FlowSignal::None);
             for b in batches.iter() {
-                session.scope_identity = None;
+                if let Some(c) = session.cold.as_deref_mut() {
+                    c.scope_identity = None;
+                }
                 session.hoist_declares(&b.statements);
                 let parsing = session.parseonly;
                 session.parseonly = b.parse_only.unwrap_or(parsing);
@@ -1654,9 +1657,9 @@ impl Session {
                         ))
                     }));
                 }
-                let prev_froid = std::mem::replace(&mut session.froid_in_scope, false);
+                let prev_froid = std::mem::replace(&mut session.cold_mut().froid_in_scope, false);
                 last_res = session.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
-                session.froid_in_scope = prev_froid;
+                session.cold_mut().froid_in_scope = prev_froid;
                 session.parseonly = parsing;
                 if last_res.is_err() {
                     break;
@@ -1664,7 +1667,7 @@ impl Session {
             }
             last_res
         });
-        self.quiet_database_change = nested;
+        self.cold_mut().quiet_database_change = nested;
         // Restore caller's database context even when inside an open transaction.
         let last_res = if self.current_db() != database {
             self.switch_database_internal(&database).and(last_res)
@@ -1673,21 +1676,21 @@ impl Session {
         };
         self.leave_table_scope(tables);
         self.in_execute_batch = parent_batch;
-        self.ownership_chain_schema = saved_chain;
-        self.scope_identity = saved_scope_id;
-        let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
+        self.cold_mut().ownership_chain_schema = saved_chain;
+        self.cold_mut().scope_identity = saved_scope_id;
+        let final_child_vars = std::mem::replace(&mut self.cold_mut().vars, saved_vars);
         let names: Vec<String> = cursor_params.iter().map(|(name, ..)| name.clone()).collect();
         let mut returned = self.leave_cursor_scope(cursors, &names);
         if !cursor_params.is_empty() {
             for (name, variable, _) in cursor_params {
                 if let Some(cursor) = returned.remove(&name) {
-                    self.cursor_vars.insert(variable, cursor);
+                    self.cold_mut().cursor_vars.insert(variable, cursor);
                 }
             }
             self.sync_cursor_status();
         }
-        self.module_name = caller;
-        self.module_schema = module_schema;
+        self.cold_mut().module_name = caller;
+        self.cold_mut().module_schema = module_schema;
 
         let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed) && sources.is_none();
         if let Err(err) = last_res {
@@ -1766,13 +1769,14 @@ impl Session {
             .to_display_string();
         let handle = match self.describe_prepared(&pdef, &stmt_sql, outputs) {
             Ok(()) => {
-                let handle = reserve_handle(&mut self.next_prep_handle)?;
-                self.prepared.insert(handle, self.prepare_sql(pdef, stmt_sql));
+                let handle = reserve_handle(&mut self.cold_mut().next_prep_handle)?;
+                let prep = self.prepare_sql(pdef, stmt_sql);
+                self.cold_mut().prepared.insert(handle, prep);
                 SqlValue::Int(handle)
             }
             Err(error) => {
                 let error = error.followed_by(SqlError::new(8180, 16, 1, "Statement(s) could not be prepared."));
-                if self.try_depth > 0 || error.is_attention() {
+                if self.cold().try_depth > 0 || error.is_attention() {
                     return Err(error);
                 }
                 self.record_statement_error(&error);
@@ -1837,7 +1841,7 @@ impl Session {
             .ok_or_else(|| SqlError::invalid_syntax("sp_prepexec requires @stmt."))?
             .value
             .to_display_string();
-        let handle = reserve_handle(&mut self.next_prep_handle)?;
+        let handle = reserve_handle(&mut self.cold_mut().next_prep_handle)?;
         let statement = self.prepare_sql(pdef, stmt_sql);
         let mut synth = vec![
             RpcParam::simple(
@@ -1860,7 +1864,7 @@ impl Session {
         synth.extend(params.iter().skip(3).cloned());
         let start = outputs.len();
         self.run_sp_executesql_rpc(&synth, outputs)?;
-        self.prepared.insert(handle, statement);
+        self.cold_mut().prepared.insert(handle, statement);
         let out_name = params
             .first()
             .and_then(|p| p.name.clone())
@@ -1878,7 +1882,7 @@ impl Session {
 
     pub(super) fn run_sp_unprepare(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
         let handle = prepared_handle(params)?;
-        self.prepared.remove(&handle).ok_or_else(|| missing_handle(handle, 8))?;
+        self.cold_mut().prepared.remove(&handle).ok_or_else(|| missing_handle(handle, 8))?;
         Ok(())
     }
 

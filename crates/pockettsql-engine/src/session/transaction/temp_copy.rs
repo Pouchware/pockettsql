@@ -107,9 +107,9 @@ impl Session {
         let databases = || (0..).map_while(|i| self.conn.db_name(i).ok()).filter(|db| db != "temp");
         if !self.transaction.can_repeat_storage()
             || self.has_staged_ops()
-            || self.open_boundaries > 0
-            || self.trigger_depth > 0
-            || self.replica_boundary
+            || self.cold().open_boundaries > 0
+            || self.cold().trigger_depth > 0
+            || self.cold().replica_boundary
             || self.isolation_level == IsolationLevel::Snapshot
             || !matches!(state("main"), Ok(Read))
             || databases().any(|db| !matches!(state(&db), Ok(s) if s != Write))

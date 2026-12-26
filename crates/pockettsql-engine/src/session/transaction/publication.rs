@@ -22,15 +22,15 @@ pub(super) enum Record {
 impl Session {
     pub(super) fn publish_archive(&mut self, db: &str, sql: &str) -> Result<(), SqlError> {
         let archive = self.instance.wal_archiver();
-        if !self.replica_boundary || self.conn.is_autocommit() {
+        if !self.cold().replica_boundary || self.conn.is_autocommit() {
             archive.append(db, sql)?;
         } else {
-            if self.tx_resources.archive.is_some() {
+            if self.tx_res().is_some_and(|r| r.archive.is_some()) {
                 return Err(SqlError::internal(
                     "Multiple archive records for one physical transaction.",
                 ));
             }
-            self.tx_resources.archive = Some(Record::Prepared {
+            self.tx_res_mut().archive = Some(Record::Prepared {
                 archive,
                 db: db.to_owned(),
                 sql: sql.to_owned(),
@@ -43,14 +43,14 @@ impl Session {
         if !matches!(boundary, Boundary::Retention) {
             self.flush_captures()?;
         }
-        let publication = self.tx_resources.archive.take();
+        let publication = self.tx_resources.as_deref_mut().and_then(|r| r.archive.take());
         let commit = || {
             match boundary {
                 Boundary::Explicit => {
                     retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT"))
                 }
                 Boundary::Request => retry_busy(|| self.conn.execute_batch("COMMIT")),
-                Boundary::Retention => retry_busy(|| match &self.conn.cleanup {
+                Boundary::Retention => retry_busy(|| match self.conn.cleanup() {
                     Some(cleanup) => cleanup.commit(&self.conn),
                     None => self.conn.execute_batch("COMMIT"),
                 }),
@@ -69,7 +69,7 @@ impl Session {
                 if let Publication::Pending(error) =
                     archive.commit_with_archive(&self.conn, &db, &sql, commit)?
                 {
-                    self.tx_resources.archive = Some(Record::Failed(error));
+                    self.tx_res_mut().archive = Some(Record::Failed(error));
                 }
                 Ok(())
             }

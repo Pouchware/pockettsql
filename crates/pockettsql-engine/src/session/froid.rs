@@ -20,7 +20,7 @@ use pockettsql_types::{ExecOutput, SqlError, SqlType};
 use super::compile_check::assigned_select;
 use super::object_names::Kind;
 use super::udf_vm::load_parsed_udf;
-use super::Session;
+use super::{Session, hash_str_fnv64};
 
 /// Data types that disqualify a scalar UDF from Froid inlining in SQL Server 2019+.
 fn is_disallowed_type(ty: &SqlType) -> bool {
@@ -367,9 +367,9 @@ impl Session {
         if self.parseonly
             || self.fmtonly
             || self.noexec
-            || self.skips_functions
-            || self.function_depth > 0
-            || self.trigger_depth > 0
+            || self.cold().skips_functions
+            || self.cold().function_depth > 0
+            || self.cold().trigger_depth > 0
             || self.archiving_suppressed && self.replication_suppressed
         {
             return Ok(false);
@@ -511,7 +511,7 @@ impl Session {
             let schema = call_name.schema_name().unwrap_or("dbo");
             let fn_name = call_name.table_name();
             let Ok((oid, mod_schema, parsed)) =
-                load_parsed_udf(&self.conn, &self.parse_cache, schema, fn_name, "FN")
+                load_parsed_udf(&self.conn, &self.shared.parse_cache, schema, fn_name, "FN")
             else {
                 continue;
             };
@@ -535,7 +535,7 @@ impl Session {
                     self.mark_froid_non_inlineable(oid);
                 }
                 if err.number == 207 && err.trailing_info.is_none() {
-                    if self.try_depth > 0 {
+                    if self.cold().try_depth > 0 {
                         return Err(err);
                     }
                     outputs.push(ExecOutput::Error(err.clone()));
@@ -544,12 +544,12 @@ impl Session {
                 } else if err.number == 207 {
                     // Broken view inside UDF (207 + 4413): emitted twice outside TRY,
                     // falls back to runtime when nested inside an active TRY.
-                    if self.try_depth == 0 {
+                    if self.cold().try_depth == 0 {
                         outputs.push(ExecOutput::Error(err.clone()));
                         outputs.push(ExecOutput::Error(err));
                         *emitted = true;
                     }
-                } else if matches!(err.number, 208 | 4121) && self.try_depth == 0 {
+                } else if matches!(err.number, 208 | 4121) && self.cold().try_depth == 0 {
                     outputs.push(ExecOutput::Error(err));
                     *emitted = true;
                 }
@@ -559,19 +559,21 @@ impl Session {
     }
 
     fn is_froid_cached_non_inlineable(&self, oid: i64) -> bool {
-        let epoch = self.parse_cache.epoch();
-        let cache = self.froid_non_inlineable.borrow();
-        cache.0 == epoch && cache.1.contains(&oid)
+        let epoch = self.shared.parse_cache.epoch();
+        let db_hash = hash_str_fnv64(&self.current_db_lower);
+        let cache = self.shared.froid_non_inlineable.read();
+        cache.0 == epoch && cache.1.contains(&(db_hash, oid))
     }
 
     fn mark_froid_non_inlineable(&self, oid: i64) {
-        let epoch = self.parse_cache.epoch();
-        let mut cache = self.froid_non_inlineable.borrow_mut();
-        if cache.0 != epoch {
+        let epoch = self.shared.parse_cache.epoch();
+        let db_hash = hash_str_fnv64(&self.current_db_lower);
+        let mut cache = self.shared.froid_non_inlineable.write();
+        if cache.0 != epoch || cache.1.len() >= 4096 {
             cache.0 = epoch;
             cache.1.clear();
         }
-        cache.1.insert(oid);
+        cache.1.insert((db_hash, oid));
     }
 
     /// Bind all statements/expressions in an inlineable scalar UDF body to
@@ -701,7 +703,7 @@ impl Session {
             let schema = call_name.schema_name().unwrap_or("dbo");
             let fn_name = call_name.table_name();
             let Ok((oid, child_schema, parsed)) =
-                load_parsed_udf(&self.conn, &self.parse_cache, schema, fn_name, "FN")
+                load_parsed_udf(&self.conn, &self.shared.parse_cache, schema, fn_name, "FN")
             else {
                 continue;
             };

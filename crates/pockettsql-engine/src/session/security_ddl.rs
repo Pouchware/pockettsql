@@ -52,7 +52,7 @@ impl DuplicateKey {
     /// repeated key with the lowest index id. Only an INSERT can ask the table
     /// again, because an UPDATE finds the row that it changes.
     fn first_repeated(&self, session: &Session, input: Option<DiagnosticInput<'_>>) -> Option<DuplicateKey> {
-        if self.oid <= 0 || session.current_dml_verb != "INSERT" {
+        if self.oid <= 0 || session.cold().current_dml_verb != "INSERT" {
             return None;
         }
         let table = session.find_table_cached(&self.schema, &self.table).ok()??;
@@ -221,7 +221,7 @@ impl Session {
                 let d = detail.as_deref().unwrap_or(&msg);
                 let db_now = self.current_db();
                 // MERGE names its insertions UPDATE as well, if a value is missing.
-                let verb = if self.current_dml_verb == "MERGE" { "UPDATE" } else { self.current_dml_verb };
+                let verb = if self.cold().current_dml_verb == "MERGE" { "UPDATE" } else { self.cold().current_dml_verb };
                 if let Some(after) = d.strip_prefix(MISSING) {
                     let col_ref = after.trim();
                     let (phys, raw_col) = col_ref.split_once('.').unwrap_or(("", col_ref));
@@ -291,7 +291,7 @@ impl Session {
                     if let Some(key) = self.temp_duplicate_key(phys, &col_names) {
                         return key.error(self, input);
                     }
-                    if self.temp_tables.values().any(|t| t.physical_name == phys) {
+                    if self.cold().temp_tables.values().any(|t| t.physical_name == phys) {
                         let index = self.conn.query_row(
                             "SELECT i.name FROM pragma_index_list(?1,'temp') i
                              JOIN pragma_index_info(i.name,'temp') k
@@ -339,8 +339,8 @@ impl Session {
                 }
                 if let Some(after) = d.strip_prefix("CHECK constraint failed:") {
                     let ck_raw = after.trim().trim_matches('"');
-                    let verb = self.current_dml_verb;
-                    if let Some(error) = self.temp_check_violation(ck_raw, self.current_dml_verb) {
+                    let verb = self.cold().current_dml_verb;
+                    if let Some(error) = self.temp_check_violation(ck_raw, self.cold().current_dml_verb) {
                         return error;
                     }
                     let place = self.resolve_check_constraint_meta("main", ck_raw).map(|found| (db_now.clone(), found))
@@ -401,7 +401,7 @@ impl Session {
 
     /// The catalogs of the other databases that the session uses.
     fn other_catalogs(&self) -> Vec<(String, String)> {
-        self.attached_dbs.borrow().iter().map(|(name, (alias, _))| (name.clone(), alias.clone())).collect()
+        self.attached_dbs.borrow().as_deref().map_or_else(Vec::new, |m| m.iter().map(|(name, (alias, _))| (name.clone(), alias.clone())).collect())
     }
 
     fn physical_table_in(&self, catalog: &str, phys: &str) -> Option<(i64, String, String)> {
@@ -464,7 +464,7 @@ impl Session {
             .ok()
             .flatten()
             .or_else(|| {
-                let oid = self.current_dml_target_oid.filter(|_| catalog == "main")?;
+                let oid = self.cold().current_dml_target_oid.filter(|_| catalog == "main")?;
                 self.conn
                     .query_row(
                         &format!("SELECT name, parent_object_id, parent_column_id, definition FROM {at}.__sys_check_constraints WHERE parent_object_id = ?1 LIMIT 1"),
@@ -519,7 +519,7 @@ impl Session {
         &self,
         verb: &str,
     ) -> Option<(String, String, String, String, bool)> {
-        let oid = self.current_dml_target_oid?;
+        let oid = self.cold().current_dml_target_oid?;
         let is_del = verb.eq_ignore_ascii_case("DELETE");
         let (fk_name, target_oid, cols_str): (String, i64, String) = if is_del {
             self.conn
@@ -557,7 +557,7 @@ impl Session {
         constraints: &[TableConstraint],
         if_not_exists: bool,
     ) -> Result<TableMeta, SqlError> {
-        if if_not_exists && let Some(existing) = self.temp_tables.get(&name.name_key()) {
+        if if_not_exists && let Some(existing) = self.cold().temp_tables.get(&name.name_key()) {
             return Ok(existing.clone());
         }
         if name.starts_with('#') {
@@ -598,24 +598,24 @@ impl Session {
         &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial: InitialRows<'_>,
     ) -> Result<TableMeta, SqlError> {
         let key = name.name_key();
-        if let Some(existing) = self.temp_tables.get(&key) {
+        if let Some(existing) = self.cold().temp_tables.get(&key) {
             let mut error = SqlError::object_already_exists(name);
             // The compiler already sees a table of an earlier batch.
-            if existing.object_id.unsigned_abs() > self.batch_temp_mark {
+            if existing.object_id.unsigned_abs() > self.cold().batch_temp_mark {
                 error.state = 1;
             }
             return Err(error);
         }
 
-        let next = self.temp_counter.checked_add(1)
+        let next = self.cold().temp_counter.checked_add(1)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| SqlError::arithmetic_overflow("temporary object id"))?;
-        self.temp_counter += 1;
+        self.cold_mut().temp_counter += 1;
         let clean: String = name
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
+        let phys = format!("__tmp_{}_{}", self.cold().temp_counter, clean.to_ascii_lowercase());
         let named = (!matches!(initial, InitialRows::Generated))
             .then(|| TempDefinition::named(name, i64::from(-next), columns, constraints));
         pockettsql_binder::ddl::check_indexes(&ObjectName::single(name), columns, constraints)?;
@@ -740,9 +740,9 @@ impl Session {
             runtime.temp_object_names.insert(-next, name.to_owned());
         }
         if let Some(definition) = named {
-            self.temp_definitions.insert(meta.physical_name.clone(), definition);
+            self.cold_mut().temp_definitions.insert(meta.physical_name.clone(), definition);
         }
-        self.temp_tables.insert(key, meta.clone());
+        self.cold_mut().temp_tables.insert(key, meta.clone());
         Ok(meta)
     }
 
@@ -788,7 +788,7 @@ impl Session {
 
     pub(super) fn drop_temp_table(&mut self, name: &str, if_exists: bool) -> Result<(), SqlError> {
         let key = name.name_key();
-        if let Some(meta) = self.temp_tables.get(&key) {
+        if let Some(meta) = self.cold().temp_tables.get(&key).cloned() {
             self.conn
                 .execute_batch(&format!(
                     "DROP TABLE IF EXISTS {}",
@@ -796,9 +796,9 @@ impl Session {
                 ))
                 .map_err(|e| self.map_sqlite_err(e))?;
             if self.transaction.storage_active() && key.starts_with('#') {
-                self.dropped_temps.insert(meta.physical_name.clone(), meta.clone());
+                self.cold_mut().dropped_temps.insert(meta.physical_name.clone(), meta);
             }
-            self.temp_tables.remove(&key);
+            self.cold_mut().temp_tables.remove(&key);
             if key.starts_with('#') {
                 self.runtime.write().temp_object_ids.remove(&key);
             }
@@ -812,13 +812,14 @@ impl Session {
 
     pub(super) fn cleanup_table_vars(&mut self) {
         let at_keys: Vec<String> = self
+            .cold()
             .temp_tables
             .keys()
             .filter(|k| k.starts_with('@'))
             .cloned()
             .collect();
         for k in at_keys {
-            if let Some(meta) = self.temp_tables.remove(&k) {
+            if let Some(meta) = self.cold_mut().temp_tables.remove(&k) {
                 let _ = self.conn.execute_batch(&format!(
                     "DROP TABLE IF EXISTS {}",
                     sqlite_ident(&meta.physical_name)
@@ -830,9 +831,9 @@ impl Session {
     pub(super) fn sync_runtime_set_options(&self) {
         let mut rt = self.runtime.write();
         rt.datefirst = self.datefirst;
-        rt.dateformat = self.dateformat.clone();
-        rt.language = self.language.clone();
-        pockettsql_types::language::Language::change(&self.language);
+        rt.dateformat = self.cold().dateformat.clone();
+        rt.language = self.cold().language.clone();
+        pockettsql_types::language::Language::change(&self.cold().language);
         rt.arithabort = self.arithabort;
         rt.arithignore = self.arithignore;
         rt.ansi_warnings = self.ansi_warnings;
@@ -842,7 +843,7 @@ impl Session {
         rt.quoted_identifier = self.quoted_identifier;
         rt.numeric_roundabort = self.numeric_roundabort;
         rt.textsize = self.textsize;
-        rt.context_info = self.context_info.clone();
+        rt.context_info = self.cold().context_info.clone();
         rt.isolation_level = match self.isolation_level {
             IsolationLevel::ReadUncommitted => 1,
             IsolationLevel::ReadCommitted | IsolationLevel::ReadCommittedSnapshot => 2,
@@ -866,13 +867,13 @@ impl Session {
 
     pub(super) fn sync_cursor_status(&self) {
         let mut map = HashMap::new();
-        for (name, c) in &self.cursors {
+        for (name, c) in &self.cold().cursors {
             map.insert(("local".to_string(), name.clone()), c.status());
         }
-        for (name, c) in &self.global_cursors {
+        for (name, c) in &self.cold().global_cursors {
             map.insert(("global".to_string(), name.clone()), c.status());
         }
-        for (name, opt_c) in &self.cursor_vars {
+        for (name, opt_c) in &self.cold().cursor_vars {
             let code = match opt_c {
                 None => -2,
                 Some(c) => c.status(),
@@ -937,7 +938,7 @@ impl Session {
     }
 
     pub(super) fn snapshot_table_vars(&self) -> Result<super::transaction::temp_copy::TempCopy, SqlError> {
-        let kept = self.temp_tables.iter().filter_map(|(key, meta)| {
+        let kept = self.cold().temp_tables.iter().filter_map(|(key, meta)| {
             // After ROLLBACK a trigger finds these empty, but they exist.
             let transition = key == "inserted" || key == "deleted";
             (key.starts_with('@') || transition).then(|| (meta.physical_name.clone(), !transition))
@@ -952,19 +953,21 @@ impl Session {
     /// SQLite restores temporary storage on ROLLBACK TO as well as ROLLBACK.
     /// Match by physical identity because a new table may reuse the same name.
     pub(super) fn reconcile_temp_tables(&mut self) -> Result<(), SqlError> {
-        if self.dropped_temps.is_empty() && self.temp_tables.is_empty() {
+        if self.cold().dropped_temps.is_empty() && self.cold().temp_tables.is_empty() {
             return Ok(());
         }
         let physical = self.temp_storage_names().map_err(|e| self.map_sqlite_err(e))?;
-        self.temp_tables.retain(|key, meta| key.starts_with('@') || physical.contains(&meta.physical_name));
-        for (phys, meta) in &self.dropped_temps {
-            if physical.contains(phys) {
-                self.temp_tables.insert(meta.table_name.name_key(), meta.clone());
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.temp_tables.retain(|key, meta| key.starts_with('@') || physical.contains(&meta.physical_name));
+            for (phys, meta) in &c.dropped_temps {
+                if physical.contains(phys) {
+                    c.temp_tables.insert(meta.table_name.name_key(), meta.clone());
+                }
             }
         }
         let mut rt = self.runtime.write();
         rt.temp_object_ids.clear();
-        for (name, meta) in &self.temp_tables {
+        for (name, meta) in &self.cold().temp_tables {
             if name.starts_with('#') {
                 let id = i32::try_from(meta.object_id)
                     .map_err(|_| SqlError::arithmetic_overflow("temporary object id"))?;
@@ -1127,11 +1130,11 @@ impl Session {
     }
 
     pub(crate) fn current_user_name(&self) -> &str {
-        self.user_stack.last().map(|s| s.as_str()).unwrap_or("dbo")
+        self.cold().user_stack.last().map(|s| s.as_str()).unwrap_or("dbo")
     }
 
     pub(super) fn collect_xml_vars(&self) -> HashMap<String, String> {
-        self.vars
+        self.cold().vars
             .iter()
             .filter(|(_, (_, v))| !v.is_null())
             .map(|(k, (_, v))| (k.clone(), v.to_display_string()))
@@ -1499,7 +1502,7 @@ impl Session {
     where
         F: FnOnce(&mut Self) -> Result<(), SqlError>,
     {
-        if self.in_ddl_trigger {
+        if self.cold().in_ddl_trigger {
             return ddl_op(self);
         }
         let db_trigs = find_ddl_triggers(&self.conn, 0)?;
@@ -1539,14 +1542,17 @@ impl Session {
                 &session.runtime.read().login_name,
                 session.current_user_name(),
             );
-            let prev_in_ddl = session.in_ddl_trigger;
-            let prev_rb = session.ddl_trigger_rolled_back;
+            let prev_in_ddl = session.cold().in_ddl_trigger;
+            let prev_rb = session.cold().ddl_trigger_rolled_back;
             let prev_eventdata = session.runtime.read().eventdata_xml.clone();
             session.runtime.write().eventdata_xml = Some(xml);
-            session.in_ddl_trigger = true;
-            session.ddl_trigger_rolled_back = false;
-            session.trigger_depth += 1;
-            session.nestlevel += 1;
+            {
+                let c = session.cold_mut();
+                c.in_ddl_trigger = true;
+                c.ddl_trigger_rolled_back = false;
+                c.trigger_depth += 1;
+                c.nestlevel += 1;
+            }
 
             let mut trig_res: Result<(), SqlError> = Ok(());
             for trig in matching {
@@ -1564,7 +1570,7 @@ impl Session {
                                     break;
                                 }
                             }
-                            if session.ddl_trigger_rolled_back {
+                            if session.cold().ddl_trigger_rolled_back {
                                 break;
                             }
                         }
@@ -1575,16 +1581,20 @@ impl Session {
                         trig_res = Err(err);
                     }
                 }
-                if trig_res.is_err() || session.ddl_trigger_rolled_back {
+                if trig_res.is_err() || session.cold().ddl_trigger_rolled_back {
                     break;
                 }
             }
 
-            session.trigger_depth -= 1;
-            session.nestlevel -= 1;
-            session.in_ddl_trigger = prev_in_ddl;
-            let was_rb = session.ddl_trigger_rolled_back;
-            session.ddl_trigger_rolled_back = prev_rb;
+            let was_rb = {
+                let c = session.cold_mut();
+                c.trigger_depth -= 1;
+                c.nestlevel -= 1;
+                c.in_ddl_trigger = prev_in_ddl;
+                let was_rb = c.ddl_trigger_rolled_back;
+                c.ddl_trigger_rolled_back = prev_rb;
+                was_rb
+            };
             session.runtime.write().eventdata_xml = prev_eventdata;
 
             if was_rb || trig_res.is_err() {

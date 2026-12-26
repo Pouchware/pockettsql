@@ -172,7 +172,7 @@ impl Session {
             self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rows))?;
         } else if let Some(dest_db) = dest.db_name().filter(|db| !db.same_name(&self.current_db())).map(str::to_owned) {
             self.require_cross_db_access(&dest_db)?;
-            if self.replica_boundary {
+            if self.cold().replica_boundary {
                 return Err(SqlError::internal("Cross-database SELECT INTO is unsupported inside a replication boundary."));
             }
             if self.instance.resolve_database_name(&dest_db)?.is_none() {
@@ -180,9 +180,9 @@ impl Session {
             }
             self.instance.require_online(&dest_db)?;
             let own = self.current_db();
-            let was_moved = self.moved;
+            let was_moved = self.cold().moved;
             self.switch_database_internal(&dest_db)?;
-            self.moved = true;
+            self.cold_mut().moved = true;
             let copy_res = (|| {
                 if self.transaction.depth() > 0 && !self.transaction.storage_active() {
                     self.materialize_tx_to_sqlite()?;
@@ -196,13 +196,13 @@ impl Session {
                 }
                 Ok(())
             })();
-            self.moved = was_moved;
+            self.cold_mut().moved = was_moved;
             let back = self.switch_database_internal(&own);
             copy_res?;
             back?;
         } else {
             if self.transaction.depth() > 0 && !self.transaction.storage_active() {
-                if self.conn.is_autocommit() && !self.attached_dbs.borrow().is_empty() {
+                if self.conn.is_autocommit() && self.has_attached_dbs() {
                     self.detach_databases()?;
                 }
                 self.materialize_tx_to_sqlite()?;
@@ -240,7 +240,7 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if self.nestlevel >= 32 {
+        if self.cold().nestlevel >= 32 {
             return Err(SqlError::new(
                 217,
                 16,
@@ -299,7 +299,7 @@ impl Session {
                     &cf.params,
                     &final_raw_args,
                     eff_ret_ty.clone(),
-                    self.nestlevel + 1,
+                    self.cold().nestlevel + 1,
                     HashMap::new(),
                     body,
                     Some(fn_schema),
@@ -336,16 +336,16 @@ impl Session {
             self.ansi_null_dflt_on,
             self.numeric_roundabort,
             self.datefirst,
-            self.dateformat.clone(),
-            self.language.clone(),
+            self.cold().dateformat.clone(),
+            self.cold().language.clone(),
             self.lock_timeout_ms,
             self.rowcount_limit,
             self.textsize,
             self.isolation_level,
         );
-        let caller_severity = std::mem::take(&mut self.worst_severity);
+        let caller_severity = std::mem::take(&mut self.cold_mut().worst_severity);
         let result = execute(self);
-        self.ended_severity = std::mem::replace(&mut self.worst_severity, caller_severity);
+        self.cold_mut().ended_severity = std::mem::replace(&mut self.cold_mut().worst_severity, caller_severity);
         (
             self.nocount,
             self.xact_abort,
@@ -361,8 +361,8 @@ impl Session {
             self.ansi_null_dflt_on,
             self.numeric_roundabort,
             self.datefirst,
-            self.dateformat,
-            self.language,
+            self.cold_mut().dateformat,
+            self.cold_mut().language,
             self.lock_timeout_ms,
             self.rowcount_limit,
             self.textsize,
@@ -381,7 +381,7 @@ impl Session {
         called: &str,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if self.nestlevel >= 32 {
+        if self.cold().nestlevel >= 32 {
             return Err(SqlError::new(
                 217,
                 16,
@@ -391,7 +391,7 @@ impl Session {
         }
         use crate::engine::BoundSignature;
         let key = self.signature_key(Some(proc_object_id), definition, "");
-        let (batch, cached) = match self.pdef_cache.signature(&key) {
+        let (batch, cached) = match self.shared.pdef_cache.signature(&key) {
             Some(BoundSignature::Procedure(batch)) => (batch, true),
             _ => (Arc::new(parse_batch(definition)?), false),
         };
@@ -451,7 +451,7 @@ impl Session {
         }
 
         if !cached && !self.transaction.schema_changed() {
-            self.pdef_cache.publish_signature(key, BoundSignature::Procedure(Arc::clone(&batch)));
+            self.shared.pdef_cache.publish_signature(key, BoundSignature::Procedure(Arc::clone(&batch)));
         }
         let tables = self.enter_table_scope();
         for (name, table_type, argument) in tvp_payloads {
@@ -464,40 +464,40 @@ impl Session {
         let cursor_params: Vec<String> = proc_cursor_vars.keys().cloned().collect();
         let cursors = self.enter_cursor_scope(proc_cursor_vars);
 
-        std::mem::swap(&mut self.vars, &mut proc_vars);
+        std::mem::swap(&mut self.cold_mut().vars, &mut proc_vars);
         self.hoist_declares(&cp.body);
-        self.nestlevel += 1;
-        self.proc_stack.push(cp.name.table_name().to_string());
-        self.proc_id_stack.push(proc_object_id);
+        self.cold_mut().nestlevel += 1;
+        self.cold_mut().proc_stack.push(cp.name.table_name().to_string());
+        self.cold_mut().proc_id_stack.push(proc_object_id);
         self.runtime.write().proc_id = proc_object_id;
-        let prev_chain = self.ownership_chain_schema.replace(proc_schema.to_string());
-        let prev_scope_id = self.scope_identity.take();
+        let prev_chain = self.cold_mut().ownership_chain_schema.replace(proc_schema.to_string());
+        let prev_scope_id = self.cold_mut().scope_identity.take();
         let entry_trancount = self.transaction.depth();
-        let caller = self.module_name.replace(called.into());
-        let schema = self.module_schema.replace(proc_schema.into());
+        let caller = self.cold_mut().module_name.replace(called.into());
+        let schema = self.cold_mut().module_schema.replace(proc_schema.into());
         let exec_res = self.enter_module_users(proc_object_id, cp.execute_as.as_ref()).and_then(|users| {
             let result = self.with_module_options(|session| {
                 session.check_procedure(definition, cp, called)?;
-                let prev_froid = std::mem::replace(&mut session.froid_in_scope, false);
+                let prev_froid = std::mem::replace(&mut session.cold_mut().froid_in_scope, false);
                 let r = session.exec_stmt_list(&cp.body, outputs);
-                session.froid_in_scope = prev_froid;
+                session.cold_mut().froid_in_scope = prev_froid;
                 r
             });
             self.leave_module_users(users);
             result
         });
-        let severity = self.ended_severity;
-        self.ownership_chain_schema = prev_chain;
-        self.module_name = caller;
-        self.module_schema = schema;
-        self.proc_id_stack.pop();
-        self.runtime.write().proc_id = *self.proc_id_stack.last().unwrap_or(&0);
-        self.proc_stack.pop();
-        self.nestlevel -= 1;
+        let severity = self.cold().ended_severity;
+        self.cold_mut().ownership_chain_schema = prev_chain;
+        self.cold_mut().module_name = caller;
+        self.cold_mut().module_schema = schema;
+        self.cold_mut().proc_id_stack.pop();
+        self.runtime.write().proc_id = *self.cold().proc_id_stack.last().unwrap_or(&0);
+        self.cold_mut().proc_stack.pop();
+        self.cold_mut().nestlevel -= 1;
         let proc_out_cursor_vars = self.leave_cursor_scope(cursors, &cursor_params);
         self.leave_table_scope(tables);
-        std::mem::swap(&mut self.vars, &mut proc_vars);
-        self.scope_identity = prev_scope_id;
+        std::mem::swap(&mut self.cold_mut().vars, &mut proc_vars);
+        self.cold_mut().scope_identity = prev_scope_id;
 
         let sig = exec_res?;
         if let FlowSignal::Goto(label) = sig {
@@ -518,7 +518,7 @@ impl Session {
             }
             if p.is_cursor && p.is_output {
                 if let Some(Some(cs)) = proc_out_cursor_vars.get(&p.name.name_key()) {
-                    self.cursor_output_handoff
+                    self.cold_mut().cursor_output_handoff
                         .insert(format!("@{}", p.name.to_ascii_lowercase()), cs.clone());
                 }
                 continue;
@@ -565,7 +565,7 @@ impl Session {
     }
 
     pub(super) fn table_has_triggers(&self, meta: &TableMeta, ev: TriggerEvent) -> Result<bool, SqlError> {
-        if self.finds_bad_row || meta.object_id <= 0 {
+        if self.cold().finds_bad_row || meta.object_id <= 0 {
             return Ok(false);
         }
         Ok(self.triggers_for_table_cached(meta.object_id)?.iter()
@@ -576,7 +576,7 @@ impl Session {
     /// procedure that it calls. It runs again if another trigger comes between, or
     /// if the database has the option RECURSIVE_TRIGGERS.
     fn calls_itself(&self, trigger: i64) -> bool {
-        self.active_trigger_stack.last().is_some_and(|(active, _)| *active == trigger)
+        self.cold().active_trigger_stack.last().is_some_and(|(active, _)| *active == trigger)
             && !self.instance.database_options.is_on(&self.current_db_cached, "is_recursive_triggers_on")
     }
 
@@ -584,9 +584,9 @@ impl Session {
     /// for those of the AFTER triggers of the same table. It cannot run again
     /// for a trigger of another table.
     fn runs_instead(&self, trigger: i64, table: i64) -> Result<bool, SqlError> {
-        let Some(at) = self.active_trigger_stack.iter().rposition(|(active, _)| *active == trigger) else { return Ok(true) };
+        let Some(at) = self.cold().active_trigger_stack.iter().rposition(|(active, _)| *active == trigger) else { return Ok(true) };
         let own = self.triggers_for_table_cached(table)?;
-        if self.active_trigger_stack[at + 1..].iter().all(|(active, _)| own.iter().any(|t| t.object_id == *active)) {
+        if self.cold().active_trigger_stack[at + 1..].iter().all(|(active, _)| own.iter().any(|t| t.object_id == *active)) {
             return Ok(false);
         }
         Err(SqlError::new(570, 16, 1, "INSTEAD OF triggers do not support direct recursion. The trigger execution failed."))
@@ -771,9 +771,10 @@ impl Session {
     pub(super) fn identity_insert_key(&self, table: &TableMeta, alias: Option<&str>) -> Result<String, SqlError> {
         let db = match alias {
             _ if table.object_id < 0 => "tempdb".to_owned(),
-            None | Some("main") => self.current_db_lower.clone(),
-            Some(name) => self.attached_dbs.borrow().iter().find(|(_, (a, _))| a.as_str() == name)
-                .map(|(db, _)| db.clone()).ok_or_else(|| SqlError::invalid_object(&table.table_name))?,
+            None | Some("main") => self.current_db_lower.to_string(),
+            Some(name) => self.attached_dbs.borrow().as_deref()
+                .and_then(|m| m.iter().find(|(_, (a, _))| a.as_str() == name).map(|(k, _)| k.clone()))
+                .ok_or_else(|| SqlError::invalid_object(&table.table_name))?,
         };
         Ok(format!("{}.{}.{}#{}", db, table.schema_name.to_ascii_lowercase(),
             table.table_name.name_key(), table.object_id))
@@ -794,8 +795,8 @@ impl Session {
     fn validate_identity_in(&self, table: &TableMeta, columns: &[String], alias: Option<&str>) -> Result<(), SqlError> {
         let Some(id) = table.columns.iter().find(|c| c.is_identity) else { return Ok(()) };
         if !columns.iter().any(|name| name.same_name(&id.name)) {
-            if self.identity_insert_table.is_some()
-                && self.identity_insert_table == Some(self.identity_insert_key(table, alias)?)
+            if self.cold().identity_insert_table.is_some()
+                && self.cold().identity_insert_table == Some(self.identity_insert_key(table, alias)?)
             {
                 return Err(SqlError::new(545, 16, 1, format!(
                     "Explicit value must be specified for identity column in table '{}' either when IDENTITY_INSERT is set to ON or when a replication user is inserting into a NOT FOR REPLICATION identity column.",
@@ -803,7 +804,7 @@ impl Session {
             }
         } else {
             let key = self.identity_insert_key(table, alias)?;
-            if self.identity_insert_table.as_deref() != Some(key.as_str()) {
+            if self.cold().identity_insert_table.as_deref() != Some(key.as_str()) {
                 return Err(SqlError::new(544, 16, 1, format!(
                     "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
                     table.table_name
@@ -873,7 +874,7 @@ impl Session {
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
-            if self.feeds_insert {
+            if self.cold().feeds_insert {
                 return Err(SqlError::new(8164, 16, 1, "An INSERT EXEC statement cannot be nested."));
             }
             let tmeta = target.table;
@@ -881,14 +882,14 @@ impl Session {
             let indexes = self.index_count(tmeta.object_id)?;
             let result = self.with_trancount(TranCount::Execute(i32::from(self.transaction.depth() == 0)),
                 |s| {
-                    s.feeds_insert = true;
-                    s.fetch_result_indices.clear();
+                    s.cold_mut().feeds_insert = true;
+                    s.cold_mut().fetch_result_indices.clear();
                     let result = s.run_exec_stmt(exec_stmt, &mut proc_outputs);
-                    s.feeds_insert = false;
-                    s.source_failed = result.is_err();
+                    s.cold_mut().feeds_insert = false;
+                    s.cold_mut().source_failed = result.is_err();
                     result
                 });
-            let fetch_indices = std::mem::take(&mut self.fetch_result_indices);
+            let fetch_indices = std::mem::take(&mut self.cold_mut().fetch_result_indices);
             // The caller sees the messages before the row count.
             outputs.extend(proc_outputs.iter()
                 .filter(|o| matches!(o, ExecOutput::Error(_) | ExecOutput::Message(_))).cloned());
@@ -1120,13 +1121,13 @@ impl Session {
     ) -> Result<(), SqlError> {
         let count = i32::try_from(rows.len())
             .map_err(|_| SqlError::arithmetic_overflow("bulk row count"))?;
-        let prev_oid = self.current_dml_target_oid.replace(tm.object_id);
+        let prev_oid = self.cold_mut().current_dml_target_oid.replace(tm.object_id);
         let res = self.with_write_scope(true, outputs, |session, out| {
             let inserted_rows = session.insert_rows_into_physical_capturing(tm, col_names, rows)?;
             session.rowcount = count;
             session.fire_triggers_for_event(tm, TriggerEvent::Insert, &inserted_rows, &[], out)
         });
-        self.current_dml_target_oid = prev_oid;
+        self.cold_mut().current_dml_target_oid = prev_oid;
         res
     }
 
@@ -1165,7 +1166,7 @@ impl Session {
                 if trigger.is_instead_of {
                     return Err(SqlError::internal("MERGE with an enabled INSTEAD OF trigger is unsupported."));
                 }
-                if direct_output && !self.nested_write {
+                if direct_output && !self.cold().nested_write {
                     return Err(crate::transition_output::output_without_into(shown));
                 }
                 if !active.contains(&event) {
@@ -1207,7 +1208,7 @@ impl Session {
         self.runtime.write().trigger_updated_cols.push(upd_entry);
         let res = self.transition_order(meta, inserted_rows, deleted_rows, listed).and_then(|[inserted, deleted]|
             self.run_trigger_list(meta, matching, &inserted, &deleted, false, outputs));
-        self.failed_in_trigger = res.is_err();
+        self.cold_mut().failed_in_trigger = res.is_err();
         self.runtime.write().trigger_updated_cols.pop();
         res
     }
@@ -1221,7 +1222,7 @@ impl Session {
         is_instead_of: bool,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if self.nestlevel >= 32 || self.trigger_depth >= 32 {
+        if self.cold().nestlevel >= 32 || self.cold().trigger_depth >= 32 {
             return Err(SqlError::new(
                 217,
                 16,
@@ -1241,8 +1242,8 @@ impl Session {
             .collect();
         let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
 
-        let prev_ins = self.temp_tables.remove("inserted");
-        let prev_del = self.temp_tables.remove("deleted");
+        let prev_ins = self.cold_mut().temp_tables.remove("inserted");
+        let prev_del = self.cold_mut().temp_tables.remove("deleted");
 
         let result = (|| {
             let ins_meta = self.create_temp_snapshot("inserted", &col_defs)?;
@@ -1251,7 +1252,7 @@ impl Session {
             self.insert_rows_into_physical(&del_meta.physical_name, &col_names, deleted_rows)?;
             // The storage takes any image, but the columns look like those of the table.
             for name in ["inserted", "deleted"] {
-                if !is_instead_of && let Some(image) = self.temp_tables.get_mut(name) {
+                if !is_instead_of && let Some(image) = self.cold_mut().temp_tables.get_mut(name) {
                     for (shown, column) in image.columns.iter_mut().zip(&meta.columns) {
                         (shown.nullable, shown.is_identity) = (column.nullable, column.is_identity);
                     }
@@ -1262,10 +1263,10 @@ impl Session {
         let cleanup_ins = self.drop_temp_table("inserted", true);
         let cleanup_del = self.drop_temp_table("deleted", true);
         if let Some(p) = prev_ins {
-            self.temp_tables.insert("inserted".into(), p);
+            self.cold_mut().temp_tables.insert("inserted".into(), p);
         }
         if let Some(p) = prev_del {
-            self.temp_tables.insert("deleted".into(), p);
+            self.cold_mut().temp_tables.insert("deleted".into(), p);
         }
         result.and(cleanup_ins).and(cleanup_del)
     }
@@ -1274,13 +1275,13 @@ impl Session {
         &mut self, matching: Vec<TriggerMeta>, is_instead_of: bool, outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let mut trig_vars = HashMap::new();
-        std::mem::swap(&mut self.vars, &mut trig_vars);
-        let prev_scope_id = self.scope_identity.take();
-        self.trigger_depth += 1;
-        self.nestlevel += 1;
-        let nested_write = std::mem::take(&mut self.nested_write);
+        std::mem::swap(&mut self.cold_mut().vars, &mut trig_vars);
+        let prev_scope_id = self.cold_mut().scope_identity.take();
+        self.cold_mut().trigger_depth += 1;
+        self.cold_mut().nestlevel += 1;
+        let nested_write = std::mem::take(&mut self.cold_mut().nested_write);
 
-        let counted = std::mem::replace(&mut self.trancount_shown, TranCount::Depth);
+        let counted = std::mem::replace(&mut self.cold_mut().trancount_shown, TranCount::Depth);
         let entry_count = self.rowcount;
         let in_transaction = self.transaction.depth() > 0;
         let was_doomed = self.transaction.doomed();
@@ -1291,14 +1292,14 @@ impl Session {
                 continue;
             }
             self.rowcount = entry_count;
-            self.vars.clear();
-            self.scope_identity = None;
-            self.active_trigger_stack.push((t.object_id, is_instead_of));
-            self.proc_stack.push(t.name.clone());
-            self.proc_id_stack.push(t.object_id);
+            self.cold_mut().vars.clear();
+            self.cold_mut().scope_identity = None;
+            self.cold_mut().active_trigger_stack.push((t.object_id, is_instead_of));
+            self.cold_mut().proc_stack.push(t.name.clone());
+            self.cold_mut().proc_id_stack.push(t.object_id);
             {
                 let mut rt = self.runtime.write();
-                rt.trigger_stack = self.active_trigger_stack.clone();
+                rt.trigger_stack = self.cold().active_trigger_stack.clone();
                 rt.proc_id = t.object_id;
             }
             let parsed = parse_batch(&t.definition);
@@ -1306,10 +1307,10 @@ impl Session {
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
                 self.hoist_declares(&ct.body);
-                let caller = self.module_name.replace(t.name.as_str().into());
-                let schema = self.module_schema.replace(t.schema_name.as_str().into());
+                let caller = self.cold_mut().module_name.replace(t.name.as_str().into());
+                let schema = self.cold_mut().module_schema.replace(t.schema_name.as_str().into());
                 let cursors = self.enter_cursor_scope(HashMap::new());
-                let chain = self.ownership_chain_schema.replace(t.schema_name.clone());
+                let chain = self.cold_mut().ownership_chain_schema.replace(t.schema_name.clone());
                 // A trigger starts with XACT_ABORT ON whatever its caller set.
                 let result = self.enter_module_users(t.object_id, ct.execute_as.as_ref()).and_then(|users| {
                     let result = self.with_module_options(|session| {
@@ -1319,10 +1320,10 @@ impl Session {
                     self.leave_module_users(users);
                     result
                 });
-                self.ownership_chain_schema = chain;
+                self.cold_mut().ownership_chain_schema = chain;
                 self.leave_cursor_scope(cursors, &[]);
-                self.module_name = caller;
-                self.module_schema = schema;
+                self.cold_mut().module_name = caller;
+                self.cold_mut().module_schema = schema;
                 let result = result.map_err(SqlError::leaves_execution_scope);
                 match result {
                     Ok(FlowSignal::Goto(label)) => {
@@ -1358,13 +1359,13 @@ impl Session {
             } else {
                 trig_res = Err(parsed.err().unwrap_or_else(|| SqlError::internal("Invalid stored trigger definition.")));
             }
-            self.proc_id_stack.pop();
-            self.proc_stack.pop();
-            self.active_trigger_stack.pop();
+            self.cold_mut().proc_id_stack.pop();
+            self.cold_mut().proc_stack.pop();
+            self.cold_mut().active_trigger_stack.pop();
             {
                 let mut rt = self.runtime.write();
-                rt.trigger_stack = self.active_trigger_stack.clone();
-                rt.proc_id = *self.proc_id_stack.last().unwrap_or(&0);
+                rt.trigger_stack = self.cold().active_trigger_stack.clone();
+                rt.proc_id = *self.cold().proc_id_stack.last().unwrap_or(&0);
             }
             if trig_res.is_err() {
                 break;
@@ -1373,14 +1374,14 @@ impl Session {
 
         // The error of a trigger that fails is the one of the statement itself.
         let last_error = std::mem::take(&mut self.last_error);
-        self.trigger_error = if trig_res.is_ok() { last_error } else { 0 };
+        self.cold_mut().trigger_error = if trig_res.is_ok() { last_error } else { 0 };
         self.rowcount = entry_count;
-        self.trancount_shown = counted;
-        self.nested_write = nested_write;
-        self.nestlevel -= 1;
-        self.trigger_depth -= 1;
-        self.scope_identity = prev_scope_id;
-        std::mem::swap(&mut self.vars, &mut trig_vars);
+        self.cold_mut().trancount_shown = counted;
+        self.cold_mut().nested_write = nested_write;
+        self.cold_mut().nestlevel -= 1;
+        self.cold_mut().trigger_depth -= 1;
+        self.cold_mut().scope_identity = prev_scope_id;
+        std::mem::swap(&mut self.cold_mut().vars, &mut trig_vars);
         trig_res
     }
 
@@ -1390,14 +1391,12 @@ impl Session {
     pub(super) fn exec_dbcc(&mut self, stmt: &DbccStmt, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
         match stmt {
             DbccStmt::FreeProcCache { no_infomsgs } => {
-                self.parse_cache.clear();
-                self.plan_cache.clear();
-                self.write_plan_cache.clear();
-                self.pdef_cache.clear();
-                self.fast_stmts.clear();
-                self.local_plan_l1.clear();
-                self.local_write_l1.clear();
-                self.local_parse_cache.borrow_mut().1.clear();
+                self.shared.parse_cache.clear();
+                self.shared.plan_cache.clear();
+                self.shared.write_plan_cache.clear();
+                self.shared.pdef_cache.clear();
+                self.conn.clear_fast_stmts();
+                super::clear_thread_l1_caches();
                 if !*no_infomsgs {
                     outputs.push(ExecOutput::info(
                         2528, 0, 1, "DBCC execution completed. If DBCC printed error messages, contact your system administrator.",
@@ -1406,7 +1405,7 @@ impl Session {
                 Ok(())
             }
             DbccStmt::DropCleanBuffers { no_infomsgs } => {
-                self.fast_stmts.clear();
+                self.conn.clear_fast_stmts();
                 self.conn.flush_prepared_statement_cache();
                 if !*no_infomsgs {
                     outputs.push(ExecOutput::info(
@@ -1429,8 +1428,8 @@ impl Session {
                     entries.push(("rowcount", self.rowcount_limit.to_string()));
                 }
                 entries.extend([
-                    ("language", self.language.clone()),
-                    ("dateformat", self.dateformat.clone()),
+                    ("language", self.cold().language.clone()),
+                    ("dateformat", self.cold().dateformat.clone()),
                     ("datefirst", self.datefirst.to_string()),
                     ("lock_timeout", self.lock_timeout_ms.to_string()),
                 ]);

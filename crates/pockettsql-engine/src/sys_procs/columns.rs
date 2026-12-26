@@ -162,7 +162,7 @@ impl Session {
             sources.push((names, source, r.get::<_, Option<String>>(9).map_err(failed)?, int(10)?, int(11)? != 0, int(12)? != 0));
         }
         if database.same_name("tempdb")
-            && let Some(temporary) = table.as_ref().and_then(|name| self.temp_tables.get(&name.name_key()))
+            && let Some(temporary) = table.as_ref().and_then(|name| self.cold().temp_tables.get(&name.name_key()))
         {
             let name = pockettsql_catalog::schema::temp_internal_name(&temporary.table_name, temporary.object_id);
             for (at, c) in temporary.columns.iter().enumerate().filter(|(_, c)| accepts(&column, &c.name)) {

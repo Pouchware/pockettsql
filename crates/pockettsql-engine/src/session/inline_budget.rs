@@ -165,14 +165,14 @@ fn install_progress_handler(conn: &mut super::SessionConn) -> *const BudgetCell 
     // `handle.free()` on drop or replace.
     let db = unsafe { conn.handle() };
     unsafe { ffi::sqlite3_progress_handler(db, STEPS, Some(stop), ptr.cast_mut().cast::<c_void>()) };
-    conn.budget = Some(handle);
+    conn.set_budget(handle);
     ptr
 }
 
 impl InlineBudget {
     #[inline(always)]
     pub(super) fn start(conn: &mut super::SessionConn, may_call_udf: bool) -> Self {
-        let cell: *const BudgetCell = match conn.budget.as_ref() {
+        let cell: *const BudgetCell = match conn.budget() {
             Some(h) => h.as_ptr(),
             None => install_progress_handler(conn),
         };

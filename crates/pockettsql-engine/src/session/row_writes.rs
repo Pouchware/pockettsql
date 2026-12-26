@@ -125,7 +125,7 @@ impl Session {
                 return Ok(found);
             }
             found.table = if is_temp_or_var_obj(name) {
-                self.temp_tables.get(&name.table_name().name_key()).cloned()
+                self.cold().temp_tables.get(&name.table_name().name_key()).cloned()
             } else if self.is_foreign(name) {
                 None
             } else {
@@ -174,7 +174,7 @@ impl Session {
         };
         crate::security::check_object_permission_with_chain(
             &self.conn, &self.current_db(), self.current_user_name(), module.object_id, action,
-            self.ownership_chain_schema.as_deref(),
+            self.cold().ownership_chain_schema.as_deref(),
         )
     }
 
@@ -267,7 +267,7 @@ impl Session {
         for ((name, ty), value) in plan.variables.iter().zip(assigned) {
             if let Some(value) = value {
                 let value = sqlite_value_to_sql_value((&value).into(), ty)?;
-                self.vars.insert(name.clone(), (ty.clone(), value));
+                self.cold_mut().vars.insert(name.clone(), (ty.clone(), value));
             }
         }
         result

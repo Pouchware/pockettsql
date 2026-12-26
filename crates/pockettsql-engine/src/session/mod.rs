@@ -44,8 +44,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::engine::{
     CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, CompiledWritePlan, EngineMetrics,
-    FastColKind, ParseCache, ParsedBatchEntry, SharedParseCache, SharedPdefCache, SharedPlanCache,
-    SharedWritePlanCache, build_parsed_batch_entry, hash_plan_key, stmt_is_ddl_like,
+    EngineShared, FastColKind, ParseCache, ParsedBatchEntry, SharedParseCache, SharedPdefCache,
+    SharedPlanCache, SharedWritePlanCache, build_parsed_batch_entry, hash_plan_key,
+    stmt_is_ddl_like,
 };
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
@@ -165,8 +166,9 @@ pub(super) fn hash_str_fnv64(s: &str) -> u64 {
     h
 }
 
-pub(super) type LocalParseCache = RefCell<(u64, Vec<(u64, Arc<str>, ParsedBatchEntry)>)>;
 pub(super) struct LocalPlanL1Entry {
+    pub owner: std::sync::Weak<Instance>,
+    pub inst_ptr: *const Instance,
     pub hash: u64,
     pub schema_ver: u64,
     pub db_lower: Arc<str>,
@@ -178,11 +180,13 @@ pub(super) struct LocalPlanL1Entry {
     pub raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
 }
 
-// SAFETY: Owned exclusively by single-threaded `!Sync` `Session` alongside `FastStmtCache`,
-// and `raw_stmt` is only dereferenced when `stmt_gen == fast_stmts.generation`.
+// SAFETY: Owned exclusively by single-threaded `!Sync` thread-local L1 cache alongside
+// `FastStmtCache`, and `raw_stmt` is only dereferenced when `stmt_gen == fast_stmts.generation`.
 unsafe impl Send for LocalPlanL1Entry {}
 
 pub(super) struct LocalWriteL1Entry {
+    pub owner: std::sync::Weak<Instance>,
+    pub inst_ptr: *const Instance,
     pub hash: u64,
     pub schema_ver: u64,
     pub db_lower: Arc<str>,
@@ -194,6 +198,91 @@ pub(super) struct LocalWriteL1Entry {
 }
 
 unsafe impl Send for LocalWriteL1Entry {}
+
+pub(super) struct ThreadParseL1 {
+    pub owner: Option<std::sync::Weak<SharedParseCache>>,
+    pub cache_ptr: *const SharedParseCache,
+    pub epoch: u64,
+    pub entries: Vec<(u64, Arc<str>, ParsedBatchEntry)>,
+}
+
+impl ThreadParseL1 {
+    const fn new() -> Self {
+        Self {
+            owner: None,
+            cache_ptr: std::ptr::null(),
+            epoch: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct ThreadPlanL1 {
+    pub epoch: u64,
+    pub entries: Vec<LocalPlanL1Entry>,
+}
+
+impl ThreadPlanL1 {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct ThreadWriteL1 {
+    pub epoch: u64,
+    pub entries: Vec<LocalWriteL1Entry>,
+}
+
+impl ThreadWriteL1 {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    pub(super) static THREAD_PARSE_L1: RefCell<ThreadParseL1> = const { RefCell::new(ThreadParseL1::new()) };
+    pub(super) static THREAD_PLAN_L1: RefCell<ThreadPlanL1> = const { RefCell::new(ThreadPlanL1::new()) };
+    pub(super) static THREAD_WRITE_L1: RefCell<ThreadWriteL1> = const { RefCell::new(ThreadWriteL1::new()) };
+    pub(super) static THREAD_FAST_SCRATCH: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+}
+
+pub(super) fn clear_thread_l1_caches() {
+    THREAD_PARSE_L1.with(|c| {
+        let mut l1 = c.borrow_mut();
+        l1.entries.clear();
+        l1.owner = None;
+        l1.cache_ptr = std::ptr::null();
+    });
+    THREAD_PLAN_L1.with(|c| {
+        let mut l1 = c.borrow_mut();
+        l1.epoch = l1.epoch.wrapping_add(1);
+        l1.entries.clear();
+    });
+    THREAD_WRITE_L1.with(|c| {
+        let mut l1 = c.borrow_mut();
+        l1.epoch = l1.epoch.wrapping_add(1);
+        l1.entries.clear();
+    });
+}
+
+pub(super) fn clear_thread_plan_l1_caches() {
+    THREAD_PLAN_L1.with(|c| {
+        let mut l1 = c.borrow_mut();
+        l1.epoch = l1.epoch.wrapping_add(1);
+        l1.entries.clear();
+    });
+    THREAD_WRITE_L1.with(|c| {
+        let mut l1 = c.borrow_mut();
+        l1.epoch = l1.epoch.wrapping_add(1);
+        l1.entries.clear();
+    });
+}
 
 pub enum CompiledDmlOutcome {
     Done {
@@ -212,50 +301,155 @@ pub enum CompiledDmlOutcome {
 
 use transaction::cleanup;
 
-pub(crate) struct SessionConn {
+struct AttachedConn {
+    fast_stmts: FastStmtCache,
     cleanup: Option<cleanup::Cleanup>,
-    raw: Option<Connection>,
-    pub(super) budget: Option<inline_budget::BudgetHandle>,
+    budget: Option<inline_budget::BudgetHandle>,
+    raw: Connection,
 }
 
-impl SessionConn {
-    #[inline]
-    pub(crate) fn new(conn: Connection) -> Self {
-        Self { cleanup: None, raw: Some(conn), budget: None }
-    }
-
-    #[inline]
-    pub(crate) fn detached() -> Self {
-        Self { cleanup: None, raw: None, budget: None }
-    }
-
-    #[inline]
-    pub(crate) fn is_attached(&self) -> bool {
-        self.raw.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn replace(&mut self, conn: Connection) {
-        self.detach_budget();
-        self.cleanup = None;
-        self.raw = Some(conn);
-    }
-
+impl AttachedConn {
     fn detach_budget(&mut self) {
         if let Some(handle) = self.budget.take() {
-            if let Some(conn) = self.raw.as_ref() {
-                inline_budget::uninstall(conn);
-            }
-            // SAFETY: `uninstall(conn)` has detached the progress handler above
-            // (or `raw` was already detached).
+            inline_budget::uninstall(&self.raw);
+            // SAFETY: `uninstall(&self.raw)` has detached the progress handler above.
             unsafe { handle.free() };
         }
     }
 }
 
-impl Drop for SessionConn {
+impl Drop for AttachedConn {
     fn drop(&mut self) {
         self.detach_budget();
+        self.fast_stmts.clear();
+        self.cleanup = None;
+    }
+}
+
+pub(crate) struct SessionConn {
+    inner: Option<Box<AttachedConn>>,
+}
+
+impl SessionConn {
+    #[inline]
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self {
+            inner: Some(Box::new(AttachedConn {
+                fast_stmts: FastStmtCache::new(),
+                cleanup: None,
+                budget: None,
+                raw: conn,
+            })),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn detached() -> Self {
+        Self { inner: None }
+    }
+
+    #[inline]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn replace(&mut self, conn: Connection) {
+        self.inner = Some(Box::new(AttachedConn {
+            fast_stmts: FastStmtCache::new(),
+            cleanup: None,
+            budget: None,
+            raw: conn,
+        }));
+    }
+
+    #[inline]
+    pub(in crate::session) fn cleanup(&self) -> Option<&cleanup::Cleanup> {
+        self.inner.as_deref().and_then(|c| c.cleanup.as_ref())
+    }
+
+    pub(in crate::session) fn prepare_cleanup(
+        &mut self,
+    ) -> rusqlite::Result<(&rusqlite::Connection, &cleanup::Cleanup)> {
+        let c = self.inner.as_deref_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+        let conn = &c.raw;
+        let programs = match &mut c.cleanup {
+            Some(programs) => programs,
+            slot => slot.insert(cleanup::Cleanup::new(conn)?),
+        };
+        programs.refresh(conn)?;
+        Ok((conn, programs))
+    }
+
+    #[inline]
+    pub(in crate::session) fn clear_cleanup(&mut self) {
+        if let Some(c) = self.inner.as_deref_mut() {
+            c.cleanup = None;
+        }
+    }
+
+    #[inline]
+    pub(in crate::session) fn budget(&self) -> Option<&inline_budget::BudgetHandle> {
+        self.inner.as_deref().and_then(|c| c.budget.as_ref())
+    }
+
+    #[inline]
+    pub(in crate::session) fn set_budget(&mut self, handle: inline_budget::BudgetHandle) {
+        if let Some(c) = self.inner.as_deref_mut() {
+            c.detach_budget();
+            c.budget = Some(handle);
+        }
+    }
+
+    #[inline]
+    pub(in crate::session) fn fast_stmt_gen(&self) -> u64 {
+        self.inner.as_deref().map_or(0, |c| c.fast_stmts.generation)
+    }
+
+    #[inline]
+    pub(in crate::session) fn clear_fast_stmts(&mut self) {
+        if let Some(c) = self.inner.as_deref_mut() {
+            c.fast_stmts.clear();
+        }
+    }
+
+    #[inline]
+    pub(in crate::session) fn get_or_prepare_select(
+        &mut self,
+        plan: &Arc<CompiledSelectPlan>,
+        schema_ver: u64,
+    ) -> Result<(u64, *mut rusqlite::ffi::sqlite3_stmt), rusqlite::Error> {
+        let c = self
+            .inner
+            .as_deref_mut()
+            .expect("Session SQLite connection is detached");
+        let stmt = c.fast_stmts.get_or_prepare(&c.raw, plan, schema_ver)?;
+        Ok((c.fast_stmts.generation, stmt))
+    }
+
+    #[inline]
+    pub(in crate::session) fn get_or_prepare_write(
+        &mut self,
+        plan: &Arc<CompiledWritePlan>,
+        schema_ver: u64,
+    ) -> Result<(u64, *mut rusqlite::ffi::sqlite3_stmt), rusqlite::Error> {
+        let c = self
+            .inner
+            .as_deref_mut()
+            .expect("Session SQLite connection is detached");
+        let stmt = c.fast_stmts.get_or_prepare_write(&c.raw, plan, schema_ver)?;
+        Ok((c.fast_stmts.generation, stmt))
+    }
+
+    #[inline]
+    pub(in crate::session) fn release_sqlite_memory(&mut self) {
+        if let Some(c) = self.inner.as_deref_mut() {
+            c.fast_stmts.clear();
+            c.raw.flush_prepared_statement_cache();
+            unsafe {
+                rusqlite::ffi::sqlite3_db_release_memory(c.raw.handle());
+            }
+        }
     }
 }
 
@@ -264,14 +458,22 @@ impl std::ops::Deref for SessionConn {
 
     #[inline]
     fn deref(&self) -> &Connection {
-        self.raw.as_ref().expect("Session SQLite connection is detached")
+        &self
+            .inner
+            .as_deref()
+            .expect("Session SQLite connection is detached")
+            .raw
     }
 }
 
 impl std::ops::DerefMut for SessionConn {
     #[inline]
     fn deref_mut(&mut self) -> &mut Connection {
-        self.raw.as_mut().expect("Session SQLite connection is detached")
+        &mut self
+            .inner
+            .as_deref_mut()
+            .expect("Session SQLite connection is detached")
+            .raw
     }
 }
 
@@ -281,14 +483,25 @@ struct ShardPooledConn {
     db_lower: Arc<str>,
     login_lower: Arc<str>,
     conn: SessionConn,
-    fast_stmts: FastStmtCache,
     read_snapshot_active: bool,
     read_snapshot_epoch: u64,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
     synced_db_catalog_ver: u64,
+    last_used: std::time::Instant,
+}
+
+impl ShardPooledConn {
+    fn release_idle_memory(&mut self) {
+        if self.read_snapshot_active {
+            let _ = self.conn.execute_batch("COMMIT;");
+            self.read_snapshot_active = false;
+        }
+        self.conn.release_sqlite_memory();
+    }
 }
 
 const MAX_SHARD_POOL_CONNS: usize = 4;
+const SHARD_POOL_IDLE_EVICT: std::time::Duration = std::time::Duration::from_secs(30);
 
 thread_local! {
     static SHARD_CONN_POOL_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -302,9 +515,37 @@ pub fn set_shard_conn_pool_enabled(enabled: bool) {
     SHARD_CONN_POOL_ENABLED.with(|c| c.set(enabled));
 }
 
-/// Drop all pooled SQLite connections owned by the current I/O shard thread (called on shutdown).
+/// Drop all pooled SQLite connections and thread-local L1 caches owned by the current I/O shard
+/// thread (called on shutdown).
 pub fn clear_shard_conn_pool() {
-    SHARD_CONN_POOL.with(|p| p.borrow_mut().clear());
+    SHARD_CONN_POOL.with(|p| {
+        let mut v = p.borrow_mut();
+        for entry in v.iter_mut() {
+            entry.release_idle_memory();
+        }
+        v.clear();
+    });
+    clear_thread_l1_caches();
+}
+
+/// Release memory (`sqlite3_db_release_memory()` + `FastStmtCache::clear()`) on any idle pooled
+/// connections in the current shard that have not been used for `max_idle`, and drop dead-instance
+/// entries.
+pub fn shrink_shard_conn_pool_idle(max_idle: std::time::Duration) {
+    let now = std::time::Instant::now();
+    SHARD_CONN_POOL.with(|p| {
+        let mut v = p.borrow_mut();
+        v.retain_mut(|entry| {
+            if entry.owner.strong_count() == 0 {
+                entry.release_idle_memory();
+                return false;
+            }
+            if now.duration_since(entry.last_used) >= max_idle {
+                entry.release_idle_memory();
+            }
+            true
+        });
+    });
 }
 
 pub use transaction::snapshot::release_shard_read_snapshots;
@@ -327,160 +568,289 @@ enum TranCount {
     Execute(i32),
 }
 
-pub struct Session {
-    pub session_id: u64,
-    pub(crate) instance: Arc<Instance>,
-    pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
-    pub(crate) db_collation: &'static pockettsql_types::CollationInfo,
-    pub(crate) default_collation: bool,
-    pub(crate) null_eliminated: Arc<AtomicBool>,
-    pub(crate) clock: Arc<pockettsql_catalog::SessionClock>,
-    pub(crate) activity: Arc<pockettsql_catalog::activity::SessionActivity>,
-    fast_stmts: FastStmtCache,
-    pub(crate) conn: SessionConn,
-    db_pin: Option<Arc<()>>,
-    login_lower: Arc<str>,
-    pooled_db_keys: Option<(Arc<str>, Arc<str>)>,
-    pooled_owner: Option<std::sync::Weak<Instance>>,
+/// Per-session client identity reported in LOGIN7, stored out-of-line so idle
+/// sessions don't retain a dedicated 952 B `SessionRuntimeInfo` when pooling.
+#[derive(Debug, Clone, Default)]
+struct ClientEndpointInfo {
+    host_name: Box<str>,
+    app_name: Box<str>,
+    local_ip: Box<str>,
+    local_port: i32,
+    client_ip: Box<str>,
+}
+
+/// Cold session state allocated lazily on first use of variables, temp tables,
+/// cursors, prepared handles, XML docs, bulk loads, triggers, error/catch state,
+/// or non-default language/dateformat. Stays `None` (0 heap bytes) on idle and
+/// steady-state OLTP connections.
+pub(crate) struct ColdSessionState {
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
-    pub(crate) rowcount: i32,
-    transaction: transaction::State,
-    replay_inputs: Option<replay::StatementInputs>,
-    checkpoint_at_commit: Option<replay::Checkpoint>,
-    last_identity: Option<i64>,
-    scope_identity: Option<i64>,
-    last_error: i32,
-    try_depth: usize,
-    pub(crate) nocount: bool,
-    last_catch_error: Option<SqlError>,
-    prepared: HashMap<i32, rpc_dispatch::PreparedStatement>,
-    next_prep_handle: i32,
+    pub(in crate::session) replay_inputs: Option<replay::StatementInputs>,
+    pub(in crate::session) checkpoint_at_commit: Option<replay::Checkpoint>,
+    pub(in crate::session) last_identity: Option<i64>,
+    pub(in crate::session) scope_identity: Option<i64>,
+    pub(in crate::session) try_depth: usize,
+    pub(in crate::session) last_catch_error: Option<SqlError>,
+    pub(in crate::session) prepared: HashMap<i32, rpc_dispatch::PreparedStatement>,
+    pub(in crate::session) next_prep_handle: i32,
     pub(crate) temp_tables: HashMap<String, TableMeta>,
-    temp_counter: u64,
+    pub(in crate::session) temp_counter: u64,
     /// The value of `temp_counter` when the batch began.
-    batch_temp_mark: u64,
-    dropped_temps: HashMap<String, TableMeta>,
+    pub(in crate::session) batch_temp_mark: u64,
+    pub(in crate::session) dropped_temps: HashMap<String, TableMeta>,
     /// Declarations by physical name. ALTER TABLE builds new storage from them.
-    temp_definitions: HashMap<String, temp_alter::TempDefinition>,
+    pub(in crate::session) temp_definitions: HashMap<String, temp_alter::TempDefinition>,
     /// This transaction has dropped a global temporary table.
-    drops_globals: bool,
-    retired_temp_storage: Vec<String>,
-    initial_db: String,
-    xact_abort: bool,
-    identity_insert_table: Option<String>,
-    // Counts resolutions, including hits on already-attached databases.
-    // A shared plan cannot depend on a connection-local ATTACH alias.
-    attachment_epoch: std::cell::Cell<u64>,
-    attached_dbs: RefCell<HashMap<String, (String, Arc<()>)>>,
-    /// The batch that `compile_check` reads now.
-    compiled: RefCell<Option<compile_check::Compiled>>,
-    known_texts: RefCell<compile_check::KnownTexts>,
+    pub(in crate::session) drops_globals: bool,
+    pub(in crate::session) retired_temp_storage: Vec<String>,
+    pub(in crate::session) identity_insert_table: Option<String>,
     /// True while already inside a batch/procedure scope whose Froid scalar UDF
     /// inlining pre-pass has run.
-    froid_in_scope: bool,
-    /// Scalar UDFs whose nested child UDF failed Froid inlining in this catalog
-    /// epoch `(parse_cache_epoch, object_ids)`, matching SQL Server's plan cache.
-    froid_non_inlineable: RefCell<(u64, HashSet<i64>)>,
-    trigger_depth: u8,
+    pub(in crate::session) froid_in_scope: bool,
+    pub(in crate::session) trigger_depth: u8,
     /// An INSERT takes the rows of the procedure that runs.
-    feeds_insert: bool,
+    pub(in crate::session) feeds_insert: bool,
     /// Indices into the active INSERT EXEC output list that came from a cursor FETCH.
-    fetch_result_indices: Vec<usize>,
+    pub(in crate::session) fetch_result_indices: Vec<usize>,
     /// Table functions give no rows, because only the columns are wanted.
-    skips_functions: bool,
+    pub(in crate::session) skips_functions: bool,
     /// The module of INSERT … EXEC failed, before the INSERT had a row.
-    source_failed: bool,
+    pub(in crate::session) source_failed: bool,
     /// The label that GOTO looks for inside the next statement.
-    entering: Option<String>,
+    pub(in crate::session) entering: Option<String>,
     /// An INSERT reads the OUTPUT rows of the current write.
     pub(crate) nested_write: bool,
     /// The rows of OUTPUT before the row that fails, for the client.
-    sent_rows: Option<ResultSet>,
+    pub(in crate::session) sent_rows: Option<ResultSet>,
     /// What MERGE reads from the rows of its target.
     pub(crate) merge_images: Vec<String>,
     /// A failed write runs again to find its first bad row.
-    finds_bad_row: bool,
+    pub(in crate::session) finds_bad_row: bool,
     /// The error of the statement comes from one of its triggers.
-    failed_in_trigger: bool,
-    /// The last write failed on a constant, before its first row.
-    failed_at_start: std::cell::Cell<bool>,
+    pub(in crate::session) failed_in_trigger: bool,
     /// Savepoints of statements that have not ended.
-    open_boundaries: u32,
+    pub(in crate::session) open_boundaries: u32,
     /// The current statement of a doomed transaction writes only to a table variable.
-    variable_write: bool,
+    pub(in crate::session) variable_write: bool,
     /// @@ERROR after a RAISERROR that fails: the number that it asked for.
-    raised_number: Option<i32>,
+    pub(in crate::session) raised_number: Option<i32>,
     /// The batch of the client has a definition that does not compile.
-    wrong_definition: bool,
+    pub(in crate::session) wrong_definition: bool,
     /// @@ERROR at the end of the last trigger.
-    trigger_error: i32,
+    pub(in crate::session) trigger_error: i32,
     /// The status of the last module without a RETURN value: its highest severity.
-    ended_severity: u8,
+    pub(in crate::session) ended_severity: u8,
     /// The highest severity of the errors of this procedure. It gives the
     /// status of a procedure without a RETURN value.
-    worst_severity: u8,
+    pub(in crate::session) worst_severity: u8,
     /// The table functions whose bodies run now.
-    function_depth: u32,
-    nestlevel: i32,
-    trancount_shown: TranCount,
+    pub(in crate::session) function_depth: u32,
+    pub(in crate::session) nestlevel: i32,
+    pub(in crate::session) trancount_shown: TranCount,
     /// INSERT ... EXECUTE has begun the open transaction itself.
-    own_execute: bool,
-    xml_docs: HashMap<i32, (String, String)>,
-    next_xml_doc: i32,
-    pending_bulk: Option<PendingBulkInsert>,
-    pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(in crate::session) own_execute: bool,
+    pub(in crate::session) xml_docs: HashMap<i32, (String, String)>,
+    pub(in crate::session) next_xml_doc: i32,
+    pub(in crate::session) pending_bulk: Option<PendingBulkInsert>,
     /// The current statement has taken locks.
-    statement_locks: bool,
+    pub(in crate::session) statement_locks: bool,
     /// The rows that the current statement writes outside of a transaction.
-    statement_rows: Vec<(i64, String)>,
+    pub(in crate::session) statement_rows: Vec<(i64, String)>,
+    pub(in crate::session) cursors: HashMap<String, CursorState>,
+    pub(in crate::session) global_cursors: HashMap<String, CursorState>,
+    pub(in crate::session) cursor_vars: HashMap<String, Option<CursorState>>,
+    pub(in crate::session) cursor_output_handoff: HashMap<String, CursorState>,
+    /// The cursor variables that sp_executesql gets, with the position of the argument.
+    pub(in crate::session) cursor_arguments: Vec<(usize, String)>,
+    pub(in crate::session) last_cursor_rows: i32,
+    pub(in crate::session) api_cursors: HashMap<i32, ApiCursorState>,
+    pub(in crate::session) api_prepared_cursors: HashMap<i32, (String, String)>,
+    pub(in crate::session) next_api_cursor_handle: i32,
+    pub(in crate::session) fetch_status: i32,
+    pub(in crate::session) proc_id_stack: Vec<i64>,
+    pub(crate) user_stack: Vec<String>,
+    pub(in crate::session) module_users: execution_context::ModuleUsers,
+    pub(in crate::session) param_scratch: Vec<rusqlite::types::Value>,
+    pub(in crate::session) current_dml_verb: &'static str,
+    pub(in crate::session) current_dml_target_oid: Option<i64>,
+    /// A dynamic batch runs. Its USE ends with it.
+    pub(in crate::session) quiet_database_change: bool,
+    pub(in crate::session) journal: replay::Journal,
+    pub(in crate::session) replica_vote: Option<(Arc<dyn pockettsql_catalog::ReplicationHook>, u64)>,
+    pub(in crate::session) replica_boundary: bool,
+    pub(in crate::session) approved_prefix: bool,
+    pub(in crate::session) language: String,
+    /// The current statement runs in the database that it changes.
+    pub(in crate::session) moved: bool,
+    pub(in crate::session) dateformat: String,
+    pub(in crate::session) context_info: Option<Vec<u8>>,
+    pub(in crate::session) proc_stack: Vec<String>,
+    /// The running procedure as the caller wrote it, or the trigger. A
+    /// dynamic batch has none.
+    pub(in crate::session) module_name: Option<Arc<str>>,
+    /// The schema of the running module. Its queries look for names there first.
+    pub(in crate::session) module_schema: Option<Arc<str>>,
+    /// The default schema of the user, if it is not `dbo`, and whether it exists.
+    pub(in crate::session) user_schema: Option<(Arc<str>, bool)>,
+    pub(in crate::session) last_catch_procedure: Option<String>,
+    pub(in crate::session) active_trigger_stack: Vec<(i64, bool)>,
+    pub(in crate::session) ownership_chain_schema: Option<String>,
+    pub(in crate::session) in_ddl_trigger: bool,
+    pub(in crate::session) ddl_trigger_rolled_back: bool,
+    pub(in crate::session) transaction_trace: Option<transaction_events::Trace>,
+    pub(in crate::session) pending_mars_transaction: Option<[u8; 8]>,
+    pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
+}
+
+impl Default for ColdSessionState {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            replay_inputs: None,
+            checkpoint_at_commit: None,
+            last_identity: None,
+            scope_identity: None,
+            try_depth: 0,
+            last_catch_error: None,
+            prepared: HashMap::new(),
+            next_prep_handle: 1,
+            temp_tables: HashMap::new(),
+            temp_counter: 0,
+            batch_temp_mark: 0,
+            dropped_temps: HashMap::new(),
+            temp_definitions: HashMap::new(),
+            drops_globals: false,
+            retired_temp_storage: Vec::new(),
+            identity_insert_table: None,
+            froid_in_scope: false,
+            trigger_depth: 0,
+            feeds_insert: false,
+            fetch_result_indices: Vec::new(),
+            skips_functions: false,
+            source_failed: false,
+            entering: None,
+            nested_write: false,
+            sent_rows: None,
+            merge_images: Vec::new(),
+            finds_bad_row: false,
+            failed_in_trigger: false,
+            open_boundaries: 0,
+            variable_write: false,
+            raised_number: None,
+            wrong_definition: false,
+            trigger_error: 0,
+            ended_severity: 0,
+            worst_severity: 0,
+            function_depth: 0,
+            nestlevel: 0,
+            trancount_shown: TranCount::Depth,
+            own_execute: false,
+            xml_docs: HashMap::new(),
+            next_xml_doc: 1,
+            pending_bulk: None,
+            statement_locks: false,
+            statement_rows: Vec::new(),
+            cursors: HashMap::new(),
+            global_cursors: HashMap::new(),
+            cursor_vars: HashMap::new(),
+            cursor_output_handoff: HashMap::new(),
+            cursor_arguments: Vec::new(),
+            last_cursor_rows: 0,
+            api_cursors: HashMap::new(),
+            api_prepared_cursors: HashMap::new(),
+            next_api_cursor_handle: 180150001,
+            fetch_status: 0,
+            proc_id_stack: Vec::new(),
+            user_stack: Vec::new(),
+            module_users: Default::default(),
+            param_scratch: Vec::new(),
+            current_dml_verb: "INSERT",
+            current_dml_target_oid: None,
+            quiet_database_change: false,
+            journal: replay::Journal::default(),
+            replica_vote: None,
+            replica_boundary: false,
+            approved_prefix: false,
+            language: "us_english".into(),
+            moved: false,
+            dateformat: "mdy".into(),
+            context_info: None,
+            proc_stack: Vec::new(),
+            module_name: None,
+            module_schema: None,
+            user_schema: None,
+            last_catch_procedure: None,
+            active_trigger_stack: Vec::new(),
+            ownership_chain_schema: None,
+            in_ddl_trigger: false,
+            ddl_trigger_rolled_back: false,
+            transaction_trace: None,
+            pending_mars_transaction: None,
+            app_role_cookie: None,
+        }
+    }
+}
+
+static EMPTY_COLD: std::sync::LazyLock<ColdSessionState> =
+    std::sync::LazyLock::new(ColdSessionState::default);
+
+type AttachedDbMap = HashMap<String, (String, Arc<()>)>;
+
+pub struct Session {
+    pub session_id: u64,
+    pub(crate) instance: Arc<Instance>,
+    pub(crate) shared: Arc<EngineShared>,
+    pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    pub(crate) db_collation: &'static pockettsql_types::CollationInfo,
+    pub(crate) null_eliminated: Arc<AtomicBool>,
+    pub(crate) clock: Arc<pockettsql_catalog::SessionClock>,
+    pub(crate) activity: Arc<pockettsql_catalog::activity::SessionActivity>,
+    pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) conn: SessionConn,
+    db_pin: Option<Arc<()>>,
+    db_schema_ver: Arc<AtomicU64>,
+    db_write_epoch: Arc<AtomicU64>,
+    catalog_cache: Arc<DbCatalogCache>,
+    query_store: Arc<DbQueryStore>,
+    login_lower: Arc<str>,
+    current_db_cached: Arc<str>,
+    current_db_lower: Arc<str>,
+    initial_db: Arc<str>,
+    pub(crate) rowcount: i32,
+    last_error: i32,
+    read_snap_ops: u32,
+    datefirst: i32,
+    fast_exec_seq: u64,
+    pending_fast_queries: u64,
+    synced_db_catalog_ver: u64,
+    read_snap_epoch: u64,
+    lock_timeout_ms: i64,
+    rowcount_limit: i64,
+    textsize: i64,
+    // Counts resolutions, including hits on already-attached databases.
+    // A shared plan cannot depend on a connection-local ATTACH alias.
+    attachment_epoch: std::cell::Cell<u64>,
+    attached_dbs: RefCell<Option<Box<AttachedDbMap>>>,
+    /// The batch that `compile_check` reads now.
+    compiled: RefCell<Option<Box<compile_check::Compiled>>>,
+    transaction: transaction::State,
+    tx_resources: Option<Box<transaction::Resources>>,
+    cold: Option<Box<ColdSessionState>>,
+    client_info: Option<Box<ClientEndpointInfo>>,
+    isolation_level: IsolationLevel,
+    deadlock_priority: i8,
+    /// The last write failed on a constant, before its first row.
+    failed_at_start: std::cell::Cell<bool>,
+    pub(crate) default_collation: bool,
+    pub(crate) nocount: bool,
+    xact_abort: bool,
     fmtonly: bool,
     noexec: bool,
     showplan_all: bool,
-    textsize: i64,
-    cursors: HashMap<String, CursorState>,
-    global_cursors: HashMap<String, CursorState>,
-    cursor_vars: HashMap<String, Option<CursorState>>,
-    cursor_output_handoff: HashMap<String, CursorState>,
-    /// The cursor variables that sp_executesql gets, with the position of the argument.
-    cursor_arguments: Vec<(usize, String)>,
-    last_cursor_rows: i32,
-    api_cursors: HashMap<i32, ApiCursorState>,
-    api_prepared_cursors: HashMap<i32, (String, String)>,
-    next_api_cursor_handle: i32,
-    fetch_status: i32,
-    proc_id_stack: Vec<i64>,
-    pub(crate) user_stack: Vec<String>,
-    module_users: execution_context::ModuleUsers,
     is_sysadmin_login: bool,
-    metrics: Arc<EngineMetrics>,
-    parse_cache: ParseCache,
-    local_parse_cache: LocalParseCache,
-    pdef_cache: Arc<SharedPdefCache>,
-    plan_cache: Arc<SharedPlanCache>,
-    local_plan_l1: Vec<LocalPlanL1Entry>,
-    write_plan_cache: Arc<SharedWritePlanCache>,
-    local_write_l1: Vec<LocalWriteL1Entry>,
-    fast_norm_sql: String,
-    fast_norm_pdef: String,
-    fast_exec_seq: u64,
-    pending_fast_queries: u64,
     slow_threshold_enabled: bool,
-    db_schema_ver: Arc<AtomicU64>,
-    db_write_epoch: Arc<AtomicU64>,
     read_snap_allowed: bool,
     read_snap_active: bool,
-    read_snap_epoch: u64,
-    read_snap_ops: u32,
-    catalog_cache: Arc<DbCatalogCache>,
-    current_db_cached: String,
-    current_db_lower: String,
-    query_store: Arc<DbQueryStore>,
-    param_scratch: Vec<rusqlite::types::Value>,
-    current_dml_verb: &'static str,
-    current_dml_target_oid: Option<i64>,
-    isolation_level: IsolationLevel,
-    lock_timeout_ms: i64,
-    tx_resources: transaction::Resources,
     stats_io: bool,
     stats_time: bool,
     showplan_text: bool,
@@ -488,19 +858,7 @@ pub struct Session {
     archiving_suppressed: bool,
     replication_suppressed: bool,
     in_execute_batch: bool,
-    /// A dynamic batch runs. Its USE ends with it.
-    quiet_database_change: bool,
-    journal: replay::Journal,
-    replica_vote: Option<(Arc<dyn pockettsql_catalog::ReplicationHook>, u64)>,
-    replica_boundary: bool,
-    approved_prefix: bool,
-    language: String,
     implicit_transactions: bool,
-    /// The current statement runs in the database that it changes.
-    moved: bool,
-    rowcount_limit: i64,
-    datefirst: i32,
-    dateformat: String,
     ansi_nulls: bool,
     concat_null_yields_null: bool,
     quoted_identifier: bool,
@@ -512,25 +870,6 @@ pub struct Session {
     cursor_close_on_commit: bool,
     numeric_roundabort: bool,
     parseonly: bool,
-    context_info: Option<Vec<u8>>,
-    proc_stack: Vec<String>,
-    /// The running procedure as the caller wrote it, or the trigger. A
-    /// dynamic batch has none.
-    module_name: Option<Arc<str>>,
-    /// The schema of the running module. Its queries look for names there first.
-    module_schema: Option<Arc<str>>,
-    /// The default schema of the user, if it is not `dbo`, and whether it exists.
-    user_schema: Option<(Arc<str>, bool)>,
-    last_catch_procedure: Option<String>,
-    active_trigger_stack: Vec<(i64, bool)>,
-    ownership_chain_schema: Option<String>,
-    synced_db_catalog_ver: u64,
-    deadlock_priority: i8,
-    in_ddl_trigger: bool,
-    ddl_trigger_rolled_back: bool,
-    transaction_trace: Option<transaction_events::Trace>,
-    pending_mars_transaction: Option<[u8; 8]>,
-    pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
     /// True when the session holds only default resettable state (no SET option changes,
     /// temp tables, cursors, variables, locks, transactions, or DB switches since creation
     /// or the last `reset_connection`). Compiled OLTP fast-path queries preserve this flag,
@@ -588,13 +927,6 @@ impl FastStmtCache {
         Self {
             entries: Vec::with_capacity(8),
             generation: (uid << 32) | 1,
-        }
-    }
-
-    fn new_empty() -> Self {
-        Self {
-            entries: Vec::new(),
-            generation: 0,
         }
     }
 
@@ -681,7 +1013,9 @@ impl FastStmtCache {
             }
         }
         if evicted_any {
-            self.generation = self.generation.wrapping_add(1);
+            let prefix = self.generation & !0xFFFF_FFFFu64;
+            let low = (self.generation as u32).wrapping_add(1).max(1) as u64;
+            self.generation = prefix | low;
         }
         let sql = plan.sqlite_sql();
         let sql_len = i32::try_from(sql.len()).unwrap_or(i32::MAX);
@@ -809,6 +1143,39 @@ impl Session {
         )
     }
 
+    #[inline]
+    pub(crate) fn cold(&self) -> &ColdSessionState {
+        match self.cold.as_deref() {
+            Some(c) => c,
+            None => &EMPTY_COLD,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut ColdSessionState {
+        self.cold
+            .get_or_insert_with(|| Box::new(ColdSessionState::default()))
+    }
+
+    #[inline]
+    pub(in crate::session) fn tx_res(&self) -> Option<&transaction::Resources> {
+        self.tx_resources.as_deref()
+    }
+
+    #[inline]
+    pub(in crate::session) fn tx_res_mut(&mut self) -> &mut transaction::Resources {
+        self.tx_resources
+            .get_or_insert_with(|| Box::new(transaction::Resources::default()))
+    }
+
+    #[inline]
+    pub(in crate::session) fn has_attached_dbs(&self) -> bool {
+        self.attached_dbs
+            .borrow()
+            .as_deref()
+            .is_some_and(|m| !m.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_shared(
         instance: Arc<Instance>,
@@ -821,18 +1188,14 @@ impl Session {
         plan_cache: Arc<SharedPlanCache>,
         write_plan_cache: Arc<SharedWritePlanCache>,
     ) -> Result<Self, SqlError> {
-        Self::new_with_shared_inner(
-            instance,
-            session_id,
-            db_name,
-            login_name,
+        let shared = Arc::new(EngineShared::new(
             metrics,
             parse_cache,
             pdef_cache,
             plan_cache,
             write_plan_cache,
-            false,
-        )
+        ));
+        Self::new_with_engine_shared(instance, session_id, db_name, login_name, shared, false)
     }
 
     pub fn new_replay_session(
@@ -841,33 +1204,24 @@ impl Session {
         metrics: Arc<EngineMetrics>,
         parse_cache: ParseCache,
     ) -> Result<Self, SqlError> {
-        let mut s = Self::new_with_shared_inner(
-            instance,
-            0,
-            db_name,
-            "sa",
+        let shared = Arc::new(EngineShared::new(
             metrics,
             parse_cache,
             Arc::new(SharedPdefCache::default()),
             Arc::new(SharedPlanCache::default()),
             Arc::new(SharedWritePlanCache::default()),
-            true,
-        )?;
+        ));
+        let mut s = Self::new_with_engine_shared(instance, 0, db_name, "sa", shared, true)?;
         s.set_replay_mode(true);
         Ok(s)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new_with_shared_inner(
+    pub(crate) fn new_with_engine_shared(
         instance: Arc<Instance>,
         session_id: u64,
         db_name: &str,
         login_name: &str,
-        metrics: Arc<EngineMetrics>,
-        parse_cache: ParseCache,
-        pdef_cache: Arc<SharedPdefCache>,
-        plan_cache: Arc<SharedPlanCache>,
-        write_plan_cache: Arc<SharedWritePlanCache>,
+        shared: Arc<EngineShared>,
         bypass_restoring: bool,
     ) -> Result<Self, SqlError> {
         let initial_db = if db_name.trim().is_empty() {
@@ -882,18 +1236,13 @@ impl Session {
         };
         let is_sysadmin_login = login_trimmed.eq_ignore_ascii_case("sa")
             || login_trimmed.eq_ignore_ascii_case("dbo");
-        let mut rt_info = SessionRuntimeInfo::new(initial_db, login_trimmed);
-        rt_info.spid = session_id;
-        rt_info.principals = instance.shared_principals();
-        rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
-        rt_info.server = Some(Arc::clone(&instance.activity));
-        let runtime = Arc::new(RwLock::new(rt_info));
         let login_lower: Arc<str> = Arc::from(login_trimmed.to_ascii_lowercase());
         let inst_ptr = Arc::as_ptr(&instance);
         let req_db_lower = initial_db.to_ascii_lowercase();
+        let synced_db_catalog_ver = instance.db_catalog_version();
         // Logical sessions retain their pin across thread-local pool detaches.
         let db_pin = if bypass_restoring { None } else { Some(instance.pin_database(initial_db)?) };
-        let pooled_hit_canonical = if !bypass_restoring
+        let pooled_hit = if !bypass_restoring
             && is_shard_conn_pool_enabled()
             && instance.is_directory_mode()
         {
@@ -902,26 +1251,33 @@ impl Session {
                     .iter()
                     .find(|e| {
                         e.owner.as_ptr() == inst_ptr
-                            && e.synced_db_catalog_ver == instance.db_catalog_version()
+                            && e.owner.strong_count() > 0
+                            && e.synced_db_catalog_ver == synced_db_catalog_ver
                             && &*e.db_lower == req_db_lower.as_str()
                             && e.login_lower == login_lower
                     })
-                    .map(|e| (Arc::clone(&e.canonical_db), Arc::clone(&e.db_lower)))
+                    .map(|e| {
+                        (
+                            Arc::clone(&e.canonical_db),
+                            Arc::clone(&e.db_lower),
+                            Arc::clone(&e.runtime),
+                        )
+                    })
             })
         } else {
             None
         };
 
-        let (canonical, conn, fast_stmts, is_detached, pooled_db_keys) =
-            if let Some((canon_arc, lower_arc)) = pooled_hit_canonical {
-                (
-                    canon_arc.to_string(),
-                    SessionConn::detached(),
-                    FastStmtCache::new_empty(),
-                    true,
-                    Some((canon_arc, lower_arc)),
-                )
+        let (current_db_cached, current_db_lower, runtime, conn, is_detached) =
+            if let Some((canon_arc, lower_arc, pooled_rt)) = pooled_hit {
+                (canon_arc, lower_arc, pooled_rt, SessionConn::detached(), true)
             } else {
+                let mut rt_info = SessionRuntimeInfo::new(initial_db, login_trimmed);
+                rt_info.spid = session_id;
+                rt_info.principals = instance.shared_principals();
+                rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
+                rt_info.server = Some(Arc::clone(&instance.activity));
+                let runtime = Arc::new(RwLock::new(rt_info));
                 let (canon, raw_conn) = if bypass_restoring {
                     instance.open_database_connection_bypass_restoring(
                         initial_db,
@@ -930,153 +1286,83 @@ impl Session {
                 } else {
                     instance.open_database_connection(initial_db, Arc::clone(&runtime))?
                 };
-                let keys = (Arc::from(canon.as_str()), Arc::from(canon.to_ascii_lowercase()));
-                (canon, SessionConn::new(raw_conn), FastStmtCache::new(), false, Some(keys))
+                let db_compat = instance
+                    .get_database_compat_level(&canon)
+                    .unwrap_or_else(|_| instance.sql_version().default_compat_level());
+                runtime.write().compat_level = db_compat;
+                let canon_arc: Arc<str> = Arc::from(canon.as_str());
+                let lower_arc: Arc<str> = Arc::from(canon.to_ascii_lowercase().as_str());
+                (canon_arc, lower_arc, runtime, SessionConn::new(raw_conn), false)
             };
-        let db_compat = instance
-            .get_database_compat_level(&canonical)
-            .unwrap_or_else(|_| instance.sql_version().default_compat_level());
         let (db_collation, null_eliminated, clock) = {
-            let mut rt = runtime.write();
-            rt.compat_level = db_compat;
+            let rt = runtime.read();
             (rt.collation, Arc::clone(&rt.null_eliminated), Arc::clone(&rt.clock))
         };
-        let db_schema_ver = instance.db_schema_version_handle(&canonical);
-        let db_write_epoch = instance.db_write_epoch_handle(&canonical);
+        let db_schema_ver = instance.db_schema_version_handle(&current_db_cached);
+        let db_write_epoch = instance.db_write_epoch_handle(&current_db_cached);
         let read_snap_allowed = instance.is_directory_mode();
         // InlineBudget aborts any fast-path query at 50 ms and routes it to the
         // general path (which always times and records slow queries), so per-query
         // timing on the fast path is only needed when the threshold is <= 50 ms.
         let slow_threshold_enabled = {
-            let t = metrics.slow_query_threshold_ms.load(Ordering::Relaxed);
+            let t = shared.metrics.slow_query_threshold_ms.load(Ordering::Relaxed);
             t > 0 && t <= 50
         };
-        let catalog_cache = instance.db_catalog_cache(&canonical);
-        let query_store = instance.query_store_handle(&canonical);
-        let current_db_cached = canonical.clone();
-        let current_db_lower = canonical.to_ascii_lowercase();
-        let synced_db_catalog_ver = instance.db_catalog_version();
+        let catalog_cache = instance.db_catalog_cache(&current_db_cached);
+        let query_store = instance.query_store_handle(&current_db_cached);
+        let initial_db_arc = Arc::clone(&current_db_cached);
         let activity = instance.activity.register(session_id, &runtime);
         let sess = Self {
             session_id,
             instance,
+            shared,
             activity,
             runtime,
             db_collation,
-            default_collation: db_collation.name == pockettsql_types::DEFAULT_COLLATION,
             null_eliminated,
             clock,
-            fast_stmts,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             conn,
             db_pin,
+            db_schema_ver,
+            db_write_epoch,
+            catalog_cache,
+            query_store,
             login_lower,
-            pooled_db_keys,
-            pooled_owner: None,
-            vars: HashMap::new(),
+            current_db_cached,
+            current_db_lower,
+            initial_db: initial_db_arc,
             rowcount: 0,
-            transaction: transaction::State::default(),
-            replay_inputs: None,
-            checkpoint_at_commit: None,
-            last_identity: None,
-            scope_identity: None,
             last_error: 0,
-            try_depth: 0,
-            nocount: false,
-            last_catch_error: None,
-            prepared: HashMap::new(),
-            next_prep_handle: 1,
-            temp_tables: HashMap::new(),
-            temp_counter: 0,
-            batch_temp_mark: 0,
-            dropped_temps: HashMap::new(),
-            temp_definitions: HashMap::new(),
-            drops_globals: false,
-            retired_temp_storage: Vec::new(),
-            initial_db: canonical,
-            xact_abort: false,
-            identity_insert_table: None,
+            read_snap_ops: 0,
+            datefirst: 7,
+            fast_exec_seq: 0,
+            pending_fast_queries: 0,
+            synced_db_catalog_ver,
+            read_snap_epoch: 0,
+            lock_timeout_ms: -1,
+            rowcount_limit: 0,
+            textsize: 2_147_483_647,
             attachment_epoch: std::cell::Cell::new(0),
-            attached_dbs: RefCell::new(HashMap::new()),
+            attached_dbs: RefCell::new(None),
             compiled: RefCell::new(None),
-            known_texts: RefCell::default(),
-            froid_in_scope: false,
-            froid_non_inlineable: RefCell::new((0, HashSet::new())),
-            trigger_depth: 0,
-            feeds_insert: false,
-            fetch_result_indices: Vec::new(),
-            skips_functions: false,
-            source_failed: false,
-            entering: None,
-            nested_write: false,
-            sent_rows: None,
-            merge_images: Vec::new(),
-            finds_bad_row: false,
-            failed_in_trigger: false,
+            transaction: transaction::State::default(),
+            tx_resources: None,
+            cold: None,
+            client_info: None,
+            isolation_level: IsolationLevel::ReadCommitted,
+            deadlock_priority: 0,
             failed_at_start: std::cell::Cell::new(false),
-            open_boundaries: 0,
-            variable_write: false,
-            raised_number: None,
-            wrong_definition: false,
-            trigger_error: 0,
-            ended_severity: 0,
-            worst_severity: 0,
-            function_depth: 0,
-            nestlevel: 0,
-            trancount_shown: TranCount::Depth,
-            own_execute: false,
-            xml_docs: HashMap::new(),
-            next_xml_doc: 1,
-            pending_bulk: None,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            statement_locks: false,
-            statement_rows: Vec::new(),
+            default_collation: db_collation.name == pockettsql_types::DEFAULT_COLLATION,
+            nocount: false,
+            xact_abort: false,
             fmtonly: false,
             noexec: false,
             showplan_all: false,
-            textsize: 2_147_483_647,
-            cursors: HashMap::new(),
-            global_cursors: HashMap::new(),
-            cursor_vars: HashMap::new(),
-            cursor_output_handoff: HashMap::new(),
-            cursor_arguments: Vec::new(),
-            last_cursor_rows: 0,
-            api_cursors: HashMap::new(),
-            api_prepared_cursors: HashMap::new(),
-            next_api_cursor_handle: 180150001,
-            fetch_status: 0,
-            proc_id_stack: Vec::new(),
-            user_stack: Vec::new(),
-            module_users: Default::default(),
             is_sysadmin_login,
-            metrics,
-            parse_cache,
-            local_parse_cache: RefCell::new((0, Vec::with_capacity(16))),
-            pdef_cache,
-            plan_cache,
-            local_plan_l1: Vec::with_capacity(16),
-            write_plan_cache,
-            local_write_l1: Vec::with_capacity(16),
-            fast_norm_sql: String::new(),
-            fast_norm_pdef: String::new(),
-            fast_exec_seq: 0,
-            pending_fast_queries: 0,
             slow_threshold_enabled,
-            db_schema_ver,
-            db_write_epoch,
             read_snap_allowed,
             read_snap_active: false,
-            read_snap_epoch: 0,
-            read_snap_ops: 0,
-            catalog_cache,
-            current_db_cached,
-            current_db_lower,
-            query_store,
-            param_scratch: Vec::with_capacity(16),
-            current_dml_verb: "INSERT",
-            current_dml_target_oid: None,
-            isolation_level: IsolationLevel::ReadCommitted,
-            lock_timeout_ms: -1,
-            tx_resources: transaction::Resources::default(),
             stats_io: false,
             stats_time: false,
             showplan_text: false,
@@ -1084,17 +1370,7 @@ impl Session {
             archiving_suppressed: false,
             replication_suppressed: false,
             in_execute_batch: false,
-            quiet_database_change: false,
-            journal: replay::Journal::default(),
-            replica_vote: None,
-            replica_boundary: false,
-            approved_prefix: false,
-            language: "us_english".into(),
             implicit_transactions: false,
-            moved: false,
-            rowcount_limit: 0,
-            datefirst: 7,
-            dateformat: "mdy".into(),
             ansi_nulls: true,
             concat_null_yields_null: true,
             quoted_identifier: true,
@@ -1106,21 +1382,6 @@ impl Session {
             cursor_close_on_commit: false,
             numeric_roundabort: false,
             parseonly: false,
-            context_info: None,
-            proc_stack: Vec::new(),
-            module_name: None,
-            module_schema: None,
-            user_schema: None,
-            last_catch_procedure: None,
-            active_trigger_stack: Vec::new(),
-            ownership_chain_schema: None,
-            synced_db_catalog_ver,
-            deadlock_priority: 0,
-            in_ddl_trigger: false,
-            ddl_trigger_rolled_back: false,
-            transaction_trace: None,
-            pending_mars_transaction: None,
-            app_role_cookie: None,
             reset_clean: true,
         };
         if !is_detached {
@@ -1142,7 +1403,8 @@ impl Session {
             let mut v = pool.borrow_mut();
             let pos = v.iter().position(|e| {
                 e.owner.as_ptr() == inst_ptr
-                    && &*e.db_lower == self.current_db_lower.as_str()
+                    && e.owner.strong_count() > 0
+                    && *e.db_lower == *self.current_db_lower
                     && e.login_lower == self.login_lower
             })?;
             Some(v.swap_remove(pos))
@@ -1151,7 +1413,6 @@ impl Session {
             && p.synced_db_catalog_ver == self.instance.db_catalog_version()
         {
             self.conn = p.conn;
-            self.fast_stmts = p.fast_stmts;
             self.read_snap_active = p.read_snapshot_active;
             self.read_snap_epoch = p.read_snapshot_epoch;
             if !Arc::ptr_eq(&self.runtime, &p.runtime) {
@@ -1166,9 +1427,37 @@ impl Session {
                 self.runtime = p.runtime;
                 self.activity.set_runtime(&self.runtime);
             }
+            // Keep pooled runtime's per-session identity (`spid`, `APP_NAME()`, `HOST_NAME()`,
+            // client endpoint) synced to the active borrower without heap allocation when unchanged.
+            let need_identity_sync = self.runtime.read().spid != self.session_id;
+            if need_identity_sync {
+                let mut rt = self.runtime.write();
+                rt.spid = self.session_id;
+                if let Some(ci) = self.client_info.as_deref() {
+                    if !ci.host_name.is_empty() && rt.host_name.as_str() != &*ci.host_name {
+                        rt.host_name.clear();
+                        rt.host_name.push_str(&ci.host_name);
+                    }
+                    if !ci.app_name.is_empty() && rt.app_name.as_str() != &*ci.app_name {
+                        rt.app_name.clear();
+                        rt.app_name.push_str(&ci.app_name);
+                    }
+                    if !ci.local_ip.is_empty() && rt.local_net_address.as_str() != &*ci.local_ip {
+                        rt.local_net_address.clear();
+                        rt.local_net_address.push_str(&ci.local_ip);
+                    }
+                    if ci.local_port != 0 {
+                        rt.local_tcp_port = ci.local_port;
+                    }
+                    if !ci.client_ip.is_empty() && rt.client_net_address.as_str() != &*ci.client_ip {
+                        rt.client_net_address.clear();
+                        rt.client_net_address.push_str(&ci.client_ip);
+                    }
+                }
+            }
             self.synced_db_catalog_ver = p.synced_db_catalog_ver;
-            self.pooled_db_keys = Some((p.canonical_db, p.db_lower));
-            self.pooled_owner = Some(p.owner);
+            self.current_db_cached = p.canonical_db;
+            self.current_db_lower = p.db_lower;
             return Ok(());
         }
         let (_canon, raw_conn) = self
@@ -1177,7 +1466,6 @@ impl Session {
         self.db_collation = self.runtime.read().collation;
         self.default_collation = self.db_collation.name == pockettsql_types::DEFAULT_COLLATION;
         self.conn.replace(raw_conn);
-        self.fast_stmts = FastStmtCache::new();
         self.read_snap_active = false;
         self.read_snap_epoch = 0;
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
@@ -1186,21 +1474,100 @@ impl Session {
         Ok(())
     }
 
-    /// Return this session's SQLite `Connection` (+ `FastStmtCache` + WAL read snapshot) to the
-    /// thread-local I/O shard pool while the session is idle or awaiting I/O / group-commit.
-    /// Sessions holding open transactions, temp tables, attached DBs, or dirty state keep their
-    /// dedicated connection until reset.
+    /// Cold check for whether a session whose `reset_clean == false` (e.g. after a regular
+    /// SELECT, BigPayload fallback, or non-fast-path batch) still holds clean SQLite connection
+    /// & runtime state and can safely return its `Connection` to `SHARD_CONN_POOL`.
+    ///
+    /// Hook for Stage 2 (`sqlite-wal` swappable `RuntimeSlot`): once SQLite UDF closures read
+    /// through an indirection slot per `Connection`, even sessions with custom `session_context`
+    /// or non-default SET options can detach without inspecting `SessionRuntimeInfo` here.
+    #[cold]
+    #[inline(never)]
+    fn is_non_fast_path_poolable(&self) -> bool {
+        if self.xact_abort
+            || self.fmtonly
+            || self.noexec
+            || self.showplan_all
+            || self.showplan_text
+            || self.showplan_xml
+            || self.stats_io
+            || self.stats_time
+            || self.implicit_transactions
+            || !self.ansi_nulls
+            || !self.concat_null_yields_null
+            || !self.quoted_identifier
+            || self.arithabort
+            || self.arithignore
+            || !self.ansi_warnings
+            || !self.ansi_padding
+            || !self.ansi_null_dflt_on
+            || self.cursor_close_on_commit
+            || self.numeric_roundabort
+            || self.parseonly
+            || self.datefirst != 7
+            || self.textsize != 2_147_483_647
+            || self.lock_timeout_ms != -1
+            || self.rowcount_limit != 0
+            || self.deadlock_priority != 0
+            || self.isolation_level != IsolationLevel::ReadCommitted
+        {
+            return false;
+        }
+        if let Some(c) = self.cold.as_deref()
+            && (!c.temp_tables.is_empty()
+                || !c.dropped_temps.is_empty()
+                || !c.retired_temp_storage.is_empty()
+                || !c.user_stack.is_empty()
+                || c.app_role_cookie.is_some()
+                || c.pending_bulk.is_some()
+                || c.identity_insert_table.is_some()
+                || c.context_info.is_some()
+                || c.language != "us_english"
+                || c.dateformat != "mdy"
+                || !c.cursors.is_empty()
+                || !c.global_cursors.is_empty()
+                || !c.api_cursors.is_empty())
+        {
+            return false;
+        }
+        if let Some(r) = self.tx_resources.as_deref()
+            && (!r.enlisted_dbs.is_empty() || !r.staged_ops.is_empty() || r.committed_reader.is_some())
+        {
+            return false;
+        }
+        let rt = self.runtime.read();
+        rt.session_context.is_empty()
+            && rt.open_symmetric_keys.is_empty()
+            && rt.temp_object_ids.is_empty()
+            && rt.cursor_status.is_empty()
+            && rt.context_info.is_none()
+            && rt.next_change_context.is_none()
+            && rt.trigger_stack.is_empty()
+            && rt.current_user_name == "dbo"
+            && rt.db_name.eq_ignore_ascii_case(&self.current_db_cached)
+    }
+
+    /// Return this session's SQLite `Connection` (+ `FastStmtCache`) to the thread-local I/O
+    /// shard pool while the session is idle or awaiting I/O / group-commit.
+    /// Sessions holding open transactions, temp tables, attached DBs, or non-default runtime
+    /// state keep their dedicated connection until reset.
     #[inline]
     pub fn detach_shard_conn_if_clean(&mut self) {
         if !self.conn.is_attached()
-            || !self.reset_clean
             || !self.read_snap_allowed
             || self.transaction.depth() != 0
             || self.transaction.storage_active()
-            || !self.tx_resources.enlisted_dbs.is_empty()
-            || !self.temp_tables.is_empty()
-            || !self.attached_dbs.borrow().is_empty()
+            || self.has_attached_dbs()
         {
+            return;
+        }
+        if self.reset_clean {
+            if self.tx_resources.as_deref().is_some_and(|r| !r.enlisted_dbs.is_empty())
+                || self.cold.as_deref().is_some_and(|c| !c.temp_tables.is_empty())
+            {
+                return;
+            }
+        } else if !self.is_non_fast_path_poolable() {
             return;
         }
         if self.read_snap_active
@@ -1212,68 +1579,91 @@ impl Session {
         if !self.read_snap_active && !self.conn.is_autocommit() {
             return;
         }
-        self.conn.cleanup = None;
+        self.conn.clear_cleanup();
         let conn = std::mem::replace(&mut self.conn, SessionConn::detached());
-        let fast_stmts = std::mem::replace(&mut self.fast_stmts, FastStmtCache::new_empty());
         let read_snapshot_active = self.read_snap_active;
         let read_snapshot_epoch = self.read_snap_epoch;
         self.read_snap_active = false;
         self.read_snap_epoch = 0;
-        let (canonical_db, db_lower) = match self.pooled_db_keys.take() {
-            Some((c, l)) if &*l == self.current_db_lower.as_str() => (c, l),
-            _ => (
-                Arc::from(self.current_db_cached.as_str()),
-                Arc::from(self.current_db_lower.as_str()),
-            ),
-        };
-        let inst_ptr = Arc::as_ptr(&self.instance);
-        let owner = self
-            .pooled_owner
-            .take()
-            .filter(|w| w.as_ptr() == inst_ptr)
-            .unwrap_or_else(|| Arc::downgrade(&self.instance));
+        let now = std::time::Instant::now();
         let entry = ShardPooledConn {
-            owner,
-            canonical_db,
-            db_lower,
+            owner: Arc::downgrade(&self.instance),
+            canonical_db: Arc::clone(&self.current_db_cached),
+            db_lower: Arc::clone(&self.current_db_lower),
             login_lower: Arc::clone(&self.login_lower),
             conn,
-            fast_stmts,
             read_snapshot_active,
             read_snapshot_epoch,
             runtime: Arc::clone(&self.runtime),
             synced_db_catalog_ver: self.synced_db_catalog_ver,
+            last_used: now,
         };
         SHARD_CONN_POOL.with(|pool| {
             let mut v = pool.borrow_mut();
-            // Keep at most 1 idle pooled connection per (instance, db, login) and cap total
-            // shard pool entries to MAX_SHARD_POOL_CONNS so memory stays strictly bounded.
-            let already_has = v.iter().any(|e| {
-                e.owner.ptr_eq(&entry.owner)
-                    && e.db_lower == entry.db_lower
-                    && e.login_lower == entry.login_lower
-            });
-            if !already_has {
-                if v.len() >= MAX_SHARD_POOL_CONNS {
-                    v.remove(0);
+            // Evict entries belonging to dropped instances or idle beyond SHARD_POOL_IDLE_EVICT.
+            v.retain_mut(|e| {
+                if e.owner.strong_count() == 0
+                    || now.duration_since(e.last_used) >= SHARD_POOL_IDLE_EVICT
+                {
+                    e.release_idle_memory();
+                    return false;
                 }
-                v.push(entry);
+                true
+            });
+            // Cap total shard pool entries to MAX_SHARD_POOL_CONNS so memory stays strictly
+            // bounded while allowing concurrent `spawn_blocking` fallbacks (e.g. large LOB rows)
+            // without forcing open/close churn on sibling connections.
+            if v.len() >= MAX_SHARD_POOL_CONNS {
+                let mut evicted = v.remove(0);
+                evicted.release_idle_memory();
             }
+            v.push(entry);
         });
     }
 
-    /// HOST_NAME() and APP_NAME() as the client has sent them.
-    pub fn set_client_names(&self, host: &str, app: &str) {
-        let mut rt = self.runtime.write();
-        rt.host_name = host.to_owned();
-        rt.app_name = app.to_owned();
+    /// Release any held WAL read snapshot before parking across an idle TCP wait, then
+    /// detach the SQLite connection to the shard pool when clean.
+    #[inline]
+    pub fn park_for_idle_wait(&mut self, is_io_shard: bool) {
+        if self.conn.is_attached() {
+            if self.read_snap_active {
+                self.release_read_snapshot();
+            }
+            if is_io_shard {
+                self.detach_shard_conn_if_clean();
+            }
+        }
     }
 
-    pub fn set_network_endpoints(&self, local_ip: String, local_port: i32, client_ip: String) {
-        let mut rt = self.runtime.write();
-        rt.local_net_address = local_ip;
-        rt.local_tcp_port = local_port;
-        rt.client_net_address = client_ip;
+    /// HOST_NAME() and APP_NAME() as the client has sent them.
+    pub fn set_client_names(&mut self, host: &str, app: &str) {
+        if !host.is_empty() || !app.is_empty() {
+            let ci = self
+                .client_info
+                .get_or_insert_with(|| Box::new(ClientEndpointInfo::default()));
+            ci.host_name = Box::from(host);
+            ci.app_name = Box::from(app);
+        }
+        if self.conn.is_attached() {
+            let mut rt = self.runtime.write();
+            rt.host_name = host.to_owned();
+            rt.app_name = app.to_owned();
+        }
+    }
+
+    pub fn set_network_endpoints(&mut self, local_ip: String, local_port: i32, client_ip: String) {
+        let ci = self
+            .client_info
+            .get_or_insert_with(|| Box::new(ClientEndpointInfo::default()));
+        ci.local_ip = local_ip.clone().into_boxed_str();
+        ci.local_port = local_port;
+        ci.client_ip = client_ip.clone().into_boxed_str();
+        if self.conn.is_attached() {
+            let mut rt = self.runtime.write();
+            rt.local_net_address = local_ip;
+            rt.local_tcp_port = local_port;
+            rt.client_net_address = client_ip;
+        }
     }
 
     pub(super) fn sync_server_principals_runtime(&self) {
@@ -1287,6 +1677,7 @@ impl Session {
     pub(crate) fn is_current_principal_sysadmin(&self) -> bool {
         let rt = self.runtime.read();
         let who = self
+            .cold()
             .user_stack
             .last()
             .map(|s| s.as_str())
@@ -1314,47 +1705,63 @@ impl Session {
             return Ok(build_parsed_batch_entry(parsed));
         }
         if sql.len() <= 8192 {
-            let epoch = self.parse_cache.epoch();
+            let epoch = self.shared.parse_cache.epoch();
+            let cache_ptr = Arc::as_ptr(&self.shared.parse_cache);
             let h = hash_str_fnv64(sql);
-            {
-                let mut l1 = self.local_parse_cache.borrow_mut();
-                if l1.0 != epoch {
-                    l1.0 = epoch;
-                    l1.1.clear();
-                } else if let Some((_, _, cached)) = l1
-                    .1
+            let l1_hit = THREAD_PARSE_L1.with(|cell| {
+                let mut l1 = cell.borrow_mut();
+                let same_cache = l1.cache_ptr == cache_ptr
+                    && l1.owner.as_ref().is_some_and(|w| w.strong_count() > 0);
+                if !same_cache || l1.epoch != epoch {
+                    l1.owner = Some(Arc::downgrade(&self.shared.parse_cache));
+                    l1.cache_ptr = cache_ptr;
+                    l1.epoch = epoch;
+                    l1.entries.clear();
+                    return None;
+                }
+                l1.entries
                     .iter()
                     .find(|(eh, ek, _)| *eh == h && &**ek == sql)
-                {
-                    return Ok(cached.clone());
-                }
+                    .map(|(_, _, cached)| cached.clone())
+            });
+            if let Some(cached) = l1_hit {
+                return Ok(cached);
             }
-            if let Some((k_arc, cached)) = self.parse_cache.get_keyed(sql) {
-                let mut l1 = self.local_parse_cache.borrow_mut();
-                if l1.0 == epoch {
-                    if l1.1.len() >= 16 {
-                        l1.1.remove(0);
+            if let Some((k_arc, cached)) = self.shared.parse_cache.get_keyed(sql) {
+                THREAD_PARSE_L1.with(|cell| {
+                    let mut l1 = cell.borrow_mut();
+                    if l1.cache_ptr == cache_ptr && l1.epoch == epoch {
+                        if l1.entries.len() >= 16 {
+                            l1.entries.remove(0);
+                        }
+                        l1.entries.push((h, k_arc, cached.clone()));
                     }
-                    l1.1.push((h, k_arc, cached.clone()));
-                }
+                });
                 return Ok(cached);
             }
         }
         let parsed = parse_batches(sql)?;
         let entry = build_parsed_batch_entry(parsed);
         if sql.len() <= 8192 {
-            let epoch = self.parse_cache.epoch();
+            let epoch = self.shared.parse_cache.epoch();
+            let cache_ptr = Arc::as_ptr(&self.shared.parse_cache);
             let h = hash_str_fnv64(sql);
-            let k_arc = self.parse_cache.insert(sql, entry.clone());
-            let mut l1 = self.local_parse_cache.borrow_mut();
-            if l1.0 != epoch {
-                l1.0 = epoch;
-                l1.1.clear();
-            }
-            if l1.1.len() >= 16 {
-                l1.1.remove(0);
-            }
-            l1.1.push((h, k_arc, entry.clone()));
+            let k_arc = self.shared.parse_cache.insert(sql, entry.clone());
+            THREAD_PARSE_L1.with(|cell| {
+                let mut l1 = cell.borrow_mut();
+                let same_cache = l1.cache_ptr == cache_ptr
+                    && l1.owner.as_ref().is_some_and(|w| w.strong_count() > 0);
+                if !same_cache || l1.epoch != epoch {
+                    l1.owner = Some(Arc::downgrade(&self.shared.parse_cache));
+                    l1.cache_ptr = cache_ptr;
+                    l1.epoch = epoch;
+                    l1.entries.clear();
+                }
+                if l1.entries.len() >= 16 {
+                    l1.entries.remove(0);
+                }
+                l1.entries.push((h, k_arc, entry.clone()));
+            });
         }
         Ok(entry)
     }
@@ -1382,18 +1789,18 @@ impl Session {
 
     /// Plans of this session can use a temporary table that has changed.
     pub(crate) fn forget_plans(&mut self) {
-        self.fast_stmts.clear();
-        self.conn.flush_prepared_statement_cache();
-        self.pdef_cache.clear();
-        self.local_parse_cache.borrow_mut().1.clear();
-        self.local_plan_l1.clear();
-        self.local_write_l1.clear();
+        self.conn.clear_fast_stmts();
+        if self.conn.is_attached() {
+            self.conn.flush_prepared_statement_cache();
+        }
+        self.shared.pdef_cache.clear();
+        clear_thread_l1_caches();
     }
 
     pub(crate) fn invalidate_db_schema(&mut self) {
         self.forget_plans();
         if self.transaction.depth() == 0 {
-            let cur_db = self.current_db_cached.clone();
+            let cur_db = self.current_db_cached.to_string();
             self.instance.bump_db_schema_version(&cur_db);
             let new_ver = self.db_schema_ver.load(Ordering::Acquire);
             self.catalog_cache.clear(new_ver);
@@ -1411,11 +1818,11 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        let Some(oid) = self.current_dml_target_oid else {
+        let Some(oid) = self.cold().current_dml_target_oid else {
             return self.with_write_scope(multi_step, outputs, execute);
         };
         // Fewer rows cannot repeat a key of a view.
-        if self.current_dml_verb != "DELETE" && oid > 0 && self.has_unique_view_index(oid)? {
+        if self.cold().current_dml_verb != "DELETE" && oid > 0 && self.has_unique_view_index(oid)? {
             let start = outputs.len();
             let result = self.with_statement_boundary(self.transaction.depth() == 0, |session| {
                 session.with_selected_constraints(oid, target, multi_step, outputs, execute)?;
@@ -1437,8 +1844,8 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        let delete = self.current_dml_verb == "DELETE";
-        let update = matches!(self.current_dml_verb, "UPDATE" | "MERGE");
+        let delete = self.cold().current_dml_verb == "DELETE";
+        let update = matches!(self.cold().current_dml_verb, "UPDATE" | "MERGE");
         let (disable_check, disable_fk): (bool, bool) = self.conn.query_row(
             "SELECT NOT ?2 AND EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=1),
                 EXISTS(SELECT 1 FROM __sys_fks WHERE is_disabled=1 AND
@@ -1500,23 +1907,22 @@ impl Session {
         self.db_schema_ver = handle;
         self.db_write_epoch = self.instance.db_write_epoch_handle(db_name);
         self.transaction.catalog_refreshed();
-        self.current_db_cached = db_name.to_string();
+        self.current_db_cached = Arc::from(db_name);
         pockettsql_types::hierarchy::enter_database(db_name);
-        self.current_db_lower = db_name.to_ascii_lowercase();
+        self.current_db_lower = Arc::from(db_name.to_ascii_lowercase().as_str());
         self.catalog_cache = self.instance.db_catalog_cache(db_name);
         self.catalog_cache.sync_ver(ver);
         self.query_store = self.instance.query_store_handle(db_name);
-        self.local_plan_l1.clear();
-        self.local_write_l1.clear();
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
     }
 
     pub fn shrink_idle_memory(&mut self) {
         self.release_read_snapshot();
-        self.fast_stmts.clear();
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
-        if self.param_scratch.capacity() > 64 {
-            self.param_scratch = Vec::with_capacity(16);
+        self.conn.release_sqlite_memory();
+        if let Some(c) = self.cold.as_deref_mut()
+            && c.param_scratch.capacity() > 64
+        {
+            c.param_scratch = Vec::new();
         }
     }
 
@@ -1532,7 +1938,7 @@ impl Session {
     #[inline(never)]
     fn sync_db_cache_slow(&mut self) {
         if self.transaction.depth() == 0 && !self.transaction.storage_active() {
-            let db = self.current_db_cached.clone();
+            let db = self.current_db_cached.to_string();
             if let Ok(ver) = self.instance.sync_db_cache_if_stale(&db, &self.conn) {
                 self.synced_db_catalog_ver = ver;
             }
@@ -1543,14 +1949,18 @@ impl Session {
     /// language of the session, so they serve only the defaults.
     #[inline]
     pub(super) fn has_own_text_rules(&self) -> bool {
-        !self.default_collation || self.language != "us_english"
+        !self.default_collation
+            || self
+                .cold
+                .as_deref()
+                .is_some_and(|c| c.language != "us_english")
     }
 
     /// The default collation of literals, variables and new columns while
     /// this session runs on the current thread.
     pub fn enter_database_collation(&self) -> (pockettsql_types::collation::DatabaseCollation, pockettsql_types::version::ServerTypes) {
         let outer = pockettsql_types::collation::DatabaseCollation::enter(self.database_collation());
-        pockettsql_types::language::Language::change(&self.language);
+        pockettsql_types::language::Language::change(&self.cold().language);
         pockettsql_types::hierarchy::enter_database(&self.current_db_cached);
         inline_budget::watch(&self.cancel_flag);
         (outer, pockettsql_types::version::ServerTypes::enter(self.instance.sql_version()))
@@ -1586,7 +1996,7 @@ impl Session {
 
     #[inline]
     pub fn can_reset_connection_inline(&self, skip_tran: bool) -> bool {
-        self.temp_tables.is_empty()
+        self.cold.as_deref().is_none_or(|c| c.temp_tables.is_empty())
             && (skip_tran || self.current_db_cached.same_name(&self.initial_db))
     }
 
@@ -1731,8 +2141,9 @@ impl Session {
     }
 
     pub(crate) fn set_last_identity(&mut self, id: i64) {
-        self.last_identity = Some(id);
-        self.scope_identity = Some(id);
+        let c = self.cold_mut();
+        c.last_identity = Some(id);
+        c.scope_identity = Some(id);
     }
 
     pub(crate) fn run_bound_query_pub(
@@ -1745,11 +2156,13 @@ impl Session {
     /// An INSERT into a table without an identity column forgets the last
     /// value, but not in a trigger: the caller still reads its own.
     pub(crate) fn clear_insert_identity(&mut self) {
-        if self.trigger_depth > 0 {
-            return;
+        if let Some(c) = self.cold.as_deref_mut() {
+            if c.trigger_depth > 0 {
+                return;
+            }
+            c.scope_identity = None;
+            c.last_identity = None;
         }
-        self.scope_identity = None;
-        self.last_identity = None;
     }
 
     pub(crate) fn insert_output_rows(
@@ -1875,7 +2288,7 @@ impl Session {
         let tbl = obj.table_name();
         if obj.parts.len() == 1
             && (tbl.starts_with('#') || tbl.starts_with('@'))
-            && let Some(tm) = self.temp_tables.get(&tbl.name_key())
+            && let Some(tm) = self.cold().temp_tables.get(&tbl.name_key())
         {
             return Ok(tm.clone());
         }
@@ -1892,13 +2305,13 @@ impl Session {
     }
 
     pub fn current_db(&self) -> String {
-        self.current_db_cached.clone()
+        self.current_db_cached.to_string()
     }
 
     /// @@TRANCOUNT in the statement that runs.
     fn shown_trancount(&self) -> i32 {
         let depth = self.transaction.depth();
-        match self.trancount_shown {
+        match self.cold().trancount_shown {
             TranCount::Depth => depth,
             TranCount::Write => depth.max(1) + 1,
             TranCount::Execute(more) => depth + more,
@@ -1906,10 +2319,10 @@ impl Session {
     }
 
     fn with_trancount<T>(&mut self, shown: TranCount, run: impl FnOnce(&mut Self) -> T) -> T {
-        let previous = std::mem::replace(&mut self.trancount_shown, shown);
+        let previous = std::mem::replace(&mut self.cold_mut().trancount_shown, shown);
         self.share_trancount();
         let result = run(self);
-        self.trancount_shown = previous;
+        self.cold_mut().trancount_shown = previous;
         result
     }
 
@@ -1939,13 +2352,13 @@ impl SessionVarsView for Session {
             return Ok(());
         }
         crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,
-            self.current_user_name(), object_id, "SELECT", self.ownership_chain_schema.as_deref())
+            self.current_user_name(), object_id, "SELECT", self.cold().ownership_chain_schema.as_deref())
     }
 
     fn check_output_destination(&self, name: &ObjectName, target: &TableMeta, names: &[String]) -> Result<(), SqlError> {
         if (!name.table_name().starts_with("##") || self.is_own_temp(name.table_name()))
             && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))
-            && self.temp_tables.get(&name.table_name().name_key())
+            && self.cold().temp_tables.get(&name.table_name().name_key())
                 .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
         {
             return self.validate_output_identity(target, names);
@@ -1961,7 +2374,7 @@ impl SessionVarsView for Session {
         self.check_table_clustered_index_enabled(oid, &display)?;
         if !self.is_current_principal_sysadmin() {
             crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,
-                self.current_user_name(), oid, "INSERT", self.ownership_chain_schema.as_deref())?;
+                self.current_user_name(), oid, "INSERT", self.cold().ownership_chain_schema.as_deref())?;
         }
         if self.triggers_for_table_cached(oid)?.iter().any(|t| !t.is_disabled) {
             return Err(SqlError::new(331, 16, 1, format!(
@@ -1985,10 +2398,11 @@ impl SessionVarsView for Session {
 
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
         let name = name.name_key();
-        self.compiled_variable(&name).unwrap_or_else(|| self.vars.get(&name).cloned())
+        self.compiled_variable(&name).unwrap_or_else(|| self.cold().vars.get(&name).cloned())
     }
 
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
+        let cold = self.cold();
         match name.to_ascii_uppercase().as_str() {
             "VERSION" => Some((
                 SqlType::NVarChar(Some(256)),
@@ -2006,17 +2420,17 @@ impl SessionVarsView for Session {
                     precision: 38,
                     scale: 0,
                 },
-                match self.last_identity {
+                match cold.last_identity {
                     Some(id) => SqlValue::Decimal(SqlDecimal::from_i64(id)),
                     None => SqlValue::Null,
                 },
             )),
             "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
-            "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
-            "CURSOR_ROWS" => Some((SqlType::Int, SqlValue::Int(self.last_cursor_rows))),
+            "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(cold.fetch_status))),
+            "CURSOR_ROWS" => Some((SqlType::Int, SqlValue::Int(cold.last_cursor_rows))),
             "PROCID" => Some((
                 SqlType::Int,
-                SqlValue::Int(*self.proc_id_stack.last().unwrap_or(&0) as i32),
+                SqlValue::Int(*cold.proc_id_stack.last().unwrap_or(&0) as i32),
             )),
             "TEXTSIZE" => Some((SqlType::Int, SqlValue::Int(self.textsize as i32))),
             "MAX_PRECISION" => Some((SqlType::TinyInt, SqlValue::TinyInt(38))),
@@ -2035,10 +2449,10 @@ impl SessionVarsView for Session {
                     .unwrap_or(0) as u64;
                 Some((SqlType::VarBinary(Some(8)), SqlValue::Binary(rv.to_be_bytes().to_vec())))
             }
-            "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
+            "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(cold.nestlevel))),
             "LANGUAGE" => Some((
                 SqlType::NVarChar(Some(128)),
-                SqlValue::String(self.language.clone()),
+                SqlValue::String(cold.language.clone()),
             )),
             "DATEFIRST" => Some((
                 SqlType::TinyInt,
@@ -2061,15 +2475,15 @@ impl SessionVarsView for Session {
     #[allow(clippy::misnamed_getters)]
     fn last_identity(&self) -> Option<i64> {
         // Used by binder's SCOPE_IDENTITY(); @@IDENTITY reads self.last_identity directly.
-        self.scope_identity
+        self.cold().scope_identity
     }
 
     fn last_catch_error(&self) -> Option<&SqlError> {
-        self.last_catch_error.as_ref()
+        self.cold().last_catch_error.as_ref()
     }
 
     fn last_catch_procedure(&self) -> Option<&str> {
-        self.last_catch_procedure.as_deref()
+        self.cold().last_catch_procedure.as_deref()
     }
 
     fn trigger_nestlevel(&self, obj_id: Option<i64>, kind: Option<&str>) -> i32 {
@@ -2083,7 +2497,8 @@ impl SessionVarsView for Session {
                 None
             }
         });
-        self.active_trigger_stack
+        self.cold()
+            .active_trigger_stack
             .iter()
             .filter(|(oid, is_io)| {
                 obj_id.is_none_or(|f| *oid == f) && type_filter.is_none_or(|io| *is_io == io)
@@ -2092,7 +2507,7 @@ impl SessionVarsView for Session {
     }
 
     fn temp_index_rows(&self) -> Vec<serde_json::Value> {
-        self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).flat_map(|(_, table)| self.index_rows(table)).collect()
+        self.cold().temp_tables.iter().filter(|(name, _)| name.starts_with('#')).flat_map(|(_, table)| self.index_rows(table)).collect()
     }
 
     fn is_dropped_global(&self, name: &str) -> bool {
@@ -2100,7 +2515,7 @@ impl SessionVarsView for Session {
     }
 
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
-        self.temp_tables.get(&name.name_key()).cloned()
+        self.cold().temp_tables.get(&name.name_key()).cloned()
     }
 
     fn temp_indexes(&self, table: &TableMeta) -> Result<Option<std::collections::BTreeMap<i64, pockettsql_binder::ScanIndex>>, SqlError> {
@@ -2108,11 +2523,11 @@ impl SessionVarsView for Session {
     }
 
     fn temp_tables(&self) -> Vec<TableMeta> {
-        self.temp_tables.iter().filter(|(name, _)| name.starts_with('#')).map(|(_, table)| table.clone()).collect()
+        self.cold().temp_tables.iter().filter(|(name, _)| name.starts_with('#')).map(|(_, table)| table.clone()).collect()
     }
 
     fn get_xml_doc(&self, handle: i32) -> Option<(String, String)> {
-        self.xml_docs.get(&handle).cloned()
+        self.cold().xml_docs.get(&handle).cloned()
     }
 
     fn current_user(&self) -> &str {
@@ -2120,7 +2535,7 @@ impl SessionVarsView for Session {
     }
 
     fn user_schema(&self) -> (&str, bool) {
-        self.user_schema.as_ref().map_or(("dbo", true), |(schema, exists)| (schema, *exists))
+        self.cold().user_schema.as_ref().map_or(("dbo", true), |(schema, exists)| (schema, *exists))
     }
 
     fn has_unmask(&self) -> bool {
@@ -2168,7 +2583,7 @@ impl SessionVarsView for Session {
     }
 
     fn dateformat(&self) -> &str {
-        &self.dateformat
+        &self.cold().dateformat
     }
 
     fn rowcount_limit(&self) -> i64 {
@@ -2325,7 +2740,7 @@ impl SessionVarsView for Session {
         self.instance.require_online(db)?;
         self.attachment_epoch.set(self.attachment_epoch.get().wrapping_add(1));
         let db_key = db.to_ascii_lowercase();
-        if let Some((a, _)) = self.attached_dbs.borrow().get(&db_key) {
+        if let Some((a, _)) = self.attached_dbs.borrow().as_deref().and_then(|m| m.get(&db_key)) {
             return Ok(Some(a.clone()));
         }
         let pin = self.instance.pin_database(db)?;
@@ -2344,7 +2759,10 @@ impl SessionVarsView for Session {
                 rusqlite::params![dsn],
             )
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.attached_dbs.borrow_mut().insert(db_key, (alias.clone(), pin));
+        self.attached_dbs
+            .borrow_mut()
+            .get_or_insert_with(|| Box::new(HashMap::new()))
+            .insert(db_key, (alias.clone(), pin));
         Ok(Some(alias))
     }
 }
@@ -2352,19 +2770,21 @@ impl SessionVarsView for Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.pending_fast_queries > 0 {
-            self.metrics
+            self.shared
+                .metrics
                 .inc_queries_by_for_session(self.session_id, self.pending_fast_queries);
             self.pending_fast_queries = 0;
         }
         if self.conn.is_attached() {
             if is_shard_conn_pool_enabled()
-                && self.reset_clean
                 && self.transaction.depth() == 0
                 && !self.transaction.storage_active()
-                && self.tx_resources.enlisted_dbs.is_empty()
+                && self.tx_resources.as_deref().is_none_or(|r| r.enlisted_dbs.is_empty())
             {
+                self.release_read_snapshot();
                 self.detach_shard_conn_if_clean();
-            } else {
+            }
+            if self.conn.is_attached() {
                 self.release_read_snapshot();
                 // Disconnect is an implicit rollback. Preserve allocated identities
                 // and release transaction locks in the same order as ROLLBACK.
@@ -2379,5 +2799,69 @@ impl Drop for Session {
             .release_all_for_owner(LockOwner::Session(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
         self.instance.lock_manager.clear_session(self.session_id);
+    }
+}
+
+#[cfg(test)]
+mod layout_and_pool_tests {
+    use super::*;
+
+    #[test]
+    fn session_hot_size_is_compact_and_cold_stays_lazy() {
+        let sz = std::mem::size_of::<Session>();
+        eprintln!("[session_layout] size_of::<Session>() = {sz} bytes");
+        assert!(
+            sz <= 512,
+            "Expected Session hot struct <= 512 B, got {sz} B"
+        );
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let session = engine.open_session("master", "sa").unwrap();
+        assert!(
+            session.cold.is_none(),
+            "Fresh session must not eagerly allocate ColdSessionState"
+        );
+        assert!(
+            session.tx_resources.is_none(),
+            "Fresh session must not eagerly allocate tx_resources"
+        );
+    }
+
+    #[test]
+    fn detach_shard_conn_allows_clean_non_fast_path_select() {
+        let dir = std::env::temp_dir().join(format!(
+            "pockettsql_pool_detach_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_shard_conn_pool_enabled(true);
+        {
+            let instance = Arc::new(Instance::open_dir(&dir).unwrap());
+            let engine = crate::Engine::new(Arc::clone(&instance));
+            let mut s1 = engine.open_session("master", "sa").unwrap();
+            // General-path batch flips `reset_clean = false`, but leaves no TX/#temp/ATTACH/SET changes.
+            let _ = s1.execute_batch("SELECT 1 AS x").unwrap();
+            assert!(!s1.is_reset_clean());
+            s1.detach_shard_conn_if_clean();
+            assert!(
+                !s1.conn.is_attached(),
+                "Clean non-fast-path session must detach back to SHARD_CONN_POOL"
+            );
+            // A second session opening on the same shard should hit SHARD_CONN_POOL directly!
+            let mut s2 = engine.open_session("master", "sa").unwrap();
+            assert!(
+                !s2.conn.is_attached(),
+                "Second session on shard must reuse pooled connection lazily"
+            );
+            s2.attach_shard_conn().unwrap();
+            assert!(s2.conn.is_attached());
+            s2.detach_shard_conn_if_clean();
+        }
+        clear_shard_conn_pool();
+        set_shard_conn_pool_enabled(false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -467,7 +467,7 @@ impl Edit {
 impl Session {
     /// The keys and indexes that ALTER INDEX and CREATE STATISTICS can name.
     fn temp_index_names(&self, table: &TableMeta) -> Result<Vec<String>, SqlError> {
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Ok(Vec::new()) };
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else { return Ok(Vec::new()) };
         let columns = definition.columns.iter().flat_map(|c| [&c.pk_constraint_name, &c.uq_constraint_name]).flatten();
         let keys = definition.constraints.iter().chain(&definition.disabled).filter_map(|c| match c {
             TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_ref(),
@@ -517,9 +517,9 @@ impl Session {
             return Ok(false);
         }
         let missing = || SqlError::missing_ddl_target(&target.display(), 12);
-        let table = self.temp_tables.get(&target.table_name().name_key()).cloned().ok_or_else(missing)?;
+        let table = self.cold().temp_tables.get(&target.table_name().name_key()).cloned().ok_or_else(missing)?;
         let indexed = self.temp_index_names(&table)?;
-        let definition = self.temp_definitions.get_mut(&table.physical_name).ok_or_else(missing)?;
+        let definition = self.cold_mut().temp_definitions.get_mut(&table.physical_name).ok_or_else(missing)?;
         if indexed.iter().chain(&definition.statistics).any(|known| same(known, name)) {
             return Err(SqlError::statistics_exist(&padded_name(&table), name));
         }
@@ -536,20 +536,26 @@ impl Session {
             return Ok(false);
         }
         let missing = |state| SqlError::missing_statistics(&target.display(), name, state);
-        let table = self.temp_tables.get(&target.table_name().name_key()).ok_or_else(|| missing(6))?;
-        let definition = self.temp_definitions.get_mut(&table.physical_name).ok_or_else(|| missing(6))?;
+        let physical = self
+            .cold()
+            .temp_tables
+            .get(&target.table_name().name_key())
+            .ok_or_else(|| missing(6))?
+            .physical_name
+            .clone();
+        let definition = self.cold_mut().temp_definitions.get_mut(&physical).ok_or_else(|| missing(6))?;
         let place = definition.statistics.iter().position(|known| same(known, name)).ok_or_else(|| missing(7))?;
         definition.statistics.remove(place);
         Ok(true)
     }
 
     pub(super) fn temp_table_by_storage(&self, physical: &str) -> Option<&TableMeta> {
-        self.temp_tables.values().find(|t| t.physical_name == physical)
+        self.cold().temp_tables.values().find(|t| t.physical_name == physical)
     }
 
     /// The indexes that hold every row, with id 1 for the clustered one.
     pub(super) fn temp_scan_indexes(&self, table: &TableMeta) -> Result<Option<BTreeMap<i64, ScanIndex>>, SqlError> {
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Ok(None) };
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else { return Ok(None) };
         let mut found: Vec<(Option<bool>, bool, ScanIndex)> = Vec::new();
         let ascending = |name: &String| vec![(name.clone(), true)];
         for column in &definition.columns {
@@ -595,7 +601,7 @@ impl Session {
     /// The rows of `sys.indexes` for one table.
     pub(super) fn index_rows(&self, table: &TableMeta) -> Vec<serde_json::Value> {
         struct Found { name: String, clustered: Option<bool>, primary: bool, constraint: bool, unique: bool, ignores: bool, filter: bool }
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else { return Vec::new() };
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else { return Vec::new() };
         let mut found = Vec::new();
         let named = |given: Option<&String>, primary: bool, columns: Vec<String>| self.temp_key(table, given, primary, columns).name;
         for c in &definition.columns {
@@ -642,7 +648,7 @@ impl Session {
     }
 
     pub(super) fn temp_clustered_key(&self, table: &TableMeta) -> Vec<String> {
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else {
             return Vec::new();
         };
         if let Some(index) = definition.indexes.iter().rev().find(|i| i.clustered) {
@@ -663,7 +669,7 @@ impl Session {
 
     /// Columns of unique keys, and whether a filter belongs to one of the keys.
     pub(super) fn temp_key_columns(&self, table: &TableMeta) -> (Vec<String>, bool) {
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else {
             return (Vec::new(), false);
         };
         let mut names: Vec<String> = definition.columns.iter()
@@ -692,7 +698,7 @@ impl Session {
 
     pub(super) fn temp_duplicate_key(&self, physical: &str, columns: &[String]) -> Option<DuplicateKey> {
         let table = self.temp_table_by_storage(physical)?;
-        let definition = self.temp_definitions.get(physical)?;
+        let definition = self.cold().temp_definitions.get(physical)?;
         let matches = |names: &[String]| names.len() == columns.len()
             && names.iter().zip(columns).all(|(a, b)| same(a, b));
         for c in &definition.columns {
@@ -720,8 +726,8 @@ impl Session {
 
     /// Resolve the guard index that enforces a key with NULL values.
     pub(super) fn temp_guard_key(&self, oid: i64, guard: &str, constraint: bool) -> Option<DuplicateKey> {
-        let table = self.temp_tables.values().find(|t| t.object_id == oid)?;
-        let definition = self.temp_definitions.get(&table.physical_name)?;
+        let table = self.cold().temp_tables.values().find(|t| t.object_id == oid)?;
+        let definition = self.cold().temp_definitions.get(&table.physical_name)?;
         if !constraint {
             let index = definition.indexes.iter().rev().find(|i| same(&i.name, guard))?;
             return self.temp_duplicate_key(&table.physical_name, &index_columns(index));
@@ -741,12 +747,12 @@ impl Session {
     }
 
     pub(super) fn temp_check_violation(&self, name: &str, verb: &str) -> Option<SqlError> {
-        let target = self.current_dml_target_oid;
-        let mut tables: Vec<_> = self.temp_tables.values()
+        let target = self.cold().current_dml_target_oid;
+        let mut tables: Vec<_> = self.cold().temp_tables.values()
             .filter(|t| target.is_none_or(|oid| oid == t.object_id)).collect();
         tables.sort_by_key(|t| t.object_id);
         tables.into_iter().find_map(|table| {
-            let definition = self.temp_definitions.get(&table.physical_name)?;
+            let definition = self.cold().temp_definitions.get(&table.physical_name)?;
             let column = definition.columns.iter().find(|c| c.check_expr.is_some()
                 && c.check_constraint_name.as_deref().is_some_and(|n| same(n, name)));
             let expr = match column {
@@ -777,7 +783,7 @@ impl Session {
 
     pub(super) fn alter_temp_table(&mut self, stmt: &AlterTableStmt) -> Result<(), SqlError> {
         let key = stmt.name.table_name().name_key();
-        let old = self.temp_tables.get(&key).cloned().ok_or_else(|| SqlError::new(4902, 16, 1, format!(
+        let old = self.cold().temp_tables.get(&key).cloned().ok_or_else(|| SqlError::new(4902, 16, 1, format!(
             "Cannot find the object \"{}\" because it does not exist or you do not have permissions.", stmt.name.table_name())))?;
         let populated: bool = self.conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM temp.{})", sqlite_ident(&old.physical_name)), [], |r| r.get(0),
@@ -795,7 +801,7 @@ impl Session {
 
     /// The present declaration of a table, to be changed.
     fn temp_edit(&self, table: &TableMeta) -> Result<Edit, SqlError> {
-        let mut definition = self.temp_definitions.get(&table.physical_name).cloned()
+        let mut definition = self.cold().temp_definitions.get(&table.physical_name).cloned()
             .ok_or_else(|| SqlError::internal("Missing temporary table definition."))?;
         definition.indexes = self.live_temp_indexes(table, &definition.indexes)?;
         Ok(Edit {
@@ -808,30 +814,30 @@ impl Session {
     fn replace_temp_table(&mut self, old: TableMeta, edit: &Edit) -> Result<(), SqlError> {
         let key = old.table_name.name_key();
         self.conn.execute_batch("SAVEPOINT __pql_temp_alter").map_err(|e| self.map_sqlite_err(e))?;
-        self.temp_tables.remove(&key);
+        self.cold_mut().temp_tables.remove(&key);
         let result = self.rebuild_temp_table(&old, edit);
         let end = if result.is_ok() { "RELEASE __pql_temp_alter" }
             else { "ROLLBACK TO __pql_temp_alter; RELEASE __pql_temp_alter" };
         let ended = self.conn.execute_batch(end).map_err(|e| self.map_sqlite_err(e));
         if let Err(error) = result.and(ended) {
-            if let Some(failed) = self.temp_tables.remove(&key) {
-                self.temp_definitions.remove(&failed.physical_name);
+            if let Some(failed) = self.cold_mut().temp_tables.remove(&key) {
+                self.cold_mut().temp_definitions.remove(&failed.physical_name);
             }
             self.runtime.write().temp_object_ids.insert(key.clone(),
                 i32::try_from(old.object_id).map_err(|_| SqlError::arithmetic_overflow("temporary object id"))?);
-            self.temp_tables.insert(key, old);
+            self.cold_mut().temp_tables.insert(key, old);
             return Err(error);
         }
         if self.transaction.storage_active() {
-            self.dropped_temps.insert(old.physical_name.clone(), old);
+            self.cold_mut().dropped_temps.insert(old.physical_name.clone(), old);
         } else {
-            self.temp_definitions.remove(&old.physical_name);
+            self.cold_mut().temp_definitions.remove(&old.physical_name);
         }
         Ok(())
     }
 
     pub(super) fn refresh_temp_ignored_keys(&self, table: &TableMeta) -> Result<(), SqlError> {
-        let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
+        let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else {
             return Ok(());
         };
         let indexes = self.live_temp_indexes(table, &definition.indexes)?;
@@ -861,7 +867,7 @@ impl Session {
         for index in &definition.indexes {
             execute_create_index_on_meta(&self.conn, &new, index, false)?;
         }
-        if let Some(stored) = self.temp_definitions.get_mut(&new.physical_name) {
+        if let Some(stored) = self.cold_mut().temp_definitions.get_mut(&new.physical_name) {
             stored.indexes.clone_from(&definition.indexes);
             stored.statistics.clone_from(&definition.statistics);
             stored.disabled.clone_from(&definition.disabled);

@@ -81,38 +81,38 @@ impl Session {
             }
         }
         let caller = self.current_user_name().to_owned();
-        let stack = self.user_stack.clone();
-        self.user_stack.extend(user);
-        let inside = ModuleUsers { base: self.user_stack.len(), caller: Some(caller) };
-        let module = std::mem::replace(&mut self.module_users, inside);
+        let stack = self.cold().user_stack.clone();
+        self.cold_mut().user_stack.extend(user);
+        let inside = ModuleUsers { base: self.cold().user_stack.len(), caller: Some(caller) };
+        let module = std::mem::replace(&mut self.cold_mut().module_users, inside);
         self.follow_user(&stack);
         Ok(CallerUsers { stack, module })
     }
 
     pub(super) fn leave_module_users(&mut self, users: CallerUsers) {
-        let inside = std::mem::replace(&mut self.user_stack, users.stack);
-        self.module_users = users.module;
+        let inside = std::mem::replace(&mut self.cold_mut().user_stack, users.stack);
+        self.cold_mut().module_users = users.module;
         self.follow_user(&inside);
     }
 
     fn follow_user(&mut self, before: &[String]) {
-        if self.user_stack != before {
+        if self.cold().user_stack != before {
             self.sync_runtime_user();
         }
     }
 
     /// EXECUTE AS CALLER: the user that called the running module.
     pub(super) fn execute_as_caller(&mut self) {
-        if let Some(caller) = self.module_users.caller.clone() {
-            self.user_stack.push(caller);
+        if let Some(caller) = self.cold().module_users.caller.clone() {
+            self.cold_mut().user_stack.push(caller);
             self.sync_runtime_user();
         }
     }
 
     /// REVERT ends only what the running module has set itself.
     pub(super) fn revert_user(&mut self) {
-        if self.user_stack.len() > self.module_users.base {
-            self.user_stack.pop();
+        if self.cold().user_stack.len() > self.cold().module_users.base {
+            self.cold_mut().user_stack.pop();
             self.sync_runtime_user();
         }
     }

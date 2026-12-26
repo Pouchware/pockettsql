@@ -690,6 +690,15 @@ impl RpcFastScratch {
         }
     }
 
+    #[inline]
+    pub fn is_oversized(&self) -> bool {
+        self.stmt_sql.capacity() > 32 * 1024
+            || self.pdef_sql.capacity() > 16 * 1024
+            || self.name_arena.capacity() > 16 * 1024
+            || self.str_arena.capacity() > 32 * 1024
+            || self.args.capacity() > 64
+    }
+
     pub fn shrink_if_oversized(&mut self) {
         if self.stmt_sql.capacity() > 32 * 1024 {
             self.stmt_sql = String::with_capacity(1024);

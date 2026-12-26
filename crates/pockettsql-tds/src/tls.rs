@@ -157,6 +157,7 @@ impl<S> TdsTlsHandshakeIo<S> {
 
     pub fn finish_handshake(&mut self) {
         self.handshaking = false;
+        self.write_buf = Vec::new();
     }
 }
 
@@ -400,6 +401,27 @@ impl AsyncRead for TdsStream {
 }
 
 impl TdsStream {
+    #[inline]
+    pub fn is_plain(&self) -> bool {
+        matches!(self, TdsStream::Plain(_))
+    }
+
+    #[inline]
+    pub fn try_read_plain(&self, buf: &mut [u8]) -> Option<io::Result<usize>> {
+        match self {
+            TdsStream::Plain(s) => Some(s.try_read(buf)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub async fn readable_plain(&self) -> io::Result<()> {
+        match self {
+            TdsStream::Plain(s) => s.readable().await,
+            _ => Ok(()),
+        }
+    }
+
     #[inline]
     pub fn try_write_vectored_plain(&self, bufs: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
         match self {

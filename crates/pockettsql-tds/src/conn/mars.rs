@@ -126,7 +126,7 @@ async fn flush_sid_out(
 
 pub(super) async fn handle_mars_connection(
     stream: TdsStream,
-    session: Session,
+    session: Box<Session>,
     max_packet_size: usize,
     client_ce: bool,
     max_message: usize,
@@ -138,7 +138,7 @@ pub(super) async fn handle_mars_connection(
     let mut queue = VecDeque::<Request>::new();
     let mut active: Option<Worker> = None;
     let mut published = Arc::new(Environment::capture(&session));
-    let mut session = Some(session);
+    let mut session: Option<Box<Session>> = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
 
     loop {
@@ -153,7 +153,7 @@ pub(super) async fn handle_mars_connection(
             if active.is_none()
                 && let Some(req) = queue.pop_front()
             {
-                let mut sess = Box::new(session.take().expect("idle MARS session"));
+                let mut sess = session.take().expect("idle MARS session");
                 let environment = Arc::clone(&published);
                 let (ih, flag) = sess.interrupt_handle();
                 active = Some(Worker {
@@ -249,7 +249,7 @@ pub(super) async fn handle_mars_connection(
                     }
                 }
             }
-            session = Some(*sess);
+            session = Some(sess);
             active = None;
         };
         let Some((hdr, payload)) = frame else { break };
@@ -372,6 +372,9 @@ pub(super) async fn handle_mars_connection(
                     let tds_payload = std::mem::take(&mut st.tds_payload);
                     completed_requests.push((pkt_type, pkt_status, tds_payload));
                 }
+            }
+            if st.in_buf.is_empty() && st.in_buf.capacity() > 16 * 1024 {
+                st.in_buf = Vec::new();
             }
 
             for (kind, status, body) in completed_requests {

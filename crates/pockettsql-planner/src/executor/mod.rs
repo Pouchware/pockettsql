@@ -1021,7 +1021,19 @@ pub(super) fn exec_parallel_scan(
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
                     .map_err(|e| SqlError::internal(format!("parallel read open failed: {e}")))?;
-                    let _ = rconn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;");
+                    unsafe {
+                        let _ = rusqlite::ffi::sqlite3_db_config(
+                            rconn.handle(),
+                            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+                            std::ptr::null_mut::<std::ffi::c_void>(),
+                            0 as std::ffi::c_int,
+                            0 as std::ffi::c_int,
+                        );
+                    }
+                    rconn.set_prepared_statement_cache_capacity(0);
+                    let _ = rconn.execute_batch(
+                        "PRAGMA mmap_size = 0; PRAGMA cache_size = -128; PRAGMA temp_store = MEMORY;",
+                    );
                     let mut p = Vec::with_capacity(2 + extra_ref.len());
                     p.push(rusqlite::types::Value::Integer(lo));
                     p.push(rusqlite::types::Value::Integer(hi));

@@ -524,24 +524,39 @@ fn open_writer_conn(
     sc: StorageConfig,
 ) -> Result<Connection, rusqlite::Error> {
     let is_aes = crate::aes_vfs::is_registered_encrypted_path(db_path);
+    let is_sys_db = matches!(
+        db_name.to_ascii_lowercase().as_str(),
+        "master" | "tempdb" | "model" | "msdb"
+    );
+    let open_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = if is_aes {
         crate::aes_vfs::ensure_aes_vfs_registered();
         Connection::open_with_flags_and_vfs(
             db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            open_flags,
             crate::aes_vfs::AES_VFS_NAME,
         )?
+    } else if !is_sys_db && crate::shared_mmap_vfs::is_available() {
+        crate::shared_mmap_vfs::ensure_shared_mmap_vfs_registered();
+        Connection::open_with_flags_and_vfs(
+            db_path,
+            open_flags,
+            crate::shared_mmap_vfs::SHARED_MMAP_VFS_NAME,
+        )?
     } else {
-        Connection::open(db_path)?
+        Connection::open_with_flags(db_path, open_flags)?
     };
     let sync_kw = match sc.synchronous {
         SyncMode::Full => "FULL",
         SyncMode::Normal => "NORMAL",
     };
+    let cache_kb = if is_sys_db { -64 } else { sc.cache_size_kb };
     let mmap_pragma = if is_aes {
         ""
+    } else if is_sys_db {
+        " PRAGMA mmap_size = 0;"
     } else {
         " PRAGMA mmap_size = 268435456;"
     };
@@ -553,8 +568,7 @@ fn open_writer_conn(
     // This thread serves every session, and does not know the lock timeout or
     // the cancellation of one. A session that finds the file busy waits itself.
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 50;{mmap_pragma}",
-        sc.cache_size_kb
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; PRAGMA cache_size = {cache_kb}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 50;{mmap_pragma}",
     );
     conn.execute_batch(&pragmas)?;
     // WriteCoordinator executes through WriterStmtCache exclusively.

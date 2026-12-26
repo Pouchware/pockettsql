@@ -1384,6 +1384,13 @@ impl Instance {
                         flags,
                         crate::aes_vfs::AES_VFS_NAME,
                     )
+                } else if !is_sys_db && crate::shared_mmap_vfs::is_available() {
+                    crate::shared_mmap_vfs::ensure_shared_mmap_vfs_registered();
+                    Connection::open_with_flags_and_vfs(
+                        &path,
+                        flags,
+                        crate::shared_mmap_vfs::SHARED_MMAP_VFS_NAME,
+                    )
                 } else {
                     Connection::open_with_flags(&path, flags)
                 }

@@ -240,6 +240,7 @@ impl Instance {
         self.bump_db_schema_version(name);
         for file in files {
             crate::aes_vfs::unregister_encrypted_db_path(&file);
+            crate::shared_mmap_vfs::evict_path(&file);
             for ext in ["db", "db-wal", "db-shm", "db-journal"] {
                 remove_file_retry(&file.with_extension(ext))?;
             }

@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod aes_vfs;
 pub mod mem_vfs;
+pub mod shared_mmap_vfs;
 pub mod applock;
 pub mod broker;
 pub mod change_capture;

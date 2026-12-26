@@ -214,3 +214,104 @@ fn coordinator_drop_shuts_down_worker_and_releases_db_file() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn persistent_checkpoint_tracks_dirty_dbs_and_wraps_wal() {
+    let dir = std::env::temp_dir().join(format!(
+        "pt-wal-wrap-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let inst = crate::Instance::open_dir(&dir).unwrap();
+    assert!(!inst.has_dirty_dbs());
+    inst.create_database("waltest").unwrap();
+    let rt = Arc::new(parking_lot::RwLock::new(
+        crate::SessionRuntimeInfo::new("waltest", "sa"),
+    ));
+    let (_, conn) = inst.open_database_connection("waltest", rt).unwrap();
+    conn.execute_batch("CREATE TABLE dbo__t(id INTEGER PRIMARY KEY, pad BLOB);")
+        .unwrap();
+    drop(conn);
+
+    let db_path = inst.parallel_read_db_path("waltest").unwrap();
+    let epoch_handle = inst.db_write_epoch_handle("waltest");
+    assert!(!inst.has_dirty_dbs());
+
+    let handle = inst
+        .write_coordinator
+        .get_or_spawn_handle(
+            "waltest",
+            "main",
+            db_path.clone(),
+            inst.storage_config(),
+            Some(Arc::clone(&epoch_handle)),
+        )
+        .unwrap();
+
+    // Write enough rows to populate WAL frames and verify has_dirty_dbs transitions.
+    for i in 0..32_i64 {
+        let _ = inst
+            .write_coordinator
+            .execute_on_shard(
+                "waltest",
+                "main",
+                db_path.clone(),
+                inst.storage_config(),
+                "INSERT INTO dbo__t(id, pad) VALUES (?1, zeroblob(3500))".into(),
+                vec![SqliteValue::Integer(i)],
+            )
+            .unwrap()
+            .unwrap();
+    }
+    epoch_handle.fetch_add(1, Ordering::Release);
+    assert!(inst.has_dirty_dbs());
+
+    // Background PASSIVE checkpoint + writer wrap catch-up resets WAL to frame 1.
+    let mut last_epochs = HashMap::new();
+    let _ = inst.passive_checkpoint_dirty_dbs(&mut last_epochs);
+    assert!(!inst.has_dirty_dbs());
+
+    inst.write_coordinator.request_wal_wrap("waltest");
+    let _ = inst
+        .write_coordinator
+        .execute_on_shard(
+            "waltest",
+            "main",
+            db_path.clone(),
+            inst.storage_config(),
+            "INSERT INTO dbo__t(id, pad) VALUES (9999, zeroblob(3500))".into(),
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    // Next commit after PASSIVE catch-up wraps WAL back to frame 1.
+    let _ = inst
+        .write_coordinator
+        .execute_on_shard(
+            "waltest",
+            "main",
+            db_path.clone(),
+            inst.storage_config(),
+            "INSERT INTO dbo__t(id, pad) VALUES (10000, zeroblob(3500))".into(),
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    drop(handle);
+
+    let check = Connection::open(&db_path).unwrap();
+    let (busy, log_frames, _ckpt): (i64, i64, i64) = check
+        .query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(busy, 0);
+    assert!(
+        log_frames <= 10,
+        "expected WAL to wrap near frame 1 after catch-up, got {log_frames} frames"
+    );
+    drop(check);
+    let _ = inst.checkpoint_all_dbs();
+    drop(inst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

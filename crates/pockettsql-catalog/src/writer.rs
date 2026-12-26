@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -18,6 +18,17 @@ use crate::instance::{StorageConfig, SyncMode};
 
 pub type ShardKey = (String, String);
 type WriteResult = Result<(usize, i64), rusqlite::Error>;
+
+/// Maximum on-disk `-wal` file size retained after a WAL reset (64 MiB).
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+/// Soft cap on active WAL frames (~32 MiB at 4 KiB pages) before triggering a
+/// coordinated reader snapshot release and writer-side PASSIVE wrap catch-up.
+pub const WAL_SOFT_CAP_FRAMES: i32 = 8_192;
+/// Fallback `-wal` size threshold (48 MiB) for embedded/standalone writers
+/// running without a periodic background checkpointer.
+const WRITER_FALLBACK_WAL_BYTES: u64 = 48 * 1024 * 1024;
+/// Check `-wal` fallback threshold once every N committed write ops.
+const WRITER_FALLBACK_OP_INTERVAL: u64 = 4_096;
 
 /// Inline storage for up to 4 SQLite parameters (zero heap allocation for common OLTP DML,
 /// while keeping `WriteRequest` compact in `WriteCoordinator` group-commit batches).
@@ -237,6 +248,7 @@ impl ShardWriterHandle {
 struct WorkerHandle {
     queue: Arc<SharedQueue>,
     inflight: Arc<AtomicUsize>,
+    wrap_requested: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -252,6 +264,7 @@ struct WriterShared {
     window_us: AtomicU64,
     batches_committed: Arc<AtomicU64>,
     ops_committed: Arc<AtomicU64>,
+    wal_reset_epoch: Arc<AtomicU64>,
 }
 
 pub struct WriteCoordinator {
@@ -281,16 +294,35 @@ impl WriteCoordinator {
     pub fn new() -> Self {
         let batches_committed = Arc::new(AtomicU64::new(0));
         let ops_committed = Arc::new(AtomicU64::new(0));
+        let wal_reset_epoch = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(WriterShared {
             window_us: AtomicU64::new(1000),
             batches_committed: Arc::clone(&batches_committed),
             ops_committed: Arc::clone(&ops_committed),
+            wal_reset_epoch,
         });
         Self {
             workers: RwLock::new(HashMap::new()),
             shared,
             batches_committed,
             ops_committed,
+        }
+    }
+
+    pub fn wal_reset_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.wal_reset_epoch)
+    }
+
+    /// Signal active writer thread(s) for `db_name` to run a quick non-blocking
+    /// `PASSIVE` catch-up right between two group-commit batches so `nBackfill == mxFrame`
+    /// and the next commit wraps `-wal` back to frame 1.
+    pub fn request_wal_wrap(&self, db_name: &str) {
+        let target = db_name.to_ascii_lowercase();
+        let guard = self.workers.read();
+        for ((d, _), handle) in guard.iter() {
+            if *d == target {
+                handle.wrap_requested.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -338,6 +370,8 @@ impl WriteCoordinator {
         let shared = Arc::clone(&self.shared);
         let inflight = Arc::new(AtomicUsize::new(0));
         let inflight_loop = Arc::clone(&inflight);
+        let wrap_requested = Arc::new(AtomicBool::new(false));
+        let wrap_loop = Arc::clone(&wrap_requested);
         let queue_loop = Arc::clone(&queue);
         let db_clone = db_name.to_string();
         let join = thread::Builder::new()
@@ -350,6 +384,7 @@ impl WriteCoordinator {
                     storage_cfg,
                     queue_loop,
                     inflight_loop,
+                    wrap_loop,
                     write_epoch,
                 );
             })
@@ -359,6 +394,7 @@ impl WriteCoordinator {
             WorkerHandle {
                 queue: Arc::clone(&queue),
                 inflight: Arc::clone(&inflight),
+                wrap_requested,
                 join: Some(join),
             },
         );
@@ -512,15 +548,17 @@ fn open_writer_conn(
     // Disable synchronous `wal_autocheckpoint` on the dedicated single-writer thread:
     // under sustained 1M-row random UPDATEs, a synchronous 1000-page autocheckpoint stalls
     // the writer for ~80-95ms every 1000 dirty pages. Background non-blocking PASSIVE
-    // checkpoints in the server keep WAL bounded without blocking group-commit batches.
+    // checkpoints in the server keep WAL bounded without blocking group-commit batches,
+    // and `journal_size_limit` truncates `-wal` to <=64 MiB as soon as it wraps to frame 1.
     // This thread serves every session, and does not know the lock timeout or
     // the cancellation of one. A session that finds the file busy waits itself.
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 50;{mmap_pragma}",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 50;{mmap_pragma}",
         sc.cache_size_kb
     );
     conn.execute_batch(&pragmas)?;
-    conn.set_prepared_statement_cache_capacity(128);
+    // WriteCoordinator executes through WriterStmtCache exclusively.
+    conn.set_prepared_statement_cache_capacity(0);
     let rt = Arc::new(parking_lot::RwLock::new(SessionRuntimeInfo::new(
         db_name, "sa",
     )));
@@ -720,6 +758,7 @@ fn exec_raw_write_stmt(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     shared: Arc<WriterShared>,
     db_name: String,
@@ -727,6 +766,7 @@ fn writer_loop(
     storage_cfg: StorageConfig,
     queue: Arc<SharedQueue>,
     inflight: Arc<AtomicUsize>,
+    wrap_requested: Arc<AtomicBool>,
     write_epoch: Option<Arc<AtomicU64>>,
 ) {
     let Ok(mut conn) = open_writer_conn(&db_name, &db_path, storage_cfg) else {
@@ -735,12 +775,24 @@ fn writer_loop(
         return;
     };
 
+    let wal_path = {
+        let mut s = db_path.as_os_str().to_owned();
+        s.push("-wal");
+        PathBuf::from(s)
+    };
     let mut stmt_cache = WriterStmtCache::new();
     let mut batch: Vec<WriteRequest> = Vec::with_capacity(256);
     let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(256);
+    let mut ops_since_check: u64 = 0;
 
     loop {
         batch.clear();
+        if batch.capacity() > 1024 {
+            batch.shrink_to(256);
+        }
+        if outcomes.capacity() > 1024 {
+            outcomes.shrink_to(256);
+        }
         let shutdown_ack: Option<SyncSender<()>>;
         {
             let mut g = queue.state.lock();
@@ -768,6 +820,7 @@ fn writer_loop(
             }
         }
 
+        let batch_len = batch.len() as u64;
         if !batch.is_empty() {
             execute_group_commit_batch(
                 &mut conn,
@@ -777,6 +830,7 @@ fn writer_loop(
                 &shared,
                 write_epoch.as_deref(),
             );
+            ops_since_check = ops_since_check.saturating_add(batch_len);
         }
 
         // A failed rollback must never leave the next batch inside an
@@ -796,6 +850,22 @@ fn writer_loop(
             break;
         }
 
+        if shutdown_ack.is_none() {
+            let requested = wrap_requested.swap(false, Ordering::AcqRel);
+            let fallback_due = if !requested && ops_since_check >= WRITER_FALLBACK_OP_INTERVAL {
+                ops_since_check = 0;
+                std::fs::metadata(&wal_path)
+                    .map(|m| m.len() >= WRITER_FALLBACK_WAL_BYTES)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if requested || fallback_due {
+                ops_since_check = 0;
+                run_passive_wal_catchup(&conn, &shared.wal_reset_epoch);
+            }
+        }
+
         if let Some(ack) = shutdown_ack {
             stmt_cache.clear();
             let _ = conn.close();
@@ -803,6 +873,26 @@ fn writer_loop(
             let _ = ack.send(());
             break;
         }
+    }
+}
+
+fn run_passive_wal_catchup(conn: &Connection, wal_reset_epoch: &AtomicU64) {
+    let mut log_frames: std::ffi::c_int = 0;
+    let mut ckpt_frames: std::ffi::c_int = 0;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_wal_checkpoint_v2(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_CHECKPOINT_PASSIVE,
+            &mut log_frames,
+            &mut ckpt_frames,
+        )
+    };
+    if (rc == rusqlite::ffi::SQLITE_OK || rc == rusqlite::ffi::SQLITE_BUSY)
+        && log_frames >= WAL_SOFT_CAP_FRAMES
+        && ckpt_frames < log_frames
+    {
+        wal_reset_epoch.fetch_add(1, Ordering::Release);
     }
 }
 

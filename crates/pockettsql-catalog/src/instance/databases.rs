@@ -224,6 +224,7 @@ impl Instance {
         self.database_options.forget(&key);
         self.log_backup_watermarks.write().remove(&key);
         self.write_coordinator.close_db(name);
+        self.evict_checkpoint_conn(name);
         self.clear_query_store(name);
         self.db_catalog_caches.write().remove(&key);
         // Keep the epoch monotonic so shared plans cannot match a recreated database.
@@ -319,6 +320,7 @@ impl Instance {
                 format!("The database {canonical_old} could not be exclusively locked to perform the operation.")));
         }
         self.write_coordinator.close_db(&canonical_old);
+        self.evict_checkpoint_conn(&canonical_old);
         self.clear_query_store(&canonical_old);
         self.db_catalog_caches.write().remove(&old_key);
         self.bump_db_schema_version(&old_key);

@@ -232,6 +232,7 @@ impl Instance {
         };
         self.mark_restore_in_progress(&canonical)?;
         self.write_coordinator.close_db(&canonical);
+        self.evict_checkpoint_conn(&canonical);
         let _guard = self.catalog_lock.lock();
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let mut dst_conn = self.open_raw_db(&canonical, rt)?;
@@ -323,6 +324,7 @@ impl Instance {
             return (0, Vec::new());
         }
         self.write_coordinator.shutdown_all();
+        self.clear_checkpoint_conns();
         let dbs = match self.list_databases() {
             Ok(dbs) => dbs,
             Err(e) => return (0, vec![e]),
@@ -353,8 +355,10 @@ impl Instance {
     }
 
     /// Epoch-gated non-blocking `PASSIVE` WAL checkpoint for Directory databases whose write epoch
-    /// advanced since `last_epochs`. Promotes hot WAL pages into the lock-free `mmap` main `.db`
-    /// B-tree without shutting down `WriteCoordinator` or stalling active readers/writers.
+    /// advanced since `last_epochs`. Reuses one persistent lightweight checkpoint `Connection` per
+    /// DB (no UDF registration, `mmap_size = 0`, `cache_size = -64`, `journal_size_limit = 64 MiB`,
+    /// `synchronous` matching `StorageConfig`) and coordinates reader snapshot expiry + writer-side
+    /// wrap catch-up whenever WAL frames exceed `WAL_SOFT_CAP_FRAMES`.
     pub fn passive_checkpoint_dirty_dbs(&self, last_epochs: &mut HashMap<String, u64>) -> usize {
         if !matches!(self.mode, StorageMode::Directory(_)) {
             return 0;
@@ -364,8 +368,11 @@ impl Instance {
             guard
                 .iter()
                 .filter_map(|(k, v)| {
-                    let cur = v.load(Ordering::Acquire);
-                    let prev = last_epochs.get(k).copied().unwrap_or(0);
+                    let cur = v.current.load(Ordering::Acquire);
+                    let prev = last_epochs
+                        .get(k)
+                        .copied()
+                        .unwrap_or_else(|| v.checkpointed.load(Ordering::Acquire));
                     (cur > prev).then(|| (k.clone(), cur))
                 })
                 .collect()
@@ -378,25 +385,75 @@ impl Instance {
         let Some(_cat_guard) = self.catalog_lock.try_lock() else {
             return 0;
         };
+        let sync_kw = match self.storage_config.read().synchronous {
+            SyncMode::Full => "FULL",
+            SyncMode::Normal => "NORMAL",
+        };
         let mut count = 0usize;
+        let mut conns = self.checkpoint_conns.lock();
         for (name, epoch) in dirty {
             let Some(path) = self.parallel_read_db_path(&name) else {
+                conns.remove(&name);
                 continue;
             };
-            if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                && conn.execute_batch("PRAGMA busy_timeout = 0;").is_ok()
-                && let Ok((busy, log_frames, checkpointed)) = conn.query_row(
-                    "PRAGMA wal_checkpoint(PASSIVE);",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            let conn = match conns.entry(name.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let Ok(c) = Connection::open_with_flags(
+                        &path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    ) else {
+                        continue;
+                    };
+                    unsafe {
+                        let _ = rusqlite::ffi::sqlite3_db_config(
+                            c.handle(),
+                            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+                            std::ptr::null_mut::<std::ffi::c_void>(),
+                            0 as std::ffi::c_int,
+                            0 as std::ffi::c_int,
+                        );
+                    }
+                    c.set_prepared_statement_cache_capacity(0);
+                    let pragmas = format!(
+                        "PRAGMA synchronous = {sync_kw}; PRAGMA journal_size_limit = {}; PRAGMA cache_size = -64; PRAGMA mmap_size = 0; PRAGMA busy_timeout = 0;",
+                        crate::writer::WAL_JOURNAL_SIZE_LIMIT_BYTES
+                    );
+                    if c.execute_batch(&pragmas).is_err() {
+                        continue;
+                    }
+                    v.insert(c)
+                }
+            };
+            let mut log_frames: std::ffi::c_int = 0;
+            let mut ckpt_frames: std::ffi::c_int = 0;
+            let rc = unsafe {
+                rusqlite::ffi::sqlite3_wal_checkpoint_v2(
+                    conn.handle(),
+                    c"main".as_ptr(),
+                    rusqlite::ffi::SQLITE_CHECKPOINT_PASSIVE,
+                    &mut log_frames,
+                    &mut ckpt_frames,
                 )
-            {
-                if busy == 0 && checkpointed >= log_frames {
-                    last_epochs.insert(name, epoch);
+            };
+            if rc != rusqlite::ffi::SQLITE_OK && rc != rusqlite::ffi::SQLITE_BUSY {
+                conns.remove(&name);
+                continue;
+            }
+            if log_frames >= crate::writer::WAL_SOFT_CAP_FRAMES {
+                if ckpt_frames < log_frames {
+                    self.wal_reset_epoch.fetch_add(1, Ordering::Release);
                 }
-                if checkpointed > 0 {
-                    count += 1;
+                self.write_coordinator.request_wal_wrap(&name);
+            }
+            if rc == rusqlite::ffi::SQLITE_OK && log_frames >= 0 && ckpt_frames >= log_frames {
+                last_epochs.insert(name.clone(), epoch);
+                if let Some(entry) = self.db_write_epochs.read().get(&name) {
+                    entry.checkpointed.fetch_max(epoch, Ordering::Release);
                 }
+            }
+            if ckpt_frames > 0 {
+                count += 1;
             }
         }
         count

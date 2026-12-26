@@ -345,6 +345,20 @@ impl DbCatalogCache {
     }
 }
 
+struct DbWriteEpoch {
+    current: Arc<AtomicU64>,
+    checkpointed: AtomicU64,
+}
+
+impl DbWriteEpoch {
+    fn new() -> Self {
+        Self {
+            current: Arc::new(AtomicU64::new(1)),
+            checkpointed: AtomicU64::new(1),
+        }
+    }
+}
+
 pub struct Instance {
     mode: StorageMode,
     /// Keeps in-memory SQLite databases alive for the lifetime of this `Instance`.
@@ -354,7 +368,9 @@ pub struct Instance {
     initialized_dbs: Mutex<HashMap<String, u64>>,
     db_catalog_version: AtomicU64,
     db_schema_versions: RwLock<HashMap<String, Arc<AtomicU64>>>,
-    db_write_epochs: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    db_write_epochs: RwLock<HashMap<String, DbWriteEpoch>>,
+    checkpoint_conns: Mutex<HashMap<String, Connection>>,
+    wal_reset_epoch: Arc<AtomicU64>,
     db_catalog_caches: RwLock<HashMap<String, Arc<DbCatalogCache>>>,
     query_stores: RwLock<HashMap<String, Arc<DbQueryStore>>>,
     has_wal_archiver_flag: AtomicBool,
@@ -406,6 +422,8 @@ impl Instance {
         init_sqlite_global_perf_config();
         let tag = Uuid::new_v4().simple().to_string();
         let lock_manager = Arc::new(LockManager::new());
+        let write_coordinator = Arc::new(WriteCoordinator::new());
+        let wal_reset_epoch = write_coordinator.wal_reset_epoch_handle();
         let inst = Arc::new(Self {
             mode: StorageMode::Memory { instance_tag: tag },
             mem_anchors: Mutex::new(HashMap::new()),
@@ -415,6 +433,8 @@ impl Instance {
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
             db_write_epochs: RwLock::new(HashMap::new()),
+            checkpoint_conns: Mutex::new(HashMap::new()),
+            wal_reset_epoch,
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
@@ -426,7 +446,7 @@ impl Instance {
             sequences: Arc::default(),
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
-            write_coordinator: Arc::new(WriteCoordinator::new()),
+            write_coordinator,
             next_session_id: AtomicU64::new(51),
             activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
             lock_manager,
@@ -454,6 +474,8 @@ impl Instance {
         fs::create_dir_all(&path)
             .map_err(|e| SqlError::internal(format!("Cannot create data directory: {e}")))?;
         let lock_manager = Arc::new(LockManager::new());
+        let write_coordinator = Arc::new(WriteCoordinator::new());
+        let wal_reset_epoch = write_coordinator.wal_reset_epoch_handle();
         let inst = Arc::new(Self {
             mode: StorageMode::Directory(path),
             mem_anchors: Mutex::new(HashMap::new()),
@@ -463,6 +485,8 @@ impl Instance {
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
             db_write_epochs: RwLock::new(HashMap::new()),
+            checkpoint_conns: Mutex::new(HashMap::new()),
+            wal_reset_epoch,
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
@@ -474,7 +498,7 @@ impl Instance {
             sequences: Arc::default(),
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
-            write_coordinator: Arc::new(WriteCoordinator::new()),
+            write_coordinator,
             next_session_id: AtomicU64::new(51),
             activity: Arc::new(crate::activity::ServerActivity::new(Arc::clone(&lock_manager))),
             lock_manager,
@@ -601,6 +625,7 @@ impl Instance {
 
         let key_bytes = crate::tde::derive_key_256(&mk);
         self.write_coordinator.close_db(&canonical);
+        self.evict_checkpoint_conn(&canonical);
         let _guard = self.catalog_lock.lock();
 
         let safe = self.storage_key(&canonical).ok_or_else(|| SqlError::database_not_found(&canonical))?;
@@ -701,13 +726,14 @@ impl Instance {
     pub fn db_write_epoch_handle(&self, db_name: &str) -> Arc<AtomicU64> {
         let key = db_name.to_ascii_lowercase();
         if let Some(h) = self.db_write_epochs.read().get(&key) {
-            return Arc::clone(h);
+            return Arc::clone(&h.current);
         }
         let mut guard = self.db_write_epochs.write();
         Arc::clone(
-            guard
+            &guard
                 .entry(key)
-                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+                .or_insert_with(DbWriteEpoch::new)
+                .current,
         )
     }
 
@@ -715,14 +741,51 @@ impl Instance {
     pub fn bump_db_write_epoch(&self, db_name: &str) {
         let key = db_name.to_ascii_lowercase();
         if let Some(h) = self.db_write_epochs.read().get(&key) {
-            h.fetch_add(1, Ordering::Release);
+            h.current.fetch_add(1, Ordering::Release);
             return;
         }
         let mut guard = self.db_write_epochs.write();
         guard
             .entry(key)
-            .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+            .or_insert_with(DbWriteEpoch::new)
+            .current
             .fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic epoch bumped whenever any database's WAL exceeds the soft cap
+    /// (`WAL_SOFT_CAP_FRAMES`) so sessions can release idle `BEGIN DEFERRED`
+    /// read snapshots and allow SQLite to wrap `-wal` back to frame 1.
+    #[inline]
+    pub fn wal_reset_epoch(&self) -> u64 {
+        self.wal_reset_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn wal_reset_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.wal_reset_epoch)
+    }
+
+    /// Returns `true` iff this is a Directory-mode instance and at least one
+    /// database has commits newer than its last clean passive checkpoint.
+    #[inline]
+    pub fn has_dirty_dbs(&self) -> bool {
+        if !matches!(self.mode, StorageMode::Directory(_)) {
+            return false;
+        }
+        let guard = self.db_write_epochs.read();
+        guard
+            .values()
+            .any(|e| e.current.load(Ordering::Acquire) > e.checkpointed.load(Ordering::Acquire))
+    }
+
+    pub(super) fn evict_checkpoint_conn(&self, db_name: &str) {
+        self.checkpoint_conns
+            .lock()
+            .remove(&db_name.to_ascii_lowercase());
+    }
+
+    pub(super) fn clear_checkpoint_conns(&self) {
+        self.checkpoint_conns.lock().clear();
     }
 
     #[inline]
@@ -858,6 +921,7 @@ impl Instance {
     pub fn set_storage_config(&self, cfg: StorageConfig) {
         self.write_coordinator.set_window_us(cfg.group_commit_window_us);
         *self.storage_config.write() = cfg;
+        self.clear_checkpoint_conns();
     }
 
     pub fn storage_config(&self) -> StorageConfig {

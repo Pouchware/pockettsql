@@ -175,6 +175,7 @@ impl Instance {
         let compat = self.sql_version().default_compat_level();
         for image in images.iter() {
             self.write_coordinator.close_db(&image.name);
+            self.evict_checkpoint_conn(&image.name);
         }
         let mut keys = self.storage_keys.write();
         crate::schema::catalog_transaction(&master, |master| {

@@ -315,3 +315,159 @@ fn persistent_checkpoint_tracks_dirty_dbs_and_wraps_wal() {
     drop(inst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn catalog_perf_invariants_schema_lookaside_boot_and_shared_mmap() {
+    use crate::instance::Instance;
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pockettsql_perf_metrics_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let t0 = Instant::now();
+    let inst = Instance::open_dir(&dir).unwrap();
+    inst.set_sa_password(Some("StrongPass!123".into()));
+    let fresh_boot = t0.elapsed();
+
+    // Lazy msdb: not initialized at boot.
+    assert!(!inst.has_msdb_initialized());
+    assert!(!dir.join("msdb.db").exists());
+    // refresh_principals_cache must not bump catalog version from 1 -> 2 at boot.
+    assert_eq!(inst.db_catalog_version(), 1);
+
+    // Per-boot HMAC-SHA256 SA auth + fast empty-logins skip.
+    let t_auth = Instant::now();
+    for _ in 0..100 {
+        inst.verify_login("sa", "StrongPass!123").unwrap();
+    }
+    let sa_auth_100 = t_auth.elapsed();
+    assert!(inst.verify_login("sa", "WrongPass").is_err());
+
+    let rt = Arc::new(parking_lot::RwLock::new(
+        crate::functions::SessionRuntimeInfo::default(),
+    ));
+
+    // Create a user DB and seed a few pages so mmap has non-zero size.
+    inst.create_database("appdb").unwrap();
+    {
+        let (_, c) = inst
+            .open_database_connection("appdb", Arc::clone(&rt))
+            .unwrap();
+        c.execute_batch(
+            "CREATE TABLE dbo__t(id INTEGER PRIMARY KEY, pad BLOB);
+             INSERT INTO dbo__t VALUES (1, zeroblob(16384));",
+        )
+        .unwrap();
+    }
+    let _ = inst.checkpoint_all_dbs();
+
+    // Measure reopened cold-start latency (PRAGMA user_version fast path).
+    drop(inst);
+    let t_reopen = Instant::now();
+    let inst = Instance::open_dir(&dir).unwrap();
+    inst.set_sa_password(Some("StrongPass!123".into()));
+    let reopen_boot = t_reopen.elapsed();
+    assert!(!inst.has_msdb_initialized());
+    assert_eq!(inst.db_catalog_version(), 1);
+
+    // Open 8 concurrent reader connections and inspect SQLite per-conn memory + shared mmap.
+    let mut conns = Vec::new();
+    #[cfg(unix)]
+    let mut maps_after_first = 0usize;
+    for i in 0..8 {
+        let (_, c) = inst
+            .open_database_connection("appdb", Arc::clone(&rt))
+            .unwrap();
+        let _: i64 = c
+            .query_row("SELECT COUNT(*) FROM dbo__t", [], |r| r.get(0))
+            .unwrap();
+        conns.push(c);
+        #[cfg(unix)]
+        if i == 0 {
+            maps_after_first = crate::shared_mmap_vfs::active_shared_mapping_count();
+        }
+    }
+
+    let mut schema_used: i32 = 0;
+    let mut schema_hi: i32 = 0;
+    let mut lookaside_used: i32 = 0;
+    let mut lookaside_hi: i32 = 0;
+    let mut cache_used: i32 = 0;
+    let mut cache_hi: i32 = 0;
+    unsafe {
+        let raw = conns[0].handle();
+        rusqlite::ffi::sqlite3_db_status(
+            raw,
+            rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+            &mut schema_used,
+            &mut schema_hi,
+            0,
+        );
+        rusqlite::ffi::sqlite3_db_status(
+            raw,
+            rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_USED,
+            &mut lookaside_used,
+            &mut lookaside_hi,
+            0,
+        );
+        rusqlite::ffi::sqlite3_db_status(
+            raw,
+            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+            &mut cache_used,
+            &mut cache_hi,
+            0,
+        );
+    }
+    // Baseline before on-demand views was ~936 KiB schema_used per connection.
+    assert!(
+        schema_used < 300_000,
+        "expected SCHEMA_USED < 300 KiB with on-demand views, got {schema_used} bytes"
+    );
+    // Lookaside buffer tuned to 16 KiB (256 B x 64 slots); with SQLite's
+    // TWOSIZE_LOOKASIDE (128 B small slots), a 16 KiB buffer holds <= 128 slots
+    // (compared to ~120 KiB / ~500-960 slots by default).
+    assert!(
+        lookaside_hi <= 128,
+        "expected lookaside highwater <= 128 slots (16 KiB cap), got {lookaside_hi}"
+    );
+
+    #[cfg(unix)]
+    let shared_maps = crate::shared_mmap_vfs::active_shared_mapping_count();
+    #[cfg(not(unix))]
+    let shared_maps = 0usize;
+    #[cfg(unix)]
+    assert!(
+        maps_after_first >= 1 && shared_maps <= maps_after_first,
+        "expected 8 concurrent readers on appdb to share 1 ReadOnlyMmap entry \
+         (after 1st: {maps_after_first}, after 8th: {shared_maps})"
+    );
+
+    // Exercise on-demand view materialization + lazy spt_values ("P" rows computed on the fly).
+    let spt_vtab = crate::schema::spt_values().0;
+    crate::schema::ensure_catalog_view(&conns[0], spt_vtab).unwrap();
+    let spt_count: i64 = conns[0]
+        .query_row(&format!("SELECT COUNT(*) FROM {spt_vtab}"), [], |r| r.get(0))
+        .unwrap();
+    assert!(spt_count > 2048);
+
+    eprintln!(
+        "[METRICS] fresh_boot={:.2}ms reopen_boot={:.2}ms sa_auth_avg={:.2}us \
+         schema_used={}B lookaside_slots_hi={} cache_used={}B \
+         shared_mmap_entries={} spt_rows={}",
+        fresh_boot.as_secs_f64() * 1e3,
+        reopen_boot.as_secs_f64() * 1e3,
+        sa_auth_100.as_secs_f64() * 1e6 / 100.0,
+        schema_used,
+        lookaside_hi,
+        cache_used,
+        shared_maps,
+        spt_count,
+    );
+
+    drop(conns);
+    drop(inst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -377,6 +377,7 @@ fn catalog_perf_invariants_schema_lookaside_boot_and_shared_mmap() {
     let mut conns = Vec::new();
     #[cfg(unix)]
     let mut maps_after_first = 0usize;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     for i in 0..8 {
         let (_, c) = inst
             .open_database_connection("appdb", Arc::clone(&rt))

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock, RwLock};
 
 use crate::code_page::CodePage;
-use crate::sort_order::{Levels, Order};
+use crate::sort_order::{Levels, Order, Places};
 
 /// The rules of a collation for one kind of text.
 #[derive(Debug, Clone, Copy)]
@@ -158,11 +158,11 @@ impl Collation {
     // handling and bracket syntax must be parsed before case folding.
     pub(crate) fn pattern_char(self, c: char) -> char {
         type Key = (usize, u8);
-        type Places = &'static HashMap<char, char>;
-        static PLACES: LazyLock<RwLock<HashMap<Key, Places>>> = LazyLock::new(RwLock::default);
+        type PlacesRef = &'static Places;
+        static PLACES: LazyLock<RwLock<HashMap<Key, PlacesRef>>> = LazyLock::new(RwLock::default);
         let Some((order, levels)) = self.order else { return c };
         thread_local! {
-            static LAST: Cell<Option<(Key, Places)>> = const { Cell::new(None) };
+            static LAST: Cell<Option<(Key, PlacesRef)>> = const { Cell::new(None) };
         }
         let key = (std::ptr::from_ref(order) as usize, levels.bits());
         let places = match LAST.get() {
@@ -170,14 +170,14 @@ impl Collation {
             _ => {
                 let known = PLACES.read().ok().and_then(|places| places.get(&key).copied());
                 let places = known.unwrap_or_else(|| {
-                    let places: &'static _ = Box::leak(Box::new(order.places(levels)));
+                    let places: &'static Places = Box::leak(Box::new(order.places(levels)));
                     PLACES.write().map_or(places, |mut all| *all.entry(key).or_insert(places))
                 });
                 LAST.set(Some((key, places)));
                 places
             }
         };
-        places.get(&c).copied().unwrap_or(c)
+        places.get(c)
     }
 
     /// The letters that a character stands for and equals, such as `ss` for `ß`.
@@ -228,6 +228,18 @@ fn letter_cases(upper: bool, generation: usize) -> &'static HashMap<char, char> 
 /// accent folding are separate operations.
 pub fn map_case(rules: u8, text: &str, upper: bool) -> String {
     let turkish = rules & 1 == 1;
+    if text.is_ascii() {
+        if !turkish {
+            return if upper { text.to_ascii_uppercase() } else { text.to_ascii_lowercase() };
+        }
+        return text.chars().map(|c| match (upper, c) {
+            (true, 'i') => 'İ',
+            (false, 'I') => 'ı',
+            (true, 'a'..='z') => c.to_ascii_uppercase(),
+            (false, 'A'..='Z') => c.to_ascii_lowercase(),
+            _ => c,
+        }).collect();
+    }
     let table = letter_cases(upper, usize::from(rules >> 1).min(2));
     text.chars().map(|c| match (upper, c) {
         (true, 'i') if turkish => 'İ',
@@ -707,6 +719,30 @@ mod tests {
         assert!(compare("Latin1_General_CS_AS", "Abc", "abc").is_ne());
         assert!(compare("Latin1_General_BIN2", "abc ", "abc").is_eq());
         assert!(compare("Latin1_General_BIN2", "Abc", "abc").is_ne());
+    }
+
+    #[test]
+    fn fold_places_and_map_case_preserve_collation_semantics() {
+        let default = Collation::default();
+        assert_eq!(default.fold("Hello World"), default.fold("HELLO WORLD"));
+        assert_ne!(default.fold("é"), default.fold("e"));
+        assert_eq!(default.pattern_char('😀'), '😀');
+
+        let ci_ai = Collation::from_name("Latin1_General_CI_AI").unwrap();
+        assert_eq!(ci_ai.fold("Café"), ci_ai.fold("CAFE"));
+
+        let tr = Collation::turkish();
+        assert_eq!(tr.fold("İSTANBUL"), tr.fold("istanbul"));
+        assert_eq!(tr.fold("ISPARTA"), tr.fold("ısparta"));
+        assert_ne!(tr.fold("I"), tr.fold("i"));
+
+        // map_case ASCII fast-path and Turkish/non-ASCII paths
+        assert_eq!(map_case(default.case_rules(), "abcXYZ123", true), "ABCXYZ123");
+        assert_eq!(map_case(default.case_rules(), "abcXYZ123", false), "abcxyz123");
+        assert_eq!(map_case(tr.case_rules(), "istanbul", true), "İSTANBUL");
+        assert_eq!(map_case(tr.case_rules(), "ISPARTA", false), "ısparta");
+        assert_eq!(map_case(default.case_rules(), "café", true), "CAFÉ");
+        assert_eq!(map_case(default.case_rules(), "CAFÉ", false), "café");
     }
 
     #[test]

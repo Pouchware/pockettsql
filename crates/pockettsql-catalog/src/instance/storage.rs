@@ -393,10 +393,6 @@ impl Instance {
         let Some(_cat_guard) = self.catalog_lock.try_lock() else {
             return 0;
         };
-        let sync_kw = match self.storage_config.read().synchronous {
-            SyncMode::Full => "FULL",
-            SyncMode::Normal => "NORMAL",
-        };
         let mut count = 0usize;
         let mut conns = self.checkpoint_conns.lock();
         for (name, epoch) in dirty {
@@ -423,8 +419,12 @@ impl Instance {
                         );
                     }
                     c.set_prepared_statement_cache_capacity(0);
+                    // Use `synchronous = NORMAL` on the background checkpointer: WAL frames
+                    // are still fsynced on every commit by `WriteCoordinator` (`FULL`), and
+                    // SQLite's PASSIVE checkpoint still fsyncs the DB file before resetting
+                    // the WAL — without paying double-fsync latency every 100 ms tick.
                     let pragmas = format!(
-                        "PRAGMA synchronous = {sync_kw}; PRAGMA journal_size_limit = {}; PRAGMA cache_size = -64; PRAGMA mmap_size = 0; PRAGMA busy_timeout = 0;",
+                        "PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = {}; PRAGMA cache_size = -64; PRAGMA mmap_size = 0; PRAGMA busy_timeout = 0;",
                         crate::writer::WAL_JOURNAL_SIZE_LIMIT_BYTES
                     );
                     if c.execute_batch(&pragmas).is_err() {
@@ -448,11 +448,16 @@ impl Instance {
                 conns.remove(&name);
                 continue;
             }
-            if log_frames >= crate::writer::WAL_SOFT_CAP_FRAMES {
-                if ckpt_frames < log_frames {
-                    self.wal_reset_epoch.fetch_add(1, Ordering::Release);
+            if log_frames >= crate::writer::WAL_SOFT_CAP_FRAMES && ckpt_frames < log_frames {
+                self.wal_reset_epoch.fetch_add(1, Ordering::Release);
+                // Only ask WriteCoordinator for a quick between-batch wrap once the
+                // background checkpointer has already backfilled almost all frames
+                // (<= 1,024 trailing frames left, <5 ms) or as a hard backstop at 2x
+                // soft cap (~128 MiB). Never stall the writer thread to copy 16k frames.
+                let remaining = log_frames - ckpt_frames;
+                if remaining <= 1_024 || log_frames >= crate::writer::WAL_SOFT_CAP_FRAMES * 2 {
+                    self.write_coordinator.request_wal_wrap(&name);
                 }
-                self.write_coordinator.request_wal_wrap(&name);
             }
             if rc == rusqlite::ffi::SQLITE_OK && log_frames >= 0 && ckpt_frames >= log_frames {
                 last_epochs.insert(name.clone(), epoch);

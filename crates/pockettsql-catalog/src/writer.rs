@@ -21,14 +21,16 @@ type WriteResult = Result<(usize, i64), rusqlite::Error>;
 
 /// Maximum on-disk `-wal` file size retained after a WAL reset (64 MiB).
 pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
-/// Soft cap on active WAL frames (~32 MiB at 4 KiB pages) before triggering a
+/// Soft cap on active WAL frames (~64 MiB at 4 KiB pages) before triggering a
 /// coordinated reader snapshot release and writer-side PASSIVE wrap catch-up.
-pub const WAL_SOFT_CAP_FRAMES: i32 = 8_192;
-/// Fallback `-wal` size threshold (48 MiB) for embedded/standalone writers
+pub const WAL_SOFT_CAP_FRAMES: i32 = 16_384;
+/// Fallback `-wal` size threshold (80 MiB — strictly above the 64 MiB
+/// `journal_size_limit` high-water mark so an already-capped `-wal` file never
+/// triggers spurious writer-thread checkpoints!) for embedded/standalone writers
 /// running without a periodic background checkpointer.
-const WRITER_FALLBACK_WAL_BYTES: u64 = 48 * 1024 * 1024;
+const WRITER_FALLBACK_WAL_BYTES: u64 = 80 * 1024 * 1024;
 /// Check `-wal` fallback threshold once every N committed write ops.
-const WRITER_FALLBACK_OP_INTERVAL: u64 = 4_096;
+const WRITER_FALLBACK_OP_INTERVAL: u64 = 16_384;
 
 /// Inline storage for up to 4 SQLite parameters (zero heap allocation for common OLTP DML,
 /// while keeping `WriteRequest` compact in `WriteCoordinator` group-commit batches).
@@ -524,9 +526,12 @@ fn open_writer_conn(
     sc: StorageConfig,
 ) -> Result<Connection, rusqlite::Error> {
     let is_aes = crate::aes_vfs::is_registered_encrypted_path(db_path);
-    let is_sys_db = matches!(
+    // Keep `master` on the shared-mmap / normal-cache path: default connections
+    // without `CREATE DATABASE` store user tables in `master`, and when `master.db`
+    // is tiny at idle (<500 KiB) one shared mmap costs negligible RssFile.
+    let is_cold_sys_db = matches!(
         db_name.to_ascii_lowercase().as_str(),
-        "master" | "tempdb" | "model" | "msdb"
+        "tempdb" | "model" | "msdb"
     );
     let open_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
         | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
@@ -538,7 +543,7 @@ fn open_writer_conn(
             open_flags,
             crate::aes_vfs::AES_VFS_NAME,
         )?
-    } else if !is_sys_db && crate::shared_mmap_vfs::is_available() {
+    } else if !is_cold_sys_db && crate::shared_mmap_vfs::is_available() {
         crate::shared_mmap_vfs::ensure_shared_mmap_vfs_registered();
         Connection::open_with_flags_and_vfs(
             db_path,
@@ -552,10 +557,10 @@ fn open_writer_conn(
         SyncMode::Full => "FULL",
         SyncMode::Normal => "NORMAL",
     };
-    let cache_kb = if is_sys_db { -64 } else { sc.cache_size_kb };
+    let cache_kb = if is_cold_sys_db { -64 } else { sc.cache_size_kb };
     let mmap_pragma = if is_aes {
         ""
-    } else if is_sys_db {
+    } else if is_cold_sys_db {
         " PRAGMA mmap_size = 0;"
     } else {
         " PRAGMA mmap_size = 268435456;"

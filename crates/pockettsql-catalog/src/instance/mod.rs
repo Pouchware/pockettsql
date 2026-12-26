@@ -452,13 +452,6 @@ pub(super) fn disable_lookaside(conn: &Connection) {
     }
 }
 
-fn is_system_db_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "master" | "tempdb" | "model" | "msdb"
-    )
-}
-
 fn init_sqlite_global_perf_config() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| unsafe {
@@ -1330,7 +1323,10 @@ impl Instance {
     }
 
     fn open_storage_db(&self, db_name: &str, runtime: RuntimeSlot, key: String, create: bool) -> Result<Connection, SqlError> {
-        let is_sys_db = is_system_db_name(db_name);
+        // Keep `master` on the hot shared-mmap / normal-cache path: default sessions
+        // without `CREATE DATABASE` store user tables in `master`, and one shared mmap
+        // on an idle <500 KiB `master.db` adds negligible RssFile.
+        let is_cold_sys_db = matches!(key.as_str(), "tempdb" | "model" | "msdb");
         let mut conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
                 let uri = memory_db_uri(instance_tag, &key);
@@ -1359,7 +1355,7 @@ impl Instance {
                         | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
                 .map_err(|e| SqlError::internal(format!("Failed to open memory db '{db_name}': {e}")))?;
-                if is_sys_db {
+                if is_cold_sys_db {
                     disable_lookaside(&conn);
                     conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -64; PRAGMA temp_store = MEMORY;")
                         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1399,7 +1395,7 @@ impl Instance {
                         flags,
                         crate::aes_vfs::AES_VFS_NAME,
                     )
-                } else if !is_sys_db && crate::shared_mmap_vfs::is_available() {
+                } else if !is_cold_sys_db && crate::shared_mmap_vfs::is_available() {
                     crate::shared_mmap_vfs::ensure_shared_mmap_vfs_registered();
                     Connection::open_with_flags_and_vfs(
                         &path,
@@ -1410,7 +1406,7 @@ impl Instance {
                     Connection::open_with_flags(&path, flags)
                 }
                 .map_err(|e| SqlError::internal(format!("Failed to open db '{db_name}': {e}")))?;
-                if is_sys_db {
+                if is_cold_sys_db {
                     disable_lookaside(&c);
                 }
                 let sc = *self.storage_config.read();
@@ -1418,10 +1414,10 @@ impl Instance {
                     SyncMode::Full => "FULL",
                     SyncMode::Normal => "NORMAL",
                 };
-                let cache_kb = if is_sys_db { -64 } else { sc.cache_size_kb };
+                let cache_kb = if is_cold_sys_db { -64 } else { sc.cache_size_kb };
                 let mmap_pragma = if use_aes {
                     ""
-                } else if is_sys_db {
+                } else if is_cold_sys_db {
                     " PRAGMA mmap_size = 0;"
                 } else {
                     " PRAGMA mmap_size = 268435456;"

@@ -20,20 +20,65 @@ impl Instance {
     pub(super) fn load_storage_keys(&self, master: &Connection) -> Result<(), SqlError> {
         // Only a pre-migration catalog may derive physical names. A missing
         // row after migration could otherwise redirect a renamed database.
-        let migrated: bool = master.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__master_storage')",
-            [], |row| row.get(0),
-        ).map_err(error)?;
-        master
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS __master_storage (
-            database_id INTEGER PRIMARY KEY, storage_key TEXT NOT NULL UNIQUE
-        )",
+        let migrated: bool = master
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__master_storage')",
+                [],
+                |row| row.get(0),
             )
             .map_err(error)?;
-        let rows = master.prepare("SELECT database_id, name, storage_key FROM __master_databases LEFT JOIN __master_storage USING(database_id)").map_err(error)?
-            .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(error)?
-            .collect::<Result<Vec<_>,_>>().map_err(error)?;
+        let keys = if migrated {
+            // Fast read-only path: `__master_storage` already exists.
+            Self::load_storage_keys_inner(master, true)?
+        } else if master.is_autocommit() {
+            // Legacy catalog on a fast-reopen path: wrap DDL + backfill in a
+            // single transaction so an ambiguous mapping rolls back cleanly.
+            let mut migrated_keys = HashMap::new();
+            crate::schema::catalog_transaction(master, |m| {
+                let already: bool = m
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__master_storage')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(error)?;
+                migrated_keys = Self::load_storage_keys_inner(m, already)?;
+                Ok(())
+            })?;
+            migrated_keys
+        } else {
+            Self::load_storage_keys_inner(master, false)?
+        };
+        *self.storage_keys.write() = keys;
+        Ok(())
+    }
+
+    fn load_storage_keys_inner(
+        master: &Connection,
+        migrated: bool,
+    ) -> Result<HashMap<String, String>, SqlError> {
+        if !migrated {
+            master
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS __master_storage (
+            database_id INTEGER PRIMARY KEY, storage_key TEXT NOT NULL UNIQUE
+        )",
+                )
+                .map_err(error)?;
+        }
+        let rows = master
+            .prepare("SELECT database_id, name, storage_key FROM __master_databases LEFT JOIN __master_storage USING(database_id)")
+            .map_err(error)?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
         let mut keys = HashMap::new();
         for (id, name, stored) in rows {
             let logical = name.to_ascii_lowercase();
@@ -72,8 +117,7 @@ impl Instance {
                 return Err(SqlError::internal("Duplicate logical database name"));
             }
         }
-        *self.storage_keys.write() = keys;
-        Ok(())
+        Ok(keys)
     }
 
     pub(super) fn storage_key(&self, name: &str) -> Option<String> {

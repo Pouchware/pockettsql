@@ -253,6 +253,10 @@ pub fn physical_table_name(schema: &str, table: &str) -> String {
 pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
     let cur_ver = catalog_schema_version(conn)?;
     if cur_ver >= CATALOG_SCHEMA_VERSION {
+        if typed_keys::has_candidate_tables(conn)? {
+            catalog_transaction(conn, typed_keys::upgrade)?;
+        }
+        reconcile_text_collations(conn)?;
         return Ok(());
     }
     catalog_transaction(conn, |conn| {
@@ -307,9 +311,23 @@ fn reconcile_text_collations(conn: &Connection) -> Result<(), SqlError> {
             repairs.push((canonical, row.get::<_, i64>(2).map_err(storage)?, row.get::<_, i64>(3).map_err(storage)?));
         }
     }
-    for repair in repairs {
-        conn.execute("UPDATE __sys_columns SET collation_name=?1 WHERE object_id=?2 AND column_id=?3",
-            repair).map_err(storage)?;
+    if repairs.is_empty() {
+        return Ok(());
+    }
+    let apply = |c: &Connection| -> Result<(), SqlError> {
+        for &(canonical, oid, cid) in &repairs {
+            c.execute(
+                "UPDATE __sys_columns SET collation_name=?1 WHERE object_id=?2 AND column_id=?3",
+                (canonical, oid, cid),
+            )
+            .map_err(storage)?;
+        }
+        Ok(())
+    };
+    if conn.is_autocommit() {
+        catalog_transaction(conn, apply)?;
+    } else {
+        apply(conn)?;
     }
     Ok(())
 }

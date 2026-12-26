@@ -456,7 +456,15 @@ unsafe extern "C" fn sm_fetch(
         if !sf.is_main_db || sf.state.is_null() || sf.mmap_limit <= 0 || i_ofst < 0 || i_amt <= 0 {
             return ffi::SQLITE_OK;
         }
-        let Some(end_i64) = i_ofst.checked_add(i64::from(i_amt)) else {
+        // Match SQLite's own `unixFetch` invariant (`nEofBuffer = 256`):
+        // SQLite's `vdbeRecordCompareInt` / `sqlite3Get8byte` can read a few bytes
+        // past the end of a fetched page, which causes SIGBUS/SIGSEGV when the
+        // fetched page sits at the exact end of an OS-page-aligned `mmap`.
+        const EOF_BUFFER: i64 = 256;
+        let Some(end_i64) = i_ofst
+            .checked_add(i64::from(i_amt))
+            .and_then(|v| v.checked_add(EOF_BUFFER))
+        else {
             return ffi::SQLITE_OK;
         };
         if end_i64 > sf.mmap_limit {
@@ -470,7 +478,7 @@ unsafe extern "C" fn sm_fetch(
         };
         let st = &mut *sf.state;
 
-        // Fast path: already pinned a shared mapping that covers [ofst..end].
+        // Fast path: already pinned a shared mapping that covers [ofst..end + 256].
         if let Some(ref m) = st.current_map
             && end <= m.len
         {

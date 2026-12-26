@@ -7,6 +7,36 @@ fn storage(e: rusqlite::Error) -> SqlError {
     SqlError::internal(e.to_string())
 }
 
+/// Fast read-only probe used on `user_version >= CATALOG_SCHEMA_VERSION` fast
+/// reopens so databases without `DATETIMEOFFSET`, `SQL_VARIANT`, or guarded
+/// decimal user tables skip opening a write transaction.
+pub(super) fn has_candidate_tables(conn: &Connection) -> Result<bool, SqlError> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM __sys_tables t
+            JOIN __sys_columns c ON c.object_id=t.object_id
+            WHERE t.is_user_table=1 AND c.encryption_type IS NULL
+              AND (c.system_type_id IN (?1,?2) OR
+                   (c.system_type_id IN (?3,?4,?5) AND (instr(t.physical_name,'.')>0 OR t.physical_name IN
+                      (SELECT tbl_name FROM main.sqlite_master WHERE type='index'
+                       AND (name GLOB '__ix_null_*' OR name GLOB '__uq_null_*')))))
+        )",
+        [
+            SqlType::DateTimeOffset(7).system_type_id(),
+            SqlType::SqlVariant.system_type_id(),
+            SqlType::Decimal {
+                precision: 18,
+                scale: 0,
+            }
+            .system_type_id(),
+            SqlType::Money.system_type_id(),
+            SqlType::SmallMoney.system_type_id(),
+        ],
+        |r| r.get(0),
+    )
+    .map_err(storage)
+}
+
 pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
     let mut tables = BTreeMap::<String, Vec<(String, SqlType)>>::new();
     {

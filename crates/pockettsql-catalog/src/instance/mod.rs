@@ -1225,6 +1225,7 @@ impl Instance {
             self.load_restore_state_fast(&master)?;
             self.load_database_options(&master)?;
             self.load_storage_keys(&master)?;
+            initialize_db_catalog(&master)?;
             self.load_sequences("master", &master)?;
             let dbs = self.list_databases_from(&master)?;
             let ver = self.db_catalog_version.load(Ordering::Acquire);

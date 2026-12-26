@@ -3,11 +3,26 @@ use std::fmt;
 
 use crate::error::SqlError;
 
-#[derive(Debug, Clone, Copy, Eq)]
+#[derive(Clone, Copy, Eq)]
+#[repr(C, packed(8))]
 pub struct SqlDecimal {
     pub unscaled: i128,
     pub scale: u8,
 }
+
+impl fmt::Debug for SqlDecimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unscaled = self.unscaled;
+        let scale = self.scale;
+        f.debug_struct("SqlDecimal")
+            .field("unscaled", &unscaled)
+            .field("scale", &scale)
+            .finish()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SqlDecimal>() <= 24);
+const _: () = assert!(std::mem::align_of::<SqlDecimal>() <= 8);
 
 fn is_sql_currency_symbol(ch: char) -> bool {
     matches!(
@@ -538,10 +553,12 @@ impl SqlDecimal {
                 None => a.cmp(&0),
             }
         }
+        let a = self.unscaled;
+        let b = other.unscaled;
         match self.scale.cmp(&other.scale) {
-            Ordering::Equal => self.unscaled.cmp(&other.unscaled),
-            Ordering::Less => scaled_cmp(self.unscaled, other.scale - self.scale, other.unscaled),
-            Ordering::Greater => scaled_cmp(other.unscaled, self.scale - other.scale, self.unscaled).reverse(),
+            Ordering::Equal => a.cmp(&b),
+            Ordering::Less => scaled_cmp(a, other.scale - self.scale, b),
+            Ordering::Greater => scaled_cmp(b, self.scale - other.scale, a).reverse(),
         }
     }
 
@@ -709,6 +726,14 @@ mod tests {
         let b = SqlDecimal::parse("0.2").unwrap();
         let c = a.checked_add(b).unwrap();
         assert_eq!(c, SqlDecimal::parse("0.3").unwrap());
+    }
+
+    #[test]
+    fn decimal_layout_and_debug() {
+        assert_eq!(std::mem::size_of::<SqlDecimal>(), 24);
+        assert_eq!(std::mem::align_of::<SqlDecimal>(), 8);
+        let d = SqlDecimal::new(-12345, 2).unwrap();
+        assert_eq!(format!("{d:?}"), "SqlDecimal { unscaled: -12345, scale: 2 }");
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub enum SqlValue {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<SqlValue>() <= 32);
+
 impl SqlValue {
     /// SET CONTEXT_INFO checks the original payload before right-padding.
     /// Converting to a bounded varbinary first would silently truncate it.

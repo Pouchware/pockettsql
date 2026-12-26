@@ -14,98 +14,11 @@ use std::path::Path;
 #[cfg(unix)]
 use ahash::AHashMap as HashMap;
 #[cfg(unix)]
+use pockettsql_catalog::shared_mmap_vfs::{SharedReadOnlyMmap, get_or_map_shared};
+#[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(unix)]
-use std::sync::{Arc, OnceLock};
-
-#[cfg(unix)]
-struct ReadOnlyMmap {
-    ptr: *mut std::ffi::c_void,
-    len: usize,
-}
-
-#[cfg(unix)]
-unsafe impl Send for ReadOnlyMmap {}
-#[cfg(unix)]
-unsafe impl Sync for ReadOnlyMmap {}
-
-#[cfg(unix)]
-impl ReadOnlyMmap {
-    fn map_cached(path: &Path, file: &File) -> Option<Arc<Self>> {
-        type MmapCacheMap = HashMap<std::path::PathBuf, (u64, usize, Arc<ReadOnlyMmap>)>;
-        static CACHE: OnceLock<parking_lot::Mutex<MmapCacheMap>> = OnceLock::new();
-        let meta = file.metadata().ok()?;
-        let ino = meta.ino();
-        let len = usize::try_from(meta.len()).ok()?;
-        if len == 0 {
-            return None;
-        }
-        let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
-        {
-            let g = cache.lock();
-            if let Some((c_ino, c_len, c_map)) = g.get(path)
-                && *c_ino == ino
-                && *c_len == len
-            {
-                return Some(Arc::clone(c_map));
-            }
-        }
-        let mapped = Arc::new(Self::map(file, len)?);
-        let mut g = cache.lock();
-        if g.len() >= 8 {
-            g.clear();
-        }
-        g.insert(path.to_path_buf(), (ino, len, Arc::clone(&mapped)));
-        Some(mapped)
-    }
-
-    fn map(file: &File, len: usize) -> Option<Self> {
-        unsafe extern "C" {
-            fn mmap(
-                addr: *mut std::ffi::c_void,
-                len: usize,
-                prot: std::ffi::c_int,
-                flags: std::ffi::c_int,
-                fd: std::ffi::c_int,
-                offset: i64,
-            ) -> *mut std::ffi::c_void;
-        }
-        if len == 0 {
-            return None;
-        }
-        const PROT_READ: std::ffi::c_int = 1;
-        const MAP_SHARED: std::ffi::c_int = 1;
-        let ptr =
-            unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0) };
-        if ptr.is_null() || ptr == (!0usize as *mut std::ffi::c_void) {
-            return None;
-        }
-        Some(Self { ptr, len })
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ReadOnlyMmap {
-    fn drop(&mut self) {
-        unsafe extern "C" {
-            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> std::ffi::c_int;
-        }
-        unsafe {
-            let _ = munmap(self.ptr, self.len);
-        }
-    }
-}
 
 #[cfg(unix)]
 use crate::engine::ParallelAggOp;
@@ -240,7 +153,7 @@ fn decode_int_serial(buf: &[u8], off: usize, st: u64) -> Option<Option<i64>> {
 
 #[cfg(unix)]
 struct WalOverlay {
-    wal_mmap: Option<Arc<ReadOnlyMmap>>,
+    wal_mmap: Option<SharedReadOnlyMmap>,
     /// `wal_frame_for_page[pgno]` = latest 1-based WAL frame number for `pgno` (0 = use main DB).
     wal_frame_for_page: Vec<u32>,
     page_size: usize,
@@ -284,7 +197,17 @@ fn build_wal_overlay(db_path: &Path, page_size: usize) -> Option<WalOverlay> {
         });
     }
 
-    let shm_bytes = std::fs::read(&shm_path).ok()?;
+    let shm_file = File::open(&shm_path).ok()?;
+    let shm_len = shm_file.metadata().ok()?.len();
+    if shm_len < 136 {
+        return Some(WalOverlay {
+            wal_mmap: None,
+            wal_frame_for_page: Vec::new(),
+            page_size,
+        });
+    }
+    let shm_mmap = SharedReadOnlyMmap::map_file_uncached(&shm_file)?;
+    let shm_bytes = shm_mmap.as_slice();
     if shm_bytes.len() < 136 {
         return Some(WalOverlay {
             wal_mmap: None,
@@ -324,7 +247,7 @@ fn build_wal_overlay(db_path: &Path, page_size: usize) -> Option<WalOverlay> {
     }
 
     let wal_file = File::open(&wal_path).ok()?;
-    let wal_mmap = ReadOnlyMmap::map_cached(&wal_path, &wal_file)?;
+    let wal_mmap = SharedReadOnlyMmap::map_file_uncached(&wal_file)?;
     let wal_hdr = wal_mmap.as_slice().get(0..32)?;
     // Verify WAL header salt matches -shm aSalt[0..2].
     if wal_hdr[16..24] != shm_bytes[32..40] {
@@ -458,8 +381,7 @@ pub(super) fn try_direct_btree_parallel_int_scan(
     // Execute a tiny read inside the transaction so SQLite actually acquires the WAL read-mark!
     let layout = resolve_table_scan_layout(conn, table_ident, &raw.scan_cols)?;
     let overlay = build_wal_overlay(db_path, layout.page_size)?;
-    let db_file = File::open(db_path).ok()?;
-    let db_mmap = ReadOnlyMmap::map_cached(db_path, &db_file)?;
+    let db_mmap = get_or_map_shared(db_path)?;
     let db_bytes = db_mmap.as_slice();
 
     // Collect all table B-tree leaf page numbers by traversing ONLY interior pages (`0x05`).

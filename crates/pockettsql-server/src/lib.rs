@@ -126,27 +126,9 @@ async fn resolve_tls_config(
     }
 }
 
-/// Cheap lock-free snapshot of database write/query activity used to skip
-/// background `spawn_blocking` WAL checkpoints when the server is idle.
-fn wal_activity_fingerprint(
-    eng: &Engine,
-    inst: &Instance,
-    cluster: Option<&ClusterNode>,
-) -> (u64, u64, u64, u64, u64, u64) {
-    let m = eng.metrics();
-    (
-        m.total_queries_count(),
-        m.group_commit_ops.load(Ordering::Relaxed),
-        m.bulk_rows_inserted.load(Ordering::Relaxed),
-        m.total_connections.load(Ordering::Relaxed),
-        inst.db_catalog_version_relaxed(),
-        cluster.map_or(0, |c| c.commit_index()),
-    )
-}
-
-/// RAII guard for per-shard active connection count; reclaims burst pages via
-/// `mi_collect(false)` and wakes the shard loop to disarm its idle timer when
-/// the last connection on the shard disconnects.
+/// RAII guard for per-shard active connection count; shrinks idle pooled SQLite
+/// memory, reclaims burst pages via `mi_collect(false)`, and wakes the shard loop
+/// to disarm its idle timer when the last connection on the shard disconnects.
 struct ShardConnGuard {
     active_conns: Rc<Cell<usize>>,
     idle_notify: Rc<Notify>,
@@ -167,6 +149,7 @@ impl Drop for ShardConnGuard {
         let remaining = self.active_conns.get().saturating_sub(1);
         self.active_conns.set(remaining);
         if remaining == 0 {
+            pockettsql_engine::shrink_shard_conn_pool_idle(Duration::ZERO);
             collect_allocator_idle(false);
             self.idle_notify.notify_one();
         }
@@ -348,26 +331,19 @@ pub async fn start_server_with_shutdown(
         let cp_inst = Arc::clone(&instance);
         let cp_eng = Arc::clone(&engine);
         let cp_stop = Arc::clone(&shutting_down);
-        let cp_cluster = cluster_node.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
             let mut last_epochs: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
-            let mut last_fp =
-                wal_activity_fingerprint(&cp_eng, &cp_inst, cp_cluster.as_deref());
             loop {
                 ticker.tick().await;
                 if cp_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let cur_fp = wal_activity_fingerprint(&cp_eng, &cp_inst, cp_cluster.as_deref());
-                if cur_fp == last_fp
-                    && cp_eng.metrics().active_connections.load(Ordering::Relaxed) == 0
-                {
+                if !cp_inst.has_dirty_dbs() {
                     continue;
                 }
-                last_fp = cur_fp;
                 let inst = Arc::clone(&cp_inst);
                 let eng = Arc::clone(&cp_eng);
                 let mut epochs = std::mem::take(&mut last_epochs);
@@ -539,8 +515,6 @@ pub async fn start_server_with_shutdown(
             Some(tokio::spawn(async move {
                 let mut last_epochs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
-                let mut last_fp =
-                    wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref());
                 // Start parked until a client connects (or a cluster node advances), so an
                 // idle server neither wakes 10x/sec nor spawns a Tokio blocking thread.
                 let mut idle_ticks: u8 = 2;
@@ -550,8 +524,7 @@ pub async fn start_server_with_shutdown(
                     }
                     if idle_ticks >= 2
                         && mp_eng.metrics().active_connections.load(Ordering::Relaxed) == 0
-                        && wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref())
-                            == last_fp
+                        && !mp_inst.has_dirty_dbs()
                     {
                         if mp_cluster.is_some() {
                             tokio::select! {
@@ -590,13 +563,10 @@ pub async fn start_server_with_shutdown(
                     if mp_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let cur_fp =
-                        wal_activity_fingerprint(&mp_eng, &mp_inst, mp_cluster.as_deref());
-                    if cur_fp == last_fp {
+                    if !mp_inst.has_dirty_dbs() {
                         idle_ticks = idle_ticks.saturating_add(1);
                         continue;
                     }
-                    last_fp = cur_fp;
                     idle_ticks = 0;
                     let inst = Arc::clone(&mp_inst);
                     let mut epochs = std::mem::take(&mut last_epochs);
@@ -759,6 +729,9 @@ pub async fn start_server_with_shutdown(
                                                                     last_queries = cur_q;
                                                                     had_activity = true;
                                                                 } else if had_activity {
+                                                                    pockettsql_engine::shrink_shard_conn_pool_idle(
+                                                                        IO_SHARD_IDLE_COLLECT_INTERVAL,
+                                                                    );
                                                                     collect_allocator_idle(false);
                                                                     had_activity = false;
                                                                 }

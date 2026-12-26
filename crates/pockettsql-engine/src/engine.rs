@@ -1327,6 +1327,11 @@ impl Engine {
         self.open_session(db_name, login_name).map(Box::new)
     }
 
+    #[inline]
+    pub fn login_needs_blocking(&self, username: &str) -> bool {
+        self.instance.login_needs_blocking(username)
+    }
+
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {
         self.instance.verify_login(username, password)
     }

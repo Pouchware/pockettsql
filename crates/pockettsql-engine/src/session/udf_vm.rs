@@ -8,12 +8,9 @@ use super::*;
 
 impl Session {
     pub(super) fn attach_scalar_udf_hook(&self) {
-        register_scalar_udf_hook(
-            &self.conn,
-            self.session_id,
-            Arc::clone(&self.runtime),
-            self.shared.parse_cache.clone(),
-        );
+        if let Some(slot) = self.conn.runtime_slot() {
+            register_scalar_udf_hook(&self.conn, slot, self.shared.parse_cache.clone());
+        }
     }
 }
 
@@ -48,6 +45,7 @@ impl Drop for UdfDepthGuard {
 /// function reads the time or a random number.
 #[derive(Default)]
 struct CallResults {
+    spid: u64,
     read_id: u64,
     bytes: usize,
     results: HashMap<Vec<u8>, rusqlite::types::Value>,
@@ -79,7 +77,7 @@ impl CallResults {
     }
 
     fn call(
-        results: &parking_lot::Mutex<Self>, clock: &pockettsql_catalog::functions::SessionClock, user: &str, ctx: &rusqlite::functions::Context<'_>,
+        results: &parking_lot::Mutex<Self>, spid: u64, clock: &pockettsql_catalog::functions::SessionClock, user: &str, ctx: &rusqlite::functions::Context<'_>,
         run: impl FnOnce() -> rusqlite::Result<rusqlite::types::Value>,
     ) -> rusqlite::Result<rusqlite::types::Value> {
         use rusqlite::types::Value;
@@ -87,8 +85,8 @@ impl CallResults {
         let key = Self::key(ctx, user);
         {
             let mut results = results.lock();
-            if results.read_id != read_id {
-                *results = Self { read_id, ..Self::default() };
+            if results.spid != spid || results.read_id != read_id {
+                *results = Self { spid, read_id, ..Self::default() };
             } else if let Some(value) = results.results.get(&key) {
                 return Ok(value.clone());
             }
@@ -103,7 +101,7 @@ impl CallResults {
                 _ => 0,
             };
             let mut results = results.lock();
-            if results.read_id == read_id && results.bytes + size <= Self::MAX_BYTES {
+            if results.spid == spid && results.read_id == read_id && results.bytes + size <= Self::MAX_BYTES {
                 results.bytes += size;
                 results.results.insert(key, value.clone());
             }
@@ -114,13 +112,10 @@ impl CallResults {
 
 pub(super) fn register_scalar_udf_hook(
     conn: &Connection,
-    session_id: u64,
-    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    runtime_slot: pockettsql_catalog::RuntimeSlot,
     parse_cache: ParseCache,
 ) {
-    let clock = Arc::clone(&runtime.read().clock);
-    let table_clock = Arc::clone(&clock);
-    let rt_scalar = Arc::clone(&runtime);
+    let slot_scalar = runtime_slot.clone();
     let pc_scalar = parse_cache.clone();
     let results = parking_lot::Mutex::new(CallResults::default());
     let table_results = parking_lot::Mutex::new(CallResults::default());
@@ -134,8 +129,12 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_scalar_udf requires schema and function name".into(),
                 ));
             }
-            let cur_user = rt_scalar.read().current_user_name.clone();
-            CallResults::call(&results, &clock, &cur_user, ctx, || {
+            let rt_scalar = slot_scalar.get();
+            let (session_id, cur_user, clock) = {
+                let r = rt_scalar.read();
+                (r.spid, r.current_user_name.clone(), Arc::clone(&r.clock))
+            };
+            CallResults::call(&results, session_id, &clock, &cur_user, ctx, || {
                 let _depth_guard = UdfDepthGuard::enter()
                     .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
                 let _clock = clock.enter(false);
@@ -177,8 +176,12 @@ pub(super) fn register_scalar_udf_hook(
                     "tsql_eval_mstvf_json requires schema and function name".into(),
                 ));
             }
-            let cur_user = runtime.read().current_user_name.clone();
-            CallResults::call(&table_results, &table_clock, &cur_user, ctx, || {
+            let runtime = runtime_slot.get();
+            let (session_id, cur_user, table_clock) = {
+                let r = runtime.read();
+                (r.spid, r.current_user_name.clone(), Arc::clone(&r.clock))
+            };
+            CallResults::call(&table_results, session_id, &table_clock, &cur_user, ctx, || {
                 let _depth_guard = UdfDepthGuard::enter()
                     .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
                 let _clock = table_clock.enter(false);

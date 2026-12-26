@@ -674,9 +674,11 @@ async fn run_handshake(
         None
     };
 
-    // Keep ONLY blocking password verification (Argon2) off-shard; run `open_session_boxed`
-    // directly on the I/O shard thread so `SHARD_CONN_POOL_ENABLED` is `true` and `Session` +
-    // `Connection` allocate on the shard's own mimalloc `theap` (no connect storm or abandoned pages).
+    // Run ephemeral `--sa-password` (HMAC-SHA256, ~0.6 us) and open-auth logins inline on
+    // the I/O shard thread so `sa` logins never spawn a Tokio blocking thread. Only offload
+    // Argon2id / `__master_logins` verification to `spawn_blocking`. Always run
+    // `open_session_boxed` directly on the I/O shard thread so `SHARD_CONN_POOL_ENABLED` is
+    // `true` and `Session` + `Connection` allocate on the shard's own mimalloc `theap`.
     let authed_user = if let Some(tok) = inline_tok.as_deref() {
         match validate_fedauth_jwt_async(tok, limits.fedauth.as_deref(), &req.username).await {
             Ok(jwt_user) => {
@@ -685,6 +687,10 @@ async fn run_handshake(
             }
             Err(e) => Err(e),
         }
+    } else if !engine.login_needs_blocking(&req.username) {
+        engine
+            .verify_login(&req.username, &req.password)
+            .map(|()| req.username.clone())
     } else {
         let eng = Arc::clone(&engine);
         let user_owned = req.username.clone();

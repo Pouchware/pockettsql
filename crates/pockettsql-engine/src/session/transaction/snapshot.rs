@@ -66,17 +66,26 @@ impl Session {
         if self.read_snap_active && end(&self.conn) {
             self.read_snap_active = false;
             self.read_snap_ops = 0;
+            self.read_snap_wal_epoch = 0;
         }
     }
 
     /// Compiling a plan reads the catalog through this connection. A snapshot
     /// from before a schema change would cache the old columns as current.
+    /// Also drops snapshots when `WriteCoordinator` signals a WAL wrap via
+    /// `wal_reset_epoch`.
     #[inline]
     pub(in crate::session) fn retire_stale_snapshot(&mut self) {
-        if self.read_snap_active
-            && self.read_snap_epoch != self.db_write_epoch.load(Ordering::Acquire)
-        {
-            self.release_read_snapshot();
+        if self.read_snap_active {
+            let wal_changed = self.read_snap_wal_epoch != self.instance.wal_reset_epoch();
+            if wal_changed
+                || self.read_snap_epoch != self.db_write_epoch.load(Ordering::Acquire)
+            {
+                self.release_read_snapshot();
+                if wal_changed {
+                    release_shard_read_snapshots();
+                }
+            }
         }
     }
 
@@ -86,25 +95,37 @@ impl Session {
             return Ok(());
         }
         let epoch = self.db_write_epoch.load(Ordering::Acquire);
-        if self.read_snap_active && self.read_snap_epoch == epoch && self.read_snap_ops < 4096 {
+        let wal_epoch = self.instance.wal_reset_epoch();
+        if self.read_snap_active
+            && self.read_snap_epoch == epoch
+            && self.read_snap_wal_epoch == wal_epoch
+            && self.read_snap_ops < 4096
+        {
             self.read_snap_ops += 1;
             return Ok(());
         }
-        self.prepare_read_snapshot_slow(epoch)
+        self.prepare_read_snapshot_slow(epoch, wal_epoch)
     }
 
     #[cold]
     #[inline(never)]
-    fn prepare_read_snapshot_slow(&mut self, epoch: u64) -> Result<(), SqlError> {
-        if self.read_snap_active && (self.read_snap_epoch != epoch || self.read_snap_ops >= 4096) {
+    fn prepare_read_snapshot_slow(&mut self, epoch: u64, wal_epoch: u64) -> Result<(), SqlError> {
+        let wal_changed = self.read_snap_active && self.read_snap_wal_epoch != wal_epoch;
+        if self.read_snap_active
+            && (self.read_snap_epoch != epoch || wal_changed || self.read_snap_ops >= 4096)
+        {
             self.release_read_snapshot();
             if self.read_snap_active {
                 return Err(SqlError::internal("Cannot release stale read snapshot."));
+            }
+            if wal_changed {
+                release_shard_read_snapshots();
             }
         }
         if !self.read_snap_active && begin(&self.conn) {
             self.read_snap_active = true;
             self.read_snap_epoch = epoch;
+            self.read_snap_wal_epoch = wal_epoch;
             self.read_snap_ops = 0;
         }
         if self.read_snap_active {

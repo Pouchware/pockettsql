@@ -155,7 +155,7 @@ impl Session {
             if self.transaction.depth() > 0 {
                 self.rollback_tx(None)?;
             }
-            if !self.conn.is_autocommit() {
+            if self.conn.is_attached() && !self.conn.is_autocommit() {
                 self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
             }
             self.transaction.storage_ended();
@@ -175,7 +175,9 @@ impl Session {
                 self.sync_cursor_status();
             }
         }
-        self.reset_session_storage()?;
+        if self.conn.is_attached() {
+            self.reset_session_storage()?;
+        }
         self.instance.app_locks.release_all_for_owner(LockOwner::Session(self.session_id));
         let retain_transaction = skip_tran && self.transaction.depth() > 0;
         self.rowcount = 0;
@@ -266,11 +268,12 @@ impl Session {
         let cur = self.current_db();
         if !skip_tran && !cur.same_name(&self.initial_db) {
             let pin = self.instance.pin_database(&self.initial_db)?;
+            let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
             let (canonical, conn) = self
                 .instance
-                .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
+                .open_database_connection_with_slot(&self.initial_db, slot.clone())?;
             self.conn.clear_fast_stmts();
-            self.conn.replace(conn);
+            self.conn.replace(conn, slot);
             self.db_collation = self.runtime.read().collation;
             self.default_collation = self.db_collation.name == pockettsql_types::DEFAULT_COLLATION;
             self.db_pin = Some(pin);
@@ -2170,7 +2173,7 @@ impl Session {
             .map_err(|e| self.map_sqlite_err(e))?;
         reader.pragma_update(None, "query_only", true).map_err(|e| self.map_sqlite_err(e))?;
         super::udf_vm::register_scalar_udf_hook(
-            &reader, self.session_id, Arc::clone(&self.runtime), self.shared.parse_cache.clone(),
+            &reader, RuntimeSlot::new(Arc::clone(&self.runtime)), self.shared.parse_cache.clone(),
         );
         Ok(Some(reader))
     }

@@ -2409,11 +2409,12 @@ impl Session {
                 self.replay_archive(&canonical, replay_entries.into_iter().filter(|entry| entry.seq > position))?;
                 self.instance.finish_restore(&canonical, *recovery)?;
                 if *recovery && self.current_db().same_name(&canonical) {
+                    let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
                     let (_, new_conn) = self
                         .instance
-                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        .open_database_connection_with_slot(&canonical, slot.clone())?;
                     self.conn.clear_fast_stmts();
-                    self.conn.replace(new_conn);
+                    self.conn.replace(new_conn, slot);
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }
@@ -2447,11 +2448,12 @@ impl Session {
                 }
                 self.instance.finish_restore(&canonical, *recovery)?;
                 if *recovery && self.current_db().same_name(&canonical) {
+                    let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
                     let (_, new_conn) = self
                         .instance
-                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        .open_database_connection_with_slot(&canonical, slot.clone())?;
                     self.conn.clear_fast_stmts();
-                    self.conn.replace(new_conn);
+                    self.conn.replace(new_conn, slot);
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }

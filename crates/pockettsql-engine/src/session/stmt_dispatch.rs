@@ -1311,7 +1311,8 @@ impl Session {
             (rt.compat_level, rt.collation)
         };
         let opened = (|| {
-            let (canonical, mut conn) = self.instance.open_database_connection(name, Arc::clone(&self.runtime))?;
+            let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
+            let (canonical, mut conn) = self.instance.open_database_connection_with_slot(name, slot.clone())?;
             if !self.cold().temp_tables.is_empty() {
                 // Copy the schema as one consistent image, including generated
                 // triggers, indexes, identity counters and rowversion state.
@@ -1321,9 +1322,9 @@ impl Session {
                     return Err(SqlError::internal("Could not transfer the session TEMP schema."));
                 }
             }
-            Ok((canonical, conn))
+            Ok((canonical, conn, slot))
         })();
-        let (canonical, conn) = opened.inspect_err(|_| {
+        let (canonical, conn, slot) = opened.inspect_err(|_| {
             let mut rt = self.runtime.write();
             rt.db_name.clear();
             rt.db_name.push_str(&self.current_db_cached);
@@ -1331,7 +1332,7 @@ impl Session {
             rt.collation = collation;
         })?;
         self.conn.clear_fast_stmts();
-        self.conn.replace(conn);
+        self.conn.replace(conn, slot);
         self.db_pin = Some(pin);
         self.attach_scalar_udf_hook();
         *self.attached_dbs.borrow_mut() = None;
@@ -1418,7 +1419,8 @@ impl Session {
             }
             let pin = self.instance.pin_database(&canonical)?;
             let opened = (|| {
-                let (canon, mut conn) = self.instance.open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
+                let (canon, mut conn) = self.instance.open_database_connection_with_slot(&canonical, slot.clone())?;
                 // Copy session TEMP tables when `temp` does not hold an uncommitted write
                 // transaction on `self.conn` (SQLite's backup API rejects locked TEMP pages).
                 let temp_locked = self.conn.transaction_state(Some("temp")).ok()
@@ -1430,16 +1432,16 @@ impl Session {
                         return Err(SqlError::internal("Could not transfer the session TEMP schema."));
                     }
                 }
-                Ok((canon, conn))
+                Ok((canon, conn, slot))
             })();
-            let (canon, conn) = opened.inspect_err(|_| {
+            let (canon, conn, slot) = opened.inspect_err(|_| {
                 let mut rt = self.runtime.write();
                 rt.db_name.clear();
                 rt.db_name.push_str(&self.current_db_cached);
                 rt.compat_level = prev_compat;
                 rt.collation = prev_collation;
             })?;
-            Some((canon, conn, pin))
+            Some((canon, conn, slot, pin))
         };
 
         // Swap current connection into `enlisted_dbs`.
@@ -1477,8 +1479,8 @@ impl Session {
             .enlisted_dbs
             .insert(prev_enlisted.db_lower.clone(), prev_enlisted);
 
-        if let Some((canon, raw_conn, pin)) = new_target {
-            self.conn.replace(raw_conn);
+        if let Some((canon, raw_conn, slot, pin)) = new_target {
+            self.conn.replace(raw_conn, slot);
             self.db_pin = Some(pin);
             *self.attached_dbs.borrow_mut() = None;
             self.transaction.set_storage_active(false);
@@ -3020,11 +3022,12 @@ impl Session {
                                 .map_err(|e| self.map_sqlite_err(e))?;
                             self.release_read_snapshot();
                             self.conn.clear_fast_stmts();
-                            self.conn.replace(detached);
+                            self.conn.replace(detached, RuntimeSlot::new(Arc::clone(&self.runtime)));
                             let change = self.instance.set_live_database_encryption(&target_db, *enc_on);
-                            let (_, reopened) = self.instance.open_database_connection(
-                                &target_db, Arc::clone(&self.runtime))?;
-                            self.conn.replace(reopened);
+                            let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
+                            let (_, reopened) = self.instance.open_database_connection_with_slot(
+                                &target_db, slot.clone())?;
+                            self.conn.replace(reopened, slot);
                             self.attach_scalar_udf_hook();
                             change?;
                         }

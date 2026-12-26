@@ -650,6 +650,14 @@ impl Instance {
         Self::login_snapshot_from(&master).0
     }
 
+    /// Returns `true` when verifying `username` may touch disk or run Argon2id
+    /// (`__master_logins`), and therefore should run off the I/O shard thread.
+    /// Ephemeral `--sa-password` (HMAC-SHA256, ~0.6 us) and open-auth logins run inline.
+    #[inline]
+    pub fn login_needs_blocking(&self, _username: &str) -> bool {
+        self.has_user_logins.load(Ordering::Acquire)
+    }
+
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {
         let user = if username.trim().is_empty() {
             "sa"

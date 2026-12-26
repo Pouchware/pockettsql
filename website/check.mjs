@@ -115,8 +115,8 @@ try {
   for (const variant of ["/", "/v2/", "/v3/"]) {
     await page.goto(origin + variant);
     await page.locator(".switches").getByText("UPDATE").click();
-    assert.match(await page.locator(".numbers").innerText(), /14,111 QPS/);
-    assert.match(await page.locator(".numbers").innerText(), /16,796 QPS/);
+    assert.match(await page.locator(".numbers").innerText(), /14,364 QPS/);
+    assert.match(await page.locator(".numbers").innerText(), /16,462 QPS/);
     await page.locator(".tabs button").nth(1).click();
     assert.match(
       await page.locator(".sample:visible").innerText(),
@@ -221,7 +221,7 @@ try {
   await page.waitForURL("**/docs/benchmarks/");
   await page.locator(".switches").getByText("UPDATE").click();
   await page.locator(".switches").getByText("UPDATE").press("ArrowLeft");
-  assert.match(await page.locator(".numbers").innerText(), /63,446 QPS/);
+  assert.match(await page.locator(".numbers").innerText(), /63,777 QPS/);
   const data = await page
     .locator("article table")
     .first()

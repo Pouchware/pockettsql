@@ -1,16 +1,17 @@
-Use the repository Dockerfile when your test runner already manages containers. If you want to avoid Docker, run the [native server](/docs/quick-start/).
+Use the published Docker image when your test runner already manages containers. If you want to avoid Docker, run the [native server](/docs/quick-start/).
 
-## Build the image
+## Run the image
 
-From the root of a PocketTSQL checkout, build the server and migration tool into a local image.
+Start the multi-arch (`linux/amd64`, `linux/arm64`) image from Docker Hub (or `ghcr.io/pouchware/pockettsql:0.1.0`):
 
 ```bash
-docker build -t pockettsql:local .
 docker run --rm -d --name pockettsql-demo \
   -p 127.0.0.1:14333:1433 \
   -e MSSQL_SA_PASSWORD='LocalDemo42!' \
-  pockettsql:local --host 0.0.0.0 --port 1433 --memory --health-port 8080
+  pouchware/pockettsql:0.1.0 --host 0.0.0.0 --port 1433 --memory --health-port 8080
 ```
+
+To build a local image from a repository checkout instead, run `docker build -t pockettsql:local .` and replace the image name above with `pockettsql:local`.
 
 The listener binds inside the container. The port mapping restricts database access to the host loopback interface. Use these credentials only for a temporary local test.
 

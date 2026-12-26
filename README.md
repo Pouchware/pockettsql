@@ -5,7 +5,7 @@
 
 **PocketTSQL runs T-SQL on SQLite.** Keep your SQL Server driver and start an in-memory database for each test run, persist data locally, or embed the engine in Rust. You can run it without installing SQL Server or Docker.
 
-[Quick start](#quick-start) · [Documentation](https://pockettsql.com/docs/) · [Compatibility](#compatibility) · [Benchmarks](#performance-vs-sql-server-2022-in-docker) · [Migration](#migration) · [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/Pouchware/pockettsql/discussions)
+[Quick start](#quick-start) · [Documentation](https://pockettsql.com/docs/) · [Compatibility](#compatibility) · [Benchmarks](#performance-vs-sql-server-2022--2025-in-docker) · [Migration](#migration) · [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/Pouchware/pockettsql/discussions)
 
 > **Development preview.** Start with local development and integration tests. Before relying on a workload, compare its behavior with SQL Server and verify backup and restore on a copy of your data. See [known differences](#compatibility) and [security guidance](SECURITY.md).
 

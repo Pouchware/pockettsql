@@ -1,13 +1,11 @@
-Use the local PocketTSQL crate to try the engine in a separate Rust application. The engine runs in your process and needs no TCP port. Use the [server](/docs/server/) when testing a SQL Server driver.
+Add the `pockettsql` crate to run the engine inside a Rust application. The engine runs in your process and needs no TCP port. Use the [server](/docs/server/) when testing a SQL Server driver.
 
-## Create a sibling project
-
-Run these commands from the parent of your PocketTSQL checkout. Both folders must be siblings.
+## Create a project
 
 ```bash
 cargo new query-check
 cd query-check
-cargo add --path ../pockettsql/crates/pockettsql
+cargo add pockettsql
 ```
 
 ## Run a batch
@@ -25,4 +23,4 @@ fn main() {
 }
 ```
 
-The result includes 42. Pin the checkout to a commit in CI. Local path dependencies follow edits in the sibling repository. For an example inside the workspace, see [Embed in Rust](/docs/embedded/).
+The result includes 42. For an example inside the workspace, see [Embed in Rust](/docs/embedded/).

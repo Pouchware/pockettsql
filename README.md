@@ -72,14 +72,14 @@ These POSIX examples use the same temporary login and port as the quick start. C
 ```bash
 docker run --rm -p 127.0.0.1:14333:1433 \
   -e MSSQL_SA_PASSWORD='LocalDemo42!' \
-  pouchware/pockettsql:0.1.0 \
+  pouchware/pockettsql:0.1.1 \
   --host 0.0.0.0 --memory --port 1433 --health-port 8080
 ```
 
 #### Cargo
 
 ```bash
-cargo install pockettsql-server --locked --version 0.1.0
+cargo install pockettsql-server --locked --version 0.1.1
 MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql-server \
   --memory --host 127.0.0.1 --port 14333
 ```
@@ -89,7 +89,7 @@ MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql-server \
 Requires the .NET 10 SDK and the global tools directory on PATH.
 
 ```bash
-dotnet tool install --global PocketTSQL --version 0.1.0
+dotnet tool install --global PocketTSQL --version 0.1.1
 MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql \
   --memory --host 127.0.0.1 --port 14333
 ```

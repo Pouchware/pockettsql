@@ -876,7 +876,11 @@ impl Statement<'_> {
             // A join can give a target more than once.
             let distinct = if alone { "" } else { "DISTINCT " };
             let targets = limit_targets(format!("SELECT {distinct}{key} FROM {sql}{filter}{order}"), self.top, ctx)?;
-            conditions.push(format!("{key} IN ({targets})"));
+            if alone {
+                conditions = vec![format!("{key} IN ({targets})")];
+            } else {
+                conditions.push(format!("{key} IN ({targets})"));
+            }
         }
         if alone {
             sql.push_str(" /*order*/");

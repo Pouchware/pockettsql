@@ -289,7 +289,14 @@ pub fn execute_merge(
     let source = read_source(sess, m)?;
     let target = Target::new(sess, tgt_meta, &tgt_alias, planned)?;
     let images = sess.image_columns_with(tgt_meta, "", |col| {
-        merge_reads_target_column(m, &tgt_alias, &tgt_meta.table_name, col)
+        let Some(base_idx) = tgt_meta.columns.iter().position(|c| c.name.same_name(col)) else {
+            return false;
+        };
+        let mut exposed = target.columns.iter().filter(|tc| tc.at == base_idx).peekable();
+        if exposed.peek().is_none() {
+            return false;
+        }
+        exposed.any(|tc| merge_reads_target_column(m, &tgt_alias, &tc.name))
     })?;
     let outer = std::mem::replace(&mut sess.cold_mut().merge_images, images);
     let result = execute_merge_inner(sess, m, &target, &source, outputs);
@@ -299,123 +306,274 @@ pub fn execute_merge(
 }
 
 /// Whether `m` references `col` on the MERGE target (rather than on the source).
-fn merge_reads_target_column(m: &MergeStmt, tgt_alias: &str, tgt_name: &str, col: &str) -> bool {
+fn merge_reads_target_column(m: &MergeStmt, tgt_alias: &str, col: &str) -> bool {
     let is_target_qual = |q: &str| {
         q.same_name(tgt_alias)
-            || q.same_name(tgt_name)
             || q.eq_ignore_ascii_case("inserted")
             || q.eq_ignore_ascii_case("deleted")
     };
-    let expr_reads = |e: &Expr| -> bool {
-        let mut stack = vec![e];
-        while let Some(cur) = stack.pop() {
-            match cur {
-                Expr::Ident(name) | Expr::QuotedIdent(name) => {
-                    if name.same_name(col) {
-                        return true;
+    fn window_reads<'a>(w: &'a pockettsql_parser::WindowSpec, stack: &mut Vec<&'a Expr>) {
+        stack.extend(w.partition_by.iter());
+        stack.extend(w.order_by.iter().map(|o| &o.expr));
+    }
+    fn table_factor_reads<'a>(
+        factor: &'a TableFactor,
+        exprs: &mut Vec<&'a Expr>,
+        selects: &mut Vec<&'a SelectStmt>,
+    ) {
+        match factor {
+            TableFactor::Nested(inner) => table_ref_reads(inner, exprs, selects),
+            TableFactor::Table { system_time, tablesample, .. } => {
+                if let Some(st) = system_time {
+                    match st {
+                        pockettsql_parser::SystemTimeClause::AsOf(e) => exprs.push(e),
+                        pockettsql_parser::SystemTimeClause::FromTo(a, b)
+                        | pockettsql_parser::SystemTimeClause::Between(a, b)
+                        | pockettsql_parser::SystemTimeClause::ContainedIn(a, b) => {
+                            exprs.push(a);
+                            exprs.push(b);
+                        }
+                        pockettsql_parser::SystemTimeClause::All => {}
                     }
                 }
-                Expr::CompoundIdent(parts) => {
-                    if let Some((last, prefix)) = parts.split_last()
-                        && last.same_name(col)
-                        && (prefix.is_empty() || prefix.last().is_some_and(|q| is_target_qual(q)))
-                    {
-                        return true;
+                if let Some(ts) = tablesample {
+                    exprs.push(&ts.expr);
+                    if let Some(rep) = &ts.repeatable {
+                        exprs.push(rep);
                     }
                 }
-                Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
-                    if format!("{q:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
-                        return true;
+            }
+            TableFactor::Derived { query, .. } => selects.push(query),
+            TableFactor::Values { rows, .. } => {
+                for row in rows {
+                    exprs.extend(row.iter());
+                }
+            }
+            TableFactor::TableFunction { args, .. } => exprs.extend(args.iter()),
+            TableFactor::XmlNodes { source, xpath, .. } => {
+                exprs.push(source);
+                exprs.push(xpath);
+            }
+            TableFactor::Pivot { source, agg_col, for_col, .. } => {
+                table_factor_reads(source, exprs, selects);
+                exprs.push(agg_col);
+                exprs.push(for_col);
+            }
+            TableFactor::Unpivot { source, .. } => table_factor_reads(source, exprs, selects),
+        }
+    }
+    fn table_ref_reads<'a>(
+        tref: &'a TableRef,
+        exprs: &mut Vec<&'a Expr>,
+        selects: &mut Vec<&'a SelectStmt>,
+    ) {
+        table_factor_reads(&tref.factor, exprs, selects);
+        for join in &tref.joins {
+            table_factor_reads(&join.right, exprs, selects);
+            if let Some(on) = &join.on {
+                exprs.push(on);
+            }
+        }
+    }
+    fn set_expr_reads<'a>(
+        body: &'a SetExpr,
+        is_target_qual: &impl Fn(&str) -> bool,
+        exprs: &mut Vec<&'a Expr>,
+        selects: &mut Vec<&'a SelectStmt>,
+    ) -> bool {
+        match body {
+            SetExpr::Query(q) => {
+                if let Some(top) = &q.top {
+                    exprs.push(&top.expr);
+                }
+                for item in &q.projection {
+                    match item {
+                        SelectItem::Wildcard => {}
+                        SelectItem::QualifiedWildcard(obj) => {
+                            if is_target_qual(obj.table_name()) {
+                                return true;
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => exprs.push(expr),
                     }
                 }
-                Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-                    stack.push(left);
-                    stack.push(right);
+                for tref in &q.from {
+                    table_ref_reads(tref, exprs, selects);
                 }
-                Expr::Unary { expr, .. }
-                | Expr::IsNull { expr, .. }
-                | Expr::Cast { expr, .. }
-                | Expr::Collate { expr, .. } => stack.push(expr),
-                Expr::AtTimeZone { expr, tz } => {
-                    stack.push(expr);
-                    stack.push(tz);
+                if let Some(w) = &q.where_clause {
+                    exprs.push(w);
                 }
-                Expr::Between { expr, low, high, .. } => {
-                    stack.push(expr);
-                    stack.push(low);
-                    stack.push(high);
-                }
-                Expr::InList { expr, list, .. } => {
-                    stack.push(expr);
-                    stack.extend(list.iter());
-                }
-                Expr::InSubquery { expr, subquery, .. } => {
-                    stack.push(expr);
-                    if format!("{subquery:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
-                        return true;
+                exprs.extend(q.group_by.iter());
+                if let Some(sets) = &q.group_by_sets {
+                    for set in sets {
+                        exprs.extend(set.iter());
                     }
                 }
-                Expr::QuantifiedCompare { left, subquery, .. } => {
-                    stack.push(left);
-                    if format!("{subquery:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
-                        return true;
-                    }
+                if let Some(h) = &q.having {
+                    exprs.push(h);
                 }
-                Expr::Like { expr, pattern, escape, .. } => {
-                    stack.push(expr);
-                    stack.push(pattern);
-                    if let Some(esc) = escape {
-                        stack.push(esc);
-                    }
+                for w in &q.window_defs {
+                    window_reads(&w.spec, exprs);
                 }
-                Expr::Case { operand, when_clauses, else_clause } => {
-                    if let Some(op) = operand {
-                        stack.push(op);
+                false
+            }
+            SetExpr::SetOp { left, right, .. } => {
+                set_expr_reads(left, is_target_qual, exprs, selects)
+                    || set_expr_reads(right, is_target_qual, exprs, selects)
+            }
+            SetExpr::Parenthesized(inner) => {
+                selects.push(inner);
+                false
+            }
+        }
+    }
+
+    let expr_reads = |root: &Expr| -> bool {
+        let mut exprs = vec![root];
+        let mut selects: Vec<&SelectStmt> = Vec::new();
+        loop {
+            while let Some(cur) = exprs.pop() {
+                match cur {
+                    Expr::Null
+                    | Expr::Bool(_)
+                    | Expr::Int(_)
+                    | Expr::Float(_)
+                    | Expr::Money(_)
+                    | Expr::String { .. }
+                    | Expr::Binary(_)
+                    | Expr::Var(_)
+                    | Expr::SysVar(_)
+                    | Expr::DollarAction
+                    | Expr::Default
+                    | Expr::CurrentOf { .. } => {}
+                    Expr::Ident(name) | Expr::QuotedIdent(name) => {
+                        if name.same_name(col) {
+                            return true;
+                        }
                     }
-                    for (w, t) in when_clauses {
-                        stack.push(w);
-                        stack.push(t);
+                    Expr::CompoundIdent(parts) => {
+                        if let Some((last, prefix)) = parts.split_last()
+                            && last.same_name(col)
+                            && (prefix.is_empty() || prefix.last().is_some_and(|q| is_target_qual(q)))
+                        {
+                            return true;
+                        }
                     }
-                    if let Some(el) = else_clause {
-                        stack.push(el);
+                    Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => selects.push(q),
+                    Expr::BinaryOp { left, right, .. }
+                    | Expr::IsDistinctFrom { left, right, .. } => {
+                        exprs.push(left);
+                        exprs.push(right);
                     }
-                }
-                Expr::FunctionCall { args, .. } => {
-                    for arg in args {
-                        if let pockettsql_parser::FunctionArg::Expr(ex) = arg {
-                            stack.push(ex);
+                    Expr::Unary { expr, .. }
+                    | Expr::IsNull { expr, .. }
+                    | Expr::Cast { expr, .. }
+                    | Expr::Collate { expr, .. } => exprs.push(expr),
+                    Expr::AtTimeZone { expr, tz } => {
+                        exprs.push(expr);
+                        exprs.push(tz);
+                    }
+                    Expr::Between { expr, low, high, .. } => {
+                        exprs.push(expr);
+                        exprs.push(low);
+                        exprs.push(high);
+                    }
+                    Expr::InList { expr, list, .. } => {
+                        exprs.push(expr);
+                        exprs.extend(list.iter());
+                    }
+                    Expr::InSubquery { expr, subquery, .. } => {
+                        exprs.push(expr);
+                        selects.push(subquery);
+                    }
+                    Expr::QuantifiedCompare { left, subquery, .. } => {
+                        exprs.push(left);
+                        selects.push(subquery);
+                    }
+                    Expr::Like { expr, pattern, escape, .. } => {
+                        exprs.push(expr);
+                        exprs.push(pattern);
+                        if let Some(esc) = escape {
+                            exprs.push(esc);
+                        }
+                    }
+                    Expr::Case { operand, when_clauses, else_clause } => {
+                        if let Some(op) = operand {
+                            exprs.push(op);
+                        }
+                        for (w, t) in when_clauses {
+                            exprs.push(w);
+                            exprs.push(t);
+                        }
+                        if let Some(el) = else_clause {
+                            exprs.push(el);
+                        }
+                    }
+                    Expr::FunctionCall { args, within_group, over, .. } => {
+                        for arg in args {
+                            if let pockettsql_parser::FunctionArg::Expr(ex) = arg {
+                                exprs.push(ex);
+                            }
+                        }
+                        if let Some(wg) = within_group {
+                            exprs.extend(wg.iter().map(|o| &o.expr));
+                        }
+                        if let Some(w) = over {
+                            window_reads(w, &mut exprs);
+                        }
+                    }
+                    Expr::MethodCall { target, args, .. } => {
+                        exprs.push(target);
+                        exprs.extend(args.iter());
+                    }
+                    Expr::StaticMethodCall { args, .. } => {
+                        exprs.extend(args.iter());
+                    }
+                    Expr::Convert { expr, style, .. } => {
+                        exprs.push(expr);
+                        if let Some(s) = style {
+                            exprs.push(s);
+                        }
+                    }
+                    Expr::JsonObject { pairs, .. } => {
+                        for (k, v) in pairs {
+                            exprs.push(k);
+                            exprs.push(v);
+                        }
+                    }
+                    Expr::JsonArray { items, .. } => exprs.extend(items.iter()),
+                    Expr::JsonObjectAgg { key, value, .. } => {
+                        exprs.push(key);
+                        exprs.push(value);
+                    }
+                    Expr::JsonArrayAgg { value, order_by, .. } => {
+                        exprs.push(value);
+                        exprs.extend(order_by.iter().map(|o| &o.expr));
+                    }
+                    Expr::NextValueFor { over, .. } => {
+                        if let Some(w) = over {
+                            window_reads(w, &mut exprs);
                         }
                     }
                 }
-                Expr::MethodCall { target, args, .. } => {
-                    stack.push(target);
-                    stack.extend(args.iter());
-                }
-                Expr::StaticMethodCall { args, .. } => {
-                    stack.extend(args.iter());
-                }
-                Expr::Convert { expr, style, .. } => {
-                    stack.push(expr);
-                    if let Some(s) = style {
-                        stack.push(s);
-                    }
-                }
-                Expr::JsonObject { pairs, .. } => {
-                    for (k, v) in pairs {
-                        stack.push(k);
-                        stack.push(v);
-                    }
-                }
-                Expr::JsonArray { items, .. } => stack.extend(items.iter()),
-                Expr::JsonObjectAgg { key, value, .. } => {
-                    stack.push(key);
-                    stack.push(value);
-                }
-                Expr::JsonArrayAgg { value, .. } => stack.push(value),
-                _ => {}
+            }
+            let Some(sel) = selects.pop() else {
+                return false;
+            };
+            for cte in &sel.ctes {
+                selects.push(&cte.query);
+            }
+            if set_expr_reads(&sel.body, &is_target_qual, &mut exprs, &mut selects) {
+                return true;
+            }
+            exprs.extend(sel.order_by.iter().map(|o| &o.expr));
+            if let Some(off) = &sel.offset {
+                exprs.push(off);
+            }
+            if let Some(fet) = &sel.fetch {
+                exprs.push(fet);
             }
         }
-        false
     };
     if expr_reads(&m.on) {
         return true;
@@ -436,7 +594,7 @@ fn merge_reads_target_column(m: &MergeStmt, tgt_alias: &str, tgt_name: &str, col
         }
     }
     if let Some(out) = &m.output {
-        for item in &out.items {
+        for item in out.items.iter().chain(&out.client) {
             match item {
                 SelectItem::Wildcard => return true,
                 SelectItem::QualifiedWildcard(q) if is_target_qual(q.table_name()) => return true,

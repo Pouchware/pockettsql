@@ -94,7 +94,212 @@ fn listed(output: &Option<pockettsql_parser::OutputClause>) -> Option<pockettsql
     output.as_ref().map(|out| pockettsql_parser::OutputClause { into_table: None, client: Vec::new(), ..out.clone() })
 }
 
+/// Whether `e` references any column name in `computed_cols`, or contains a
+/// subquery that could read a computed column (directly, via `*`, or via a view).
+fn expr_may_read_computed(e: &Expr, computed_cols: &[String]) -> bool {
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Money(_)
+            | Expr::String { .. }
+            | Expr::Binary(_)
+            | Expr::Var(_)
+            | Expr::SysVar(_)
+            | Expr::DollarAction
+            | Expr::Default
+            | Expr::CurrentOf { .. } => {}
+            Expr::Ident(name) | Expr::QuotedIdent(name) => {
+                if computed_cols.iter().any(|c| c.same_name(name)) {
+                    return true;
+                }
+            }
+            Expr::CompoundIdent(parts) => {
+                if parts
+                    .last()
+                    .is_some_and(|name| computed_cols.iter().any(|c| c.same_name(name)))
+                {
+                    return true;
+                }
+            }
+            Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::QuantifiedCompare { .. } => return true,
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. } => stack.push(expr),
+            Expr::BinaryOp { left, right, .. }
+            | Expr::IsDistinctFrom { left, right, .. }
+            | Expr::AtTimeZone {
+                expr: left,
+                tz: right,
+            } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                stack.push(expr);
+                stack.push(pattern);
+                if let Some(esc) = escape {
+                    stack.push(esc);
+                }
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list.iter());
+            }
+            Expr::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (w, t) in when_clauses {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(el) = else_clause {
+                    stack.push(el);
+                }
+            }
+            Expr::Convert { expr, style, .. } => {
+                stack.push(expr);
+                if let Some(s) = style {
+                    stack.push(s);
+                }
+            }
+            Expr::FunctionCall {
+                args,
+                within_group,
+                over,
+                ..
+            } => {
+                for arg in args {
+                    if let pockettsql_parser::FunctionArg::Expr(ex) = arg {
+                        stack.push(ex);
+                    }
+                }
+                if let Some(wg) = within_group {
+                    stack.extend(wg.iter().map(|o| &o.expr));
+                }
+                if let Some(w) = over {
+                    stack.extend(w.partition_by.iter());
+                    stack.extend(w.order_by.iter().map(|o| &o.expr));
+                }
+            }
+            Expr::MethodCall { target, args, .. } => {
+                stack.push(target);
+                stack.extend(args.iter());
+            }
+            Expr::StaticMethodCall { args, .. } => {
+                stack.extend(args.iter());
+            }
+            Expr::JsonObject { pairs, .. } => {
+                for (k, v) in pairs {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            Expr::JsonArray { items, .. } => stack.extend(items.iter()),
+            Expr::JsonObjectAgg { key, value, .. } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            Expr::JsonArrayAgg {
+                value, order_by, ..
+            } => {
+                stack.push(value);
+                stack.extend(order_by.iter().map(|o| &o.expr));
+            }
+            Expr::NextValueFor { over, .. } => {
+                if let Some(w) = over {
+                    stack.extend(w.partition_by.iter());
+                    stack.extend(w.order_by.iter().map(|o| &o.expr));
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Session {
+    /// Whether a single-table `UPDATE` touches a table with non-persisted
+    /// computed columns AND may read one of them (in `SET`, `WHERE`, `OUTPUT`,
+    /// a subquery, or a CTE), requiring the planned read-then-write path so
+    /// SQLite does not evaluate the computed expression on written rows.
+    fn update_needs_computed_plan(
+        &self,
+        upd: &UpdateStmt,
+        local_table: Option<&TableMeta>,
+    ) -> Result<bool, SqlError> {
+        let owned;
+        let table = match local_table {
+            Some(table) => table,
+            None => {
+                let name = named_target(&upd.target, &upd.from, &upd.ctes)?.unwrap_or(&upd.target);
+                let Ok(resolved) =
+                    pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(name)
+                else {
+                    return Ok(false);
+                };
+                owned = resolved.table;
+                &owned
+            }
+        };
+        let comp_cols = self.non_persisted_computed_columns(table)?;
+        if comp_cols.is_empty() {
+            return Ok(false);
+        }
+        if !upd.ctes.is_empty() {
+            return Ok(true);
+        }
+        if upd
+            .assignments
+            .iter()
+            .any(|(_, expr)| expr_may_read_computed(expr, &comp_cols))
+        {
+            return Ok(true);
+        }
+        if upd
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| expr_may_read_computed(w, &comp_cols))
+        {
+            return Ok(true);
+        }
+        if upd.output.as_ref().is_some_and(|out| {
+            out.items.iter().chain(&out.client).any(|item| match item {
+                pockettsql_parser::SelectItem::Wildcard
+                | pockettsql_parser::SelectItem::QualifiedWildcard(_) => true,
+                pockettsql_parser::SelectItem::Expr { expr, .. } => {
+                    expr_may_read_computed(expr, &comp_cols)
+                }
+            })
+        }) {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn update_target(&self, upd: &UpdateStmt) -> Result<WriteTarget, SqlError> {
         let columns = updated_columns(upd);
         let mut target = self.write_target(
@@ -102,8 +307,7 @@ impl Session {
         target.planned |= !upd.var_assignments.is_empty();
         if !target.planned
             && target.instead_of.is_none()
-            && let Some(table) = &target.table
-            && self.has_non_persisted_computed(table)?
+            && self.update_needs_computed_plan(upd, target.table.as_ref())?
         {
             target.planned = true;
         }
@@ -257,18 +461,25 @@ impl Session {
         }
         let plan = plan_update(upd, &self.conn, self)?;
         let mut assigned = Vec::new();
-        let result = self.with_write_scope(true, outputs, |s, out| {
+        let is_table_var = plan.target.table_name.starts_with('@');
+        let mut run_planned = |s: &mut Self, out: &mut Vec<ExecOutput>| -> Result<(), SqlError> {
             let previous = std::mem::replace(&mut s.runtime.write().running_values, vec![None; plan.slots]);
             let rows = s.evaluate_rows(&plan);
             assigned = std::mem::replace(&mut s.runtime.write().running_values, previous);
             let rows = rows?;
-            if !upd.assignments.is_empty() || upd.output.is_some() {
-                s.write_updated_rows(upd, target, Some(&rows), out)?;
+            let write_res = if !upd.assignments.is_empty() || upd.output.is_some() {
+                s.write_updated_rows(upd, target, Some(&rows), out)
             } else {
-                s.touch_rows(&rows, out)?;
-            }
-            s.drop_rows(rows)
-        });
+                s.touch_rows(&rows, out)
+            };
+            let drop_res = s.drop_rows(rows);
+            write_res.and(drop_res)
+        };
+        let result = if is_table_var {
+            run_planned(self, outputs)
+        } else {
+            self.with_write_scope(true, outputs, run_planned)
+        };
         // OUTPUT reads the values from before the statement. Variables are not
         // transactional and keep the values of the rows before an error.
         for ((name, ty), value) in plan.variables.iter().zip(assigned) {
@@ -325,23 +536,32 @@ impl Session {
             .map_err(|e| self.map_sqlite_err(e))?;
         let slots = vec!["?"; width + 1].join(", ");
         // The first row of a target wins.
-        let mut insert = self.conn.prepare(&format!("INSERT OR IGNORE INTO temp.{capture} VALUES({slots})"))
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let mut stmt = self.conn.prepare(&self.ordered_rows(plan)?).map_err(|e| self.map_sqlite_err(e))?;
-        let args = plan.params.iter().map(sql_value_to_sqlite_param);
-        let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
-        let first = plan.sql_values_start();
-        let mut count = 0;
-        while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
-            self.check_attention()?;
-            let mut values = Vec::with_capacity(width + 1);
-            values.push(row.get::<_, rusqlite::types::Value>(0).map_err(|e| self.map_sqlite_err(e))?);
-            for i in 0..width {
-                values.push(row.get(first + i).map_err(|e| self.map_sqlite_err(e))?);
+        let fill = (|| -> Result<usize, SqlError> {
+            let mut insert = self.conn.prepare(&format!("INSERT OR IGNORE INTO temp.{capture} VALUES({slots})"))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let mut stmt = self.conn.prepare(&self.ordered_rows(plan)?).map_err(|e| self.map_sqlite_err(e))?;
+            let args = plan.params.iter().map(sql_value_to_sqlite_param);
+            let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+            let first = plan.sql_values_start();
+            let mut count = 0;
+            while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+                self.check_attention()?;
+                let mut values = Vec::with_capacity(width + 1);
+                values.push(row.get::<_, rusqlite::types::Value>(0).map_err(|e| self.map_sqlite_err(e))?);
+                for i in 0..width {
+                    values.push(row.get(first + i).map_err(|e| self.map_sqlite_err(e))?);
+                }
+                count += insert.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
             }
-            count += insert.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
+            Ok(count)
+        })();
+        match fill {
+            Ok(count) => Ok(Evaluated { plan, capture, count }),
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{capture}"));
+                Err(err)
+            }
         }
-        Ok(Evaluated { plan, capture, count })
     }
 
     /// The columns of other relations that OUTPUT reads, by the key of the target.
@@ -472,7 +692,7 @@ impl Session {
                 let lost = if several { self.lost_reference(table, columns, &rows.capture) } else { None };
                 Err(lost.unwrap_or(error))
             }
-            None => self.update_in_order(table, columns, &rows.capture),
+            None => self.update_in_order(table, columns, &rows.capture, upd),
         }
     }
 

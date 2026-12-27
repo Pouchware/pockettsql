@@ -1001,6 +1001,7 @@ impl Session {
             }
         }
 
+        let has_non_persisted_computed = self.has_non_persisted_computed(&resolved)?;
         let identity = generated_identity.as_ref().map(|(name, range)| (name.as_str(), range));
         let meta_opt = meta_opt.or_else(|| (ins.output.is_some() && resolved.columns.iter()
             .any(|c| c.sql_type == SqlType::RowVersion)).then_some(resolved));
@@ -1017,66 +1018,73 @@ impl Session {
         } else {
             (None, ins)
         };
-        let bound = bind_insert_with_identity(input, &self.conn, self, identity)?;
-        let Some(meta) = meta_opt else {
-            self.run_bound_write_capturing_identity(&bound, outputs, explicit_id_col.as_ref())?;
-            if !bound.track_identity {
+        let mut bound = bind_insert_with_identity(input, &self.conn, self, identity)?;
+        let spool_temp = self.spool_insert_if_needed(has_non_persisted_computed, &mut bound)?;
+        let exec_res = (|| -> Result<(), SqlError> {
+            let Some(meta) = meta_opt else {
+                self.run_bound_write_capturing_identity(&bound, outputs, explicit_id_col.as_ref())?;
+                if !bound.track_identity {
+                    self.clear_insert_identity();
+                } else if let Some((_, range)) = &generated_identity && self.rowcount > 0
+                    && !bound.output_into.as_ref().is_some_and(|target| target.generates_identity)
+                {
+                    self.set_last_identity(range.at(i64::from(self.rowcount) - 1)?);
+                }
+                return Ok(());
+            };
+            let capture = InsertImages::for_target(self, &meta, &target_sql, ins)?;
+            let sql_with_ret = format!("{} RETURNING {}", bound.sql, capture.returning);
+            let sqlite_params: Vec<rusqlite::types::Value> = bound
+                .params
+                .iter()
+                .map(sql_value_to_sqlite_param)
+                .collect();
+            let inserted_rows = {
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql_with_ret)
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let mut rows_iter = stmt
+                    .query(rusqlite::params_from_iter(sqlite_params.iter()))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let mut rows = Vec::new();
+                while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err_for_write(e, &bound))? {
+                    rows.push(capture.read(self, &meta, row)?);
+                }
+                rows
+            };
+            let count = inserted_rows.len() as u64;
+            self.rowcount = count as i32;
+            let output_id = if let Some(out) = projection {
+                out.emit(self, &inserted_rows, &[], &[], outputs)?
+            } else {
+                None
+            };
+            if let Some(pos) = meta.columns.iter().position(|c| c.is_identity) {
+                if let Some(row) = inserted_rows.last() {
+                    let source_id = row[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing inserted identity."))?;
+                    self.set_last_identity(output_id.unwrap_or(source_id));
+                }
+            } else {
                 self.clear_insert_identity();
-            } else if let Some((_, range)) = &generated_identity && self.rowcount > 0
-                && !bound.output_into.as_ref().is_some_and(|target| target.generates_identity)
-            {
-                self.set_last_identity(range.at(i64::from(self.rowcount) - 1)?);
             }
-            return Ok(());
-        };
-        let capture = InsertImages::for_target(self, &meta, &target_sql, ins)?;
-        let sql_with_ret = format!("{} RETURNING {}", bound.sql, capture.returning);
-        let sqlite_params: Vec<rusqlite::types::Value> = bound
-            .params
-            .iter()
-            .map(sql_value_to_sqlite_param)
-            .collect();
-        let inserted_rows = {
-            let mut stmt = self
-                .conn
-                .prepare(&sql_with_ret)
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows_iter = stmt
-                .query(rusqlite::params_from_iter(sqlite_params.iter()))
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows = Vec::new();
-            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err_for_write(e, &bound))? {
-                rows.push(capture.read(self, &meta, row)?);
+            if has_triggers {
+                let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+                let listed = !matches!(&ins.source, pockettsql_parser::InsertSource::Select(query) if reads_table(&query.body));
+                self.fire_triggers(&meta, TriggerEvent::Insert, &inserted_rows, &[], &all_cols, listed, outputs)?;
             }
-            rows
-        };
-        let count = inserted_rows.len() as u64;
-        self.rowcount = count as i32;
-        let output_id = if let Some(out) = projection {
-            out.emit(self, &inserted_rows, &[], &[], outputs)?
-        } else {
-            None
-        };
-        if let Some(pos) = meta.columns.iter().position(|c| c.is_identity) {
-            if let Some(row) = inserted_rows.last() {
-                let source_id = row[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing inserted identity."))?;
-                self.set_last_identity(output_id.unwrap_or(source_id));
+            if !self.nocount {
+                outputs.push(ExecOutput::RowCount {
+                    count,
+                    is_select: false,
+                });
             }
-        } else {
-            self.clear_insert_identity();
+            Ok(())
+        })();
+        if let Some(temp_ident) = spool_temp {
+            let _ = self.conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{temp_ident}"));
         }
-        if has_triggers {
-            let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
-            let listed = !matches!(&ins.source, pockettsql_parser::InsertSource::Select(query) if reads_table(&query.body));
-            self.fire_triggers(&meta, TriggerEvent::Insert, &inserted_rows, &[], &all_cols, listed, outputs)?;
-        }
-        if !self.nocount {
-            outputs.push(ExecOutput::RowCount {
-                count,
-                is_select: false,
-            });
-        }
-        Ok(())
+        exec_res
     }
 
     pub(super) fn run_bulk_instead_of_insert(

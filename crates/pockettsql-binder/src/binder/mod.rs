@@ -971,6 +971,21 @@ pub struct SingleInsertInput {
     pub sql: String,
 }
 
+/// Structural split of a bound `INSERT` that reads from a relation or subquery,
+/// allowing the engine to spool raw SQLite values into a `TEMP` table before
+/// writing to a target table with non-persisted computed columns.
+#[derive(Debug, Clone)]
+pub struct InsertSpool {
+    /// `INSERT INTO <phys> (<fields>)`
+    pub header: String,
+    /// Lowered source query (with casts, defaults, TOP/ROWCOUNT, identity).
+    pub source: String,
+    /// Number of columns produced by `source` (matches `<fields>`).
+    pub width: usize,
+    /// Optional ` RETURNING ...` suffix from the original bound `INSERT`.
+    pub returning: String,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct BoundWrite {
     pub single_input: Option<std::sync::Arc<SingleInsertInput>>,
@@ -985,6 +1000,8 @@ pub struct BoundWrite {
     pub track_identity: bool,
     /// See [`BoundQuery::startup`].
     pub startup: Option<Box<str>>,
+    /// Present for `INSERT` statements whose source reads a relation or subquery.
+    pub insert_spool: Option<Box<InsertSpool>>,
 }
 // Internal positional CTEs must not shadow a caller's CTE or outer alias.
 // Use one more underscore than any existing occurrence of this prefix.

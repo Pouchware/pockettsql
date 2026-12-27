@@ -1758,30 +1758,6 @@ impl Session {
             || ins.table.table_name().starts_with("##")
             || self.cold().temp_tables.get(&ins.table.table_name().name_key())
                 .is_some_and(|t| t.custom_identity().is_some());
-        let materialized_ins;
-        let ins = if ins.top.is_none()
-            && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
-            && {
-                let meta_ref = target_meta_opt.as_ref().or_else(|| {
-                    is_temp_or_var_obj(&ins.table)
-                        .then(|| self.cold().temp_tables.get(&ins.table.table_name().name_key()))
-                        .flatten()
-                });
-                match meta_ref {
-                    Some(tm) => self.has_non_persisted_computed(tm)?,
-                    None => false,
-                }
-            }
-        {
-            let mut sel_owned = (**sel).clone();
-            if !ins.ctes.is_empty() && sel_owned.ctes.is_empty() {
-                sel_owned.ctes = ins.ctes.clone();
-            }
-            materialized_ins = self.materialize_insert_source(ins, &sel_owned)?;
-            &materialized_ins
-        } else {
-            ins
-        };
         let res = self.skipping_duplicates(outputs, |s, out| {
             match &through {
                 Some(t) if !t.written.checks.is_empty() => s.with_view_checks(&t.written.table, &t.written.checks, &["INSERT"], out,

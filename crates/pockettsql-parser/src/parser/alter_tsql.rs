@@ -116,10 +116,13 @@ impl<'a> Parser<'a> {
             if !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
                 && !self.check_kw("GO")
-                && !self.check_kw("END")
+                && !(self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION"))
                 && !self.check_kw("ELSE")
+                && !self.check_kw("CATCH")
             {
-                self.advance();
+                if self.peek_n(1).is_some() {
+                    self.advance();
+                }
                 return Err(self.unexpected());
             }
             return Ok(Stmt::AlterSchemaTransfer {

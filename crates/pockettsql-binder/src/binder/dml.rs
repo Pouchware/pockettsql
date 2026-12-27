@@ -153,6 +153,7 @@ pub fn bind_insert_with_identity(
     } else {
         Vec::new()
     };
+    let mut insert_spool = None;
     if let Some(source) = source {
         let mut names: Vec<_> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
         let shared_identity = explicit_ident.is_some() && stmt.table.db_name().is_none()
@@ -163,7 +164,16 @@ pub fn bind_insert_with_identity(
         let raw = (output_into.is_some() && explicit_ident.is_some()).then(|| source.clone());
         let projected = project_identity(source, &mut names, explicit_ident);
         let fields = names.join(", ");
-        sql.push_str(&format!(" ({fields}) {projected}"));
+        let header = format!("{sql} ({fields})");
+        if reads_relation {
+            insert_spool = Some(Box::new(InsertSpool {
+                header: header.clone(),
+                source: projected.clone(),
+                width: names.len().max(1),
+                returning: returning.clone(),
+            }));
+        }
+        sql = format!("{header} {projected}");
         if let Some(dest) = &mut output_into {
             // SELECT sources and subqueries within VALUES can read either
             // destination. Freeze the relation before the first mutation.
@@ -211,6 +221,7 @@ pub fn bind_insert_with_identity(
             && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
                 r.iter().zip(&target_cols).all(|(e,c)| fits_literal(e,c)))),
         track_identity,
+        insert_spool,
     })
 }
 
@@ -857,6 +868,7 @@ pub fn bind_update(stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsV
         assignments_fit: enc_cols.is_empty() && stmt.assignments.iter().all(|(name,e)|
             cols.iter().any(|c| c.name.same_name(name) && fits_literal(e,c))),
         track_identity: false,
+        insert_spool: None,
     })
 }
 
@@ -969,6 +981,7 @@ pub fn bind_delete(
         output_into: output_into.map(Box::new),
         assignments_fit: false,
         track_identity: false,
+        insert_spool: None,
     })
 }
 

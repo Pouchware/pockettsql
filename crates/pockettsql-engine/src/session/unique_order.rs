@@ -252,7 +252,7 @@ impl Session {
 
     /// Write the rows of an UPDATE in an order that keeps the keys unique.
     pub(super) fn update_in_order(
-        &self, table: &TableMeta, columns: &[String], capture: &str,
+        &self, table: &TableMeta, columns: &[String], capture: &str, update: &UpdateStmt,
     ) -> Result<Option<Images>, SqlError> {
         let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let plain: Vec<String> = columns.iter()
@@ -261,7 +261,7 @@ impl Session {
         let fail = |e| self.map_sqlite_err(e);
         let key = table.storage_rowid()?;
         let target = sqlite_table_ref(&table.physical_name);
-        let list = names.iter().map(|name| sqlite_ident(name)).collect::<Vec<_>>().join(", ");
+        let list = self.image_columns(table, &update.output, "")?.join(", ");
         let mut read = self.conn.prepare(&format!("SELECT {list} FROM {target} WHERE {key} = ?1")).map_err(fail)?;
         let mut image = |row: i64| {
             let mut rows = read.query([row]).map_err(fail)?;

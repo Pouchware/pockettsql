@@ -26,7 +26,7 @@ pub use views_sql::{
 /// `PRAGMA main.user_version` once catalog tables, migrations, timestamp
 /// normalization, measured-order indexes, and slim core views are installed.
 /// Must stay strictly greater than `timestamps::MEASURED_ORDER` (2).
-pub const CATALOG_SCHEMA_VERSION: i64 = 3;
+pub const CATALOG_SCHEMA_VERSION: i64 = 4;
 
 pub fn catalog_schema_version(conn: &Connection) -> Result<i64, SqlError> {
     conn.query_row("PRAGMA main.user_version", [], |r| r.get(0))

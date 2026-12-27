@@ -201,6 +201,7 @@ impl Session {
             rt.trigger_stack.clear();
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
+            rt.impersonating_db_user = false;
         }
         self.implicit_transactions = false;
         self.rowcount_limit = 0;
@@ -267,7 +268,14 @@ impl Session {
 
         let cur = self.current_db();
         if !skip_tran && !cur.same_name(&self.initial_db) {
-            let pin = self.instance.pin_database(&self.initial_db)?;
+            let login = self.runtime.read().login_name.clone();
+            let pin = self.instance.acquire_db_access(
+                &self.initial_db,
+                self.session_id,
+                &login,
+                &self.db_access_revoked,
+                &self.cancel_flag,
+            )?;
             let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
             let (canonical, conn) = self
                 .instance
@@ -1076,7 +1084,12 @@ impl Session {
 
     pub(crate) fn sync_runtime_user(&mut self) {
         let cur = self.current_user_name().to_string();
-        self.runtime.write().current_user_name = cur;
+        let imp = !self.cold().user_stack.is_empty() || self.cold().app_role_cookie.is_some();
+        {
+            let mut rt = self.runtime.write();
+            rt.current_user_name = cur;
+            rt.impersonating_db_user = imp;
+        }
         self.cold_mut().user_schema = self.default_schema_of_user().ok().flatten();
     }
 
@@ -1618,6 +1631,9 @@ impl Session {
     }
 
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
+        if let Err(error) = self.handle_db_eviction() {
+            return (vec![ExecOutput::Error(error.clone())], Some(error));
+        }
         if let Err(error) = self.transaction.require_usable() {
             return (vec![ExecOutput::Error(error.clone())], Some(error));
         }

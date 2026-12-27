@@ -1,6 +1,6 @@
 //! ALTER DATABASE, and the writes that a read-only database refuses.
 use super::*;
-use pockettsql_parser::ast::{DatabaseOption, FileChange, FilegroupChange, InsertSource};
+use pockettsql_parser::ast::{DatabaseOption, FileChange, FilegroupChange, InsertSource, TerminationMode};
 
 fn failed(error: SqlError) -> SqlError {
     error.followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed."))
@@ -58,6 +58,13 @@ fn write_of(stmt: &Stmt) -> Option<Write<'_>> {
         Stmt::CreateProcedure(create) => Write::Change(Some(&create.name)),
         Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::CreateLogin { .. }
         | Stmt::AlterLogin { .. } | Stmt::DropLogin { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. } => return None,
+        Stmt::PermissionStmt { target: None, permissions, .. }
+            if permissions
+                .iter()
+                .any(|(p, _)| pockettsql_catalog::functions::is_server_permission(p)) =>
+        {
+            return None;
+        }
         Stmt::PermissionStmt { .. } | Stmt::DropUser { .. } | Stmt::DropRole { .. } | Stmt::AlterRole { .. }
         | Stmt::CreateStatistics { .. } | Stmt::UpdateStatistics { .. } | Stmt::DropStatistics { .. }
         | Stmt::DbccCheckIdent { .. } | Stmt::BulkInsert { .. } => Write::Change(None),
@@ -198,7 +205,7 @@ impl Session {
 
     pub(super) fn check_database_change(&self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<bool, SqlError> {
         let Stmt::AlterDatabase {
-            name, options, compatibility_level, allow_snapshot_isolation, read_committed_snapshot, collation, rename, terminates, encryption, ..
+            name, options, compatibility_level, allow_snapshot_isolation, read_committed_snapshot, collation, rename, termination, encryption, ..
         } = stmt else { return Ok(true) };
         let database = if name.eq_ignore_ascii_case("CURRENT") { self.current_db() } else { name.clone() };
         let Some(database) = self.instance.resolve_database_name(&database)? else {
@@ -239,7 +246,7 @@ impl Session {
                 "Cannot change the versioning state on database \"{database}\" together with another database state."))));
         }
         if allow_snapshot_isolation.is_some() {
-            if *terminates {
+            if termination.is_specified() {
                 return Err(failed(SqlError::new(5083, 16, 1,
                     "The termination option is not supported when making versioning state changes.")));
             }
@@ -278,7 +285,7 @@ impl Session {
     }
 
     pub(super) fn change_database_options(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
-        let Stmt::AlterDatabase { options, rename, filegroup, file, change_tracking, change_tracking_retention_minutes, .. } = stmt else { return Ok(()) };
+        let Stmt::AlterDatabase { options, rename, filegroup, file, change_tracking, change_tracking_retention_minutes, termination, .. } = stmt else { return Ok(()) };
         let database = self.instance.resolve_database_name(database)?.ok_or_else(|| SqlError::database_not_found(database))?;
         let own = database.same_name(&self.current_db());
         if options.iter().any(|option| option.column == "state" && option.value == "6") && own {
@@ -288,7 +295,13 @@ impl Session {
         if *change_tracking == Some(true) && change_tracking_retention_minutes.is_none() {
             changes.extend([("change_retention".into(), "2".into()), ("change_retention_units".into(), "3".into())]);
         }
-        self.instance.set_database_options(&database, &changes)?;
+        let db_term = match *termination {
+            TerminationMode::None => pockettsql_catalog::instance::DbTermination::None,
+            TerminationMode::Immediate => pockettsql_catalog::instance::DbTermination::Immediate,
+            TerminationMode::NoWait => pockettsql_catalog::instance::DbTermination::NoWait,
+            TerminationMode::After(secs) => pockettsql_catalog::instance::DbTermination::After(secs),
+        };
+        self.instance.set_database_options_with_termination(&database, &changes, self.session_id, db_term)?;
         if let Some(new) = rename {
             if !new.same_name(&database) {
                 self.release_read_snapshot();

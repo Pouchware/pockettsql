@@ -177,6 +177,23 @@ pub enum FileChange {
     Modify(String),
 }
 
+/// Termination clause of `ALTER DATABASE ... SET ... WITH ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminationMode {
+    #[default]
+    None,
+    Immediate,
+    NoWait,
+    After(u32),
+}
+
+impl TerminationMode {
+    #[inline]
+    pub fn is_specified(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Stmt {
@@ -214,8 +231,8 @@ pub enum Stmt {
         rename: Option<String>,
         filegroup: Option<FilegroupChange>,
         file: Option<FileChange>,
-        /// WITH ROLLBACK or NO_WAIT.
-        terminates: bool,
+        /// WITH ROLLBACK or NO_WAIT termination clause.
+        termination: TerminationMode,
     },
     AlterScopedConfiguration {
         secondary: bool,

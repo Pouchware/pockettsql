@@ -482,7 +482,7 @@ impl Session {
                 name,
                 authorization,
             } => {
-                if !self.is_current_principal_sysadmin() {
+                if !self.has_server_permission("CREATE SERVER ROLE") {
                     return Err(SqlError::new(
                         15247,
                         16,
@@ -497,7 +497,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::DropServerRole { name, if_exists } => {
-                if !self.is_current_principal_sysadmin() {
+                if !self.has_server_permission("ALTER ANY SERVER ROLE") {
                     return Err(SqlError::new(
                         15247,
                         16,
@@ -511,7 +511,12 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::AlterServerRole { role, add, member } => {
-                if !self.is_current_principal_sysadmin() {
+                let perm = if role.eq_ignore_ascii_case("sysadmin") {
+                    "CONTROL SERVER"
+                } else {
+                    "ALTER ANY SERVER ROLE"
+                };
+                if !self.has_server_permission(perm) {
                     return Err(SqlError::new(
                         15247,
                         16,
@@ -536,6 +541,78 @@ impl Session {
                     outputs.push(ExecOutput::info(4628, 0, 2,
                         "The ALL permission is deprecated and maintained only for compatibility. It DOES NOT imply ALL permissions defined on the entity."));
                 }
+                if target.is_none()
+                    && permissions
+                        .iter()
+                        .any(|(p, _)| pockettsql_catalog::functions::is_server_permission(p))
+                {
+                    if !permissions
+                        .iter()
+                        .all(|(p, _)| pockettsql_catalog::functions::is_server_permission(p))
+                    {
+                        return Err(SqlError::new(
+                            4606,
+                            16,
+                            1,
+                            "Granted or revoked privilege is not compatible with object.",
+                        ));
+                    }
+                    if !self.current_db().same_name("master") {
+                        return Err(SqlError::new(
+                            4621,
+                            16,
+                            10,
+                            "Permissions at the server scope can only be granted when the current database is master.",
+                        ));
+                    }
+                    if !self.has_server_permission("CONTROL SERVER") {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let caller_login = self.runtime.read().login_name.clone();
+                    if principals
+                        .iter()
+                        .any(|name| name.same_name("sa") || name.same_name(&caller_login))
+                    {
+                        outputs.push(ExecOutput::info(4624, 0, 2,
+                            "Cannot grant, deny, or revoke permissions to sa, dbo, entity owner, information_schema, sys, or yourself."));
+                        outputs.push(ExecOutput::Done);
+                        return Ok(FlowSignal::None);
+                    }
+                    let state = match kind {
+                        pockettsql_parser::PermKind::Grant => Some('G'),
+                        pockettsql_parser::PermKind::Deny => Some('D'),
+                        pockettsql_parser::PermKind::Revoke => None,
+                    };
+                    for principal in principals {
+                        let known_role = self
+                            .instance
+                            .shared_principals()
+                            .read()
+                            .roles
+                            .iter()
+                            .any(|(_, r)| r.eq_ignore_ascii_case(principal));
+                        if !known_role && !self.instance.login_exists(principal) {
+                            return Err(SqlError::new(
+                                15151,
+                                16,
+                                1,
+                                format!(
+                                    "Cannot find the login '{principal}', because it does not exist or you do not have permission."
+                                ),
+                            ));
+                        }
+                        for (perm, _) in permissions {
+                            self.instance.set_server_permission(principal, perm, state)?;
+                        }
+                    }
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
+                }
                 let fixed = |name: &String| ["sa", "dbo", "sys", "information_schema"].iter().any(|p| p.same_name(name))
                     || name.same_name(self.current_user_name());
                 if principals.iter().any(fixed) {
@@ -553,66 +630,7 @@ impl Session {
                         "Cannot find the object '{}', because it does not exist or you do not have permission.", name.table_name())),
                     _ => e,
                 })?;
-                let is_server_perm = |p: &str| {
-                    matches!(
-                        p,
-                        "VIEW SERVER STATE"
-                            | "VIEW SERVER PERFORMANCE STATE"
-                            | "VIEW SERVER SECURITY STATE"
-                            | "VIEW ANY DATABASE"
-                            | "VIEW ANY DEFINITION"
-                            | "CONTROL SERVER"
-                            | "ALTER SERVER STATE"
-                            | "ALTER ANY LOGIN"
-                            | "ALTER ANY CONNECTION"
-                            | "CONNECT SQL"
-                            | "CREATE ANY DATABASE"
-                            | "ADMINISTER BULK OPERATIONS"
-                    )
-                };
-                if target.is_none()
-                    && permissions.iter().all(|(p, _)| is_server_perm(p.as_str()))
-                {
-                    if !self.is_current_principal_sysadmin() {
-                        return Err(SqlError::new(
-                            15247,
-                            16,
-                            1,
-                            "User does not have permission to perform this action.",
-                        ));
-                    }
-                    let state = match kind {
-                        pockettsql_parser::PermKind::Grant => Some('G'),
-                        pockettsql_parser::PermKind::Deny => Some('D'),
-                        pockettsql_parser::PermKind::Revoke => None,
-                    };
-                    for principal in principals {
-                        let known_role = self
-                            .instance
-                            .shared_principals()
-                            .read()
-                            .roles
-                            .iter()
-                            .any(|r| r.eq_ignore_ascii_case(principal));
-                        if !known_role && !self.instance.login_exists(principal) {
-                            return Err(SqlError::new(
-                                15151,
-                                16,
-                                1,
-                                format!(
-                                    "Cannot find the login '{principal}', because it does not exist or you do not have permission."
-                                ),
-                            ));
-                        }
-                        for (perm, _) in permissions {
-                            self.instance.set_server_permission(principal, perm, state)?;
-                        }
-                    }
-                    self.sync_server_principals_runtime();
-                    outputs.push(ExecOutput::Done);
-                    return Ok(FlowSignal::None);
-                }
-                if let Err(err) = crate::security::exec_permission_stmt(
+                crate::security::exec_permission_stmt(
                     &self.conn,
                     *kind,
                     &self.current_db(),
@@ -620,12 +638,7 @@ impl Session {
                     *class,
                     target.as_ref(),
                     principals,
-                ) && !(err.number == 15151
-                    && target.is_none()
-                    && principals.iter().all(|name| self.instance.login_exists(name)))
-                {
-                    return Err(err);
-                }
+                )?;
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
@@ -645,12 +658,25 @@ impl Session {
                         ),
                     ));
                 }
-                let caller = self.current_user_name();
-                let can_impersonate = (self.cold().user_stack.is_empty()
-                    && (self.is_sysadmin_login || self.is_current_principal_sysadmin()))
-                    || caller.eq_ignore_ascii_case("dbo")
-                    || caller.same_name(user)
-                    || crate::security::has_impersonate_permission(&self.conn, caller, user);
+                let can_impersonate = if self.cold().user_stack.is_empty()
+                    && self.cold().app_role_cookie.is_none()
+                {
+                    let login = self.runtime.read().login_name.clone();
+                    self.is_server_sysadmin()
+                        || self.is_login_db_owner_in_current_db(&login)
+                        || self.mapped_db_user_for_login(&login).is_some_and(|mapped| {
+                            mapped.same_name(user)
+                                || crate::security::has_impersonate_permission(
+                                    &self.conn, &mapped, user,
+                                )
+                        })
+                } else {
+                    let caller = self.current_user_name();
+                    caller.eq_ignore_ascii_case("dbo")
+                        || caller.same_name(user)
+                        || self.is_principal_db_owner_in_current_db(caller)
+                        || crate::security::has_impersonate_permission(&self.conn, caller, user)
+                };
                 if !can_impersonate {
                     return Err(SqlError::new(
                         15517,

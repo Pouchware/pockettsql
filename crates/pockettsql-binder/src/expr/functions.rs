@@ -2485,16 +2485,25 @@ fn lower_builtin_call(
             let cur = ctx.vars.current_user().to_string();
             let sub_sec = arg_sqls.get(3).map(|s| s.as_str());
             let sub_cls = arg_sqls.get(4).map(|s| s.as_str());
+            let inputs = arg_sqls
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| format!("({sql}) AS a{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             if cur.eq_ignore_ascii_case("dbo") || cur.eq_ignore_ascii_case("sa") {
                 // Evaluate the supplied expressions even for the database owner.
                 // Folding this call to 1 leaves dangling parameter bindings.
-                let inputs = arg_sqls.iter().enumerate()
-                    .map(|(i, sql)| format!("({sql}) AS a{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 let found = match args.first() {
                     Some(FunctionArg::Expr(name)) => super::object_names::object_id(name, None, ctx, scope)?.sql,
                     _ => "NULL".into(),
+                };
+                let sub_invalid = match (sub_sec, sub_cls) {
+                    (Some(_), Some(_)) => {
+                        "WHEN (a4 IS NOT NULL AND (UPPER(RTRIM(COALESCE(a1, ''))) <> 'OBJECT' OR UPPER(RTRIM(a4)) <> 'COLUMN' OR a3 IS NULL)) OR (a3 IS NOT NULL AND a4 IS NULL) THEN NULL".to_string()
+                    }
+                    (Some(_), None) => "WHEN a3 IS NOT NULL THEN NULL".to_string(),
+                    _ => String::new(),
                 };
                 let sub_check = match (sub_sec, sub_cls) {
                     (Some(_), Some(_)) => {
@@ -2504,76 +2513,103 @@ fn lower_builtin_call(
                             None,
                         )?;
                         format!(
-                            "WHEN a4 IS NOT NULL AND (UPPER(RTRIM(COALESCE(a1, ''))) <> 'OBJECT' OR UPPER(RTRIM(a4)) <> 'COLUMN') THEN NULL
-                             WHEN a4 IS NOT NULL AND a3 IS NULL THEN NULL
-                             WHEN a4 IS NOT NULL THEN EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({found}) AND __c.name = a3 COLLATE SQL_Latin1_General_CP1_CI_AS)"
-                        )
-                    }
-                    (Some(_), None) => "WHEN a3 IS NOT NULL THEN NULL".to_string(),
-                    _ => String::new(),
-                };
-                BoundExpr {
-                    sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
-                        SELECT CASE WHEN a2 IS NULL OR NOT tsql_valid_permission(a2) OR (a1 IS NULL) <> (a0 IS NULL)
-                        THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) = 'SERVER' THEN tsql_has_server_perm(a2)
-                        WHEN UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
-                        WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
-                        WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
-                        WHEN {found} IS NULL THEN 0 {sub_check} ELSE 1 END FROM __perms)"),
-                    sql_type: SqlType::Int,
-                    nullable: true,
-                }
-            } else {
-                let sec_expr = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
-                let cls_expr = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("NULL");
-                let perm_expr = arg_sqls.get(2).map(|s| s.as_str()).unwrap_or("''");
-                let obj_lookup = match args.first() {
-                    Some(FunctionArg::Expr(name)) => format!("COALESCE({}, 0)", super::object_names::object_id(name, None, ctx, scope)?.sql),
-                    _ => "0".into(),
-                };
-                let cur_idx = ctx.push_param(SqlValue::String(cur));
-                let sub_null = match (sub_sec, sub_cls) {
-                    (Some(s3), Some(s4)) => {
-                        let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
-                            ctx.conn,
-                            "__view_sys_all_columns",
-                            None,
-                        )?;
-                        format!(
-                            "WHEN ({s4}) IS NOT NULL AND (UPPER(RTRIM(COALESCE(({cls_expr}), ''))) <> 'OBJECT' OR UPPER(RTRIM(({s4}))) <> 'COLUMN' OR ({s3}) IS NULL) THEN NULL
-                             WHEN ({s4}) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({obj_lookup}) AND __c.name = ({s3}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 0"
+                            "WHEN a4 IS NOT NULL THEN EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({found}) AND __c.name = a3 COLLATE SQL_Latin1_General_CP1_CI_AS)"
                         )
                     }
                     _ => String::new(),
                 };
                 BoundExpr {
                     sql: format!(
-                        "(CASE WHEN ({perm_expr}) IS NULL OR NOT tsql_valid_permission({perm_expr}) THEN NULL {sub_null} \
-                         WHEN ({sec_expr}) IS NULL AND (({cls_expr}) IS NULL OR UPPER(RTRIM(({cls_expr}))) = 'SERVER') \
-                              AND tsql_has_server_perm({perm_expr}) = 1 THEN 1 \
-                         WHEN EXISTS( \
-                           SELECT 1 FROM __sys_permissions p \
-                           JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
-                           WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (({perm_expr}), 'CONTROL') \
-                             AND (p.class_desc = 'DATABASE' OR ({sec_expr}) IS NOT NULL AND ( \
-                                  p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup}) \
-                                  OR p.class_desc = 'SCHEMA' AND p.major_id IN ( \
-                                     SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup}) \
-                                     UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup})))) \
-                             AND p.state = 'G' \
-                         ) AND NOT EXISTS( \
-                           SELECT 1 FROM __sys_permissions p \
-                           JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
-                           WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \
-                             AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (({perm_expr}), 'CONTROL') \
-                             AND (p.class_desc = 'DATABASE' OR ({sec_expr}) IS NOT NULL AND ( \
-                                  p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup}) \
-                                  OR p.class_desc = 'SCHEMA' AND p.major_id IN ( \
-                                     SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup}) \
-                                     UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup})))) \
-                             AND p.state = 'D' \
-                         ) THEN 1 ELSE 0 END)"
+                        "(WITH __perms AS MATERIALIZED (SELECT {inputs})
+                        SELECT CASE
+                            WHEN a2 IS NULL OR NOT tsql_valid_permission(a2) THEN NULL
+                            {sub_invalid}
+                            WHEN a0 IS NULL AND UPPER(RTRIM(COALESCE(a1, ''))) = 'SERVER' THEN
+                                CASE
+                                    WHEN tsql_is_server_perm(a2) = 1 OR UPPER(RTRIM(a2)) = 'ANY' THEN tsql_has_server_perm(a2)
+                                    ELSE NULL
+                                END
+                            WHEN a0 IS NULL AND a1 IS NULL THEN
+                                CASE
+                                    WHEN tsql_is_server_perm(a2) = 1 THEN tsql_has_server_perm(a2)
+                                    ELSE 1
+                                END
+                            WHEN UPPER(RTRIM(COALESCE(a1, ''))) = 'SERVER' OR a0 IS NULL OR a1 IS NULL THEN NULL
+                            WHEN UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
+                            WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
+                            WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
+                            WHEN {found} IS NULL THEN 0
+                            {sub_check}
+                            ELSE 1
+                        END FROM __perms)"
+                    ),
+                    sql_type: SqlType::Int,
+                    nullable: true,
+                }
+            } else {
+                let obj_lookup = match args.first() {
+                    Some(FunctionArg::Expr(name)) => format!("COALESCE({}, 0)", super::object_names::object_id(name, None, ctx, scope)?.sql),
+                    _ => "0".into(),
+                };
+                let cur_idx = ctx.push_param(SqlValue::String(cur));
+                let sub_invalid = match (sub_sec, sub_cls) {
+                    (Some(_), Some(_)) => {
+                        "WHEN (a4 IS NOT NULL AND (UPPER(RTRIM(COALESCE(a1, ''))) <> 'OBJECT' OR UPPER(RTRIM(a4)) <> 'COLUMN' OR a3 IS NULL)) OR (a3 IS NOT NULL AND a4 IS NULL) THEN NULL".to_string()
+                    }
+                    (Some(_), None) => "WHEN a3 IS NOT NULL THEN NULL".to_string(),
+                    _ => String::new(),
+                };
+                let sub_col_check = match (sub_sec, sub_cls) {
+                    (Some(_), Some(_)) => {
+                        let cols_src = pockettsql_catalog::schema::catalog_view_sql_for_conn(
+                            ctx.conn,
+                            "__view_sys_all_columns",
+                            None,
+                        )?;
+                        format!(
+                            "WHEN a4 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM {cols_src} __c WHERE __c.object_id = ({obj_lookup}) AND __c.name = a3 COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 0"
+                        )
+                    }
+                    _ => String::new(),
+                };
+                BoundExpr {
+                    sql: format!(
+                        "(WITH __perms AS MATERIALIZED (SELECT {inputs})
+                        SELECT CASE
+                            WHEN a2 IS NULL OR NOT tsql_valid_permission(a2) THEN NULL
+                            {sub_invalid}
+                            WHEN a0 IS NULL AND UPPER(RTRIM(COALESCE(a1, ''))) = 'SERVER' THEN
+                                CASE
+                                    WHEN tsql_is_server_perm(a2) = 1 OR UPPER(RTRIM(a2)) = 'ANY' THEN tsql_has_server_perm(a2)
+                                    ELSE NULL
+                                END
+                            WHEN a0 IS NULL AND a1 IS NULL AND tsql_is_server_perm(a2) = 1 THEN tsql_has_server_perm(a2)
+                            WHEN UPPER(RTRIM(COALESCE(a1, ''))) = 'SERVER' OR ((a0 IS NULL) <> (a1 IS NULL)) THEN NULL
+                            {sub_col_check}
+                            WHEN EXISTS(
+                                SELECT 1 FROM __sys_permissions p
+                                JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id))
+                                WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS
+                                  AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (a2, 'CONTROL')
+                                  AND (p.class_desc = 'DATABASE' OR a0 IS NOT NULL AND (
+                                       p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup})
+                                       OR p.class_desc = 'SCHEMA' AND p.major_id IN (
+                                          SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup})
+                                          UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup}))))
+                                  AND p.state = 'G'
+                            ) AND NOT EXISTS(
+                                SELECT 1 FROM __sys_permissions p
+                                JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id))
+                                WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS
+                                  AND p.permission_name COLLATE SQL_Latin1_General_CP1_CI_AS IN (a2, 'CONTROL')
+                                  AND (p.class_desc = 'DATABASE' OR a0 IS NOT NULL AND (
+                                       p.class_desc = 'OBJECT_OR_COLUMN' AND p.major_id = ({obj_lookup})
+                                       OR p.class_desc = 'SCHEMA' AND p.major_id IN (
+                                          SELECT schema_id FROM __sys_tables WHERE object_id = ({obj_lookup})
+                                          UNION ALL SELECT schema_id FROM __sys_modules WHERE object_id = ({obj_lookup}))))
+                                  AND p.state = 'D'
+                            ) THEN 1 ELSE 0
+                        END FROM __perms)"
                     ),
                     sql_type: SqlType::Int,
                     nullable: true,

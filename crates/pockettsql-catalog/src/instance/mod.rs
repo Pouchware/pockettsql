@@ -33,7 +33,7 @@ use crate::schema::{
 use crate::writer::WriteCoordinator;
 
 
-pub use database_options::DatabaseOptions;
+pub use database_options::{DatabaseOptions, DbTermination};
 
 mod backup_file;
 mod database_options;
@@ -402,6 +402,8 @@ pub struct Instance {
     restoring_dbs: RwLock<HashMap<String, recovery::Phase>>,
     restore_lock: RwLock<()>,
     db_users: Mutex<HashMap<String, std::sync::Weak<()>>>,
+    db_access: Mutex<HashMap<String, recovery::DbAccessEntry>>,
+    evicted_sessions: Mutex<HashMap<u64, Vec<(String, i32)>>>,
     log_backup_watermarks: RwLock<HashMap<String, u64>>,
     linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
     next_tx_id: AtomicI64,
@@ -522,6 +524,8 @@ impl Instance {
             restoring_dbs: RwLock::new(HashMap::new()),
             restore_lock: RwLock::new(()),
             db_users: Mutex::new(HashMap::new()),
+            db_access: Mutex::new(HashMap::new()),
+            evicted_sessions: Mutex::new(HashMap::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
             next_tx_id: AtomicI64::new(100),
@@ -579,6 +583,8 @@ impl Instance {
             restoring_dbs: RwLock::new(HashMap::new()),
             restore_lock: RwLock::new(()),
             db_users: Mutex::new(HashMap::new()),
+            db_access: Mutex::new(HashMap::new()),
+            evicted_sessions: Mutex::new(HashMap::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
             next_tx_id: AtomicI64::new(100),

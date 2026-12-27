@@ -534,12 +534,22 @@ impl Session {
             Some(database) => self.exec_in_database(&database, stmt, outputs),
             None => self.exec_stmt_or_wait(stmt, outputs),
         };
-        if self.transaction.depth() > 0
-            && !self.transaction.storage_active()
+        if !self.transaction.storage_active()
             && self.conn.is_autocommit()
             && self.has_attached_dbs()
         {
-            let _ = self.detach_databases();
+            let should_detach = self.transaction.depth() > 0
+                || self.attached_dbs.borrow().as_deref().is_some_and(|m| {
+                    m.keys().any(|db| {
+                        self.instance
+                            .database_options
+                            .get(db, "user_access")
+                            .is_some_and(|v| v != "0")
+                    })
+                });
+            if should_detach {
+                let _ = self.detach_databases();
+            }
         }
         if self.transaction.depth() == 0 && self.conn.is_autocommit() {
             self.flush_late_captures()?;
@@ -838,6 +848,7 @@ impl Session {
 
     pub(super) fn exec_in_database(&mut self, database: &str, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
         let own = self.current_db();
+        let _keep_own_pin = self.db_pin.clone();
         let stmt = pockettsql_binder::binder::moved_statement(stmt, &self.conn, self);
         self.switch_database_internal(database)?;
         self.cold_mut().moved = true;
@@ -1284,9 +1295,6 @@ impl Session {
             return Err(SqlError::new(911, 16, 1, format!(
                 "Database '{name}' does not exist. Make sure that the name is entered correctly.")));
         };
-        if reset_security {
-            self.check_user_access_for_db(&canonical_target)?;
-        }
         if self.cold().own_execute
             && self.transaction.depth() == 1
             && !self.transaction.storage_active()
@@ -1305,21 +1313,30 @@ impl Session {
                 return Err(SqlError::new(50000, 16, 1,
                     "Switching databases inside a replication boundary is not supported by PocketTSQL."));
             }
-            return self.switch_database_in_tx(name, reset_security);
+            return self.switch_database_in_tx(&canonical_target, reset_security);
         }
         if self.transaction.storage_active() || !self.conn.is_autocommit() {
             return Err(SqlError::new(50000, 16, 1,
                 "Switching databases inside a transaction is not supported by PocketTSQL."));
         }
         self.release_read_snapshot();
-        let pin = self.instance.pin_database(name)?;
+        let login = self.runtime.read().login_name.clone();
+        let pin = self.instance.acquire_db_access(
+            &canonical_target,
+            self.session_id,
+            &login,
+            &self.db_access_revoked,
+            &self.cancel_flag,
+        )?;
         let (previous, collation) = {
             let rt = self.runtime.read();
             (rt.compat_level, rt.collation)
         };
         let opened = (|| {
             let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
-            let (canonical, mut conn) = self.instance.open_database_connection_with_slot(name, slot.clone())?;
+            let (canonical, mut conn) = self
+                .instance
+                .open_database_connection_with_slot(&canonical_target, slot.clone())?;
             if !self.cold().temp_tables.is_empty() {
                 // Copy the schema as one consistent image, including generated
                 // triggers, indexes, identity counters and rowversion state.
@@ -1355,6 +1372,7 @@ impl Session {
             if reset_security {
                 rt.open_symmetric_keys.clear();
                 rt.current_user_name = "dbo".into();
+                rt.impersonating_db_user = false;
             }
             self.db_collation = rt.collation;
             self.default_collation = rt.collation.name == pockettsql_types::DEFAULT_COLLATION;
@@ -1367,7 +1385,7 @@ impl Session {
     /// Switch the active database while keeping the open transaction alive across
     /// all participating databases. Each participating database keeps its own
     /// live SQLite connection, transaction, and savepoints in `tx_resources.enlisted_dbs`.
-    fn switch_database_in_tx(&mut self, name: &str, reset_security: bool) -> Result<(), SqlError> {
+    fn switch_database_in_tx(&mut self, canonical: &str, reset_security: bool) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
         self.release_read_snapshot();
         if self.has_staged_ops() {
@@ -1380,13 +1398,6 @@ impl Session {
                     r.staged_ops.clear();
                 }
             }
-        }
-        let canonical = self.instance.resolve_database_name(name)?.ok_or_else(|| {
-            SqlError::new(911, 16, 1, format!(
-                "Database '{name}' does not exist. Make sure that the name is entered correctly."))
-        })?;
-        if reset_security {
-            self.check_user_access_for_db(&canonical)?;
         }
         let target_lower = canonical.to_ascii_lowercase();
         let (prev_compat, prev_collation) = {
@@ -1427,10 +1438,17 @@ impl Session {
                     holder.canonical_db
                 )));
             }
-            let pin = self.instance.pin_database(&canonical)?;
+            let login = self.runtime.read().login_name.clone();
+            let pin = self.instance.acquire_db_access(
+                canonical,
+                self.session_id,
+                &login,
+                &self.db_access_revoked,
+                &self.cancel_flag,
+            )?;
             let opened = (|| {
                 let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
-                let (canon, mut conn) = self.instance.open_database_connection_with_slot(&canonical, slot.clone())?;
+                let (canon, mut conn) = self.instance.open_database_connection_with_slot(canonical, slot.clone())?;
                 // Copy session TEMP tables when `temp` does not hold an uncommitted write
                 // transaction on `self.conn` (SQLite's backup API rejects locked TEMP pages).
                 let temp_locked = self.conn.transaction_state(Some("temp")).ok()
@@ -1543,6 +1561,7 @@ impl Session {
             let mut rt = self.runtime.write();
             rt.open_symmetric_keys.clear();
             rt.current_user_name = "dbo".into();
+            rt.impersonating_db_user = false;
         }
         Ok(())
     }
@@ -1562,6 +1581,7 @@ impl Session {
     }
 
     fn exec_started_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        self.handle_db_eviction()?;
         if self.cancel_flag.load(Ordering::Relaxed) {
             return Err(SqlError::cancelled());
         }
@@ -1869,6 +1889,29 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::DropDatabase { name, if_exists } => {
+                let can_drop = self.has_server_admin_context()
+                    && (self.has_server_permission("ALTER ANY DATABASE")
+                        || (!["master", "tempdb", "model", "msdb"]
+                            .iter()
+                            .any(|s| name.same_name(s))
+                            && {
+                                let login = self.runtime.read().login_name.clone();
+                                self.instance
+                                    .resolve_database_name(name)?
+                                    .is_some_and(|canon| {
+                                        self.instance.is_login_db_owner_or_member(&canon, &login)
+                                    })
+                            }));
+                if !can_drop {
+                    return Err(SqlError::new(
+                        3701,
+                        11,
+                        1,
+                        format!(
+                            "Cannot drop the database '{name}', because it does not exist or you do not have permission."
+                        ),
+                    ));
+                }
                 // An earlier three-part name keeps the file open in this session.
                 self.release_read_snapshot();
                 self.detach_databases()?;
@@ -1877,10 +1920,39 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterDatabase { .. } => {
+            Stmt::AlterDatabase { name, .. } => {
                 if self.transaction.depth() > 0 {
                     return Err(SqlError::new(226, 16, 6,
                         "ALTER DATABASE statement not allowed within multi-statement transaction."));
+                }
+                let target_name = if name.eq_ignore_ascii_case("CURRENT") {
+                    self.current_db()
+                } else {
+                    name.clone()
+                };
+                let can_alter = self.has_server_admin_context()
+                    && (self.has_server_permission("ALTER ANY DATABASE")
+                        || (!["master", "tempdb", "model", "msdb"]
+                            .iter()
+                            .any(|s| target_name.same_name(s))
+                            && {
+                                let login = self.runtime.read().login_name.clone();
+                                self.instance
+                                    .resolve_database_name(&target_name)?
+                                    .is_some_and(|canon| {
+                                        self.instance.is_login_db_owner_or_member(&canon, &login)
+                                    })
+                            }));
+                if !can_alter {
+                    return Err(SqlError::new(
+                        5011,
+                        14,
+                        5,
+                        format!(
+                            "User does not have permission to alter database '{target_name}', the database does not exist, or the database is not in a state that allows access checks."
+                        ),
+                    )
+                    .followed_by(SqlError::new(5069, 16, 1, "ALTER DATABASE statement failed.")));
                 }
                 if !self.check_database_change(stmt, outputs)? {
                     outputs.push(ExecOutput::Done);

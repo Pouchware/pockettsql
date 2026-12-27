@@ -129,6 +129,9 @@ pub struct SessionRuntimeInfo {
     pub eventdata_xml: Option<String>,
     pub open_symmetric_keys: HashMap<[u8; 16], [u8; 32]>,
     pub current_user_name: String,
+    /// True whenever database-scoped impersonation (`EXECUTE AS USER`,
+    /// application role, or `WITH EXECUTE AS` module) is active.
+    pub impersonating_db_user: bool,
     pub isolation_level: i32,
     pub lock_timeout_ms: i64,
     pub deadlock_priority: i8,
@@ -148,9 +151,81 @@ pub struct SessionRuntimeInfo {
     pub skipped_rows: std::collections::HashMap<i64, crate::locks::LockedRows>,
 }
 
+/// Canonical SQL Server 4-character `type` code for every valid server-scoped
+/// permission (per `sys.fn_builtin_permissions('SERVER')`). Returns `None` for
+/// database/object-only or unknown permissions.
+pub fn server_permission_code(perm: &str) -> Option<&'static str> {
+    let norm = normalize_perm_name(perm);
+    Some(match norm.as_str() {
+        "ADMINISTER BULK OPERATIONS" => "ADBO",
+        "ALTER ANY AVAILABILITY GROUP" => "ALAG",
+        "ALTER ANY CONNECTION" => "ALAC",
+        "ALTER ANY CREDENTIAL" => "ALCR",
+        "ALTER ANY DATABASE" => "ALDB",
+        "ALTER ANY ENDPOINT" => "ALES",
+        "ALTER ANY EVENT NOTIFICATION" => "ALEN",
+        "ALTER ANY EVENT SESSION" => "ALAE",
+        "ALTER ANY EVENT SESSION ADD EVENT" => "AESE",
+        "ALTER ANY EVENT SESSION ADD TARGET" => "AEST",
+        "ALTER ANY EVENT SESSION DISABLE" => "AESD",
+        "ALTER ANY EVENT SESSION DROP EVENT" => "AESR",
+        "ALTER ANY EVENT SESSION DROP TARGET" => "AESG",
+        "ALTER ANY EVENT SESSION ENABLE" => "AESA",
+        "ALTER ANY EVENT SESSION OPTION" => "AESO",
+        "ALTER ANY LINKED SERVER" => "ALLS",
+        "ALTER ANY LOGIN" => "ALLG",
+        "ALTER ANY SERVER AUDIT" => "ALAA",
+        "ALTER ANY SERVER ROLE" => "ALSR",
+        "ALTER RESOURCES" => "ALRS",
+        "ALTER SERVER STATE" => "ALSS",
+        "ALTER SETTINGS" => "ALST",
+        "ALTER TRACE" => "ALTR",
+        "AUTHENTICATE SERVER" => "AUTH",
+        "CONNECT ANY DATABASE" => "CADB",
+        "CONNECT SQL" => "COSQ",
+        "CONTROL SERVER" => "CL  ",
+        "CREATE ANY DATABASE" => "CRDB",
+        "CREATE ANY EVENT SESSION" => "CAES",
+        "CREATE AVAILABILITY GROUP" => "CRAG",
+        "CREATE DDL EVENT NOTIFICATION" => "CRDN",
+        "CREATE ENDPOINT" => "CREN",
+        "CREATE SERVER ROLE" => "CRSR",
+        "CREATE TRACE EVENT NOTIFICATION" => "CRTN",
+        "DROP ANY EVENT SESSION" => "DAES",
+        "EXTERNAL ACCESS ASSEMBLY" => "XA  ",
+        "IMPERSONATE ANY LOGIN" => "IMLG",
+        "SELECT ALL USER SECURABLES" => "SAUS",
+        "SHUTDOWN" => "SHDN",
+        "UNSAFE ASSEMBLY" => "UA  ",
+        "VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION" => "VACD",
+        "VIEW ANY DATABASE" => "VWDB",
+        "VIEW ANY DEFINITION" => "VWAD",
+        "VIEW ANY ERROR LOG" => "VAEL",
+        "VIEW ANY PERFORMANCE DEFINITION" => "VAPD",
+        "VIEW ANY SECURITY DEFINITION" => "VASD",
+        "VIEW SERVER PERFORMANCE STATE" => "VWSP",
+        "VIEW SERVER SECURITY AUDIT" => "VWSA",
+        "VIEW SERVER SECURITY STATE" => "VWSE",
+        "VIEW SERVER STATE" => "VWSS",
+        _ => return None,
+    })
+}
+
+pub fn normalize_perm_name(perm: &str) -> String {
+    perm.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+pub fn is_server_permission(perm: &str) -> bool {
+    server_permission_code(perm).is_some()
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerPrincipalsSnapshot {
-    pub roles: Vec<String>,
+    /// Server roles as `(principal_id, name_lower)`.
+    pub roles: Vec<(i32, String)>,
     pub memberships: Vec<(String, String)>,
     pub logins: Vec<(i32, String, Vec<u8>)>,
     /// Server-level permissions: `(grantee_lower, permission_upper, 'G' | 'D')`.
@@ -159,7 +234,8 @@ pub struct ServerPrincipalsSnapshot {
 
 impl ServerPrincipalsSnapshot {
     /// Whether `login_lower` holds `perm_upper` at the server scope (directly, via
-    /// a server role, or via `CONTROL SERVER`), honoring explicit `DENY` (`'D'`).
+    /// a server role, or via a covering permission such as `CONTROL SERVER` or
+    /// `VIEW SERVER STATE`), honoring explicit `DENY` (`'D'`).
     pub fn has_server_permission(&self, login_lower: &str, perm_upper: &str) -> bool {
         let mut grantees = vec![login_lower, "public"];
         for (role, member) in &self.memberships {
@@ -167,7 +243,26 @@ impl ServerPrincipalsSnapshot {
                 grantees.push(role.as_str());
             }
         }
-        let matches_perm = |p: &str| p == perm_upper || p == "CONTROL SERVER";
+        if perm_upper == "ANY" {
+            return self
+                .server_permissions
+                .iter()
+                .any(|(g, _, st)| *st == 'G' && grantees.contains(&g.as_str()));
+        }
+        let matches_perm = |p: &str| {
+            p == perm_upper
+                || p == "CONTROL SERVER"
+                || (p == "VIEW SERVER STATE"
+                    && matches!(
+                        perm_upper,
+                        "VIEW SERVER PERFORMANCE STATE" | "VIEW SERVER SECURITY STATE"
+                    ))
+                || (p == "VIEW ANY DEFINITION"
+                    && matches!(
+                        perm_upper,
+                        "VIEW ANY PERFORMANCE DEFINITION" | "VIEW ANY SECURITY DEFINITION"
+                    ))
+        };
         if self
             .server_permissions
             .iter()
@@ -185,15 +280,15 @@ impl Default for ServerPrincipalsSnapshot {
     fn default() -> Self {
         Self {
             roles: vec![
-                "public".into(),
-                "sysadmin".into(),
-                "securityadmin".into(),
-                "serveradmin".into(),
-                "setupadmin".into(),
-                "processadmin".into(),
-                "diskadmin".into(),
-                "dbcreator".into(),
-                "bulkadmin".into(),
+                (2, "public".into()),
+                (3, "sysadmin".into()),
+                (4, "securityadmin".into()),
+                (5, "serveradmin".into()),
+                (6, "setupadmin".into()),
+                (7, "processadmin".into()),
+                (8, "diskadmin".into()),
+                (9, "dbcreator".into()),
+                (10, "bulkadmin".into()),
             ],
             memberships: vec![("sysadmin".into(), "sa".into())],
             logins: vec![(1, "sa".into(), vec![0x01])],
@@ -256,6 +351,7 @@ impl Default for SessionRuntimeInfo {
             eventdata_xml: None,
             open_symmetric_keys: HashMap::new(),
             current_user_name: "dbo".into(),
+            impersonating_db_user: false,
             isolation_level: 2,
             lock_timeout_ms: -1,
             deadlock_priority: 0,

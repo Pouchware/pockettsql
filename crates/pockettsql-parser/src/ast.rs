@@ -639,9 +639,21 @@ pub enum Stmt {
         name: ObjectName,
         if_exists: bool,
     },
-    /// Legacy CREATE DEFAULT / CREATE RULE syntax, parsed so permissions are checked first.
-    UnsupportedDdl {
-        kind: &'static str,
+    CreateDefault {
+        name: ObjectName,
+        definition: String,
+    },
+    DropDefault {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateRule {
+        name: ObjectName,
+        definition: String,
+    },
+    DropRule {
+        name: ObjectName,
+        if_exists: bool,
     },
     TruncateTable {
         name: ObjectName,

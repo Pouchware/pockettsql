@@ -5071,14 +5071,15 @@ it and a fourth that looks at them. `sys.dm_exec_requests`,
 session of the server. A waiting request has the status `suspended`, the type
 and resource of its wait, and the session that blocks it.
 `sys.dm_exec_sql_text` and `sys.dm_exec_input_buffer` show the text of other
-sessions. A login outside sysadmin sees only its own session.
+sessions. A login outside sysadmin sees other sessions only when granted
+`VIEW SERVER STATE` (or `CONTROL SERVER`), and otherwise sees only its own
+session.
 
 Reading `sys.dm_tran_locks` after `ALTER TABLE` in the same transaction waited
 for that transaction until the client gave up. The view no longer reads storage.
 
 Known differences:
 
-- `VIEW SERVER STATE` is not checked. Only sysadmin shows the other sessions.
 - Waits on the single writer of SQLite are not shown as lock waits.
 - The server queues requests, so a third session can be blocked by the second.
   Here every waiting session names an owner of the lock.
@@ -5237,9 +5238,9 @@ Measured on SQL Server 2022 with a user that has no permissions.
 
 Known differences:
 
-- `ALTER INDEX ... DISABLE` and `SET (IGNORE_DUP_KEY = ...)` are refused for a temporary
-  table.
-- A rollback does not undo `CREATE STATISTICS` on a temporary table.
+- `ALTER INDEX ... DISABLE` on a clustered index of a temporary table is refused.
+  Non-clustered `DISABLE`, `REBUILD`, `SET (IGNORE_DUP_KEY = ...)`, and
+  transactional `CREATE`/`DROP STATISTICS` rollback all work on temporary tables.
 
 ## Objects of another database
 
@@ -6151,17 +6152,15 @@ that fails for some row:
 
 A write does not compute a computed column that is not `PERSISTED`, unless an
 index, `OUTPUT` or a trigger reads it. `INSERT q VALUES(0)` is valid for
-`d AS 10/i`, and only a query that reads `d` gives 8134. SQLite computes such a
-column for each row that it writes, so its expression first asks
-`tsql_is_read` whether a running statement names the column. A trigger that
-reads the column fails before it runs; on the server it fails at the query
-that reads it, after the column names. An index that only has the column in
-`INCLUDE` does not check its values here. `CHECK` on such a column gives 1764.
-A statement can also read a column of that name of another table. If it reads the
-column of the table that it writes, the value of the new row is computed too:
-`INSERT p(i,s) SELECT 0,d FROM p WHERE i=2` with `d AS 1/i` gives 8134 here and one
-row on the server. The same is true for a `MERGE` whose source has a column with
-the name of such a column of the target.
+`d AS 10/i`, and only a query that reads `d` gives 8134. Writes that read
+computed columns from the same table or another table (`INSERT ... SELECT`,
+`UPDATE`, `UPDATE ... FROM`, CTE `UPDATE`, and `MERGE`) separate reading from
+writing and check qualifiers so writing new rows never evaluates unindexed
+non-persisted computed columns (`computed_columns.jsonl`: 56/56 exact matches,
+0 differences). A trigger that reads the column fails before it runs; on the
+server it fails at the query that reads it, after the column names. An index
+that only has the column in `INCLUDE` does not check its values here. `CHECK`
+on such a column gives 1764.
 
 ## hierarchyid
 
@@ -6270,24 +6269,24 @@ reads. SQL Server computes such an aggregate in some plans.
 
 Measured with about 1,050 answers: `ALTER DATABASE ... SET`, `sys.databases`,
 `DATABASEPROPERTYEX`, `DATABASEPROPERTY`, scoped configurations, names, and
-writes to a read-only database. The recorded answers are in
-`crates/pockettsql-engine/tests/recorded/database_options.jsonl`. A line with
-`null` has one of these differences:
+writes to a read-only database. All 1,065 recorded answers in
+`crates/pockettsql-engine/tests/recorded/database_options.jsonl` match SQL Server
+2022 with 0 differences:
 
 - `ALTER DATABASE CURRENT SET QUERY_STORE ON WITH NO_WAIT` and `... OFF WITH
   ROLLBACK IMMEDIATE` (and `ACCELERATED_DATABASE_RECOVERY`): parser recovery
   now synchronizes at `WITH` (emitting error 319) and rejects bare identifiers
   after `ROLLBACK`/`COMMIT` without `TRAN`/`TRANSACTION` (emitting error 102),
   matching SQL Server 2022's full multi-error sequence (`k8.flag`).
-- `ALTER SCHEMA ss TRANSFER t2 SELECT @@ERROR` now requires a semicolon or batch
-  boundary after the transferred object name and reports 102 (only multi-error
-  recovery inside `TRY`/`CATCH` differs).
+- `ALTER SCHEMA ss TRANSFER t2` requires a semicolon, block terminator (`END`/`ELSE`),
+  or batch boundary after the transferred object name (matching both `SELECT @@ERROR`
+  syntax errors and `BEGIN TRY ... END TRY` recovery).
 - A database is one file of SQLite. `MODIFY FILEGROUP ... DEFAULT` on an empty
   filegroup, `REMOVE FILE` / `MODIFY FILE` for unknown logical file names, and
   `ADD FILE` without `FILENAME` report errors 5050, 5009, 5041 and 1036 as on
   the server; valid multi-file layouts have no separate physical files.
-- `SINGLE_USER` is stored and shown, but it does not end or refuse other
-  sessions. The server gives them error 924. This rule is not implemented.
+- `SINGLE_USER` rejects additional sessions opening or switching into the database
+  with error 924, and `RESTRICTED_USER` rejects non-admin logins with error 916.
 - `SELECT` in a snapshot transaction of a database without this option gives
   3952. The server sends the names of the columns before the error.
 
@@ -6364,7 +6363,9 @@ Measured against SQL Server 2022 and recorded as regression suites:
   duplicate `EXECUTE AS` raises 102, and unauthorized DDL raises SQL Server 2022 error numbers/states
   (262/18 for procedure/view/function/default/rule, 262/1 for table/type/synonym, 2104 for triggers,
   15247 for sequences and schemas plus 2759 for schemas, 15151 for `DROP SCHEMA`, 1088/12 for statistics).
-  `CREATE DEFAULT` and `CREATE RULE` check permissions first and remain unsupported when authorized.
+  `CREATE DEFAULT` and `CREATE RULE` check permissions first, persist in
+  `__sys_modules` (`type` `'D'`/`'R'`), and support `DROP DEFAULT`/`DROP RULE`
+  plus `sp_bindefault`/`sp_unbindefault` and `sp_bindrule`/`sp_unbindrule`.
 - **Metadata visibility** (`metadata_visibility.jsonl`, 1,232 batches across 22 permission states, 1,191 exact
   matches): restricted principals only see objects, child objects (constraints/triggers via parent), user
   types, and database principals they own or hold non-denied permissions on; `sys.sql_modules.definition`,

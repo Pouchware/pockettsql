@@ -49,7 +49,8 @@ fn write_of(stmt: &Stmt) -> Option<Write<'_>> {
         }
         Stmt::CreateTable(create) => Write::New(Some(&create.name)),
         Stmt::CreateSchema { .. } | Stmt::CreateSequence { .. } | Stmt::CreateTypeTable { .. } | Stmt::CreateTypeAlias { .. }
-        | Stmt::CreateSynonym { .. } | Stmt::CreateUser { .. } | Stmt::CreateRole { .. } => Write::New(None),
+        | Stmt::CreateSynonym { .. } | Stmt::CreateDefault { .. } | Stmt::CreateRule { .. }
+        | Stmt::CreateUser { .. } | Stmt::CreateRole { .. } => Write::New(None),
         Stmt::CreateIndex(create) => Write::Change(Some(&create.table)),
         Stmt::AlterTable(alter) => Write::Change(Some(&alter.name)),
         Stmt::DropTable { name, .. } | Stmt::TruncateTable { name, .. } | Stmt::DropProcedure { name, .. }
@@ -112,7 +113,8 @@ impl Session {
             match stmt {
                 // It only ends the statement.
                 Stmt::DropTable { .. } | Stmt::DropTables { .. } | Stmt::DropView { .. } | Stmt::DropProcedure { .. }
-                | Stmt::DropFunction { .. } | Stmt::DropTrigger { .. } | Stmt::DropSequence { .. } | Stmt::DropSynonym { .. } if statement_only =>
+                | Stmt::DropFunction { .. } | Stmt::DropTrigger { .. } | Stmt::DropSequence { .. }
+                | Stmt::DropSynonym { .. } | Stmt::DropDefault { .. } | Stmt::DropRule { .. } if statement_only =>
                     error.with_origin(pockettsql_types::error::ErrorOrigin::ExecutedRow),
                 _ => error,
             }

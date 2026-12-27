@@ -100,6 +100,13 @@ impl Session {
         let mut target = self.write_target(
             TriggerEvent::Update, &upd.target, upd.alias.as_deref(), &upd.from, &upd.ctes, Some(&columns))?;
         target.planned |= !upd.var_assignments.is_empty();
+        if !target.planned
+            && target.instead_of.is_none()
+            && let Some(table) = &target.table
+            && self.has_non_persisted_computed(table)?
+        {
+            target.planned = true;
+        }
         Ok(target)
     }
 

@@ -112,3 +112,82 @@ fn merge_needs_a_semicolon() {
     s.execute_batch(&format!("{merge}\n;")).unwrap();
     assert_eq!(numbers(&mut s, "SELECT a FROM zq.t1"), [1, 2]);
 }
+
+#[test]
+fn create_default_and_rule_binding_and_enforcement() {
+    let mut s = session();
+    s.execute_batch(
+        "CREATE TABLE dbo.Items (id INT PRIMARY KEY, qty INT, status INT);
+         CREATE DEFAULT dbo.df_qty AS 42;
+         CREATE RULE dbo.rl_pos AS @val > 0 AND @val <= 100;",
+    )
+    .unwrap();
+    assert_eq!(
+        numbers(
+            &mut s,
+            "SELECT CASE WHEN OBJECT_ID('dbo.df_qty', 'D') IS NOT NULL THEN 1 ELSE 0 END,
+                    CASE WHEN OBJECT_ID('dbo.rl_pos', 'R') IS NOT NULL THEN 1 ELSE 0 END"
+        ),
+        [1, 1]
+    );
+    s.execute_batch(
+        "EXEC sp_bindefault 'dbo.df_qty', 'dbo.Items.qty';
+         EXEC sp_bindrule 'dbo.rl_pos', 'dbo.Items.qty';
+         INSERT INTO dbo.Items (id, status) VALUES (1, 1);",
+    )
+    .unwrap();
+    assert_eq!(numbers(&mut s, "SELECT qty FROM dbo.Items WHERE id = 1"), [42]);
+    // Rule rejects invalid values (qty <= 0 or qty > 100).
+    assert_eq!(error(&mut s, "INSERT INTO dbo.Items (id, qty, status) VALUES (2, 0, 1)"), 547);
+    assert_eq!(error(&mut s, "INSERT INTO dbo.Items (id, qty, status) VALUES (2, 101, 1)"), 547);
+    s.execute_batch("INSERT INTO dbo.Items (id, qty, status) VALUES (2, 100, 1)").unwrap();
+    // Unbind removes enforcement and default.
+    s.execute_batch(
+        "EXEC sp_unbindrule 'dbo.Items.qty';
+         EXEC sp_unbindefault 'dbo.Items.qty';
+         INSERT INTO dbo.Items (id, qty, status) VALUES (3, -5, 1);
+         INSERT INTO dbo.Items (id, status) VALUES (4, 1);",
+    )
+    .unwrap();
+    assert_eq!(numbers(&mut s, "SELECT qty FROM dbo.Items WHERE id IN (3, 4) ORDER BY id"), [-5, -1]);
+    // Drop default & rule.
+    s.execute_batch("DROP DEFAULT dbo.df_qty; DROP RULE dbo.rl_pos; DROP DEFAULT IF EXISTS dbo.df_qty; DROP RULE IF EXISTS dbo.rl_pos;").unwrap();
+    assert_eq!(
+        numbers(
+            &mut s,
+            "SELECT CASE WHEN OBJECT_ID('dbo.df_qty') IS NULL THEN 1 ELSE 0 END,
+                    CASE WHEN OBJECT_ID('dbo.rl_pos') IS NULL THEN 1 ELSE 0 END"
+        ),
+        [1, 1]
+    );
+}
+
+#[test]
+fn temp_table_ignore_dup_key_and_transactional_statistics_rollback() {
+    let mut s = session();
+    s.execute_batch(
+        "CREATE TABLE #t (k INT, v INT);
+         CREATE UNIQUE INDEX ux_k ON #t(k);
+         INSERT #t VALUES (1, 10);",
+    )
+    .unwrap();
+    // Duplicate key initially fails with 2601.
+    assert_eq!(error(&mut s, "INSERT #t VALUES (1, 20)"), 2601);
+    // ALTER INDEX SET (IGNORE_DUP_KEY = ON) works on #temp and skips duplicates.
+    s.execute_batch("ALTER INDEX ux_k ON #t SET (IGNORE_DUP_KEY = ON); INSERT #t VALUES (1, 20), (2, 30);")
+        .unwrap();
+    assert_eq!(numbers(&mut s, "SELECT v FROM #t ORDER BY k"), [10, 30]);
+    // Turning it back OFF restores 2601.
+    s.execute_batch("ALTER INDEX ux_k ON #t SET (IGNORE_DUP_KEY = OFF);").unwrap();
+    assert_eq!(error(&mut s, "INSERT #t VALUES (2, 40)"), 2601);
+
+    // Transactional CREATE STATISTICS on #temp rolls back cleanly.
+    s.execute_batch("BEGIN TRAN; CREATE STATISTICS st_v ON #t(v); ROLLBACK;").unwrap();
+    // Since the CREATE rolled back, creating st_v again succeeds (no 1927 duplicate).
+    s.execute_batch("CREATE STATISTICS st_v ON #t(v);").unwrap();
+    assert_eq!(error(&mut s, "CREATE STATISTICS st_v ON #t(v)"), 1927);
+    // Transactional DROP STATISTICS rolls back cleanly too.
+    s.execute_batch("BEGIN TRAN; DROP STATISTICS #t.st_v; ROLLBACK;").unwrap();
+    assert_eq!(error(&mut s, "CREATE STATISTICS st_v ON #t(v)"), 1927);
+    s.execute_batch("DROP STATISTICS #t.st_v;").unwrap();
+}

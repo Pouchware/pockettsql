@@ -113,7 +113,12 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let object = self.parse_object_name()?;
-            if !self.is_eof() && !self.check_tok(&TokenKind::Semicolon) && !self.check_kw("GO") {
+            if !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
                 self.advance();
                 return Err(self.unexpected());
             }

@@ -1090,6 +1090,10 @@ impl Session {
                     | Stmt::DropType { .. }
                     | Stmt::CreateSynonym { .. }
                     | Stmt::DropSynonym { .. }
+                    | Stmt::CreateDefault { .. }
+                    | Stmt::DropDefault { .. }
+                    | Stmt::CreateRule { .. }
+                    | Stmt::DropRule { .. }
                     | Stmt::CreateStatistics { .. }
                     | Stmt::UpdateStatistics { .. }
                     | Stmt::DropStatistics { .. }
@@ -1102,7 +1106,7 @@ impl Session {
                     // DROP of an object ends the batch and the transaction.
                     error.aborts_batch = matches!(stmt, Stmt::DropTable { .. } | Stmt::DropTables { .. } | Stmt::DropIndex { .. }
                         | Stmt::DropView { .. } | Stmt::DropProcedure { .. } | Stmt::DropFunction { .. } | Stmt::DropTrigger { .. }
-                        | Stmt::DropSequence { .. } | Stmt::DropSynonym { .. } | Stmt::DropStatistics { .. });
+                        | Stmt::DropSequence { .. } | Stmt::DropSynonym { .. } | Stmt::DropDefault { .. } | Stmt::DropRule { .. } | Stmt::DropStatistics { .. });
                     error
                 })?;
             }
@@ -1135,8 +1139,8 @@ impl Session {
                 Stmt::CreateSynonym { .. } => Some("CREATE SYNONYM"),
                 Stmt::CreateTypeAlias { .. } | Stmt::CreateTypeTable { .. } => Some("CREATE TYPE"),
                 Stmt::CreateSequence { .. } => Some("CREATE SEQUENCE"),
-                Stmt::UnsupportedDdl { kind: "DEFAULT" } => Some("CREATE DEFAULT"),
-                Stmt::UnsupportedDdl { kind: "RULE" } => Some("CREATE RULE"),
+                Stmt::CreateDefault { .. } => Some("CREATE DEFAULT"),
+                Stmt::CreateRule { .. } => Some("CREATE RULE"),
                 _ => Some("ALTER"),
             };
             let ddl_target = match stmt {
@@ -1276,9 +1280,12 @@ impl Session {
         if name.same_name(&self.current_db_cached) {
             return Ok(());
         }
-        if self.instance.resolve_database_name(name)?.is_none() {
+        let Some(canonical_target) = self.instance.resolve_database_name(name)? else {
             return Err(SqlError::new(911, 16, 1, format!(
                 "Database '{name}' does not exist. Make sure that the name is entered correctly.")));
+        };
+        if reset_security {
+            self.check_user_access_for_db(&canonical_target)?;
         }
         if self.cold().own_execute
             && self.transaction.depth() == 1
@@ -1378,6 +1385,9 @@ impl Session {
             SqlError::new(911, 16, 1, format!(
                 "Database '{name}' does not exist. Make sure that the name is entered correctly."))
         })?;
+        if reset_security {
+            self.check_user_access_for_db(&canonical)?;
+        }
         let target_lower = canonical.to_ascii_lowercase();
         let (prev_compat, prev_collation) = {
             let rt = self.runtime.read();
@@ -1748,6 +1758,30 @@ impl Session {
             || ins.table.table_name().starts_with("##")
             || self.cold().temp_tables.get(&ins.table.table_name().name_key())
                 .is_some_and(|t| t.custom_identity().is_some());
+        let materialized_ins;
+        let ins = if ins.top.is_none()
+            && let pockettsql_parser::InsertSource::Select(sel) = &ins.source
+            && {
+                let meta_ref = target_meta_opt.as_ref().or_else(|| {
+                    is_temp_or_var_obj(&ins.table)
+                        .then(|| self.cold().temp_tables.get(&ins.table.table_name().name_key()))
+                        .flatten()
+                });
+                match meta_ref {
+                    Some(tm) => self.has_non_persisted_computed(tm)?,
+                    None => false,
+                }
+            }
+        {
+            let mut sel_owned = (**sel).clone();
+            if !ins.ctes.is_empty() && sel_owned.ctes.is_empty() {
+                sel_owned.ctes = ins.ctes.clone();
+            }
+            materialized_ins = self.materialize_insert_source(ins, &sel_owned)?;
+            &materialized_ins
+        } else {
+            ins
+        };
         let res = self.skipping_duplicates(outputs, |s, out| {
             match &through {
                 Some(t) if !t.written.checks.is_empty() => s.with_view_checks(&t.written.table, &t.written.checks, &["INSERT"], out,

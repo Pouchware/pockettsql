@@ -45,3 +45,79 @@ fn owner_sees_who_waits_and_a_plain_login_sees_only_itself() {
     drop(writer);
     assert_eq!(rows(owner.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["2"]]);
 }
+
+#[test]
+fn view_server_state_grant_revoke_and_deny_control_session_visibility() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut admin = engine.open_session("master", "sa").unwrap();
+    admin
+        .execute_batch("CREATE LOGIN monitor WITH PASSWORD = 'Str0ng!Pass'; CREATE TABLE t(k int PRIMARY KEY);")
+        .unwrap();
+    let mut monitor = engine.open_session("master", "monitor").unwrap();
+
+    // Initially plain login sees only itself.
+    assert_eq!(rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["1"]]);
+    assert_eq!(rows(monitor.execute_batch("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')").unwrap()), [["0"]]);
+
+    // After GRANT VIEW SERVER STATE, monitor sees both sessions, HAS_PERMS_BY_NAME = 1, sys.server_permissions lists it, and admin's locks are visible.
+    admin.execute_batch("GRANT VIEW SERVER STATE TO monitor").unwrap();
+    assert_eq!(rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["2"]]);
+    assert_eq!(rows(monitor.execute_batch("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')").unwrap()), [["1"]]);
+    assert_eq!(
+        rows(admin.execute_batch("SELECT permission_name, state_desc FROM sys.server_permissions WHERE permission_name = 'VIEW SERVER STATE'").unwrap()),
+        [["VIEW SERVER STATE", "GRANT"]]
+    );
+    admin.execute_batch("BEGIN TRAN; INSERT t VALUES (1);").unwrap();
+    let seen_locks: i64 = rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_tran_locks").unwrap())[0][0]
+        .parse()
+        .unwrap();
+    assert!(seen_locks >= 1, "expected monitor with VIEW SERVER STATE to see locks");
+    admin.execute_batch("ROLLBACK").unwrap();
+
+    // After DENY VIEW SERVER STATE, monitor again sees only itself.
+    admin.execute_batch("DENY VIEW SERVER STATE TO monitor").unwrap();
+    assert_eq!(rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["1"]]);
+
+    // After GRANT then REVOKE, monitor sees only itself.
+    admin.execute_batch("GRANT VIEW SERVER STATE TO monitor").unwrap();
+    assert_eq!(rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["2"]]);
+    admin.execute_batch("REVOKE VIEW SERVER STATE FROM monitor").unwrap();
+    assert_eq!(rows(monitor.execute_batch("SELECT COUNT(*) FROM sys.dm_exec_sessions").unwrap()), [["1"]]);
+}
+
+#[test]
+fn single_user_rejects_second_session_with_924_and_restricted_user_rejects_plain_with_916() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut admin = engine.open_session("master", "sa").unwrap();
+    admin
+        .execute_batch("CREATE DATABASE AppDb; CREATE LOGIN plain WITH PASSWORD = 'Str0ng!Pass';")
+        .unwrap();
+
+    // Put AppDb into SINGLE_USER while admin is connected to AppDb.
+    admin.execute_batch("USE AppDb; ALTER DATABASE AppDb SET SINGLE_USER WITH ROLLBACK IMMEDIATE;").unwrap();
+
+    // A second connection opening directly into AppDb fails with Msg 924.
+    let err = engine.open_session("AppDb", "sa").err().expect("expected SINGLE_USER error");
+    assert_eq!(err.number, 924, "expected 924 on open_session, got {err:?}");
+
+    // Another session on master trying `USE AppDb` also fails with Msg 924.
+    let mut other = engine.open_session("master", "sa").unwrap();
+    let use_err = other.execute_batch("USE AppDb").unwrap_err();
+    assert_eq!(use_err.number, 924, "expected 924 on USE, got {use_err:?}");
+
+    // Once admin leaves AppDb, `other` can enter AppDb.
+    admin.execute_batch("USE master").unwrap();
+    other.execute_batch("USE AppDb").unwrap();
+
+    // RESTRICTED_USER lets sysadmin in but rejects a plain login with Msg 916.
+    other.execute_batch("ALTER DATABASE AppDb SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;").unwrap();
+    let plain_err = engine.open_session("AppDb", "plain").err().expect("expected RESTRICTED_USER error");
+    assert_eq!(plain_err.number, 916, "expected 916 on RESTRICTED_USER, got {plain_err:?}");
+    let mut plain = engine.open_session("master", "plain").unwrap();
+    let plain_use_err = plain.execute_batch("USE AppDb").unwrap_err();
+    assert_eq!(plain_use_err.number, 916, "expected 916 on USE RESTRICTED_USER, got {plain_use_err:?}");
+
+    // Back to MULTI_USER lets plain login in.
+    other.execute_batch("ALTER DATABASE AppDb SET MULTI_USER;").unwrap();
+    plain.execute_batch("USE AppDb").unwrap();
+}

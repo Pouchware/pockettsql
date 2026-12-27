@@ -104,8 +104,13 @@ fn reads_column(sql: &[u8], column: &[u8], tables: &[String]) -> bool {
         }
         let Some(before) = before.strip_suffix(b"\".") else { return true };
         let Some(start) = before.iter().rposition(|b| *b == b'"') else { return true };
-        let alias = [b" AS ", &before[start..], b"\""].concat();
-        !holds(sql, &alias) || tables.iter().any(|table| holds(sql, &[sqlite_ident(table).as_bytes(), &alias].concat()))
+        let qual = &before[start..];
+        let qual_ident = [qual, b"\""].concat();
+        if tables.iter().any(|table| sqlite_ident(table).as_bytes().eq_ignore_ascii_case(&qual_ident)) {
+            return true;
+        }
+        let alias = [b" AS ", qual, b"\""].concat();
+        holds(sql, &alias) && tables.iter().any(|table| holds(sql, &[sqlite_ident(table).as_bytes(), &alias].concat()))
     })
 }
 

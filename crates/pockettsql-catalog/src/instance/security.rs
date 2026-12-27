@@ -120,16 +120,81 @@ impl Instance {
     pub(super) fn refresh_principals_from(&self, master: &Connection, bump_version: bool) {
         let (roles, memberships) = Self::server_role_snapshot_from(master);
         let (logins, has_any_login) = Self::login_snapshot_from(master);
+        let server_permissions = Self::server_permissions_snapshot_from(master);
         self.has_user_logins.store(has_any_login, Ordering::Release);
         {
             let mut w = self.server_principals.write();
             w.roles = roles;
             w.memberships = memberships;
             w.logins = logins;
+            w.server_permissions = server_permissions;
         }
         if bump_version {
             self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    fn server_permissions_snapshot_from(master: &Connection) -> Vec<(String, String, char)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT grantee_name, permission_name, state FROM __master_server_permissions",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(g), Ok(p), Ok(s)) = (
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                ) && let Some(ch) = s.chars().next()
+                {
+                    out.push((g.to_ascii_lowercase(), p.to_ascii_uppercase(), ch));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_server_permission(
+        &self,
+        grantee: &str,
+        permission: &str,
+        state: Option<char>,
+    ) -> Result<(), SqlError> {
+        let _guard = self.catalog_lock.lock();
+        let master = self.open_internal_master_db()?;
+        let _ = master.execute(
+            "CREATE TABLE IF NOT EXISTS __master_server_permissions (
+                grantee_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+                permission_name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                PRIMARY KEY (grantee_name, permission_name)
+            )",
+            [],
+        );
+        let perm = permission.trim().to_ascii_uppercase();
+        match state {
+            Some(ch) => {
+                master
+                    .execute(
+                        "INSERT INTO __master_server_permissions (grantee_name, permission_name, state)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(grantee_name, permission_name) DO UPDATE SET state = excluded.state",
+                        params![grantee, perm, ch.to_string()],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+            None => {
+                master
+                    .execute(
+                        "DELETE FROM __master_server_permissions
+                         WHERE grantee_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND permission_name = ?2",
+                        params![grantee, perm],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+        }
+        self.refresh_principals_from(&master, true);
+        Ok(())
     }
 
     pub fn refresh_principals_cache(&self) {

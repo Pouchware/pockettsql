@@ -488,10 +488,82 @@ impl Session {
             return Err(SqlError::new(2727, 11, 1, format!("Cannot find index '{name}'.")));
         }
         let unsupported = || SqlError::internal("This ALTER INDEX action is unsupported for a temporary table.");
-        if ignore_dup_key.is_some() {
-            return Err(unsupported());
-        }
         let mut edit = self.temp_edit(table)?;
+        if let Some(ignore) = ignore_dup_key {
+            let chosen = |name: Option<&str>| index.is_none_or(|only| name.is_some_and(|n| same(n, only)));
+            for idx in &edit.definition.disabled_indexes {
+                if chosen(Some(&idx.name)) {
+                    return Err(SqlError::new(
+                        1973,
+                        16,
+                        1,
+                        format!(
+                            "Cannot perform the specified operation on disabled index '{}' on table '{}'.",
+                            idx.name, table.table_name
+                        ),
+                    ));
+                }
+            }
+            for c in &edit.definition.columns {
+                for nm in [&c.pk_constraint_name, &c.uq_constraint_name].into_iter().flatten() {
+                    if chosen(Some(nm)) {
+                        return Err(SqlError::new(
+                            1979,
+                            16,
+                            1,
+                            format!(
+                                "Cannot use index option ignore_dup_key to alter index '{nm}' as it enforces a primary or unique constraint."
+                            ),
+                        ));
+                    }
+                }
+            }
+            for c in &edit.definition.constraints {
+                let cname = match c {
+                    TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_deref(),
+                    _ => None,
+                };
+                if let Some(cname) = cname
+                    && chosen(Some(cname))
+                {
+                    return Err(SqlError::new(
+                        1979,
+                        16,
+                        1,
+                        format!(
+                            "Cannot use index option ignore_dup_key to alter index '{cname}' as it enforces a primary or unique constraint."
+                        ),
+                    ));
+                }
+            }
+            let mut changed = false;
+            for idx in &mut edit.definition.indexes {
+                if chosen(Some(&idx.name)) {
+                    if ignore && !idx.unique {
+                        return Err(SqlError::new(
+                            1915,
+                            16,
+                            1,
+                            format!(
+                                "Cannot alter a non-unique index with ignore_dup_key index option. Index '{}' is non-unique.",
+                                idx.name
+                            ),
+                        ));
+                    }
+                    if idx.ignore_dup_key != ignore {
+                        idx.ignore_dup_key = ignore;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Some(stored) = self.cold_mut().temp_definitions.get_mut(&table.physical_name) {
+                    stored.indexes.clone_from(&edit.definition.indexes);
+                }
+                self.refresh_temp_ignored_keys(table)?;
+            }
+            return Ok(());
+        }
         let held = edit.definition.disabled.len() + edit.definition.disabled_indexes.len();
         match action {
             AlterIndexAction::Disable => if !edit.disable_indexes(index) {
@@ -511,6 +583,39 @@ impl Session {
         })
     }
 
+    fn ensure_temp_stats_table(&self) -> Result<(), SqlError> {
+        self.conn
+            .execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS __pql_temp_stats (
+                    physical TEXT NOT NULL,
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    PRIMARY KEY (physical, name)
+                )",
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
+    fn temp_stat_exists(&self, physical: &str, name: &str) -> Result<bool, SqlError> {
+        let has_tbl: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='__pql_temp_stats')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if !has_tbl {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM temp.__pql_temp_stats WHERE physical = ?1 AND name = ?2 COLLATE NOCASE)",
+                params![physical, name],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
     /// Return false when the table is not a temporary one.
     pub(super) fn create_temp_statistics(&mut self, name: &str, target: &ObjectName, columns: &[String]) -> Result<bool, SqlError> {
         if !target.table_name().starts_with('#') {
@@ -519,14 +624,19 @@ impl Session {
         let missing = || SqlError::missing_ddl_target(&target.display(), 12);
         let table = self.cold().temp_tables.get(&target.table_name().name_key()).cloned().ok_or_else(missing)?;
         let indexed = self.temp_index_names(&table)?;
-        let definition = self.cold_mut().temp_definitions.get_mut(&table.physical_name).ok_or_else(missing)?;
-        if indexed.iter().chain(&definition.statistics).any(|known| same(known, name)) {
+        if indexed.iter().any(|known| same(known, name)) || self.temp_stat_exists(&table.physical_name, name)? {
             return Err(SqlError::statistics_exist(&padded_name(&table), name));
         }
         if let Some(column) = columns.iter().find(|c| !table.columns.iter().any(|known| same(&known.name, c))) {
             return Err(SqlError::missing_key_column(column));
         }
-        definition.statistics.push(name.to_owned());
+        self.ensure_temp_stats_table()?;
+        self.conn
+            .execute(
+                "INSERT INTO temp.__pql_temp_stats (physical, name) VALUES (?1, ?2)",
+                params![table.physical_name, name],
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
         Ok(true)
     }
 
@@ -543,9 +653,15 @@ impl Session {
             .ok_or_else(|| missing(6))?
             .physical_name
             .clone();
-        let definition = self.cold_mut().temp_definitions.get_mut(&physical).ok_or_else(|| missing(6))?;
-        let place = definition.statistics.iter().position(|known| same(known, name)).ok_or_else(|| missing(7))?;
-        definition.statistics.remove(place);
+        if !self.temp_stat_exists(&physical, name)? {
+            return Err(missing(7));
+        }
+        self.conn
+            .execute(
+                "DELETE FROM temp.__pql_temp_stats WHERE physical = ?1 AND name = ?2 COLLATE NOCASE",
+                params![physical, name],
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
         Ok(true)
     }
 
@@ -872,6 +988,22 @@ impl Session {
             stored.statistics.clone_from(&definition.statistics);
             stored.disabled.clone_from(&definition.disabled);
             stored.disabled_indexes.clone_from(&definition.disabled_indexes);
+        }
+        let has_stats: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='__pql_temp_stats')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if has_stats {
+            self.conn
+                .execute(
+                    "UPDATE temp.__pql_temp_stats SET physical = ?1 WHERE physical = ?2",
+                    params![new.physical_name, old.physical_name],
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
         }
         self.refresh_temp_ignored_keys(&new)?;
         let table = sqlite_ident(&new.physical_name);

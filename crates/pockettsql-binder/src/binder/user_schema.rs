@@ -94,7 +94,8 @@ fn created(stmt: &mut Stmt) -> Option<&mut ObjectName> {
         Stmt::CreateProcedure(create) => &mut create.name,
         Stmt::CreateFunction(create) => &mut create.name,
         Stmt::CreateSequence { name, .. } | Stmt::CreateSynonym { name, .. } | Stmt::CreateTypeTable { name, .. }
-        | Stmt::CreateTypeAlias { name, .. } | Stmt::CreateQueue { name, .. } => name,
+        | Stmt::CreateTypeAlias { name, .. } | Stmt::CreateQueue { name, .. }
+        | Stmt::CreateDefault { name, .. } | Stmt::CreateRule { name, .. } => name,
         Stmt::Select(query) => {
             let mut body = &mut query.body;
             loop {
@@ -133,7 +134,8 @@ fn used(stmt: &mut Stmt) -> Vec<&mut ObjectName> {
         | Stmt::DbccCheckIdent { table: name, .. } | Stmt::UpdateStatistics { target: name, .. }
         | Stmt::DropTable { name, .. } | Stmt::DropView { name, .. } | Stmt::DropProcedure { name, .. } | Stmt::DropFunction { name, .. }
         | Stmt::DropTrigger { name, .. } | Stmt::DropSequence { name, .. } | Stmt::AlterSequence { name, .. }
-        | Stmt::DropSynonym { name, .. } | Stmt::TruncateTable { name, .. } | Stmt::BulkInsert { table: name, .. }
+        | Stmt::DropSynonym { name, .. } | Stmt::DropDefault { name, .. } | Stmt::DropRule { name, .. }
+        | Stmt::TruncateTable { name, .. } | Stmt::BulkInsert { table: name, .. }
         | Stmt::AlterSchemaTransfer { object: name, .. } | Stmt::DropQueue { name, .. } | Stmt::AlterQueue { name, .. } => vec![name],
         Stmt::Exec(call) => vec![&mut call.proc_name],
         Stmt::Insert(insert) => match &mut insert.source {

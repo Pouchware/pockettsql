@@ -77,6 +77,68 @@ pub(super) fn register_system_udfs(
     reg_volatile(conn, "tsql_original_login", 0, move |_ctx| {
         Ok(rt_login1.with_read(|rt| rt.login_name.clone()))
     })?;
+    let rt_sperm = runtime.clone();
+    reg_volatile(conn, "tsql_has_server_perm", 1, move |ctx| {
+        if ctx.get_raw(0) == ValueRef::Null {
+            return Ok(Value::Integer(0));
+        }
+        let perm = value_ref_to_string(ctx.get_raw(0))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        let has = rt_sperm.with_read(|rt| {
+            let login = rt.login_name.to_ascii_lowercase();
+            let p = rt.principals.read();
+            let is_sa = login == "sa"
+                || login == "dbo"
+                || p.memberships.iter().any(|(r, m)| r == "sysadmin" && m == &login);
+            is_sa || p.has_server_permission(&login, &perm)
+        });
+        Ok(Value::Integer(i64::from(has)))
+    })?;
+    let rt_sperms_json = runtime.clone();
+    reg_volatile(conn, "tsql_server_permissions_json", 0, move |_ctx| {
+        let json_str = rt_sperms_json.with_read(|rt| {
+            let p = rt.principals.read();
+            let mut rows = vec![serde_json::json!({
+                "grantee_principal_id": 1,
+                "type": "COSQ",
+                "permission_name": "CONNECT SQL",
+                "state": "G",
+                "state_desc": "GRANT",
+            })];
+            for (grantee, perm, state) in &p.server_permissions {
+                let grantee_id = p
+                    .logins
+                    .iter()
+                    .find(|(_, name, _)| name == grantee)
+                    .map(|(id, _, _)| *id)
+                    .unwrap_or(2);
+                let code = match perm.as_str() {
+                    "VIEW SERVER STATE" => "VWSS",
+                    "VIEW SERVER PERFORMANCE STATE" => "VWSP",
+                    "VIEW SERVER SECURITY STATE" => "VWSS",
+                    "CONTROL SERVER" => "CL  ",
+                    "VIEW ANY DATABASE" => "VWAD",
+                    "VIEW ANY DEFINITION" => "VWAD",
+                    "ALTER ANY LOGIN" => "ALAL",
+                    "CONNECT SQL" => "COSQ",
+                    _ => "VWSS",
+                };
+                let state_desc = if *state == 'D' { "DENY" } else { "GRANT" };
+                rows.push(serde_json::json!({
+                    "grantee_principal_id": grantee_id,
+                    "type": code,
+                    "permission_name": perm,
+                    "state": state.to_string(),
+                    "state_desc": state_desc,
+                }));
+            }
+            serde_json::Value::Array(rows).to_string()
+        });
+        Ok(Value::Text(json_str))
+    })?;
     let rt_user = runtime.clone();
     reg_volatile(conn, "tsql_user_name", 0, move |_ctx| {
         Ok(rt_user.with_read(|rt| rt.current_user_name.clone()))

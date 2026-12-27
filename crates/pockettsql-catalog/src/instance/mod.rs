@@ -1094,6 +1094,12 @@ impl Instance {
                             member_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
                             PRIMARY KEY (role_principal_id, member_name)
                         );
+                        CREATE TABLE IF NOT EXISTS __master_server_permissions (
+                            grantee_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+                            permission_name TEXT NOT NULL,
+                            state TEXT NOT NULL,
+                            PRIMARY KEY (grantee_name, permission_name)
+                        );
                         CREATE TABLE IF NOT EXISTS __master_messages (
                             message_id INTEGER PRIMARY KEY,
                             language_id INTEGER NOT NULL DEFAULT 1033,

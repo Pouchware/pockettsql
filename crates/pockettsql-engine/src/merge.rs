@@ -288,12 +288,164 @@ pub fn execute_merge(
     // The dispatcher establishes the statement savepoint before source reads.
     let source = read_source(sess, m)?;
     let target = Target::new(sess, tgt_meta, &tgt_alias, planned)?;
-    let images = sess.image_columns(tgt_meta, m, "")?;
+    let images = sess.image_columns_with(tgt_meta, "", |col| {
+        merge_reads_target_column(m, &tgt_alias, &tgt_meta.table_name, col)
+    })?;
     let outer = std::mem::replace(&mut sess.cold_mut().merge_images, images);
     let result = execute_merge_inner(sess, m, &target, &source, outputs);
     sess.cold_mut().merge_images = outer;
     result?;
     target.drop_capture(sess)
+}
+
+/// Whether `m` references `col` on the MERGE target (rather than on the source).
+fn merge_reads_target_column(m: &MergeStmt, tgt_alias: &str, tgt_name: &str, col: &str) -> bool {
+    let is_target_qual = |q: &str| {
+        q.same_name(tgt_alias)
+            || q.same_name(tgt_name)
+            || q.eq_ignore_ascii_case("inserted")
+            || q.eq_ignore_ascii_case("deleted")
+    };
+    let expr_reads = |e: &Expr| -> bool {
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Expr::Ident(name) | Expr::QuotedIdent(name) => {
+                    if name.same_name(col) {
+                        return true;
+                    }
+                }
+                Expr::CompoundIdent(parts) => {
+                    if let Some((last, prefix)) = parts.split_last()
+                        && last.same_name(col)
+                        && (prefix.is_empty() || prefix.last().is_some_and(|q| is_target_qual(q)))
+                    {
+                        return true;
+                    }
+                }
+                Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+                    if format!("{q:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
+                        return true;
+                    }
+                }
+                Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Expr::Unary { expr, .. }
+                | Expr::IsNull { expr, .. }
+                | Expr::Cast { expr, .. }
+                | Expr::Collate { expr, .. } => stack.push(expr),
+                Expr::AtTimeZone { expr, tz } => {
+                    stack.push(expr);
+                    stack.push(tz);
+                }
+                Expr::Between { expr, low, high, .. } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                Expr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    stack.extend(list.iter());
+                }
+                Expr::InSubquery { expr, subquery, .. } => {
+                    stack.push(expr);
+                    if format!("{subquery:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
+                        return true;
+                    }
+                }
+                Expr::QuantifiedCompare { left, subquery, .. } => {
+                    stack.push(left);
+                    if format!("{subquery:?}").to_ascii_lowercase().contains(&col.to_ascii_lowercase()) {
+                        return true;
+                    }
+                }
+                Expr::Like { expr, pattern, escape, .. } => {
+                    stack.push(expr);
+                    stack.push(pattern);
+                    if let Some(esc) = escape {
+                        stack.push(esc);
+                    }
+                }
+                Expr::Case { operand, when_clauses, else_clause } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for (w, t) in when_clauses {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(el) = else_clause {
+                        stack.push(el);
+                    }
+                }
+                Expr::FunctionCall { args, .. } => {
+                    for arg in args {
+                        if let pockettsql_parser::FunctionArg::Expr(ex) = arg {
+                            stack.push(ex);
+                        }
+                    }
+                }
+                Expr::MethodCall { target, args, .. } => {
+                    stack.push(target);
+                    stack.extend(args.iter());
+                }
+                Expr::StaticMethodCall { args, .. } => {
+                    stack.extend(args.iter());
+                }
+                Expr::Convert { expr, style, .. } => {
+                    stack.push(expr);
+                    if let Some(s) = style {
+                        stack.push(s);
+                    }
+                }
+                Expr::JsonObject { pairs, .. } => {
+                    for (k, v) in pairs {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                Expr::JsonArray { items, .. } => stack.extend(items.iter()),
+                Expr::JsonObjectAgg { key, value, .. } => {
+                    stack.push(key);
+                    stack.push(value);
+                }
+                Expr::JsonArrayAgg { value, .. } => stack.push(value),
+                _ => {}
+            }
+        }
+        false
+    };
+    if expr_reads(&m.on) {
+        return true;
+    }
+    for clause in &m.when_clauses {
+        match clause {
+            MergeWhen::Matched { condition, action } | MergeWhen::NotMatchedBySource { condition, action } => {
+                if condition.as_ref().is_some_and(expr_reads) {
+                    return true;
+                }
+                if let MergeMatchedAction::Update(sets) = action
+                    && sets.iter().any(|(_, val)| expr_reads(val))
+                {
+                    return true;
+                }
+            }
+            MergeWhen::NotMatchedByTarget { .. } => {}
+        }
+    }
+    if let Some(out) = &m.output {
+        for item in &out.items {
+            match item {
+                SelectItem::Wildcard => return true,
+                SelectItem::QualifiedWildcard(q) if is_target_qual(q.table_name()) => return true,
+                SelectItem::Expr { expr, .. } if expr_reads(expr) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// TOP and SET ROWCOUNT limit the rows that the statement changes.

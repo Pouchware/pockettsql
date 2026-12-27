@@ -976,7 +976,10 @@ pub(super) fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
             | Stmt::DropType { .. }
             | Stmt::CreateStatistics { .. }
             | Stmt::DropStatistics { .. }
-            | Stmt::UnsupportedDdl { .. }
+            | Stmt::CreateDefault { .. }
+            | Stmt::DropDefault { .. }
+            | Stmt::CreateRule { .. }
+            | Stmt::DropRule { .. }
             | Stmt::AlterSchemaTransfer { .. }
             | Stmt::AlterUser { .. }
             | Stmt::AlterIndex { .. }

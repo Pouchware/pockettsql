@@ -553,6 +553,65 @@ impl Session {
                         "Cannot find the object '{}', because it does not exist or you do not have permission.", name.table_name())),
                     _ => e,
                 })?;
+                let is_server_perm = |p: &str| {
+                    matches!(
+                        p,
+                        "VIEW SERVER STATE"
+                            | "VIEW SERVER PERFORMANCE STATE"
+                            | "VIEW SERVER SECURITY STATE"
+                            | "VIEW ANY DATABASE"
+                            | "VIEW ANY DEFINITION"
+                            | "CONTROL SERVER"
+                            | "ALTER SERVER STATE"
+                            | "ALTER ANY LOGIN"
+                            | "ALTER ANY CONNECTION"
+                            | "CONNECT SQL"
+                            | "CREATE ANY DATABASE"
+                            | "ADMINISTER BULK OPERATIONS"
+                    )
+                };
+                if target.is_none()
+                    && permissions.iter().all(|(p, _)| is_server_perm(p.as_str()))
+                {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let state = match kind {
+                        pockettsql_parser::PermKind::Grant => Some('G'),
+                        pockettsql_parser::PermKind::Deny => Some('D'),
+                        pockettsql_parser::PermKind::Revoke => None,
+                    };
+                    for principal in principals {
+                        let known_role = self
+                            .instance
+                            .shared_principals()
+                            .read()
+                            .roles
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(principal));
+                        if !known_role && !self.instance.login_exists(principal) {
+                            return Err(SqlError::new(
+                                15151,
+                                16,
+                                1,
+                                format!(
+                                    "Cannot find the login '{principal}', because it does not exist or you do not have permission."
+                                ),
+                            ));
+                        }
+                        for (perm, _) in permissions {
+                            self.instance.set_server_permission(principal, perm, state)?;
+                        }
+                    }
+                    self.sync_server_principals_runtime();
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
+                }
                 if let Err(err) = crate::security::exec_permission_stmt(
                     &self.conn,
                     *kind,
@@ -774,7 +833,46 @@ impl Session {
                 outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
-            Stmt::UnsupportedDdl { kind } => Err(SqlError::internal(format!("CREATE {kind} is not supported."))),
+            Stmt::CreateDefault { name, definition } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let obj = name.table_name();
+                if pockettsql_catalog::find_module(&self.conn, schema, obj, None)?.is_some()
+                    || self.find_table_cached(schema, obj)?.is_some()
+                {
+                    return Err(SqlError::object_already_exists(obj));
+                }
+                let _ = upsert_module(&self.conn, schema, obj, "D", definition, false)?;
+                self.invalidate_db_schema();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropDefault { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                drop_module(&self.conn, schema, name.table_name(), "D", *if_exists)?;
+                self.invalidate_db_schema();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateRule { name, definition } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let obj = name.table_name();
+                if pockettsql_catalog::find_module(&self.conn, schema, obj, None)?.is_some()
+                    || self.find_table_cached(schema, obj)?.is_some()
+                {
+                    return Err(SqlError::object_already_exists(obj));
+                }
+                let _ = upsert_module(&self.conn, schema, obj, "R", definition, false)?;
+                self.invalidate_db_schema();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropRule { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                drop_module(&self.conn, schema, name.table_name(), "R", *if_exists)?;
+                self.invalidate_db_schema();
+                outputs.push(ExecOutput::Done);
+                Ok(FlowSignal::None)
+            }
             Stmt::DropSynonym { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 drop_synonym(&self.conn, schema, name.table_name(), *if_exists)?;

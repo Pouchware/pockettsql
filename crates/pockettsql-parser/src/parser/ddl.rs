@@ -427,19 +427,22 @@ impl<'a> Parser<'a> {
             return self.parse_view_def(start_tok_idx, write);
         }
         if !or_alter && (self.eat_kw("DEFAULT") || self.eat_kw("RULE")) {
-            let kind = if self.tokens[self.pos - 1].lexeme.eq_ignore_ascii_case("DEFAULT") {
-                "DEFAULT"
-            } else {
-                "RULE"
-            };
-            let _name = self.parse_object_name()?;
+            let is_default = self.tokens[self.pos - 1].lexeme.eq_ignore_ascii_case("DEFAULT");
+            let name = self.parse_object_name()?;
             self.expect_kw("AS")?;
-            let body_start = self.pos;
-            while !self.is_stmt_end() {
-                self.advance();
+            let expr_start = self.pos;
+            let _ = self.parse_expr()?;
+            if !is_default {
+                self.marks.skipped.push((expr_start, self.pos));
             }
-            self.marks.skipped.push((body_start, self.pos));
-            return Ok(Stmt::UnsupportedDdl { kind });
+            let def_start = self.tokens[start_tok_idx].span.start;
+            let def_end = self.tokens[self.pos.saturating_sub(1)].span.end;
+            let definition = self.input[def_start..def_end].trim().to_owned();
+            return Ok(if is_default {
+                Stmt::CreateDefault { name, definition }
+            } else {
+                Stmt::CreateRule { name, definition }
+            });
         }
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_type_name()?;
@@ -1880,6 +1883,24 @@ impl<'a> Parser<'a> {
                 names.push(self.parse_object_name()?);
             }
             let mut drops: Vec<_> = names.into_iter().map(|name| Stmt::DropSynonym { name, if_exists }).collect();
+            return Ok(if drops.len() == 1 { drops.remove(0) } else { Stmt::BeginEnd(drops.into()) });
+        }
+        if self.eat_kw("DEFAULT") {
+            let if_exists = self.parse_if_exists()?;
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            let mut drops: Vec<_> = names.into_iter().map(|name| Stmt::DropDefault { name, if_exists }).collect();
+            return Ok(if drops.len() == 1 { drops.remove(0) } else { Stmt::BeginEnd(drops.into()) });
+        }
+        if self.eat_kw("RULE") {
+            let if_exists = self.parse_if_exists()?;
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            let mut drops: Vec<_> = names.into_iter().map(|name| Stmt::DropRule { name, if_exists }).collect();
             return Ok(if drops.len() == 1 { drops.remove(0) } else { Stmt::BeginEnd(drops.into()) });
         }
         if self.eat_kw("MESSAGE") {

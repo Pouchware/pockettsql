@@ -685,6 +685,42 @@ impl Session {
                 "SP_REFRESHVIEW" | "DBO.SP_REFRESHVIEW" | "SYS.SP_REFRESHVIEW" => {
                     self.run_sp_refreshview(&call.params)?;
                 }
+                "SP_BINDEFAULT" | "DBO.SP_BINDEFAULT" | "SYS.SP_BINDEFAULT" => {
+                    let def_raw = find_param(&call.params, "defname", 0)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindefault requires @defname."))?
+                        .value
+                        .to_display_string();
+                    let obj_raw = find_param(&call.params, "objname", 1)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindefault requires @objname."))?
+                        .value
+                        .to_display_string();
+                    self.run_sp_bind_default_or_rule(&def_raw, &obj_raw, true, &mut outputs)?;
+                }
+                "SP_UNBINDEFAULT" | "DBO.SP_UNBINDEFAULT" | "SYS.SP_UNBINDEFAULT" => {
+                    let obj_raw = find_param(&call.params, "objname", 0)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_unbindefault requires @objname."))?
+                        .value
+                        .to_display_string();
+                    self.run_sp_unbind_default_or_rule(&obj_raw, true, &mut outputs)?;
+                }
+                "SP_BINDRULE" | "DBO.SP_BINDRULE" | "SYS.SP_BINDRULE" => {
+                    let rule_raw = find_param(&call.params, "rulename", 0)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindrule requires @rulename."))?
+                        .value
+                        .to_display_string();
+                    let obj_raw = find_param(&call.params, "objname", 1)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindrule requires @objname."))?
+                        .value
+                        .to_display_string();
+                    self.run_sp_bind_default_or_rule(&rule_raw, &obj_raw, false, &mut outputs)?;
+                }
+                "SP_UNBINDRULE" | "DBO.SP_UNBINDRULE" | "SYS.SP_UNBINDRULE" => {
+                    let obj_raw = find_param(&call.params, "objname", 0)
+                        .ok_or_else(|| SqlError::invalid_syntax("sp_unbindrule requires @objname."))?
+                        .value
+                        .to_display_string();
+                    self.run_sp_unbind_default_or_rule(&obj_raw, false, &mut outputs)?;
+                }
                 "SP_ADDLINKEDSERVER"
                 | "DBO.SP_ADDLINKEDSERVER"
                 | "SYS.SP_ADDLINKEDSERVER" => {
@@ -1722,6 +1758,171 @@ impl Session {
         self.check_execution_depth(entry_trancount)
     }
 
+    fn run_sp_bind_default_or_rule(
+        &mut self,
+        def_or_rule_raw: &str,
+        obj_raw: &str,
+        is_default: bool,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let strip = |s: &str| s.trim().trim_matches(['[', ']', '"']).to_string();
+        let def_parts: Vec<String> = def_or_rule_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
+        let (def_schema, def_name) = match def_parts.as_slice() {
+            [n] => (
+                self.default_schema_of_user()
+                    .ok()
+                    .flatten()
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| "dbo".to_string()),
+                n.as_str(),
+            ),
+            [s, n] => (s.clone(), n.as_str()),
+            _ => {
+                return Err(SqlError::new(
+                    15016,
+                    16,
+                    1,
+                    format!("The {} '{def_or_rule_raw}' does not exist.", if is_default { "default" } else { "rule" }),
+                ));
+            }
+        };
+        let expected_type = if is_default { "D" } else { "R" };
+        let module = pockettsql_catalog::find_module(&self.conn, &def_schema, def_name, Some(expected_type))?
+            .ok_or_else(|| {
+                SqlError::new(
+                    15016,
+                    16,
+                    1,
+                    format!("The {} '{def_or_rule_raw}' does not exist.", if is_default { "default" } else { "rule" }),
+                )
+            })?;
+        // Extract the expression after `AS` in `CREATE DEFAULT/RULE <name> AS <expr>`.
+        let expr_sql = extract_as_expr(&module.definition).ok_or_else(|| {
+            SqlError::internal(format!("Malformed {} definition for '{def_name}'.", if is_default { "DEFAULT" } else { "RULE" }))
+        })?;
+        let obj_parts: Vec<String> = obj_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
+        let (tbl_schema, tbl_name, col_name) = match obj_parts.as_slice() {
+            [t, c] => (
+                self.default_schema_of_user()
+                    .ok()
+                    .flatten()
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| "dbo".to_string()),
+                t.clone(),
+                c.clone(),
+            ),
+            [s, t, c] => (s.clone(), t.clone(), c.clone()),
+            _ => {
+                return Err(SqlError::new(
+                    15009,
+                    16,
+                    1,
+                    format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+                ));
+            }
+        };
+        let meta = self.find_table_cached(&tbl_schema, &tbl_name)?.ok_or_else(|| {
+            SqlError::new(
+                15009,
+                16,
+                1,
+                format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+            )
+        })?;
+        if !meta.columns.iter().any(|c| c.name.same_name(&col_name)) {
+            return Err(SqlError::new(
+                15148,
+                16,
+                1,
+                format!("The data type or table column '{obj_raw}' does not exist or you do not have permission."),
+            ));
+        }
+        let cname = if is_default {
+            format!("__pql_df_bind_{}", col_name.to_ascii_lowercase())
+        } else {
+            format!("__pql_rl_bind_{}", col_name.to_ascii_lowercase())
+        };
+        // Drop any previous bound default/rule on the same column first.
+        let _ = self.run_sp_unbind_default_or_rule(obj_raw, is_default, &mut Vec::new());
+        let ddl = if is_default {
+            format!(
+                "ALTER TABLE [{}].[{}] ADD CONSTRAINT [{}] DEFAULT ({}) FOR [{}]",
+                meta.schema_name, meta.table_name, cname, expr_sql, col_name
+            )
+        } else {
+            let cond = substitute_rule_var(expr_sql, &col_name);
+            format!(
+                "ALTER TABLE [{}].[{}] WITH NOCHECK ADD CONSTRAINT [{}] CHECK ({})",
+                meta.schema_name, meta.table_name, cname, cond
+            )
+        };
+        let parsed = self.parse_cached(&ddl)?;
+        for batch in parsed.batches.iter() {
+            for stmt in &batch.statements {
+                self.exec_stmt_inner(stmt, &mut Vec::new())?;
+            }
+        }
+        self.invalidate_db_schema();
+        outputs.push(ExecOutput::Done);
+        Ok(())
+    }
+
+    fn run_sp_unbind_default_or_rule(
+        &mut self,
+        obj_raw: &str,
+        is_default: bool,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let strip = |s: &str| s.trim().trim_matches(['[', ']', '"']).to_string();
+        let obj_parts: Vec<String> = obj_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
+        let (tbl_schema, tbl_name, col_name) = match obj_parts.as_slice() {
+            [t, c] => (
+                self.default_schema_of_user()
+                    .ok()
+                    .flatten()
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| "dbo".to_string()),
+                t.clone(),
+                c.clone(),
+            ),
+            [s, t, c] => (s.clone(), t.clone(), c.clone()),
+            _ => {
+                return Err(SqlError::new(
+                    15009,
+                    16,
+                    1,
+                    format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+                ));
+            }
+        };
+        let meta = self.find_table_cached(&tbl_schema, &tbl_name)?.ok_or_else(|| {
+            SqlError::new(
+                15009,
+                16,
+                1,
+                format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+            )
+        })?;
+        let cname = if is_default {
+            format!("__pql_df_bind_{}", col_name.to_ascii_lowercase())
+        } else {
+            format!("__pql_rl_bind_{}", col_name.to_ascii_lowercase())
+        };
+        let ddl = format!(
+            "ALTER TABLE [{}].[{}] DROP CONSTRAINT IF EXISTS [{}]",
+            meta.schema_name, meta.table_name, cname
+        );
+        let parsed = self.parse_cached(&ddl)?;
+        for batch in parsed.batches.iter() {
+            for stmt in &batch.statements {
+                self.exec_stmt_inner(stmt, &mut Vec::new())?;
+            }
+        }
+        self.invalidate_db_schema();
+        outputs.push(ExecOutput::Done);
+        Ok(())
+    }
+
     /// The columns of a text with one query, without rows. This also finds the
     /// errors of its names.
     fn describe_prepared(&mut self, pdef: &str, sql: &str, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
@@ -1973,12 +2174,67 @@ fn reads_database(name: &str) -> bool {
     matches!(name, "sp_executesql" | "sp_columns" | "sp_columns_100" | "sp_tables" | "sp_pkeys" | "sp_fkeys" | "sp_statistics"
         | "sp_statistics_100" | "sp_special_columns" | "sp_stored_procedures" | "sp_sproc_columns" | "sp_spaceused" | "sp_rename"
         | "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" | "sp_refreshview" | "sp_refreshsqlmodule"
+        | "sp_bindefault" | "sp_unbindefault" | "sp_bindrule" | "sp_unbindrule"
         | "sp_helpuser" | "sp_helprole" | "sp_helprolemember" | "sp_addrolemember" | "sp_droprolemember" | "sp_depends")
         || crate::sys_procs::scripts::definition(&name.to_ascii_uppercase(), 1).is_some()
 }
 
 fn unknown_type(name: &str) -> SqlError {
     SqlError::new(15036, 16, 1, format!("The data type '{name}' does not exist or you do not have permission."))
+}
+
+/// Extracts the expression text following the top-level `AS` keyword in a
+/// `CREATE DEFAULT` or `CREATE RULE` definition.
+fn extract_as_expr(def: &str) -> Option<&str> {
+    let bytes = def.as_bytes();
+    let mut in_sq = false;
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        if bytes[i] == b'\'' {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if !in_sq
+            && (bytes[i] == b'a' || bytes[i] == b'A')
+            && (bytes[i + 1] == b's' || bytes[i + 1] == b'S')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && (i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphanumeric() && bytes[i + 2] != b'_')
+        {
+            return Some(def[i + 2..].trim());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replaces `@var` placeholders outside string literals in a `CREATE RULE`
+/// predicate with `[col_name]` so it can be enforced as a table `CHECK`.
+fn substitute_rule_var(expr_sql: &str, col_name: &str) -> String {
+    let mut out = String::with_capacity(expr_sql.len() + 16);
+    let chars: Vec<char> = expr_sql.chars().collect();
+    let mut in_sq = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            in_sq = !in_sq;
+            out.push(ch);
+            i += 1;
+        } else if !in_sq && ch == '@' && i + 1 < chars.len() && (chars[i + 1].is_alphabetic() || chars[i + 1] == '_') {
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push('[');
+            out.push_str(col_name);
+            out.push(']');
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The type of a constant in the arguments of EXEC.

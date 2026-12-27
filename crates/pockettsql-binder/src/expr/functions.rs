@@ -2515,7 +2515,8 @@ fn lower_builtin_call(
                 BoundExpr {
                     sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
                         SELECT CASE WHEN a2 IS NULL OR NOT tsql_valid_permission(a2) OR (a1 IS NULL) <> (a0 IS NULL)
-                        THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
+                        THEN NULL WHEN a1 IS NULL OR UPPER(RTRIM(a1)) = 'SERVER' THEN tsql_has_server_perm(a2)
+                        WHEN UPPER(RTRIM(a1)) <> 'OBJECT' THEN 1
                         WHEN tsql_parsename(a0, 1) IS NULL THEN NULL
                         WHEN substr(tsql_parsename(a0, 1), 1, 1) = '#' THEN tsql_temp_object_id(tsql_parsename(a0, 1)) IS NOT NULL
                         WHEN {found} IS NULL THEN 0 {sub_check} ELSE 1 END FROM __perms)"),
@@ -2547,7 +2548,10 @@ fn lower_builtin_call(
                 };
                 BoundExpr {
                     sql: format!(
-                        "(CASE WHEN ({perm_expr}) IS NULL OR NOT tsql_valid_permission({perm_expr}) THEN NULL {sub_null} WHEN EXISTS( \
+                        "(CASE WHEN ({perm_expr}) IS NULL OR NOT tsql_valid_permission({perm_expr}) THEN NULL {sub_null} \
+                         WHEN ({sec_expr}) IS NULL AND (({cls_expr}) IS NULL OR UPPER(RTRIM(({cls_expr}))) = 'SERVER') \
+                              AND tsql_has_server_perm({perm_expr}) = 1 THEN 1 \
+                         WHEN EXISTS( \
                            SELECT 1 FROM __sys_permissions p \
                            JOIN __sys_principals u ON (u.principal_id = p.grantee_principal_id OR u.principal_id IN (SELECT rm.member_principal_id FROM __sys_role_members rm WHERE rm.role_principal_id = p.grantee_principal_id)) \
                            WHERE u.name = ?{cur_idx} COLLATE SQL_Latin1_General_CP1_CI_AS \

@@ -84,6 +84,8 @@ SELECT
         WHEN 'IF' THEN 'IF'
         WHEN 'TF' THEN 'TF'
         WHEN 'TR' THEN 'TR'
+        WHEN 'D' THEN 'D '
+        WHEN 'R' THEN 'R '
         ELSE 'FN'
     END COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     CASE m.object_type
@@ -92,6 +94,8 @@ SELECT
         WHEN 'IF' THEN 'SQL_INLINE_TABLE_VALUED_FUNCTION'
         WHEN 'TF' THEN 'SQL_TABLE_VALUED_FUNCTION'
         WHEN 'TR' THEN 'SQL_TRIGGER'
+        WHEN 'D' THEN 'DEFAULT_CONSTRAINT'
+        WHEN 'R' THEN 'RULE'
         ELSE 'SQL_SCALAR_FUNCTION'
     END AS type_desc,
     m.create_date AS create_date,
@@ -2063,8 +2067,13 @@ FROM __sys_role_members;
 DROP VIEW IF EXISTS __view_sys_server_permissions;
 CREATE VIEW __view_sys_server_permissions AS
 SELECT 100 AS class, 'SERVER' AS class_desc, 0 AS major_id, 0 AS minor_id,
-       1 AS grantee_principal_id, 1 AS grantor_principal_id,
-       'COSQ' AS type, 'CONNECT SQL' AS permission_name, 'G' AS state, 'GRANT' AS state_desc;
+       CAST(json_extract(j.value, '$.grantee_principal_id') AS INTEGER) AS grantee_principal_id,
+       1 AS grantor_principal_id,
+       CAST(json_extract(j.value, '$.type') AS TEXT) AS type,
+       CAST(json_extract(j.value, '$.permission_name') AS TEXT) AS permission_name,
+       CAST(json_extract(j.value, '$.state') AS TEXT) AS state,
+       CAST(json_extract(j.value, '$.state_desc') AS TEXT) AS state_desc
+FROM json_each(tsql_server_permissions_json()) j;
 
 DROP VIEW IF EXISTS __view_sys_server_role_members;
 CREATE VIEW __view_sys_server_role_members AS

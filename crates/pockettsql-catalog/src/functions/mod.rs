@@ -153,6 +153,32 @@ pub struct ServerPrincipalsSnapshot {
     pub roles: Vec<String>,
     pub memberships: Vec<(String, String)>,
     pub logins: Vec<(i32, String, Vec<u8>)>,
+    /// Server-level permissions: `(grantee_lower, permission_upper, 'G' | 'D')`.
+    pub server_permissions: Vec<(String, String, char)>,
+}
+
+impl ServerPrincipalsSnapshot {
+    /// Whether `login_lower` holds `perm_upper` at the server scope (directly, via
+    /// a server role, or via `CONTROL SERVER`), honoring explicit `DENY` (`'D'`).
+    pub fn has_server_permission(&self, login_lower: &str, perm_upper: &str) -> bool {
+        let mut grantees = vec![login_lower, "public"];
+        for (role, member) in &self.memberships {
+            if member == login_lower {
+                grantees.push(role.as_str());
+            }
+        }
+        let matches_perm = |p: &str| p == perm_upper || p == "CONTROL SERVER";
+        if self
+            .server_permissions
+            .iter()
+            .any(|(g, p, st)| *st == 'D' && grantees.contains(&g.as_str()) && matches_perm(p))
+        {
+            return false;
+        }
+        self.server_permissions
+            .iter()
+            .any(|(g, p, st)| *st == 'G' && grantees.contains(&g.as_str()) && matches_perm(p))
+    }
 }
 
 impl Default for ServerPrincipalsSnapshot {
@@ -171,6 +197,7 @@ impl Default for ServerPrincipalsSnapshot {
             ],
             memberships: vec![("sysadmin".into(), "sa".into())],
             logins: vec![(1, "sa".into(), vec![0x01])],
+            server_permissions: Vec::new(),
         }
     }
 }

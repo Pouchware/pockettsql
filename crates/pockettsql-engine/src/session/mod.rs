@@ -493,6 +493,66 @@ impl std::ops::DerefMut for SessionConn {
     }
 }
 
+fn check_database_user_access(
+    instance: &Instance,
+    canonical_db: &str,
+    session_id: u64,
+    login_name: &str,
+    is_sysadmin_login: bool,
+) -> Result<(), SqlError> {
+    if session_id == 0
+        || ["master", "tempdb", "model", "msdb"]
+            .iter()
+            .any(|sys| canonical_db.eq_ignore_ascii_case(sys))
+    {
+        return Ok(());
+    }
+    match instance.database_options.get(canonical_db, "user_access").as_deref() {
+        Some("1") => {
+            if instance
+                .activity
+                .other_session_in_database(canonical_db, session_id)
+                .is_some()
+            {
+                return Err(SqlError::new(
+                    924,
+                    14,
+                    1,
+                    format!(
+                        "Database '{canonical_db}' is already open and can only have one user at a time."
+                    ),
+                ));
+            }
+        }
+        Some("2") => {
+            let login_lower = login_name.to_ascii_lowercase();
+            let allowed = is_sysadmin_login
+                || login_lower == "sa"
+                || login_lower == "dbo"
+                || instance
+                    .shared_principals()
+                    .read()
+                    .memberships
+                    .iter()
+                    .any(|(role, member)| {
+                        member == &login_lower && (role == "sysadmin" || role == "dbcreator")
+                    });
+            if !allowed {
+                return Err(SqlError::new(
+                    916,
+                    14,
+                    1,
+                    format!(
+                        "The server principal \"{login_name}\" is not able to access the database \"{canonical_db}\" under the current security context."
+                    ),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Shared placeholder runtime parked inside detached `SHARD_CONN_POOL`
 /// connections so a pooled connection never keeps a disconnected session's
 /// `SessionRuntimeInfo` alive or leaks state across sessions.
@@ -1353,6 +1413,15 @@ impl Session {
         let catalog_cache = instance.db_catalog_cache(&current_db_cached);
         let query_store = instance.query_store_handle(&current_db_cached);
         let initial_db_arc = Arc::clone(&current_db_cached);
+        if !bypass_restoring {
+            check_database_user_access(
+                &instance,
+                &current_db_cached,
+                session_id,
+                login_trimmed,
+                is_sysadmin_login,
+            )?;
+        }
         let activity = instance.activity.register(session_id, &runtime);
         let sess = Self {
             session_id,
@@ -1631,6 +1700,17 @@ impl Session {
             &self.conn,
             &self.instance.server_principal_rows(),
         );
+    }
+
+    /// Enforce `SINGLE_USER` (Msg 924) and `RESTRICTED_USER` (Msg 916) access rules.
+    pub(crate) fn check_user_access_for_db(&self, canonical_db: &str) -> Result<(), SqlError> {
+        check_database_user_access(
+            &self.instance,
+            canonical_db,
+            self.session_id,
+            &self.runtime.read().login_name,
+            self.is_sysadmin_login,
+        )
     }
 
     pub(crate) fn is_current_principal_sysadmin(&self) -> bool {

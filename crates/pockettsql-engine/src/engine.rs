@@ -1136,6 +1136,10 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropType { .. }
             | Stmt::CreateSynonym { .. }
             | Stmt::DropSynonym { .. }
+            | Stmt::CreateDefault { .. }
+            | Stmt::DropDefault { .. }
+            | Stmt::CreateRule { .. }
+            | Stmt::DropRule { .. }
             | Stmt::CreateUser { .. }
             | Stmt::DropUser { .. }
             | Stmt::CreateApplicationRole { .. }

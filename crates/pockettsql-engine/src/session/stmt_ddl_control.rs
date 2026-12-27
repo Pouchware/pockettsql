@@ -836,9 +836,7 @@ impl Session {
             Stmt::CreateDefault { name, definition } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let obj = name.table_name();
-                if pockettsql_catalog::find_module(&self.conn, schema, obj, None)?.is_some()
-                    || self.find_table_cached(schema, obj)?.is_some()
-                {
+                if self.object_kind(name)?.is_some() {
                     return Err(SqlError::object_already_exists(obj));
                 }
                 let _ = upsert_module(&self.conn, schema, obj, "D", definition, false)?;
@@ -848,6 +846,17 @@ impl Session {
             }
             Stmt::DropDefault { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
+                if let Some(m) = pockettsql_catalog::find_module(&self.conn, schema, name.table_name(), Some("D"))? {
+                    if self.is_module_bound(m.object_id, "D")? {
+                        return Err(SqlError::new(
+                            3716,
+                            16,
+                            1,
+                            format!("The default '{}' cannot be dropped because it is bound to one or more column.", name.display()),
+                        ));
+                    }
+                    self.clear_module_bindings(m.object_id)?;
+                }
                 drop_module(&self.conn, schema, name.table_name(), "D", *if_exists)?;
                 self.invalidate_db_schema();
                 outputs.push(ExecOutput::Done);
@@ -856,9 +865,7 @@ impl Session {
             Stmt::CreateRule { name, definition } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let obj = name.table_name();
-                if pockettsql_catalog::find_module(&self.conn, schema, obj, None)?.is_some()
-                    || self.find_table_cached(schema, obj)?.is_some()
-                {
+                if self.object_kind(name)?.is_some() {
                     return Err(SqlError::object_already_exists(obj));
                 }
                 let _ = upsert_module(&self.conn, schema, obj, "R", definition, false)?;
@@ -868,6 +875,17 @@ impl Session {
             }
             Stmt::DropRule { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
+                if let Some(m) = pockettsql_catalog::find_module(&self.conn, schema, name.table_name(), Some("R"))? {
+                    if self.is_module_bound(m.object_id, "R")? {
+                        return Err(SqlError::new(
+                            3716,
+                            16,
+                            1,
+                            format!("The rule '{}' cannot be dropped because it is bound to one or more column.", name.display()),
+                        ));
+                    }
+                    self.clear_module_bindings(m.object_id)?;
+                }
                 drop_module(&self.conn, schema, name.table_name(), "R", *if_exists)?;
                 self.invalidate_db_schema();
                 outputs.push(ExecOutput::Done);

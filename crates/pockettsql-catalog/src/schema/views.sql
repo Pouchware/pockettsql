@@ -241,8 +241,29 @@ SELECT
     0 AS is_dts_replicated,
     0 AS is_xml_document,
     0 AS xml_collection_id,
-    CASE WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL THEN (1000000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
-    0 AS rule_object_id,
+    CASE
+        WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL AND COALESCE(c.default_constraint_name, '') LIKE '__pql_df_bind_%'
+            THEN CAST(substr(
+                substr(c.default_constraint_name, 15 + instr(substr(c.default_constraint_name, 15), '_')),
+                1,
+                instr(substr(c.default_constraint_name, 15 + instr(substr(c.default_constraint_name, 15), '_')), '_') - 1
+            ) AS INTEGER)
+        WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL
+            THEN (1000000000 + c.object_id * 1000 + c.column_id)
+        ELSE 0
+    END AS default_object_id,
+    COALESCE((
+        SELECT CAST(substr(
+            substr(cc.name, 15 + instr(substr(cc.name, 15), '_')),
+            1,
+            instr(substr(cc.name, 15 + instr(substr(cc.name, 15), '_')), '_') - 1
+        ) AS INTEGER)
+        FROM __sys_check_constraints cc
+        WHERE cc.parent_object_id = c.object_id
+          AND cc.parent_column_id = c.column_id
+          AND cc.name LIKE '__pql_rl_bind_%'
+        LIMIT 1
+    ), 0) AS rule_object_id,
     c.is_sparse AS is_sparse,
     0 AS is_column_set,
     c.generated_always_type AS generated_always_type,
@@ -680,7 +701,10 @@ SELECT
     (c.default_constraint_name IS NULL OR EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=c.default_constraint_name AND g.parent_object_id=c.object_id)) AS is_system_named
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
-WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL AND tsql_can_see_object(c.object_id) = 1;
+WHERE c.is_computed = 0
+  AND c.default_expr IS NOT NULL
+  AND COALESCE(c.default_constraint_name, '') NOT LIKE '__pql_df_bind_%'
+  AND tsql_can_see_object(c.object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_procedures;
 CREATE VIEW __view_sys_procedures AS
@@ -1301,7 +1325,7 @@ SELECT
     EXISTS(SELECT 1 FROM __sys_generated_names g WHERE g.name=cc.name AND g.parent_object_id=cc.parent_object_id) AS is_system_named
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id
-WHERE tsql_can_see_object(cc.parent_object_id) = 1;
+WHERE cc.name NOT LIKE '__pql_rl_bind_%' AND tsql_can_see_object(cc.parent_object_id) = 1;
 
 DROP VIEW IF EXISTS __view_sys_partition_functions;
 CREATE VIEW __view_sys_partition_functions AS
@@ -2114,7 +2138,8 @@ FROM tsql_system_objects o WHERE o.in_database = 0;
 
 DROP VIEW IF EXISTS __view_sys_shown_objects;
 CREATE VIEW __view_sys_shown_objects AS
-SELECT * FROM __view_sys_objects WHERE tsql_can_see_object(object_id) = 1
+SELECT * FROM __view_sys_objects
+WHERE name NOT LIKE '__pql_df_bind_%' AND name NOT LIKE '__pql_rl_bind_%' AND tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
        o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
@@ -2129,7 +2154,8 @@ FROM tsql_system_objects o WHERE o.in_database = 1 AND tsql_can_see_object(o.obj
 
 DROP VIEW IF EXISTS __view_sys_all_objects;
 CREATE VIEW __view_sys_all_objects AS
-SELECT * FROM __view_sys_objects WHERE tsql_can_see_object(object_id) = 1
+SELECT * FROM __view_sys_objects
+WHERE name NOT LIKE '__pql_df_bind_%' AND name NOT LIKE '__pql_rl_bind_%' AND tsql_can_see_object(object_id) = 1
 UNION ALL
 SELECT o.name AS name, o.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id, o.schema_id AS schema_id,
        o.parent_object_id AS parent_object_id, (substr(o.type || ' ', 1, 2) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,

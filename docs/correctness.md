@@ -6288,7 +6288,8 @@ writes to a read-only database. All 1,065 recorded answers in
 - `SINGLE_USER` rejects additional sessions opening or switching into the database
   with error 924, and `RESTRICTED_USER` rejects non-admin logins with error 916.
 - `SELECT` in a snapshot transaction of a database without this option gives
-  3952. The server sends the names of the columns before the error.
+  3952 (matching the recorded answers; on the wire, SQL Server also sends column
+  metadata before the error).
 
 ## Extended properties
 
@@ -6363,9 +6364,12 @@ Measured against SQL Server 2022 and recorded as regression suites:
   duplicate `EXECUTE AS` raises 102, and unauthorized DDL raises SQL Server 2022 error numbers/states
   (262/18 for procedure/view/function/default/rule, 262/1 for table/type/synonym, 2104 for triggers,
   15247 for sequences and schemas plus 2759 for schemas, 15151 for `DROP SCHEMA`, 1088/12 for statistics).
-  `CREATE DEFAULT` and `CREATE RULE` check permissions first, persist in
-  `__sys_modules` (`type` `'D'`/`'R'`), and support `DROP DEFAULT`/`DROP RULE`
-  plus `sp_bindefault`/`sp_unbindefault` and `sp_bindrule`/`sp_unbindrule`.
+  `CREATE DEFAULT` and `CREATE RULE` are batch-only (error 111), check
+  permissions first, persist in `__sys_modules` (`type` `'D'`/`'R'`), enforce
+  error 3716 when dropping a bound default or rule, expose bound module IDs on
+  `sys.columns`, and support column binding/unbinding via
+  `sp_bindefault`/`sp_unbindefault` and `sp_bindrule`/`sp_unbindrule` (alias
+  UDDT binding is not yet supported).
 - **Metadata visibility** (`metadata_visibility.jsonl`, 1,232 batches across 22 permission states, 1,191 exact
   matches): restricted principals only see objects, child objects (constraints/triggers via parent), user
   types, and database principals they own or hold non-denied permissions on; `sys.sql_modules.definition`,

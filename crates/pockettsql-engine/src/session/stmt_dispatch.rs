@@ -1035,11 +1035,17 @@ impl Session {
             | Stmt::CreateIndex(pockettsql_parser::ast::CreateIndexStmt { table: name, .. })
             | Stmt::TruncateTable { name, .. }
             | Stmt::AlterIndex { table: name, .. }
-            | Stmt::DropIndex { table: Some(name), .. } => {
+            | Stmt::DropIndex { table: Some(name), .. }
+            | Stmt::CreateStatistics { table: name, .. } => {
                 name.parts.len() == 1
                     && name.table_name().starts_with('#')
                     && !name.table_name().starts_with("##")
             }
+            Stmt::DropStatistics { targets } => !targets.is_empty() && targets.iter().all(|(name, _)| {
+                name.parts.len() == 1
+                    && name.table_name().starts_with('#')
+                    && !name.table_name().starts_with("##")
+            }),
             Stmt::DropTables { names, .. } => names.iter().all(|name| {
                 name.parts.len() == 1
                     && name.table_name().starts_with('#')
@@ -1125,7 +1131,8 @@ impl Session {
             Stmt::AlterTable(table) => is_temp_or_var_obj(&table.name),
             Stmt::CreateIndex(index) => is_temp_or_var_obj(&index.table),
             Stmt::DropIndex { table: Some(name), .. } | Stmt::AlterIndex { table: name, .. } | Stmt::TruncateTable { name, .. }
-            | Stmt::DropTable { name, .. } | Stmt::DropProcedure { name, .. } => is_temp_or_var_obj(name),
+            | Stmt::DropTable { name, .. } | Stmt::DropProcedure { name, .. } | Stmt::CreateStatistics { table: name, .. } => is_temp_or_var_obj(name),
+            Stmt::DropStatistics { targets } => !targets.is_empty() && targets.iter().all(|(name, _)| is_temp_or_var_obj(name)),
             Stmt::CreateProcedure(procedure) => is_temp_or_var_obj(&procedure.name),
             _ => into.is_some_and(is_temp_or_var_obj),
         };
@@ -1149,7 +1156,9 @@ impl Session {
                 | Stmt::TruncateTable { name, .. }
                 | Stmt::DropView { name, .. }
                 | Stmt::DropProcedure { name, .. }
-                | Stmt::DropFunction { name, .. } => Some(name),
+                | Stmt::DropFunction { name, .. }
+                | Stmt::DropDefault { name, .. }
+                | Stmt::DropRule { name, .. } => Some(name),
                 Stmt::DropTables { names, .. } => names.first(),
                 Stmt::CreateIndex(i) => Some(&i.table),
                 Stmt::AlterIndex { table, .. } | Stmt::CreateStatistics { table, .. } => Some(table),

@@ -58,8 +58,15 @@ fn write_of(stmt: &Stmt) -> Option<Write<'_>> {
         Stmt::CreateProcedure(create) => Write::Change(Some(&create.name)),
         Stmt::CreateDatabase { .. } | Stmt::DropDatabase { .. } | Stmt::AlterDatabase { .. } | Stmt::CreateLogin { .. }
         | Stmt::AlterLogin { .. } | Stmt::DropLogin { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. } => return None,
+        Stmt::CreateStatistics { table: name, .. } => Write::Change(Some(name)),
+        Stmt::DropStatistics { targets } => {
+            if !targets.is_empty() && targets.iter().all(|(name, _)| is_temp_or_var_obj(name)) {
+                return None;
+            }
+            Write::Change(targets.first().map(|(name, _)| name))
+        }
         Stmt::PermissionStmt { .. } | Stmt::DropUser { .. } | Stmt::DropRole { .. } | Stmt::AlterRole { .. }
-        | Stmt::CreateStatistics { .. } | Stmt::UpdateStatistics { .. } | Stmt::DropStatistics { .. }
+        | Stmt::UpdateStatistics { .. }
         | Stmt::DbccCheckIdent { .. } | Stmt::BulkInsert { .. } => Write::Change(None),
         _ if stmt_is_ddl_like(stmt) => Write::Change(None),
         _ => return None,

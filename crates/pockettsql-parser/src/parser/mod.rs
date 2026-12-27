@@ -41,6 +41,17 @@ pub fn parse_parameter_list(input: &str) -> Result<Vec<ProcParam>, SqlError> {
     Ok(declarations)
 }
 
+/// Parse a standalone T-SQL expression (e.g., a DEFAULT or RULE body) with no trailing tokens.
+pub fn parse_expr_str(input: &str) -> Result<Expr, SqlError> {
+    let mut parser = Parser::new(input, tokenize(input)?);
+    let expr = parser.parse_expr()?;
+    parser.skip_semicolons();
+    if !parser.is_eof() {
+        return Err(parser.unexpected());
+    }
+    Ok(expr)
+}
+
 pub fn parse_batches(input: &str) -> Result<Vec<Batch>, SqlError> {
     parse_batches_with_options(input, true)
 }
@@ -524,6 +535,8 @@ impl<'a> Parser<'a> {
             true if is("FUNCTION") => "CREATE FUNCTION",
             true if is("TRIGGER") => "CREATE TRIGGER",
             true if is("SCHEMA") => "CREATE SCHEMA",
+            true if offset == 1 && is("DEFAULT") => "CREATE DEFAULT",
+            true if offset == 1 && is("RULE") => "CREATE RULE",
             false if is("VIEW") => "ALTER VIEW",
             false if is("FUNCTION") => "ALTER FUNCTION",
             false if is("TRIGGER") => "ALTER TRIGGER",
@@ -547,7 +560,14 @@ impl<'a> Parser<'a> {
                 let res = self.parse_stmt_kind();
                 self.ignored_databases = saved_ignored;
                 let stmt = res?;
-                if matches!(stmt, Stmt::CreateView(_) | Stmt::CreateFunction(_) | Stmt::CreateSchema { .. }) {
+                if matches!(
+                    stmt,
+                    Stmt::CreateView(_)
+                        | Stmt::CreateFunction(_)
+                        | Stmt::CreateSchema { .. }
+                        | Stmt::CreateDefault { .. }
+                        | Stmt::CreateRule { .. }
+                ) {
                     self.skip_semicolons();
                     if !self.is_eof() && !self.check_kw("GO") {
                         return Err(self.unexpected());

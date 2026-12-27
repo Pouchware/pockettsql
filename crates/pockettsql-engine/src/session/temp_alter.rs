@@ -15,8 +15,6 @@ pub(super) struct TempDefinition {
     pub constraints: Vec<TableConstraint>,
     /// Every index ever created. Only those that still exist are used.
     pub indexes: Vec<CreateIndexStmt>,
-    /// Names of statistics made by CREATE STATISTICS.
-    pub statistics: Vec<String>,
     /// Constraints that NOCHECK or DISABLE took out of storage.
     pub disabled: Vec<TableConstraint>,
     pub disabled_indexes: Vec<CreateIndexStmt>,
@@ -468,14 +466,72 @@ impl Session {
     /// The keys and indexes that ALTER INDEX and CREATE STATISTICS can name.
     fn temp_index_names(&self, table: &TableMeta) -> Result<Vec<String>, SqlError> {
         let Some(definition) = self.cold().temp_definitions.get(&table.physical_name) else { return Ok(Vec::new()) };
-        let columns = definition.columns.iter().flat_map(|c| [&c.pk_constraint_name, &c.uq_constraint_name]).flatten();
-        let keys = definition.constraints.iter().chain(&definition.disabled).filter_map(|c| match c {
-            TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_ref(),
-            _ => None,
-        });
+        let mut names = Vec::new();
+        for c in &definition.columns {
+            if c.is_primary_key {
+                names.push(self.temp_key(table, c.pk_constraint_name.as_ref(), true, vec![c.name.clone()]).name);
+            }
+            if c.is_unique {
+                names.push(self.temp_key(table, c.uq_constraint_name.as_ref(), false, vec![c.name.clone()]).name);
+            }
+        }
+        for c in definition.constraints.iter().chain(&definition.disabled) {
+            match c {
+                TableConstraint::PrimaryKey { name, columns, .. } => {
+                    names.push(self.temp_key(table, name.as_ref(), true, columns.clone()).name);
+                }
+                TableConstraint::Unique { name, columns, .. } => {
+                    names.push(self.temp_key(table, name.as_ref(), false, columns.clone()).name);
+                }
+                _ => {}
+            }
+        }
         let indexes = self.live_temp_indexes(table, &definition.indexes)?;
-        Ok(columns.chain(keys).cloned().chain(indexes.into_iter().map(|i| i.name))
-            .chain(definition.disabled_indexes.iter().map(|i| i.name.clone())).collect())
+        names.extend(indexes.into_iter().map(|i| i.name));
+        names.extend(definition.disabled_indexes.iter().map(|i| i.name.clone()));
+        Ok(names)
+    }
+
+    fn ensure_temp_index_opts_table(&self) -> Result<(), SqlError> {
+        self.conn
+            .execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS __pql_temp_index_opts (
+                    physical TEXT NOT NULL,
+                    index_name TEXT NOT NULL COLLATE NOCASE,
+                    ignore_dup_key INTEGER NOT NULL,
+                    PRIMARY KEY (physical, index_name)
+                )",
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
+    fn temp_index_ignore_overrides(&self, physical: &str) -> Result<HashMap<String, bool>, SqlError> {
+        let has_tbl: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='__pql_temp_index_opts')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if !has_tbl {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT index_name, ignore_dup_key FROM temp.__pql_temp_index_opts WHERE physical = ?1")
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut out = HashMap::new();
+        let rows = stmt
+            .query_map(params![physical], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })
+            .map_err(|e| self.map_sqlite_err(e))?;
+        for row in rows {
+            let (name, val) = row.map_err(|e| self.map_sqlite_err(e))?;
+            out.insert(name.to_ascii_lowercase(), val);
+        }
+        Ok(out)
     }
 
     /// SQLite keeps its indexes in order, so that only a disabled one is built again.
@@ -505,8 +561,22 @@ impl Session {
                 }
             }
             for c in &edit.definition.columns {
-                for nm in [&c.pk_constraint_name, &c.uq_constraint_name].into_iter().flatten() {
-                    if chosen(Some(nm)) {
+                if c.is_primary_key {
+                    let nm = self.temp_key(table, c.pk_constraint_name.as_ref(), true, vec![c.name.clone()]).name;
+                    if chosen(Some(&nm)) {
+                        return Err(SqlError::new(
+                            1979,
+                            16,
+                            1,
+                            format!(
+                                "Cannot use index option ignore_dup_key to alter index '{nm}' as it enforces a primary or unique constraint."
+                            ),
+                        ));
+                    }
+                }
+                if c.is_unique {
+                    let nm = self.temp_key(table, c.uq_constraint_name.as_ref(), false, vec![c.name.clone()]).name;
+                    if chosen(Some(&nm)) {
                         return Err(SqlError::new(
                             1979,
                             16,
@@ -519,13 +589,13 @@ impl Session {
                 }
             }
             for c in &edit.definition.constraints {
-                let cname = match c {
-                    TableConstraint::PrimaryKey { name, .. } | TableConstraint::Unique { name, .. } => name.as_deref(),
-                    _ => None,
+                let (name, primary, cols) = match c {
+                    TableConstraint::PrimaryKey { name, columns, .. } => (name.as_ref(), true, columns),
+                    TableConstraint::Unique { name, columns, .. } => (name.as_ref(), false, columns),
+                    _ => continue,
                 };
-                if let Some(cname) = cname
-                    && chosen(Some(cname))
-                {
+                let cname = self.temp_key(table, name, primary, cols.clone()).name;
+                if chosen(Some(&cname)) {
                     return Err(SqlError::new(
                         1979,
                         16,
@@ -536,8 +606,8 @@ impl Session {
                     ));
                 }
             }
-            let mut changed = false;
-            for idx in &mut edit.definition.indexes {
+            let mut updated = Vec::new();
+            for idx in &edit.definition.indexes {
                 if chosen(Some(&idx.name)) {
                     if ignore && !idx.unique {
                         return Err(SqlError::new(
@@ -551,14 +621,19 @@ impl Session {
                         ));
                     }
                     if idx.ignore_dup_key != ignore {
-                        idx.ignore_dup_key = ignore;
-                        changed = true;
+                        updated.push(idx.name.clone());
                     }
                 }
             }
-            if changed {
-                if let Some(stored) = self.cold_mut().temp_definitions.get_mut(&table.physical_name) {
-                    stored.indexes.clone_from(&edit.definition.indexes);
+            if !updated.is_empty() {
+                self.ensure_temp_index_opts_table()?;
+                for idx_name in &updated {
+                    self.conn
+                        .execute(
+                            "INSERT OR REPLACE INTO temp.__pql_temp_index_opts (physical, index_name, ignore_dup_key) VALUES (?1, ?2, ?3)",
+                            params![table.physical_name, idx_name, i64::from(ignore)],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
                 }
                 self.refresh_temp_ignored_keys(table)?;
             }
@@ -583,7 +658,7 @@ impl Session {
         })
     }
 
-    fn ensure_temp_stats_table(&self) -> Result<(), SqlError> {
+    pub(super) fn ensure_temp_stats_table(&self) -> Result<(), SqlError> {
         self.conn
             .execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS __pql_temp_stats (
@@ -957,11 +1032,26 @@ impl Session {
             return Ok(());
         };
         let indexes = self.live_temp_indexes(table, &definition.indexes)?;
+        // Prune any transactional ignore_dup_key overrides for indexes that were dropped.
+        let overrides = self.temp_index_ignore_overrides(&table.physical_name)?;
+        if !overrides.is_empty() {
+            for idx_name in overrides.keys() {
+                if !indexes.iter().any(|i| same(&i.name, idx_name)) {
+                    self.conn
+                        .execute(
+                            "DELETE FROM temp.__pql_temp_index_opts WHERE physical = ?1 AND index_name = ?2 COLLATE NOCASE",
+                            params![table.physical_name, idx_name],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+            }
+        }
         let keys = pockettsql_binder::ddl::declared_ignored_keys(&definition.columns, &definition.constraints, &indexes);
         pockettsql_binder::ddl::install_ignored_keys(&self.conn, table, &keys)
     }
 
     fn live_temp_indexes(&self, table: &TableMeta, indexes: &[CreateIndexStmt]) -> Result<Vec<CreateIndexStmt>, SqlError> {
+        let overrides = self.temp_index_ignore_overrides(&table.physical_name)?;
         let mut live: Vec<CreateIndexStmt> = Vec::new();
         for index in indexes.iter().rev() {
             let physical = format!("{}__{}", table.physical_name, index.name.to_ascii_lowercase());
@@ -969,7 +1059,11 @@ impl Session {
                 "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='index' AND name=?1)", [physical], |r| r.get(0),
             ).map_err(|e| self.map_sqlite_err(e))?;
             if (exists || index.kind != IndexKind::Rows) && !live.iter().any(|i| same(&i.name, &index.name)) {
-                live.push(index.clone());
+                let mut effective = index.clone();
+                if let Some(&ov) = overrides.get(&effective.name.to_ascii_lowercase()) {
+                    effective.ignore_dup_key = ov;
+                }
+                live.push(effective);
             }
         }
         live.reverse();
@@ -985,25 +1079,26 @@ impl Session {
         }
         if let Some(stored) = self.cold_mut().temp_definitions.get_mut(&new.physical_name) {
             stored.indexes.clone_from(&definition.indexes);
-            stored.statistics.clone_from(&definition.statistics);
             stored.disabled.clone_from(&definition.disabled);
             stored.disabled_indexes.clone_from(&definition.disabled_indexes);
         }
-        let has_stats: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='__pql_temp_stats')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| self.map_sqlite_err(e))?;
-        if has_stats {
-            self.conn
-                .execute(
-                    "UPDATE temp.__pql_temp_stats SET physical = ?1 WHERE physical = ?2",
-                    params![new.physical_name, old.physical_name],
+        for temp_meta_tbl in ["__pql_temp_stats", "__pql_temp_index_opts"] {
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1)",
+                    params![temp_meta_tbl],
+                    |r| r.get(0),
                 )
                 .map_err(|e| self.map_sqlite_err(e))?;
+            if exists {
+                self.conn
+                    .execute(
+                        &format!("UPDATE temp.{temp_meta_tbl} SET physical = ?1 WHERE physical = ?2"),
+                        params![new.physical_name, old.physical_name],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            }
         }
         self.refresh_temp_ignored_keys(&new)?;
         let table = sqlite_ident(&new.physical_name);

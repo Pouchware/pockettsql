@@ -107,6 +107,12 @@ impl Session {
             c.temp_definitions.clear();
         }
         self.purge_retired_temp_storage()?;
+        self.conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS temp.__pql_temp_stats;
+                 DROP TABLE IF EXISTS temp.__pql_temp_index_opts;",
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
 
         self.detach_databases()
     }

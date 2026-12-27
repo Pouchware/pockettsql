@@ -17,6 +17,8 @@ pub(super) enum Kind {
     Trigger,
     Synonym,
     Sequence,
+    Default,
+    Rule,
 }
 
 impl Kind {
@@ -29,6 +31,8 @@ impl Kind {
             Kind::Trigger => "trigger",
             Kind::Synonym => "synonym",
             Kind::Sequence => "sequence",
+            Kind::Default => "default",
+            Kind::Rule => "rule",
         }
     }
 }
@@ -79,6 +83,8 @@ impl Session {
             "TR" => Kind::Trigger,
             "SN" => Kind::Synonym,
             "SO" => Kind::Sequence,
+            "D" => Kind::Default,
+            "R" => Kind::Rule,
             _ => Kind::Function,
         }))
     }
@@ -139,7 +145,7 @@ impl Session {
         if (error.number, error.state) == (208, 1)
             && let Some(name) = error.message.strip_prefix("Invalid object name '").and_then(|m| m.strip_suffix("'."))
             && let Ok(name) = pockettsql_parser::parse_object_name(name)
-            && let Ok(Some(kind @ (Kind::Procedure | Kind::Function | Kind::Sequence | Kind::Trigger))) = self.object_kind(&name)
+            && let Ok(Some(kind @ (Kind::Procedure | Kind::Function | Kind::Sequence | Kind::Trigger | Kind::Default | Kind::Rule))) = self.object_kind(&name)
         {
             let function = |ty| find_module(&self.conn, name.schema_name().unwrap_or("dbo"), name.table_name(), Some(ty));
             if kind == Kind::Function && ["IF", "TF"].into_iter().any(|ty| matches!(function(ty), Ok(Some(_)))) {
@@ -514,6 +520,8 @@ impl Session {
             }
             Stmt::CreateSequence { name, .. } | Stmt::CreateSynonym { name, .. } =>
                 self.require_free_name(name, 8, &name.display()),
+            Stmt::CreateDefault { name, .. } | Stmt::CreateRule { name, .. } =>
+                self.require_free_name(name, 3, name.table_name()),
             Stmt::CreateTypeTable { name, .. } | Stmt::CreateTypeAlias { name, .. } => self.require_schema(name),
             Stmt::AlterTable(table) => self.check_altered_table(table),
             Stmt::CreateIndex(index) => self.check_new_index(index),
@@ -534,6 +542,8 @@ impl Session {
             Stmt::DropFunction { name, if_exists } => self.check_drop(name, Kind::Function, *if_exists),
             Stmt::DropSequence { name, if_exists } => self.check_drop(name, Kind::Sequence, *if_exists),
             Stmt::DropSynonym { name, if_exists } => self.check_drop(name, Kind::Synonym, *if_exists),
+            Stmt::DropDefault { name, if_exists } => self.check_drop(name, Kind::Default, *if_exists),
+            Stmt::DropRule { name, if_exists } => self.check_drop(name, Kind::Rule, *if_exists),
             Stmt::DropTrigger { name, if_exists, scope: None | Some(TriggerScope::Table(_)) } =>
                 self.check_drop(name, Kind::Trigger, *if_exists),
             Stmt::DropTable { name, if_exists } => self.check_drop(name, Kind::Table, *if_exists),

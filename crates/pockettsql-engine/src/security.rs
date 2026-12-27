@@ -799,6 +799,8 @@ pub(crate) fn denied_ddl(stmt: &pockettsql_parser::Stmt) -> Option<SqlError> {
         Stmt::DropView { name, .. } => drop("view", name),
         Stmt::DropProcedure { name, .. } => drop("procedure", name),
         Stmt::DropFunction { name, .. } => drop("function", name),
+        Stmt::DropDefault { name, .. } => drop("default", name),
+        Stmt::DropRule { name, .. } => drop("rule", name),
         Stmt::DropSchema { name, .. } => Some(SqlError::new(15151, 16, 1, format!(
             "Cannot drop the schema '{name}', because it does not exist or you do not have permission."))),
         Stmt::CreateSchema { .. } => Some(no_perm().followed_by(SqlError::new(

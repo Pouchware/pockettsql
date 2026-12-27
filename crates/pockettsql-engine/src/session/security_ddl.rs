@@ -694,6 +694,9 @@ impl Session {
         };
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
+            if name.starts_with('#') {
+                self.ensure_temp_stats_table()?;
+            }
             // Snapshot-only tables never generate new tokens. Declared and
             // SELECT INTO tables start generating them after the initial copy.
             if let InitialRows::Copied(rows) = &initial {
@@ -777,10 +780,19 @@ impl Session {
                 &cmd_txt,
                 outputs,
                 |s| {
-                    if let Some(meta) = find_table(&s.conn, &sch, &obj)? && meta.versioning != Versioning::Off {
-                        return Err(pockettsql_binder::ddl::refused(13552, "Drop table", &meta.full_name(&s.current_db())));
+                    let dropped_oid = if let Some(meta) = find_table(&s.conn, &sch, &obj)? {
+                        if meta.versioning != Versioning::Off {
+                            return Err(pockettsql_binder::ddl::refused(13552, "Drop table", &meta.full_name(&s.current_db())));
+                        }
+                        Some(meta.object_id)
+                    } else {
+                        None
+                    };
+                    execute_drop_table(&s.conn, name, if_exists)?;
+                    if let Some(oid) = dropped_oid {
+                        s.clear_table_bindings(oid)?;
                     }
-                    execute_drop_table(&s.conn, name, if_exists)
+                    Ok(())
                 },
             )
         }
@@ -795,6 +807,24 @@ impl Session {
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| self.map_sqlite_err(e))?;
+            for temp_meta_tbl in ["__pql_temp_stats", "__pql_temp_index_opts"] {
+                let exists: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1)",
+                        params![temp_meta_tbl],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if exists {
+                    self.conn
+                        .execute(
+                            &format!("DELETE FROM temp.{temp_meta_tbl} WHERE physical = ?1"),
+                            params![&meta.physical_name],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+            }
             if self.transaction.storage_active() && key.starts_with('#') {
                 self.cold_mut().dropped_temps.insert(meta.physical_name.clone(), meta);
             }

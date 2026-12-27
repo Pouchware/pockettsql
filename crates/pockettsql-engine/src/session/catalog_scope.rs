@@ -165,6 +165,10 @@ impl Session {
             | Stmt::DropFunction { name, .. }
             | Stmt::DropTrigger { name, .. }
             | Stmt::DropView { name, .. }
+            | Stmt::CreateDefault { name, .. }
+            | Stmt::DropDefault { name, .. }
+            | Stmt::CreateRule { name, .. }
+            | Stmt::DropRule { name, .. }
             | Stmt::CreateTypeTable { name, .. }
             | Stmt::CreateTypeAlias { name, .. }
             | Stmt::DropType { name, .. }

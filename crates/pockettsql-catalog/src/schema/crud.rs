@@ -694,6 +694,8 @@ pub fn drop_module(
         "FN" | "IF" | "TF" => "function",
         "V" => "view",
         "TR" => "trigger",
+        "D" => "default",
+        "R" => "rule",
         _ => "object",
     };
     let display = if schema_name.eq_ignore_ascii_case("dbo") {

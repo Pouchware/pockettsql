@@ -686,39 +686,21 @@ impl Session {
                     self.run_sp_refreshview(&call.params)?;
                 }
                 "SP_BINDEFAULT" | "DBO.SP_BINDEFAULT" | "SYS.SP_BINDEFAULT" => {
-                    let def_raw = find_param(&call.params, "defname", 0)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindefault requires @defname."))?
-                        .value
-                        .to_display_string();
-                    let obj_raw = find_param(&call.params, "objname", 1)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindefault requires @objname."))?
-                        .value
-                        .to_display_string();
+                    let def_raw = require_non_null_str_param(&call.params, "defname", 0, "sp_bindefault")?;
+                    let obj_raw = require_non_null_str_param(&call.params, "objname", 1, "sp_bindefault")?;
                     self.run_sp_bind_default_or_rule(&def_raw, &obj_raw, true, &mut outputs)?;
                 }
                 "SP_UNBINDEFAULT" | "DBO.SP_UNBINDEFAULT" | "SYS.SP_UNBINDEFAULT" => {
-                    let obj_raw = find_param(&call.params, "objname", 0)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_unbindefault requires @objname."))?
-                        .value
-                        .to_display_string();
+                    let obj_raw = require_non_null_str_param(&call.params, "objname", 0, "sp_unbindefault")?;
                     self.run_sp_unbind_default_or_rule(&obj_raw, true, &mut outputs)?;
                 }
                 "SP_BINDRULE" | "DBO.SP_BINDRULE" | "SYS.SP_BINDRULE" => {
-                    let rule_raw = find_param(&call.params, "rulename", 0)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindrule requires @rulename."))?
-                        .value
-                        .to_display_string();
-                    let obj_raw = find_param(&call.params, "objname", 1)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_bindrule requires @objname."))?
-                        .value
-                        .to_display_string();
+                    let rule_raw = require_non_null_str_param(&call.params, "rulename", 0, "sp_bindrule")?;
+                    let obj_raw = require_non_null_str_param(&call.params, "objname", 1, "sp_bindrule")?;
                     self.run_sp_bind_default_or_rule(&rule_raw, &obj_raw, false, &mut outputs)?;
                 }
                 "SP_UNBINDRULE" | "DBO.SP_UNBINDRULE" | "SYS.SP_UNBINDRULE" => {
-                    let obj_raw = find_param(&call.params, "objname", 0)
-                        .ok_or_else(|| SqlError::invalid_syntax("sp_unbindrule requires @objname."))?
-                        .value
-                        .to_display_string();
+                    let obj_raw = require_non_null_str_param(&call.params, "objname", 0, "sp_unbindrule")?;
                     self.run_sp_unbind_default_or_rule(&obj_raw, false, &mut outputs)?;
                 }
                 "SP_ADDLINKEDSERVER"
@@ -1758,66 +1740,127 @@ impl Session {
         self.check_execution_depth(entry_trancount)
     }
 
-    fn run_sp_bind_default_or_rule(
-        &mut self,
-        def_or_rule_raw: &str,
-        obj_raw: &str,
-        is_default: bool,
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let strip = |s: &str| s.trim().trim_matches(['[', ']', '"']).to_string();
-        let def_parts: Vec<String> = def_or_rule_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
-        let (def_schema, def_name) = match def_parts.as_slice() {
-            [n] => (
-                self.default_schema_of_user()
-                    .ok()
-                    .flatten()
-                    .map(|(s, _)| s.to_string())
-                    .unwrap_or_else(|| "dbo".to_string()),
-                n.as_str(),
-            ),
-            [s, n] => (s.clone(), n.as_str()),
-            _ => {
-                return Err(SqlError::new(
-                    15016,
-                    16,
-                    1,
-                    format!("The {} '{def_or_rule_raw}' does not exist.", if is_default { "default" } else { "rule" }),
-                ));
-            }
-        };
-        let expected_type = if is_default { "D" } else { "R" };
-        let module = pockettsql_catalog::find_module(&self.conn, &def_schema, def_name, Some(expected_type))?
-            .ok_or_else(|| {
-                SqlError::new(
-                    15016,
-                    16,
-                    1,
-                    format!("The {} '{def_or_rule_raw}' does not exist.", if is_default { "default" } else { "rule" }),
+    fn ensure_column_bindings_table(&self) -> Result<(), SqlError> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS __sys_column_bindings (
+                    table_object_id INTEGER NOT NULL,
+                    column_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    module_object_id INTEGER NOT NULL,
+                    PRIMARY KEY (table_object_id, column_id, kind)
+                )",
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
+    fn has_column_bindings_table(&self) -> Result<bool, SqlError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='__sys_column_bindings')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
+    pub(super) fn is_module_bound(&self, module_object_id: i64, kind: &str) -> Result<bool, SqlError> {
+        if !self.has_column_bindings_table()? {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM __sys_column_bindings b
+                    JOIN __sys_columns c ON c.object_id = b.table_object_id AND c.column_id = b.column_id
+                    WHERE b.module_object_id = ?1 AND b.kind = ?2
+                )",
+                params![module_object_id, kind],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.map_sqlite_err(e))
+    }
+
+    pub(super) fn clear_module_bindings(&self, module_object_id: i64) -> Result<(), SqlError> {
+        if !self.has_column_bindings_table()? {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM __sys_column_bindings WHERE module_object_id = ?1",
+                params![module_object_id],
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        Ok(())
+    }
+
+    pub(super) fn clear_table_bindings(&self, table_object_id: i64) -> Result<(), SqlError> {
+        if !self.has_column_bindings_table()? {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM __sys_column_bindings WHERE table_object_id = ?1",
+                params![table_object_id],
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        Ok(())
+    }
+
+    fn find_bound_constraint_name(&self, table_object_id: i64, column_id: i32, is_default: bool) -> Result<Option<String>, SqlError> {
+        if is_default {
+            self.conn
+                .query_row(
+                    "SELECT default_constraint_name FROM __sys_columns
+                     WHERE object_id = ?1 AND column_id = ?2
+                       AND COALESCE(default_constraint_name, '') LIKE '__pql_df_bind_%'",
+                    params![table_object_id, column_id],
+                    |r| r.get(0),
                 )
-            })?;
-        // Extract the expression after `AS` in `CREATE DEFAULT/RULE <name> AS <expr>`.
-        let expr_sql = extract_as_expr(&module.definition).ok_or_else(|| {
-            SqlError::internal(format!("Malformed {} definition for '{def_name}'.", if is_default { "DEFAULT" } else { "RULE" }))
+                .optional()
+                .map_err(|e| self.map_sqlite_err(e))
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT name FROM __sys_check_constraints
+                     WHERE parent_object_id = ?1 AND parent_column_id = ?2
+                       AND name LIKE '__pql_rl_bind_%'
+                     LIMIT 1",
+                    params![table_object_id, column_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| self.map_sqlite_err(e))
+        }
+    }
+
+    fn resolve_bind_target(&self, obj_raw: &str) -> Result<(TableMeta, ColumnCatalogMeta), SqlError> {
+        let parsed = pockettsql_parser::parse_object_name(obj_raw).map_err(|_| {
+            SqlError::new(15253, 11, 1, format!("Syntax error parsing SQL identifier '{obj_raw}'."))
         })?;
-        let obj_parts: Vec<String> = obj_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
-        let (tbl_schema, tbl_name, col_name) = match obj_parts.as_slice() {
-            [t, c] => (
-                self.default_schema_of_user()
-                    .ok()
-                    .flatten()
-                    .map(|(s, _)| s.to_string())
-                    .unwrap_or_else(|| "dbo".to_string()),
+        let default_schema = || {
+            self.default_schema_of_user()
+                .ok()
+                .flatten()
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| "dbo".to_string())
+        };
+        let (tbl_schema, tbl_name, col_name) = match parsed.parts.as_slice() {
+            [t, c] => (default_schema(), t.clone(), c.clone()),
+            [s, t, c] => (
+                if s.is_empty() { "dbo".to_string() } else { s.clone() },
                 t.clone(),
                 c.clone(),
             ),
-            [s, t, c] => (s.clone(), t.clone(), c.clone()),
             _ => {
                 return Err(SqlError::new(
                     15009,
                     16,
                     1,
-                    format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+                    format!(
+                        "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.",
+                        self.current_db()
+                    ),
                 ));
             }
         };
@@ -1826,43 +1869,209 @@ impl Session {
                 15009,
                 16,
                 1,
-                format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
+                format!(
+                    "The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.",
+                    self.current_db()
+                ),
             )
         })?;
-        if !meta.columns.iter().any(|c| c.name.same_name(&col_name)) {
-            return Err(SqlError::new(
-                15148,
+        let col = meta
+            .columns
+            .iter()
+            .find(|c| c.name.same_name(&col_name))
+            .cloned()
+            .ok_or_else(|| {
+                SqlError::new(
+                    15148,
+                    16,
+                    1,
+                    format!(
+                        "The data type or table column '{obj_raw}' does not exist or you do not have permission."
+                    ),
+                )
+            })?;
+        Ok((meta, col))
+    }
+
+    fn run_sp_bind_default_or_rule(
+        &mut self,
+        def_or_rule_raw: &str,
+        obj_raw: &str,
+        is_default: bool,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let def_parsed = pockettsql_parser::parse_object_name(def_or_rule_raw).map_err(|_| {
+            SqlError::new(
+                15253,
+                11,
+                1,
+                format!("Syntax error parsing SQL identifier '{def_or_rule_raw}'."),
+            )
+        })?;
+        let missing_def = || {
+            SqlError::new(
+                15016,
                 16,
                 1,
-                format!("The data type or table column '{obj_raw}' does not exist or you do not have permission."),
-            ));
-        }
+                format!(
+                    "The {} '{def_or_rule_raw}' does not exist.",
+                    if is_default { "default" } else { "rule" }
+                ),
+            )
+        };
+        let (def_schema, def_name, allow_dbo_fallback) = match def_parsed.parts.as_slice() {
+            [n] => (
+                self.default_schema_of_user()
+                    .ok()
+                    .flatten()
+                    .map(|(s, _)| s.to_string())
+                    .unwrap_or_else(|| "dbo".to_string()),
+                n.as_str(),
+                true,
+            ),
+            [s, n] => (
+                if s.is_empty() { "dbo".to_string() } else { s.clone() },
+                n.as_str(),
+                false,
+            ),
+            _ => return Err(missing_def()),
+        };
+        let expected_type = if is_default { "D" } else { "R" };
+        let module = match pockettsql_catalog::find_module(&self.conn, &def_schema, def_name, Some(expected_type))? {
+            Some(m) => m,
+            None if allow_dbo_fallback && !def_schema.same_name("dbo") => {
+                pockettsql_catalog::find_module(&self.conn, "dbo", def_name, Some(expected_type))?
+                    .ok_or_else(missing_def)?
+            }
+            None => return Err(missing_def()),
+        };
+        // Extract the expression after top-level `AS` using the real lexer.
+        let expr_sql = extract_as_expr(&module.definition).ok_or_else(|| {
+            SqlError::internal(format!(
+                "Malformed {} definition for '{def_name}'.",
+                if is_default { "DEFAULT" } else { "RULE" }
+            ))
+        })?;
+        let (meta, col) = self.resolve_bind_target(obj_raw)?;
         let cname = if is_default {
-            format!("__pql_df_bind_{}", col_name.to_ascii_lowercase())
+            format!("__pql_df_bind_{}_{}_{}", meta.object_id, module.object_id, col.name.to_ascii_lowercase())
         } else {
-            format!("__pql_rl_bind_{}", col_name.to_ascii_lowercase())
+            format!("__pql_rl_bind_{}_{}_{}", meta.object_id, module.object_id, col.name.to_ascii_lowercase())
         };
-        // Drop any previous bound default/rule on the same column first.
-        let _ = self.run_sp_unbind_default_or_rule(obj_raw, is_default, &mut Vec::new());
-        let ddl = if is_default {
-            format!(
-                "ALTER TABLE [{}].[{}] ADD CONSTRAINT [{}] DEFAULT ({}) FOR [{}]",
-                meta.schema_name, meta.table_name, cname, expr_sql, col_name
-            )
+        let table_obj = ObjectName::from(vec![meta.schema_name.clone(), meta.table_name.clone()]);
+        let add_action = if is_default {
+            let expr = pockettsql_parser::parser::parse_expr_str(expr_sql)?;
+            pockettsql_parser::AlterTableAction::AddConstraint(pockettsql_parser::TableConstraint::Default {
+                name: Some(cname.clone()),
+                definition: format!("({expr_sql})"),
+                column: col.name.clone(),
+                expr,
+            })
         } else {
-            let cond = substitute_rule_var(expr_sql, &col_name);
-            format!(
-                "ALTER TABLE [{}].[{}] WITH NOCHECK ADD CONSTRAINT [{}] CHECK ({})",
-                meta.schema_name, meta.table_name, cname, cond
-            )
+            let cond_sql = substitute_rule_var(expr_sql, &col.name)?;
+            let expr = pockettsql_parser::parser::parse_expr_str(&cond_sql)?;
+            pockettsql_parser::AlterTableAction::AddConstraintWithCheck {
+                constraint: pockettsql_parser::TableConstraint::Check {
+                    name: Some(cname.clone()),
+                    expr,
+                },
+                with_check: false,
+            }
         };
-        let parsed = self.parse_cached(&ddl)?;
-        for batch in parsed.batches.iter() {
-            for stmt in &batch.statements {
-                self.exec_stmt_inner(stmt, &mut Vec::new())?;
+        let add_stmt = Stmt::AlterTable(pockettsql_parser::AlterTableStmt {
+            name: table_obj.clone(),
+            actions: vec![add_action],
+            text: String::new(),
+        });
+        let prior_cname = self.find_bound_constraint_name(meta.object_id, col.column_id, is_default)?;
+        let drop_stmt = prior_cname.as_ref().filter(|_| !is_default).map(|old_name| {
+            Stmt::AlterTable(pockettsql_parser::AlterTableStmt {
+                name: table_obj.clone(),
+                actions: vec![pockettsql_parser::AlterTableAction::DropConstraint {
+                    name: old_name.clone(),
+                    if_exists: true,
+                }],
+                text: String::new(),
+            })
+        });
+        let clear_prior_default = is_default && prior_cname.is_some();
+
+        let db_now = self.current_db();
+        let is_ro = self.instance.database_options.is_on(&db_now, "is_read_only");
+        if !is_ro {
+            if self.transaction.depth() > 0 && !self.transaction.storage_active() {
+                self.materialize_tx_to_sqlite()?;
+            } else if self.implicit_transactions && self.transaction.depth() == 0 {
+                self.prepare_statement_transaction(&add_stmt)?;
             }
         }
+        let reserve = self.transaction.depth() == 0;
+        let res = self.with_statement_boundary(reserve, |session| {
+            if clear_prior_default {
+                // Enforce ALTER permission, schema locks, and read-only guard via exec_stmt
+                // before clearing the prior bound default on __sys_columns.
+                let guard_stmt = Stmt::AlterTable(pockettsql_parser::AlterTableStmt {
+                    name: table_obj.clone(),
+                    actions: vec![pockettsql_parser::AlterTableAction::DropConstraint {
+                        name: "__pql_df_bind_guard".to_string(),
+                        if_exists: true,
+                    }],
+                    text: String::new(),
+                });
+                session.exec_stmt(&guard_stmt, &mut Vec::new())?;
+                if is_ro {
+                    return Err(SqlError::new(
+                        3906,
+                        16,
+                        1,
+                        format!("Failed to update database \"{db_now}\" because the database is read-only."),
+                    ));
+                }
+                session
+                    .conn
+                    .execute(
+                        "UPDATE __sys_columns
+                         SET default_expr = NULL, default_definition = NULL, default_constraint_name = NULL
+                         WHERE object_id = ?1 AND column_id = ?2
+                           AND COALESCE(default_constraint_name, '') LIKE '__pql_df_bind_%'",
+                        params![meta.object_id, col.column_id],
+                    )
+                    .map_err(|e| session.map_sqlite_err(e))?;
+                session.invalidate_db_schema();
+            } else if let Some(ref ds) = drop_stmt {
+                session.exec_stmt(ds, &mut Vec::new())?;
+            }
+            session.exec_stmt(&add_stmt, &mut Vec::new())?;
+            if !is_default {
+                session
+                    .conn
+                    .execute(
+                        "UPDATE __sys_check_constraints SET parent_column_id = ?1 WHERE parent_object_id = ?2 AND name = ?3",
+                        params![col.column_id, meta.object_id, cname],
+                    )
+                    .map_err(|e| session.map_sqlite_err(e))?;
+            }
+            session.ensure_column_bindings_table()?;
+            session
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO __sys_column_bindings (table_object_id, column_id, kind, module_object_id) VALUES (?1, ?2, ?3, ?4)",
+                    params![meta.object_id, col.column_id, expected_type, module.object_id],
+                )
+                .map_err(|e| session.map_sqlite_err(e))?;
+            Ok(())
+        });
         self.invalidate_db_schema();
+        res?;
+        if !self.in_execute_batch && self.replay_enabled() {
+            let proc_name = if is_default { "sys.sp_bindefault" } else { "sys.sp_bindrule" };
+            let replay_sql = format!(
+                "EXEC {proc_name} N'{}', N'{}';",
+                def_or_rule_raw.replace('\'', "''"),
+                obj_raw.replace('\'', "''"),
+            );
+            self.journal_request(&self.current_db(), &replay_sql, true)?;
+        }
         outputs.push(ExecOutput::Done);
         Ok(())
     }
@@ -1873,52 +2082,75 @@ impl Session {
         is_default: bool,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let strip = |s: &str| s.trim().trim_matches(['[', ']', '"']).to_string();
-        let obj_parts: Vec<String> = obj_raw.split('.').map(strip).filter(|s| !s.is_empty()).collect();
-        let (tbl_schema, tbl_name, col_name) = match obj_parts.as_slice() {
-            [t, c] => (
-                self.default_schema_of_user()
-                    .ok()
-                    .flatten()
-                    .map(|(s, _)| s.to_string())
-                    .unwrap_or_else(|| "dbo".to_string()),
-                t.clone(),
-                c.clone(),
-            ),
-            [s, t, c] => (s.clone(), t.clone(), c.clone()),
-            _ => {
-                return Err(SqlError::new(
-                    15009,
-                    16,
-                    1,
-                    format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
-                ));
-            }
-        };
-        let meta = self.find_table_cached(&tbl_schema, &tbl_name)?.ok_or_else(|| {
-            SqlError::new(
-                15009,
-                16,
-                1,
-                format!("The object '{obj_raw}' does not exist in database '{}' or is invalid for this operation.", self.current_db()),
-            )
-        })?;
+        let (meta, col) = self.resolve_bind_target(obj_raw)?;
+        let expected_type = if is_default { "D" } else { "R" };
+        let existing = self.find_bound_constraint_name(meta.object_id, col.column_id, is_default)?;
         let cname = if is_default {
-            format!("__pql_df_bind_{}", col_name.to_ascii_lowercase())
+            "__pql_df_bind_guard".to_string()
         } else {
-            format!("__pql_rl_bind_{}", col_name.to_ascii_lowercase())
+            existing.clone().unwrap_or_else(|| {
+                format!("__pql_rl_bind_{}_0_{}", meta.object_id, col.name.to_ascii_lowercase())
+            })
         };
-        let ddl = format!(
-            "ALTER TABLE [{}].[{}] DROP CONSTRAINT IF EXISTS [{}]",
-            meta.schema_name, meta.table_name, cname
-        );
-        let parsed = self.parse_cached(&ddl)?;
-        for batch in parsed.batches.iter() {
-            for stmt in &batch.statements {
-                self.exec_stmt_inner(stmt, &mut Vec::new())?;
+        let table_obj = ObjectName::from(vec![meta.schema_name.clone(), meta.table_name.clone()]);
+        let drop_stmt = Stmt::AlterTable(pockettsql_parser::AlterTableStmt {
+            name: table_obj,
+            actions: vec![pockettsql_parser::AlterTableAction::DropConstraint {
+                name: cname,
+                if_exists: true,
+            }],
+            text: String::new(),
+        });
+        let db_now = self.current_db();
+        let is_ro = self.instance.database_options.is_on(&db_now, "is_read_only");
+        if !is_ro {
+            if self.transaction.depth() > 0 && !self.transaction.storage_active() {
+                self.materialize_tx_to_sqlite()?;
+            } else if self.implicit_transactions && self.transaction.depth() == 0 {
+                self.prepare_statement_transaction(&drop_stmt)?;
             }
         }
+        let reserve = self.transaction.depth() == 0;
+        let res = self.with_statement_boundary(reserve, |session| {
+            session.exec_stmt(&drop_stmt, &mut Vec::new())?;
+            if is_ro {
+                return Err(SqlError::new(
+                    3906,
+                    16,
+                    1,
+                    format!("Failed to update database \"{db_now}\" because the database is read-only."),
+                ));
+            }
+            if is_default && existing.is_some() {
+                session
+                    .conn
+                    .execute(
+                        "UPDATE __sys_columns
+                         SET default_expr = NULL, default_definition = NULL, default_constraint_name = NULL
+                         WHERE object_id = ?1 AND column_id = ?2
+                           AND COALESCE(default_constraint_name, '') LIKE '__pql_df_bind_%'",
+                        params![meta.object_id, col.column_id],
+                    )
+                    .map_err(|e| session.map_sqlite_err(e))?;
+            }
+            if session.has_column_bindings_table()? {
+                session
+                    .conn
+                    .execute(
+                        "DELETE FROM __sys_column_bindings WHERE table_object_id = ?1 AND column_id = ?2 AND kind = ?3",
+                        params![meta.object_id, col.column_id, expected_type],
+                    )
+                    .map_err(|e| session.map_sqlite_err(e))?;
+            }
+            Ok(())
+        });
         self.invalidate_db_schema();
+        res?;
+        if !self.in_execute_batch && self.replay_enabled() {
+            let proc_name = if is_default { "sys.sp_unbindefault" } else { "sys.sp_unbindrule" };
+            let replay_sql = format!("EXEC {proc_name} N'{}';", obj_raw.replace('\'', "''"));
+            self.journal_request(&self.current_db(), &replay_sql, true)?;
+        }
         outputs.push(ExecOutput::Done);
         Ok(())
     }
@@ -2183,58 +2415,57 @@ fn unknown_type(name: &str) -> SqlError {
     SqlError::new(15036, 16, 1, format!("The data type '{name}' does not exist or you do not have permission."))
 }
 
+fn require_non_null_str_param(
+    params: &[RpcParam],
+    name: &str,
+    pos: usize,
+    proc_name: &str,
+) -> Result<String, SqlError> {
+    let param = find_param(params, name, pos).ok_or_else(|| {
+        SqlError::new(
+            201,
+            16,
+            4,
+            format!("Procedure or function '{proc_name}' expects parameter '@{name}', which was not supplied."),
+        )
+    })?;
+    if matches!(param.value, SqlValue::Null) {
+        return Err(SqlError::new(15004, 16, 1, "Name cannot be NULL."));
+    }
+    Ok(param.value.to_display_string())
+}
+
 /// Extracts the expression text following the top-level `AS` keyword in a
-/// `CREATE DEFAULT` or `CREATE RULE` definition.
+/// `CREATE DEFAULT` or `CREATE RULE` definition using the T-SQL lexer.
 fn extract_as_expr(def: &str) -> Option<&str> {
-    let bytes = def.as_bytes();
-    let mut in_sq = false;
-    let mut i = 0;
-    while i + 2 <= bytes.len() {
-        if bytes[i] == b'\'' {
-            in_sq = !in_sq;
-            i += 1;
-            continue;
-        }
-        if !in_sq
-            && (bytes[i] == b'a' || bytes[i] == b'A')
-            && (bytes[i + 1] == b's' || bytes[i + 1] == b'S')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
-            && (i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphanumeric() && bytes[i + 2] != b'_')
+    let tokens = pockettsql_parser::tokenize(def).ok()?;
+    for tok in tokens.iter().skip(2) {
+        if let pockettsql_parser::TokenKind::Ident(ref kw) = tok.kind
+            && kw.eq_ignore_ascii_case("AS")
         {
-            return Some(def[i + 2..].trim());
+            return Some(def[tok.span.end..].trim());
         }
-        i += 1;
     }
     None
 }
 
-/// Replaces `@var` placeholders outside string literals in a `CREATE RULE`
-/// predicate with `[col_name]` so it can be enforced as a table `CHECK`.
-fn substitute_rule_var(expr_sql: &str, col_name: &str) -> String {
+/// Replaces `@var` placeholders outside comments, string literals, bracket/quoted
+/// identifiers, and `@@sysvar` system functions in a `CREATE RULE` predicate
+/// with `[col_name]` (escaping `]` -> `]]`) so it can be enforced as a `CHECK`.
+fn substitute_rule_var(expr_sql: &str, col_name: &str) -> Result<String, SqlError> {
+    let tokens = pockettsql_parser::tokenize(expr_sql)?;
+    let escaped_col = format!("[{}]", col_name.replace(']', "]]"));
     let mut out = String::with_capacity(expr_sql.len() + 16);
-    let chars: Vec<char> = expr_sql.chars().collect();
-    let mut in_sq = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\'' {
-            in_sq = !in_sq;
-            out.push(ch);
-            i += 1;
-        } else if !in_sq && ch == '@' && i + 1 < chars.len() && (chars[i + 1].is_alphabetic() || chars[i + 1] == '_') {
-            i += 1;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            out.push('[');
-            out.push_str(col_name);
-            out.push(']');
-        } else {
-            out.push(ch);
-            i += 1;
+    let mut cursor = 0usize;
+    for tok in &tokens {
+        if matches!(tok.kind, pockettsql_parser::TokenKind::Var(_)) {
+            out.push_str(&expr_sql[cursor..tok.span.start]);
+            out.push_str(&escaped_col);
+            cursor = tok.span.end;
         }
     }
-    out
+    out.push_str(&expr_sql[cursor..]);
+    Ok(out)
 }
 
 /// The type of a constant in the arguments of EXEC.

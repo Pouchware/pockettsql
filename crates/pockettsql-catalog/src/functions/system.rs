@@ -73,6 +73,13 @@ pub(super) fn register_system_udfs(
         );
         Ok(Value::Integer(i64::from(valid)))
     })?;
+    reg_det(conn, "tsql_is_server_perm", 1, |ctx| {
+        if ctx.get_raw(0) == ValueRef::Null {
+            return Ok(Value::Integer(0));
+        }
+        let s = value_ref_to_string(ctx.get_raw(0));
+        Ok(Value::Integer(i64::from(is_server_permission(&s))))
+    })?;
     let rt_login1 = runtime.clone();
     reg_volatile(conn, "tsql_original_login", 0, move |_ctx| {
         Ok(rt_login1.with_read(|rt| rt.login_name.clone()))
@@ -82,16 +89,14 @@ pub(super) fn register_system_udfs(
         if ctx.get_raw(0) == ValueRef::Null {
             return Ok(Value::Integer(0));
         }
-        let perm = value_ref_to_string(ctx.get_raw(0))
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
+        let perm = normalize_perm_name(&value_ref_to_string(ctx.get_raw(0)));
         let has = rt_sperm.with_read(|rt| {
+            if rt.impersonating_db_user {
+                return false;
+            }
             let login = rt.login_name.to_ascii_lowercase();
             let p = rt.principals.read();
             let is_sa = login == "sa"
-                || login == "dbo"
                 || p.memberships.iter().any(|(r, m)| r == "sysadmin" && m == &login);
             is_sa || p.has_server_permission(&login, &perm)
         });
@@ -101,31 +106,55 @@ pub(super) fn register_system_udfs(
     reg_volatile(conn, "tsql_server_permissions_json", 0, move |_ctx| {
         let json_str = rt_sperms_json.with_read(|rt| {
             let p = rt.principals.read();
-            let mut rows = vec![serde_json::json!({
-                "grantee_principal_id": 1,
-                "type": "COSQ",
-                "permission_name": "CONNECT SQL",
-                "state": "G",
-                "state_desc": "GRANT",
-            })];
+            let login = rt.login_name.to_ascii_lowercase();
+            let can_see_all = if rt.impersonating_db_user {
+                false
+            } else {
+                let is_sa = login == "sa"
+                    || p.memberships.iter().any(|(r, m)| r == "sysadmin" && m == &login);
+                is_sa
+                    || p.has_server_permission(&login, "VIEW ANY DEFINITION")
+                    || p.has_server_permission(&login, "VIEW SERVER SECURITY STATE")
+                    || p.has_server_permission(&login, "CONTROL SERVER")
+            };
+            let mut visible_grantees: Vec<&str> = vec!["public"];
+            if !rt.impersonating_db_user {
+                visible_grantees.push(login.as_str());
+                for (role, member) in &p.memberships {
+                    if member == &login {
+                        visible_grantees.push(role.as_str());
+                    }
+                }
+            }
+            let mut rows = Vec::new();
+            if can_see_all || (!rt.impersonating_db_user && login == "sa") {
+                rows.push(serde_json::json!({
+                    "grantee_principal_id": 1,
+                    "type": "COSQ",
+                    "permission_name": "CONNECT SQL",
+                    "state": "G",
+                    "state_desc": "GRANT",
+                }));
+            }
             for (grantee, perm, state) in &p.server_permissions {
+                if !can_see_all && !visible_grantees.contains(&grantee.as_str()) {
+                    continue;
+                }
                 let grantee_id = p
                     .logins
                     .iter()
                     .find(|(_, name, _)| name == grantee)
                     .map(|(id, _, _)| *id)
-                    .unwrap_or(2);
-                let code = match perm.as_str() {
-                    "VIEW SERVER STATE" => "VWSS",
-                    "VIEW SERVER PERFORMANCE STATE" => "VWSP",
-                    "VIEW SERVER SECURITY STATE" => "VWSS",
-                    "CONTROL SERVER" => "CL  ",
-                    "VIEW ANY DATABASE" => "VWAD",
-                    "VIEW ANY DEFINITION" => "VWAD",
-                    "ALTER ANY LOGIN" => "ALAL",
-                    "CONNECT SQL" => "COSQ",
-                    _ => "VWSS",
+                    .or_else(|| {
+                        p.roles
+                            .iter()
+                            .find(|(_, name)| name == grantee)
+                            .map(|(id, _)| *id)
+                    });
+                let Some(grantee_id) = grantee_id else {
+                    continue;
                 };
+                let code = server_permission_code(perm).unwrap_or("    ");
                 let state_desc = if *state == 'D' { "DENY" } else { "GRANT" };
                 rows.push(serde_json::json!({
                     "grantee_principal_id": grantee_id,
@@ -462,7 +491,7 @@ pub(super) fn register_system_udfs(
             }
         };
         let p = rt.principals.read();
-        if !p.roles.iter().any(|r| r == &role) {
+        if !p.roles.iter().any(|(_, r)| r == &role) {
             return Ok(Value::Null);
         }
         if explicit && !p.logins.iter().any(|(_, n, _)| n == &login) && login != "dbo" {

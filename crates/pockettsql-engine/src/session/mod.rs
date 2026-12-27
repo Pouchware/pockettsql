@@ -493,66 +493,6 @@ impl std::ops::DerefMut for SessionConn {
     }
 }
 
-fn check_database_user_access(
-    instance: &Instance,
-    canonical_db: &str,
-    session_id: u64,
-    login_name: &str,
-    is_sysadmin_login: bool,
-) -> Result<(), SqlError> {
-    if session_id == 0
-        || ["master", "tempdb", "model", "msdb"]
-            .iter()
-            .any(|sys| canonical_db.eq_ignore_ascii_case(sys))
-    {
-        return Ok(());
-    }
-    match instance.database_options.get(canonical_db, "user_access").as_deref() {
-        Some("1") => {
-            if instance
-                .activity
-                .other_session_in_database(canonical_db, session_id)
-                .is_some()
-            {
-                return Err(SqlError::new(
-                    924,
-                    14,
-                    1,
-                    format!(
-                        "Database '{canonical_db}' is already open and can only have one user at a time."
-                    ),
-                ));
-            }
-        }
-        Some("2") => {
-            let login_lower = login_name.to_ascii_lowercase();
-            let allowed = is_sysadmin_login
-                || login_lower == "sa"
-                || login_lower == "dbo"
-                || instance
-                    .shared_principals()
-                    .read()
-                    .memberships
-                    .iter()
-                    .any(|(role, member)| {
-                        member == &login_lower && (role == "sysadmin" || role == "dbcreator")
-                    });
-            if !allowed {
-                return Err(SqlError::new(
-                    916,
-                    14,
-                    1,
-                    format!(
-                        "The server principal \"{login_name}\" is not able to access the database \"{canonical_db}\" under the current security context."
-                    ),
-                ));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// Shared placeholder runtime parked inside detached `SHARD_CONN_POOL`
 /// connections so a pooled connection never keeps a disconnected session's
 /// `SessionRuntimeInfo` alive or leaks state across sessions.
@@ -892,6 +832,7 @@ pub struct Session {
     pub(crate) clock: Arc<pockettsql_catalog::SessionClock>,
     pub(crate) activity: Arc<pockettsql_catalog::activity::SessionActivity>,
     pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) db_access_revoked: Arc<AtomicBool>,
     pub(crate) conn: SessionConn,
     db_pin: Option<Arc<()>>,
     db_schema_ver: Arc<AtomicU64>,
@@ -1320,13 +1261,29 @@ impl Session {
         } else {
             login_name.trim()
         };
-        let is_sysadmin_login = login_trimmed.eq_ignore_ascii_case("sa")
-            || login_trimmed.eq_ignore_ascii_case("dbo");
+        let is_sysadmin_login = login_trimmed.eq_ignore_ascii_case("sa");
         let inst_ptr = Arc::as_ptr(&instance);
-        let req_db_lower = initial_db.to_ascii_lowercase();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let db_access_revoked = Arc::new(AtomicBool::new(false));
+        // Validate restore, online, SINGLE_USER (924), and RESTRICTED_USER (916)
+        // atomically BEFORE checking SHARD_CONN_POOL or opening a connection.
+        let (canonical_initial, db_pin) = if bypass_restoring {
+            (initial_db.to_string(), None)
+        } else {
+            let canon = instance
+                .resolve_database_name(initial_db)?
+                .ok_or_else(|| SqlError::database_not_found(initial_db))?;
+            let pin = instance.acquire_db_access(
+                &canon,
+                session_id,
+                login_trimmed,
+                &db_access_revoked,
+                &cancel_flag,
+            )?;
+            (canon, Some(pin))
+        };
+        let req_db_lower = canonical_initial.to_ascii_lowercase();
         let synced_db_catalog_ver = instance.db_catalog_version();
-        // Logical sessions retain their pin across thread-local pool detaches.
-        let db_pin = if bypass_restoring { None } else { Some(instance.pin_database(initial_db)?) };
         let pooled_hit = if !bypass_restoring
             && is_shard_conn_pool_enabled()
             && instance.is_directory_mode()
@@ -1367,7 +1324,7 @@ impl Session {
                 let runtime = Arc::new(RwLock::new(rt_info));
                 (canon_arc, lower_arc, runtime, SessionConn::detached(), true)
             } else {
-                let mut rt_info = SessionRuntimeInfo::new(initial_db, login_trimmed);
+                let mut rt_info = SessionRuntimeInfo::new(&canonical_initial, login_trimmed);
                 rt_info.spid = session_id;
                 rt_info.principals = instance.shared_principals();
                 rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
@@ -1376,11 +1333,11 @@ impl Session {
                 let slot = RuntimeSlot::new(Arc::clone(&runtime));
                 let (canon, raw_conn) = if bypass_restoring {
                     instance.open_database_connection_bypass_restoring_with_slot(
-                        initial_db,
+                        &canonical_initial,
                         slot.clone(),
                     )?
                 } else {
-                    instance.open_database_connection_with_slot(initial_db, slot.clone())?
+                    instance.open_database_connection_with_slot(&canonical_initial, slot.clone())?
                 };
                 let db_compat = instance
                     .get_database_compat_level(&canon)
@@ -1413,15 +1370,6 @@ impl Session {
         let catalog_cache = instance.db_catalog_cache(&current_db_cached);
         let query_store = instance.query_store_handle(&current_db_cached);
         let initial_db_arc = Arc::clone(&current_db_cached);
-        if !bypass_restoring {
-            check_database_user_access(
-                &instance,
-                &current_db_cached,
-                session_id,
-                login_trimmed,
-                is_sysadmin_login,
-            )?;
-        }
         let activity = instance.activity.register(session_id, &runtime);
         let sess = Self {
             session_id,
@@ -1432,7 +1380,8 @@ impl Session {
             db_collation,
             null_eliminated,
             clock,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_flag,
+            db_access_revoked,
             conn,
             db_pin,
             db_schema_ver,
@@ -1702,34 +1651,238 @@ impl Session {
         );
     }
 
-    /// Enforce `SINGLE_USER` (Msg 924) and `RESTRICTED_USER` (Msg 916) access rules.
-    pub(crate) fn check_user_access_for_db(&self, canonical_db: &str) -> Result<(), SqlError> {
-        check_database_user_access(
-            &self.instance,
-            canonical_db,
-            self.session_id,
-            &self.runtime.read().login_name,
-            self.is_sysadmin_login,
-        )
-    }
-
-    pub(crate) fn is_current_principal_sysadmin(&self) -> bool {
+    /// True only when the session's server login is `sa` or a member of `sysadmin`.
+    /// Never inspects `user_stack` or treats a login named `dbo` as sysadmin.
+    pub(crate) fn is_server_sysadmin(&self) -> bool {
         let rt = self.runtime.read();
-        let who = self
-            .cold()
-            .user_stack
-            .last()
-            .map(|s| s.as_str())
-            .unwrap_or(rt.login_name.as_str())
-            .name_key();
-        who == "sa"
-            || who == "dbo"
+        let login = rt.login_name.to_ascii_lowercase();
+        login == "sa"
             || rt
                 .principals
                 .read()
                 .memberships
                 .iter()
-                .any(|(r, m)| r == "sysadmin" && m == &who)
+                .any(|(r, m)| r == "sysadmin" && m == &login)
+    }
+
+    /// True when no database-scoped impersonation (`EXECUTE AS USER`, application role,
+    /// or `WITH EXECUTE AS` module) is active.
+    pub(crate) fn has_server_admin_context(&self) -> bool {
+        self.cold().user_stack.is_empty() && self.cold().app_role_cookie.is_none()
+    }
+
+    /// Whether the session holds `perm_upper` at server scope under its active context.
+    /// Always returns `false` while database-scoped impersonation is active.
+    pub(crate) fn has_server_permission(&self, perm_upper: &str) -> bool {
+        if !self.has_server_admin_context() {
+            return false;
+        }
+        if self.is_server_sysadmin() {
+            return true;
+        }
+        let rt = self.runtime.read();
+        let login = rt.login_name.to_ascii_lowercase();
+        rt.principals
+            .read()
+            .has_server_permission(&login, perm_upper)
+    }
+
+    /// Whether `login_name` owns the current database or maps to a `db_owner` member in `self.conn`.
+    pub(crate) fn is_login_db_owner_in_current_db(&self, login_name: &str) -> bool {
+        if self
+            .instance
+            .database_owner(&self.current_db_cached)
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(login_name))
+        {
+            return true;
+        }
+        self.conn
+            .query_row(
+                "WITH RECURSIVE roles(pid) AS (
+                    SELECT u.principal_id
+                    FROM __sys_principals u
+                    WHERE u.type = 'S'
+                      AND (
+                          u.login_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                          OR (u.login_name IS NULL AND u.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)
+                      )
+                    UNION
+                    SELECT rm.role_principal_id
+                    FROM __sys_role_members rm
+                    JOIN roles ON roles.pid = rm.member_principal_id
+                )
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM roles
+                    JOIN __sys_principals r ON r.principal_id = roles.pid
+                    WHERE r.name = 'db_owner' COLLATE SQL_Latin1_General_CP1_CI_AS
+                )",
+                params![login_name],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Whether database principal `principal_name` is a member of `db_owner` in `self.conn`.
+    pub(crate) fn is_principal_db_owner_in_current_db(&self, principal_name: &str) -> bool {
+        self.conn
+            .query_row(
+                "WITH RECURSIVE roles(pid) AS (
+                    SELECT u.principal_id
+                    FROM __sys_principals u
+                    WHERE u.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                    UNION
+                    SELECT rm.role_principal_id
+                    FROM __sys_role_members rm
+                    JOIN roles ON roles.pid = rm.member_principal_id
+                )
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM roles
+                    JOIN __sys_principals r ON r.principal_id = roles.pid
+                    WHERE r.name = 'db_owner' COLLATE SQL_Latin1_General_CP1_CI_AS
+                )",
+                params![principal_name],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Return the database user mapped to `login_name` in `self.conn`, if any.
+    pub(crate) fn mapped_db_user_for_login(&self, login_name: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT name FROM __sys_principals
+                 WHERE type = 'S'
+                   AND (
+                       login_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                       OR (login_name IS NULL AND name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)
+                   )
+                 ORDER BY CASE WHEN login_name IS NOT NULL THEN 0 ELSE 1 END
+                 LIMIT 1",
+                params![login_name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Handle any pending `WITH ROLLBACK IMMEDIATE` database eviction targeting this session.
+    pub(crate) fn handle_db_eviction(&mut self) -> Result<(), SqlError> {
+        if !self.db_access_revoked.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let evicted = self.instance.take_evicted_dbs(self.session_id);
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        let current_evicted = evicted
+            .iter()
+            .find(|(db, _)| db.same_name(&self.current_db_cached))
+            .cloned();
+        let enlisted_evicted = self.tx_res().and_then(|r| {
+            evicted
+                .iter()
+                .find(|(db, _)| r.enlisted_dbs.contains_key(&db.to_ascii_lowercase()))
+                .cloned()
+        });
+        let primary_eviction = current_evicted.clone().or(enlisted_evicted);
+
+        if primary_eviction.is_none() && self.transaction.depth() == 0 && !self.transaction.storage_active() {
+            // Only an idle autocommit attached DB cache entry was evicted; detach it quietly.
+            let _ = self.detach_databases();
+            self.cancel_flag.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        self.disconnect_transaction();
+        self.cancel_flag.store(false, Ordering::Release);
+        let _ = self.detach_databases();
+
+        if current_evicted.is_some() && !self.current_db_cached.same_name("master") {
+            self.force_switch_to_master_after_eviction();
+        }
+
+        let (evicted_db, err_code) = primary_eviction.unwrap_or_else(|| evicted[0].clone());
+        let login = self.runtime.read().login_name.clone();
+        Err(match err_code {
+            924 => SqlError::new(
+                924,
+                14,
+                1,
+                format!(
+                    "Database '{evicted_db}' is already open and can only have one user at a time."
+                ),
+            ),
+            916 => SqlError::new(
+                916,
+                14,
+                1,
+                format!(
+                    "The server principal \"{login}\" is not able to access the database \"{evicted_db}\" under the current security context."
+                ),
+            ),
+            942 => SqlError::new(
+                942,
+                14,
+                4,
+                format!("Database '{evicted_db}' cannot be opened because it is offline."),
+            ),
+            _ => SqlError::new(
+                596,
+                21,
+                1,
+                "Cannot continue the execution because the session is in the kill state.",
+            ),
+        })
+    }
+
+    fn force_switch_to_master_after_eviction(&mut self) {
+        let login = self.runtime.read().login_name.clone();
+        let Ok(pin) = self.instance.acquire_db_access(
+            "master",
+            self.session_id,
+            &login,
+            &self.db_access_revoked,
+            &self.cancel_flag,
+        ) else {
+            self.db_pin = None;
+            return;
+        };
+        let slot = RuntimeSlot::new(Arc::clone(&self.runtime));
+        if let Ok((canonical, conn)) = self.instance.open_database_connection_with_slot("master", slot.clone()) {
+            self.conn.clear_fast_stmts();
+            self.conn.replace(conn, slot);
+            self.db_pin = Some(pin);
+            self.attach_scalar_udf_hook();
+            *self.attached_dbs.borrow_mut() = None;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.user_stack.clear();
+                c.app_role_cookie = None;
+                c.user_schema = None;
+            }
+            {
+                let mut rt = self.runtime.write();
+                rt.open_symmetric_keys.clear();
+                rt.current_user_name = "dbo".into();
+                rt.impersonating_db_user = false;
+                self.db_collation = rt.collation;
+                self.default_collation = rt.collation.name == pockettsql_types::DEFAULT_COLLATION;
+                pockettsql_types::collation::DatabaseCollation::change(rt.collation);
+            }
+            self.refresh_db_schema_handle(&canonical);
+        } else {
+            self.db_pin = None;
+        }
+    }
+
+    pub(crate) fn is_current_principal_sysadmin(&self) -> bool {
+        if let Some(impersonated) = self.cold().user_stack.last() {
+            let who = impersonated.name_key();
+            return who == "dbo" || who == "sa";
+        }
+        self.is_server_sysadmin()
     }
 
     pub fn set_replay_mode(&mut self, enabled: bool) {
@@ -2776,14 +2929,30 @@ impl SessionVarsView for Session {
         if db.same_name(&self.current_db_cached) {
             return Ok(Some("main".to_string()));
         }
-        self.instance.require_online(db)?;
+        let canonical = self
+            .instance
+            .resolve_database_name(db)?
+            .ok_or_else(|| SqlError::database_not_found(db))?;
+        self.instance.require_online(&canonical)?;
         self.attachment_epoch.set(self.attachment_epoch.get().wrapping_add(1));
-        let db_key = db.to_ascii_lowercase();
+        let db_key = canonical.to_ascii_lowercase();
+        if !self.db_access_revoked.load(Ordering::Acquire)
+            && let Some((a, _)) = self.attached_dbs.borrow().as_deref().and_then(|m| m.get(&db_key))
+        {
+            return Ok(Some(a.clone()));
+        }
+        let login = self.runtime.read().login_name.clone();
+        let pin = self.instance.acquire_db_access(
+            &canonical,
+            self.session_id,
+            &login,
+            &self.db_access_revoked,
+            &self.cancel_flag,
+        )?;
         if let Some((a, _)) = self.attached_dbs.borrow().as_deref().and_then(|m| m.get(&db_key)) {
             return Ok(Some(a.clone()));
         }
-        let pin = self.instance.pin_database(db)?;
-        let (canonical, dsn) = self.instance.db_attach_spec(db)?;
+        let (canonical, dsn) = self.instance.db_attach_spec(&canonical)?;
         let alias = format!(
             "__ext_{}",
             canonical
@@ -2838,6 +3007,7 @@ impl Drop for Session {
             .release_all_for_owner(LockOwner::Session(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
         self.instance.lock_manager.clear_session(self.session_id);
+        self.instance.clear_session_evictions(self.session_id);
     }
 }
 

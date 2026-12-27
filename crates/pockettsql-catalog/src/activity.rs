@@ -101,26 +101,6 @@ impl ServerActivity {
         session.runtime.lock().upgrade()
     }
 
-    /// Returns the SPID of another active session currently connected to `db_name`, if any.
-    pub fn other_session_in_database(&self, db_name: &str, exclude_spid: u64) -> Option<u64> {
-        let live: Vec<Arc<SessionActivity>> = self
-            .sessions
-            .lock()
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|s| s.id != exclude_spid)
-            .collect();
-        for session in live {
-            if let Some(rt_arc) = session.runtime.lock().upgrade()
-                && let Some(rt) = rt_arc.try_read_for(Duration::from_millis(50))
-                && rt.db_name.eq_ignore_ascii_case(db_name)
-            {
-                return Some(session.id);
-            }
-        }
-        None
-    }
-
     /// The sessions that `viewer` may see. Sysadmin or `VIEW SERVER STATE` sees all sessions.
     fn visible(&self, viewer: &Viewer) -> Vec<Arc<SessionActivity>> {
         self.sessions.lock().values().filter_map(Weak::upgrade)
@@ -215,14 +195,19 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(runtime: &SessionRuntimeInfo) -> Self {
+        if runtime.impersonating_db_user {
+            return Self { id: runtime.spid, all: false };
+        }
         let login = runtime.login_name.to_ascii_lowercase();
         let principals = runtime.principals.read();
-        let is_sysadmin = login == "dbo"
+        let is_sysadmin = login == "sa"
             || principals
                 .memberships
                 .iter()
                 .any(|(role, member)| role == "sysadmin" && *member == login);
-        let all = is_sysadmin || principals.has_server_permission(&login, "VIEW SERVER STATE");
+        let all = is_sysadmin
+            || principals.has_server_permission(&login, "VIEW SERVER STATE")
+            || principals.has_server_permission(&login, "VIEW SERVER PERFORMANCE STATE");
         Self { id: runtime.spid, all }
     }
 }

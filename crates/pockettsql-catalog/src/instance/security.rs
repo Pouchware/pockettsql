@@ -1,5 +1,7 @@
 use super::*;
 
+pub type ServerRoleSnapshot = (Vec<(i32, String)>, Vec<(String, String)>);
+
 impl Instance {
     pub fn create_login(&self, name: &str, password: &str) -> Result<(), SqlError> {
         let master = self.open_internal_master_db()?;
@@ -95,21 +97,40 @@ impl Instance {
         if name.eq_ignore_ascii_case("sa") {
             return Err(SqlError::internal("Cannot drop the 'sa' login."));
         }
+        let _guard = self.catalog_lock.lock();
         let master = self.open_internal_master_db()?;
-        let deleted = master
-            .execute(
-                "DELETE FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![name],
+        let deleted = crate::schema::retry_locked(|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &master,
+                rusqlite::TransactionBehavior::Immediate,
             )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(crate::schema::storage_error)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![name],
+                )
+                .map_err(crate::schema::storage_error)?;
+            if deleted > 0 {
+                tx.execute(
+                    "DELETE FROM __master_server_role_members WHERE member_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![name],
+                )
+                .map_err(crate::schema::storage_error)?;
+                tx.execute(
+                    "DELETE FROM __master_server_permissions WHERE grantee_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![name],
+                )
+                .map_err(crate::schema::storage_error)?;
+            }
+            tx.commit().map_err(crate::schema::storage_error)?;
+            Ok(deleted)
+        })?;
         if deleted == 0 && !if_exists {
             return Err(SqlError::new(15151, 16, 1, format!(
                 "Cannot drop the login '{name}', because it does not exist or you do not have permission.")));
         }
-        let remaining: bool = master
-            .query_row("SELECT EXISTS(SELECT 1 FROM __master_logins)", [], |r| r.get(0))
-            .unwrap_or(false);
-        self.has_user_logins.store(remaining, Ordering::Release);
+        self.refresh_principals_from(&master, true);
         Ok(())
     }
 
@@ -162,37 +183,44 @@ impl Instance {
     ) -> Result<(), SqlError> {
         let _guard = self.catalog_lock.lock();
         let master = self.open_internal_master_db()?;
-        let _ = master.execute(
-            "CREATE TABLE IF NOT EXISTS __master_server_permissions (
-                grantee_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
-                permission_name TEXT NOT NULL,
-                state TEXT NOT NULL,
-                PRIMARY KEY (grantee_name, permission_name)
-            )",
-            [],
-        );
-        let perm = permission.trim().to_ascii_uppercase();
-        match state {
-            Some(ch) => {
-                master
-                    .execute(
+        let perm = crate::functions::normalize_perm_name(permission);
+        crate::schema::retry_locked(|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &master,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(crate::schema::storage_error)?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS __master_server_permissions (
+                    grantee_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+                    permission_name TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    PRIMARY KEY (grantee_name, permission_name)
+                )",
+                [],
+            )
+            .map_err(crate::schema::storage_error)?;
+            match state {
+                Some(ch) => {
+                    tx.execute(
                         "INSERT INTO __master_server_permissions (grantee_name, permission_name, state)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT(grantee_name, permission_name) DO UPDATE SET state = excluded.state",
                         params![grantee, perm, ch.to_string()],
                     )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-            }
-            None => {
-                master
-                    .execute(
+                    .map_err(crate::schema::storage_error)?;
+                }
+                None => {
+                    tx.execute(
                         "DELETE FROM __master_server_permissions
                          WHERE grantee_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS AND permission_name = ?2",
                         params![grantee, perm],
                     )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                    .map_err(crate::schema::storage_error)?;
+                }
             }
-        }
+            tx.commit().map_err(crate::schema::storage_error)
+        })?;
         self.refresh_principals_from(&master, true);
         Ok(())
     }
@@ -533,8 +561,8 @@ impl Instance {
     }
 
     pub fn drop_server_role(&self, name: &str, if_exists: bool) -> Result<(), SqlError> {
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
-        let master = self.open_raw_db("master", rt)?;
+        let _guard = self.catalog_lock.lock();
+        let master = self.open_internal_master_db()?;
         let row: Option<(i64, i64)> = master
             .query_row(
                 "SELECT principal_id, is_fixed_role FROM __master_server_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -542,7 +570,7 @@ impl Instance {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(crate::schema::storage_error)?;
         let Some((pid, is_fixed)) = row else {
             if if_exists {
                 return Ok(());
@@ -562,18 +590,30 @@ impl Instance {
                 format!("Cannot drop fixed server role '{name}'."),
             ));
         }
-        master
-            .execute(
+        crate::schema::retry_locked(|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &master,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(crate::schema::storage_error)?;
+            tx.execute(
                 "DELETE FROM __master_server_role_members WHERE role_principal_id = ?1",
                 params![pid],
             )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        master
-            .execute(
+            .map_err(crate::schema::storage_error)?;
+            tx.execute(
+                "DELETE FROM __master_server_permissions WHERE grantee_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+            )
+            .map_err(crate::schema::storage_error)?;
+            tx.execute(
                 "DELETE FROM __master_server_roles WHERE principal_id = ?1",
                 params![pid],
             )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+            .map_err(crate::schema::storage_error)?;
+            tx.commit().map_err(crate::schema::storage_error)
+        })?;
+        self.refresh_principals_from(&master, true);
         Ok(())
     }
 
@@ -654,14 +694,14 @@ impl Instance {
         Some(is_mem)
     }
 
-    fn server_role_snapshot_from(master: &Connection) -> (Vec<String>, Vec<(String, String)>) {
+    fn server_role_snapshot_from(master: &Connection) -> ServerRoleSnapshot {
         let mut roles = Vec::new();
-        if let Ok(mut stmt) = master.prepare("SELECT name FROM __master_server_roles")
+        if let Ok(mut stmt) = master.prepare("SELECT principal_id, name FROM __master_server_roles")
             && let Ok(mut rows) = stmt.query([])
         {
             while let Ok(Some(r)) = rows.next() {
-                if let Ok(n) = r.get::<_, String>(0) {
-                    roles.push(n.to_ascii_lowercase());
+                if let (Ok(id), Ok(n)) = (r.get::<_, i32>(0), r.get::<_, String>(1)) {
+                    roles.push((id, n.to_ascii_lowercase()));
                 }
             }
         }
@@ -679,7 +719,7 @@ impl Instance {
         (roles, members)
     }
 
-    pub fn server_role_snapshot(&self) -> (Vec<String>, Vec<(String, String)>) {
+    pub fn server_role_snapshot(&self) -> ServerRoleSnapshot {
         let Ok(master) = self.open_internal_master_db() else {
             return (Vec::new(), Vec::new());
         };

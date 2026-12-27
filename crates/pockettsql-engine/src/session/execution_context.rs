@@ -47,16 +47,21 @@ pub(super) fn inside_function<T>(
     run: impl FnOnce() -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
     let user = module_user(conn, function, execute_as)?;
-    let (caller, caller_user) = {
+    let (caller, caller_user, caller_imp) = {
         let mut rt = runtime.write();
-        let caller_user = user.map(|user| std::mem::replace(&mut rt.current_user_name, user));
-        (std::mem::replace(&mut rt.proc_id, function), caller_user)
+        let caller_imp = rt.impersonating_db_user;
+        let caller_user = user.map(|user| {
+            rt.impersonating_db_user = true;
+            std::mem::replace(&mut rt.current_user_name, user)
+        });
+        (std::mem::replace(&mut rt.proc_id, function), caller_user, caller_imp)
     };
     let result = run();
     let mut rt = runtime.write();
     rt.proc_id = caller;
     if let Some(user) = caller_user {
         rt.current_user_name = user;
+        rt.impersonating_db_user = caller_imp;
     }
     result
 }

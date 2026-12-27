@@ -1,6 +1,6 @@
 //! ALTER DATABASE and ALTER DATABASE SCOPED CONFIGURATION.
 use super::*;
-use crate::ast::{DatabaseOption, FileChange, FilegroupChange};
+use crate::ast::{DatabaseOption, FileChange, FilegroupChange, TerminationMode};
 
 /// The options that take ON or OFF, and their columns of `sys.databases`.
 const SWITCHES: &[(&str, &str)] = &[
@@ -107,7 +107,7 @@ impl Parser<'_> {
             rename: None,
             filegroup: None,
             file: None,
-            terminates: false,
+            termination: TerminationMode::None,
         };
         if self.eat_kw("COLLATE") {
             let new = self.parse_new_name()?;
@@ -118,17 +118,22 @@ impl Parser<'_> {
                 if !self.eat_tok(&TokenKind::Comma) { break }
             }
             if self.eat_kw("WITH") {
-                if self.eat_kw("ROLLBACK") {
+                let mode = if self.eat_kw("ROLLBACK") {
                     if self.eat_kw("AFTER") {
-                        self.parse_number()?;
+                        let secs = self.parse_number()?;
                         self.eat_kw("SECONDS");
+                        TerminationMode::After(u32::try_from(secs.max(0)).unwrap_or(u32::MAX))
                     } else {
                         self.expect_kw("IMMEDIATE")?;
+                        TerminationMode::Immediate
                     }
                 } else {
                     self.expect_kw("NO_WAIT")?;
+                    TerminationMode::NoWait
+                };
+                if let Stmt::AlterDatabase { termination, .. } = &mut change {
+                    *termination = mode;
                 }
-                if let Stmt::AlterDatabase { terminates, .. } = &mut change { *terminates = true }
             }
         } else if self.check_kw("MODIFY") && self.check_kw_at(1, "NAME") {
             self.pos += 2;

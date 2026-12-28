@@ -665,19 +665,19 @@ input {
   min-width: 0;
   outline: none;
 }
-#results {
+#search-results {
   padding: 12px;
 }
-#results a {
+#search-results a {
   display: block;
   padding: 8px 12px;
   border-radius: 8px;
 }
-#results a:hover,
-#results a:focus {
+#search-results a:hover,
+#search-results a:focus {
   background: #ffedce;
 }
-#results small {
+#search-results small {
   display: block;
   font-weight: 400;
   color: var(--muted);
@@ -951,7 +951,7 @@ dialog[open] {
   display: flex;
   flex-direction: column;
 }
-#results {
+#search-results {
   overflow-y: auto;
   scroll-padding-block: 8px;
 }
@@ -965,7 +965,21 @@ dialog[open] {
   font-size: 12px;
   color: var(--muted);
 }
-dialog:has(#results a:focus) .typing,
-dialog:not(:has(#results a:focus)) .browsing {
+dialog:has(#search-results a:focus) .typing,
+dialog:not(:has(#search-results a:focus)) .browsing {
   display: none;
+}
+.align-right {
+  text-align: right;
+}
+.align-center {
+  text-align: center;
+}
+.align-left {
+  text-align: left;
+}
+article.not-found {
+  grid-column: 1 / -1;
+  max-width: 42rem;
+  margin: 2rem auto;
 }

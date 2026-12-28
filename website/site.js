@@ -28,7 +28,7 @@ all(".tabs button").forEach(
 );
 const dialog = $("dialog"),
   input = dialog.querySelector("input"),
-  results = $("#results");
+  results = $("#search-results");
 let index, pending;
 function filter() {
   const q = input.value.toLowerCase().trim();
@@ -109,7 +109,7 @@ document.addEventListener("keydown", async (e) => {
     else dialog.close();
     return;
   }
-  const onResult = e.target.matches("#results a");
+  const onResult = e.target.matches("#search-results a");
   const previousG = lastG;
   lastG = null;
   if (onResult && plain && (key === "/" || key === "i")) {
@@ -131,7 +131,7 @@ document.addEventListener("keydown", async (e) => {
   e.preventDefault();
   if (!index) await pending?.catch(() => {});
   if (!dialog.open) return;
-  const links = all("#results a");
+  const links = all("#search-results a");
   if (!links.length) return;
   if (openFirst) return links[0].click();
   if (jump) {

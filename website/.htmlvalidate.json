@@ -1,0 +1,7 @@
+{
+  "extends": ["html-validate:recommended"],
+  "rules": {
+    "valid-id": ["error", { "relaxed": true }],
+    "no-inline-style": ["error", { "allowedProperties": ["width"] }]
+  }
+}

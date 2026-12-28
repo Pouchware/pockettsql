@@ -24,12 +24,22 @@ Build from a full checkout with `npm ci && npm run build` in `website/`. Serve o
 
 ## Landing page design review
 
-Run `npm run dev` and open `/compare/` to switch between the current landing page and earlier designs at `/v1/`, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the comparison UI and all three previous designs.
+Run `npm run dev` and open `/design-compare/` to switch between the current landing page and earlier designs at `/v1/`, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the design-switcher UI and all three previous designs (while `/compare/` serves the public database comparison hub).
 
 ## Search and loading checks
 
-Edit page titles and descriptions in `seo.mjs`. The build generates JSON-LD, canonical links, `robots.txt` and `sitemap.xml`. Tests check the sitemap against the published routes and simulate delayed font downloads on three pages.
+Edit page titles and descriptions in `seo.mjs`. The build generates JSON-LD, OpenGraph/Twitter tags, canonical links, `404.html`, `_redirects`, `_headers`, `robots.txt`, `sitemap.xml` (with `<lastmod>`), and `llms.txt`.
 
-Enable compression on the host. The generated `_headers` sets a one-year immutable cache for fingerprinted files under `/static/`. Configure the same rule manually if the host ignores this file. Allow HTML to revalidate.
+Run the automated SEO and web quality audit suite locally against the built site or live against production:
+
+```sh
+npm run audit           # full battle-tested suite: build + html-validate + linkinator + seo-audit + Google Lighthouse CI
+npm run seo-audit       # fast check without Chrome: build + html-validate + linkinator + seo-audit
+npm run seo-audit:live  # audits https://pockettsql.com live over HTTPS (seo-audit + linkinator)
+```
+
+Tests (`npm test`) run Playwright layout/interaction checks across 5 viewports and delayed-font CLS checks, then run the full `npm run audit` suite (W3C HTML5 via `html-validate`, recursive link crawling via `linkinator`, technical SEO invariants via `seo-audit.mjs`, and Google Lighthouse CI assertions via `@lhci/cli`).
+
+Enable compression on the host. The generated `_headers` sets security headers, a one-year immutable cache for fingerprinted files under `/static/`, and `X-Robots-Tag: noindex` on `/search.json` and license files. Configure the same rules manually if the host ignores `_headers`. Allow HTML to revalidate.
 
 After the production site serves the generated sitemap over HTTPS, submit https://pockettsql.com/sitemap.xml in the verified Search Console property.

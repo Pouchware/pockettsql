@@ -44,11 +44,11 @@ footer a:hover,
 .cards a > svg {
   color: var(--accent);
 }
-#results a:hover,
-#results a:focus {
+#search-results a:hover,
+#search-results a:focus {
   background: var(--line);
 }
-#results small {
+#search-results small {
   color: var(--muted);
 }
 .headline {

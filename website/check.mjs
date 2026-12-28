@@ -19,12 +19,14 @@ try {
     if (r.status() >= 400) errors.push(r.url());
   });
   const docs = await fetch(origin + "/search.json").then((r) => r.json());
-  const routes = ["/", "/v1/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
+  const hubs = ["/docs/", "/compare/"];
+  const routes = ["/", ...hubs, "/v1/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
+  const allowedLinks = new Set([...routes, "/llms.txt"]);
   const domain = "https://pockettsql.com";
   const robots = await fetch(origin + "/robots.txt").then((r) => r.text());
   assert(robots.includes("Sitemap: " + domain + "/sitemap.xml"));
   const sitemap = await fetch(origin + "/sitemap.xml").then((r) => r.text());
-  const live = ["/", ...docs.map((d) => d.url)];
+  const live = ["/", ...hubs, ...docs.map((d) => d.url)];
   assert.deepEqual(
     [...sitemap.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1]).sort(),
     live.map((path) => domain + path).sort(),
@@ -63,12 +65,17 @@ try {
       const schema = JSON.parse(
         await page.locator('script[type="application/ld+json"]').textContent(),
       );
+      const expectedType =
+        url === "/"
+          ? "WebPage"
+          : hubs.includes(url)
+            ? "CollectionPage"
+            : "TechArticle";
       assert(
         schema["@graph"].some(
-          (node) =>
-            node.url === domain + url &&
-            node["@type"] === (url === "/" ? "WebPage" : "TechArticle"),
+          (node) => node.url === domain + url && node["@type"] === expectedType,
         ),
+        url + " missing " + expectedType,
       );
       const title = await page.title(),
         description = await page
@@ -84,9 +91,11 @@ try {
       titles.add(title);
       descriptions.add(description);
     } else
-      assert.equal(
-        await page.locator('meta[name="robots"]').getAttribute("content"),
-        "noindex",
+      assert(
+        (
+          await page.locator('meta[name="robots"]').getAttribute("content")
+        )?.includes("noindex"),
+        url + " missing noindex",
       );
     await page.evaluate(() => document.fonts.ready);
     for (const width of [1440, 975, 768, 390, 320]) {
@@ -101,7 +110,7 @@ try {
     for (const href of await page
       .locator("a")
       .evaluateAll((links) => links.map((a) => a.getAttribute("href")))) {
-      if (href.startsWith("/")) assert(routes.includes(href), url + href);
+      if (href.startsWith("/")) assert(allowedLinks.has(href), url + " -> " + href);
       if (href.startsWith("#"))
         assert(
           await page.evaluate(
@@ -135,7 +144,7 @@ try {
   await page.locator(".theme").click();
   await page.goto(origin);
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
-  await page.goto(origin + "/compare/");
+  await page.goto(origin + "/design-compare/");
   await page.getByText("Yan yana").click();
   assert.equal(await page.locator("iframe:visible").count(), 4);
   await page.getByText("V3 · Engineering", { exact: true }).first().click();
@@ -183,12 +192,12 @@ try {
   await page.keyboard.type("jkg");
   assert.equal(await page.inputValue("dialog input"), "jkg");
   await page.fill("dialog input", "");
-  await page.waitForSelector("#results a");
+  await page.waitForSelector("#search-results a");
   const press = async (key, expected) => {
     await page.keyboard.press(key);
     assert.equal(
       await page.evaluate(() =>
-        [...document.querySelectorAll("#results a")].indexOf(
+        [...document.querySelectorAll("#search-results a")].indexOf(
           document.activeElement,
         ),
       ),

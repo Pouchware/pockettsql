@@ -75,17 +75,17 @@ export function buildDesigns({
   bench,
 }) {
   if (preview) {
-    mkdirSync("dist/compare", { recursive: true });
-    copyFileSync("designs/compare/index.html", "dist/compare/index.html");
+    mkdirSync("dist/design-compare", { recursive: true });
+    copyFileSync("designs/compare/index.html", "dist/design-compare/index.html");
   }
   const chart = benchmark(readFileSync("content/benchmarks.md", "utf8"));
   for (const key of preview ? ["home", "v2", "v3"] : ["home"]) {
     const refined = key === "home";
     const tech = key === "v3";
     const start = tech ? 0 : 2;
-    const picker = `<div class="install-options" role="group" aria-label="Start server with">${setups.map(([name], i) => `<button aria-pressed="${!i}">${name}</button>`).join("")}</div>
+    const picker = `<div class="install-options" role="group" aria-label="Start server with">${setups.map(([name], i) => `<button type="button" aria-pressed="${!i}">${name}</button>`).join("")}</div>
       ${setups.map(([, command], i) => `<div class="install-command" ${i ? "hidden" : ""}>${code(command, "bash")}</div>`).join("")}`;
-    const terminal = `<div class="terminal"><div class="tabs">${examples.map(([n], i) => `<button aria-pressed="${i === start}">${tech ? i + 1 + ". " : ""}${n}</button>`).join("")}</div>
+    const terminal = `<div class="terminal"><div class="tabs">${examples.map(([n], i) => `<button type="button" aria-pressed="${i === start}">${tech ? i + 1 + ". " : ""}${n}</button>`).join("")}</div>
  ${examples
    .map(
      (

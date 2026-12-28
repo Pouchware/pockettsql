@@ -21,6 +21,24 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/check_commits.py HEAD
 
+  website-seo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: website/package-lock.json
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci --no-audit --no-fund
+      - name: Build and run Technical SEO, HTML5, Linkinator & Lighthouse CI Audits
+        working-directory: website
+        run: npm run audit
+
   rust:
     strategy:
       fail-fast: false

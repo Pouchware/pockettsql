@@ -5,7 +5,14 @@
   "scripts": {
     "build": "node build.mjs",
     "dev": "npm run preview && node serve.mjs",
-    "test": "npm run preview && node check.mjs",
+    "audit:html": "html-validate \"dist/**/*.html\"",
+    "audit:links": "node -e \"import('node:events').then(async({once})=>{process.env.PORT='0';const{server}=await import('./serve.mjs');await once(server,'listening');const u='http://127.0.0.1:'+server.address().port+'/';const{LinkChecker}=await import('linkinator');const r=await new LinkChecker().check({path:u,recurse:true,linksToSkip:[/^https?:\\/\\/(?!127\\.0\\.0\\.1)/]});server.close();const bad=r.links.filter(l=>l.state==='BROKEN');console.log('linkinator: '+r.links.length+' links scanned, '+bad.length+' broken.');if(bad.length){console.error(bad);process.exit(1);}})\"",
+    "audit:lighthouse": "lhci autorun --config=lighthouserc.json",
+    "audit:seo": "node seo-audit.mjs",
+    "seo-audit": "npm run build && npm run audit:html && npm run audit:links && npm run audit:seo",
+    "audit": "npm run seo-audit && npm run audit:lighthouse",
+    "seo-audit:live": "node seo-audit.mjs --live https://pockettsql.com && linkinator https://pockettsql.com/ --recurse --skip \"^https?://(?!pockettsql\\.com)\" --verbosity error",
+    "test": "npm run preview && node check.mjs && npm run audit",
     "preview": "node build.mjs --preview"
   },
   "dependencies": {
@@ -18,7 +25,10 @@
     "marked": "^18.4.2"
   },
   "devDependencies": {
+    "@lhci/cli": "^0.18.0",
     "esbuild": "^0.28.2",
+    "html-validate": "^11.30.0",
+    "linkinator": "^8.1.0",
     "playwright": "^1.66.1",
     "prettier": "^3.10.3"
   }

@@ -34,7 +34,7 @@ clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
 jsonwebtoken = "9"
 logos = "0.16"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 parking_lot = "0.13"
 rcgen = "0.13"
 regex = "1"

@@ -6,6 +6,8 @@ pub struct Login7Request {
     pub database: String,
     pub host_name: String,
     pub app_name: String,
+    /// The client listed at least one feature. Some clients (tedious 6) set the
+    /// extension flag with an empty list and reject any FEATUREEXTACK in reply.
     pub feature_ext: bool,
     pub column_encryption: bool,
     pub fedauth_token: Option<String>,
@@ -26,7 +28,7 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
     } else {
         4096
     };
-    let feature_ext = (payload[27] & 0x10) != 0;
+    let has_extension = (payload[27] & 0x10) != 0;
 
     let username = read_utf16_pair(payload, 40);
     let password = read_obf_password_pair(payload, 44);
@@ -34,11 +36,11 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
     let app_name = read_utf16_pair(payload, 48);
     let database = read_utf16_pair(payload, 68);
 
-    let (column_encryption, fedauth_token, fedauth_two_step) =
-        if feature_ext && payload.len() >= 90 {
+    let (feature_ext, column_encryption, fedauth_token, fedauth_two_step) =
+        if has_extension && payload.len() >= 90 {
             parse_feature_ext(payload)
         } else {
-            (false, None, false)
+            (false, false, None, false)
         };
 
     Ok(Login7Request {
@@ -55,7 +57,7 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
     })
 }
 
-fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
+fn parse_feature_ext(payload: &[u8]) -> (bool, bool, Option<String>, bool) {
     // MS-TDS 2.2.6.4 LOGIN7 puts ibExtension/cbExtension at bytes 56..60.
     // Keep fallback at 86..90 for legacy raw-byte test helpers.
     let read_ext_ptr = |off: usize| -> Option<usize> {
@@ -75,8 +77,9 @@ fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
         })
     };
     let Some(mut pos) = read_ext_ptr(56).or_else(|| read_ext_ptr(86)) else {
-        return (false, None, false);
+        return (false, false, None, false);
     };
+    let mut any_feature = false;
     let mut column_encryption = false;
     let mut fedauth_token = None;
     let mut fedauth_two_step = false;
@@ -101,6 +104,7 @@ fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
         }
         let feat_data = &payload[pos..pos + feat_len];
         pos += feat_len;
+        any_feature = true;
         match feat_id {
             0x04 => {
                 column_encryption = true;
@@ -135,7 +139,7 @@ fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
             _ => {}
         }
     }
-    (column_encryption, fedauth_token, fedauth_two_step)
+    (any_feature, column_encryption, fedauth_token, fedauth_two_step)
 }
 
 fn read_utf16_pair(payload: &[u8], pair_offset: usize) -> String {
@@ -231,4 +235,27 @@ pub fn encode_utf16le(s: &str) -> Vec<u8> {
         out.extend_from_slice(&u.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login7_with_features(features: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 94];
+        p[27] = 0x10;
+        p[56..58].copy_from_slice(&94u16.to_le_bytes());
+        p[58..60].copy_from_slice(&4u16.to_le_bytes());
+        p.extend_from_slice(&98u32.to_le_bytes());
+        p.extend_from_slice(features);
+        p
+    }
+
+    #[test]
+    fn empty_feature_list_is_not_acknowledged() {
+        assert!(!parse_login7(&login7_with_features(&[0xFF])).unwrap().feature_ext);
+        // UTF8_SUPPORT, one data byte.
+        let utf8 = login7_with_features(&[0x0A, 1, 0, 0, 0, 1, 0xFF]);
+        assert!(parse_login7(&utf8).unwrap().feature_ext);
+    }
 }

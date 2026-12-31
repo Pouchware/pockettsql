@@ -559,12 +559,13 @@ pub async fn extract_live_database(
         }
     }
 
+    // The tuning advisor leaves hypothetical indexes, which hold no data and serve no query.
     // A missing filter can turn a filtered unique index into a different constraint.
     let idx_rs = client.query(
         "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, i.filter_definition, i.has_filter, i.is_disabled
          FROM sys.indexes i
          JOIN sys.tables t ON t.object_id = i.object_id
-         WHERE t.is_ms_shipped = 0 AND i.index_id > 0 AND i.name IS NOT NULL
+         WHERE t.is_ms_shipped = 0 AND i.index_id > 0 AND i.name IS NOT NULL AND i.is_hypothetical = 0
          ORDER BY i.object_id, i.index_id;",
     ).await?;
 

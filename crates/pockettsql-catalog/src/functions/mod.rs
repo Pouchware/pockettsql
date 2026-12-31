@@ -722,6 +722,25 @@ pub(crate) fn tsql_udf_err(
 
 
 
+/// A number argument. With statistics, SQLite computes the constant side of a
+/// comparison while it plans, and gives every argument of the function the
+/// affinity of the compared column. A number then arrives as text, and an
+/// error would fail the whole statement.
+pub(super) fn number_arg<T: rusqlite::types::FromSql + std::str::FromStr>(
+    ctx: &rusqlite::functions::Context<'_>, index: usize,
+) -> rusqlite::Result<T> {
+    if let ValueRef::Text(text) = ctx.get_raw(index)
+        && let Some(value) = std::str::from_utf8(text).ok().and_then(|text| text.parse().ok())
+    {
+        return Ok(value);
+    }
+    ctx.get(index)
+}
+
+pub(super) fn int_arg(ctx: &rusqlite::functions::Context<'_>, index: usize) -> rusqlite::Result<i64> {
+    number_arg(ctx, index)
+}
+
 pub(crate) fn reg_det<F, T>(
     conn: &Connection,
     name: &str,

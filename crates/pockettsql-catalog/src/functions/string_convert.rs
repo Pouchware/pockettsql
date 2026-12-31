@@ -200,9 +200,9 @@ pub(super) fn register_string_and_convert_udfs(
                 }
             };
             // Clip the one-based interval after computing its exclusive end.
-            let start = i128::from(ctx.get::<i64>(offset + 1)?) - 1;
+            let start = i128::from(int_arg(ctx, offset + 1)?) - 1;
             let end = if ctx.len() == offset + 3 {
-                let len = ctx.get::<i64>(offset + 2)?;
+                let len = int_arg(ctx, offset + 2)?;
                 if len < 0 {
                     let narrow = offset == 1 && matches!(ctx.get_raw(0), ValueRef::Integer(flags) if flags & 2 != 0);
                     return Err(tsql_udf_err(537, 16, if narrow { 2 } else { 3 }, "Invalid length parameter passed to the LEFT or SUBSTRING function."));
@@ -493,7 +493,7 @@ pub(super) fn register_string_and_convert_udfs(
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let position = |i| i32::try_from(ctx.get::<i64>(i)?).map_err(|_| round_overflow());
+        let position = |i| i32::try_from(int_arg(ctx, i)?).map_err(|_| round_overflow());
         let digits = position(1)?;
         let trunc = ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) && position(2)? != 0;
         match ctx.get_raw(0) {
@@ -673,9 +673,9 @@ pub(super) fn register_string_and_convert_udfs(
                 if matches!(input, ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
                     return Ok(Value::Null);
                 }
-                let n = ctx.get::<i64>(1)?;
+                let n = int_arg(ctx, 1)?;
                 // Bit 0: supplementary characters, 1: not Unicode, 2: (max).
-                let flags = if arity == 4 { ctx.get::<i64>(2)? } else { 1 };
+                let flags = if arity == 4 { int_arg(ctx, 2)? } else { 1 };
                 if n < 0 {
                     let narrow = flags & 2 != 0;
                     return Err(if right {
@@ -685,7 +685,7 @@ pub(super) fn register_string_and_convert_udfs(
                     });
                 }
                 let sc = flags & 1 == 1;
-                let binary = arity == 4 && ctx.get::<bool>(3)?;
+                let binary = arity == 4 && int_arg(ctx, 3)? != 0;
                 let value = implicit_text(input, binary)?;
                 let text = value.as_ref();
                 let count = usize::try_from(n).unwrap_or(usize::MAX);
@@ -740,8 +740,8 @@ pub(super) fn register_string_and_convert_udfs(
             if (0..3).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
                 return Ok(Value::Null);
             }
-            let start = ctx.get::<i64>(1)?;
-            let len = ctx.get::<i64>(2)?;
+            let start = int_arg(ctx, 1)?;
+            let len = int_arg(ctx, 2)?;
             if start <= 0 || len < 0 { return Ok(Value::Null); }
             let (coll, ty) = if arity == 4 {
                 (Collation::of_characters(), SqlType::NVarChar(None))
@@ -753,7 +753,7 @@ pub(super) fn register_string_and_convert_udfs(
                     .ok_or_else(|| tsql_udf_err(8116, 16, 1, "Invalid STUFF result domain."))?;
                 (coll, ty)
             };
-            let text = implicit_text(ctx.get_raw(0), arity == 8 && ctx.get::<bool>(6)?)?;
+            let text = implicit_text(ctx.get_raw(0), arity == 8 && int_arg(ctx, 6)? != 0)?;
             let sc = coll.supplementary_characters();
             let lo = usize::try_from(start - 1).unwrap_or(usize::MAX);
             let hi = lo.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
@@ -763,7 +763,7 @@ pub(super) fn register_string_and_convert_udfs(
             let replacement = if matches!(ctx.get_raw(3), ValueRef::Null) {
                 std::borrow::Cow::Borrowed("")
             } else {
-                implicit_text(ctx.get_raw(3), arity == 8 && ctx.get::<bool>(7)?)?
+                implicit_text(ctx.get_raw(3), arity == 8 && int_arg(ctx, 7)? != 0)?
             };
             Ok(Value::Text(util::splice_text(prefix, &replacement, suffix, coll, &ty)))
         })?;
@@ -775,10 +775,10 @@ pub(super) fn register_string_and_convert_udfs(
             if matches!(input, ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
                 return Ok(Value::Null);
             }
-            let n = ctx.get::<i64>(1)?;
+            let n = int_arg(ctx, 1)?;
             if n < 0 { return Ok(Value::Null); }
             if n == 0 { return Ok(Value::Text(String::new())); }
-            let value = implicit_text(input, arity == 5 && ctx.get::<bool>(4)?)?;
+            let value = implicit_text(input, arity == 5 && int_arg(ctx, 4)? != 0)?;
             let text = value.as_ref();
             if text.is_empty() { return Ok(Value::Text(String::new())); }
             let mut copies = usize::try_from(n).unwrap_or(usize::MAX);
@@ -832,7 +832,7 @@ pub(super) fn register_string_and_convert_udfs(
                 let coll = ctx.get_raw(2).as_str().ok().and_then(Collation::from_name).ok_or_else(invalid)?;
                 let flags = ctx.get_raw(3).as_str().map_err(|_| invalid())?.as_bytes();
                 if flags.len() != ctx.len() - 4 { return Err(invalid()); }
-                (4, ctx.get::<bool>(0)?, ty, coll, flags)
+                (4, int_arg(ctx, 0)? != 0, ty, coll, flags)
             } else {
                 (0, name == "tsql_concat_ws", SqlType::NVarChar(None), Collation::default(), &[][..])
             };
@@ -960,7 +960,7 @@ pub(super) fn register_string_and_convert_udfs(
             spec, ValueRef::Text(plain.as_bytes()), 0, "ymd", false, "text").ok());
         match value {
             Some(value) => Ok(value),
-            None if ctx.get::<bool>(2)? => Ok(Value::Null),
+            None if int_arg(ctx, 2)? != 0 => Ok(Value::Null),
             None => Err(tsql_udf_err(9819, 16, 1, format!(
                 "Error converting string value '{text}' into data type {} using culture '{}'.",
                 if matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. }) { "numeric" } else { ty.sql_server_name() }, given.unwrap_or_default()))),
@@ -1001,11 +1001,11 @@ pub(super) fn register_string_and_convert_udfs(
         let val = ctx.get_raw(1);
         let style = if ctx.len() >= 3 {
             if matches!(ctx.get_raw(2), ValueRef::Null) { return Ok(Value::Null); }
-            ctx.get::<i64>(2)?
+            int_arg(ctx, 2)?
         } else {
             0
         };
-        let is_try = ctx.len() >= 4 && ctx.get::<i64>(3).unwrap_or(0) != 0;
+        let is_try = ctx.len() >= 4 && int_arg(ctx, 3).unwrap_or(0) != 0;
         if matches!(val, ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1021,7 +1021,7 @@ pub(super) fn register_string_and_convert_udfs(
         let Some((a, b)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
             return Ok(Value::Null);
         };
-        let single = ctx.get::<bool>(3)?;
+        let single = int_arg(ctx, 3)? != 0;
         let narrow = |x: f64| if single { f64::from(x as f32) } else { x };
         let (a, b) = (narrow(a), narrow(b));
         let result = match ctx.get_raw(2) {
@@ -1071,8 +1071,8 @@ pub(super) fn register_string_and_convert_udfs(
     let options = runtime.clone();
     reg_det(conn, "tsql_money", 5, move |ctx| {
         let op = ctx.get::<String>(2)?.chars().next().unwrap_or(' ');
-        let small = ctx.get::<bool>(3)?;
-        let wide = ctx.get::<bool>(4)?;
+        let small = int_arg(ctx, 3)? != 0;
+        let wide = int_arg(ctx, 4)? != 0;
         // An integer operand takes the money type before the operation.
         for i in 0..2 {
             if !small && wide && let ValueRef::Integer(n) = ctx.get_raw(i)
@@ -1158,7 +1158,7 @@ pub(super) fn register_string_and_convert_udfs(
 
     let skipped = runtime.clone();
     reg_fn(conn, "tsql_row_free", 2, move |ctx| {
-        let obj = ctx.get::<i64>(0)?;
+        let obj = int_arg(ctx, 0)?;
         let row = ctx.get::<Option<i64>>(1)?;
         Ok(skipped.with_read(|runtime| {
             let Some(rows) = runtime.skipped_rows.get(&obj) else { return true };
@@ -1183,7 +1183,7 @@ pub(super) fn register_string_and_convert_udfs(
         let limit = ctx.get::<u16>(1)?;
         let source = ctx.get::<u8>(5)?;
         let unicode = source & 1 != 0;
-        let fixed = ctx.get::<bool>(6)?;
+        let fixed = int_arg(ctx, 6)? != 0;
         // The code page of the target, or zero for Unicode text.
         let page = ctx.get::<u16>(7)?;
         let held = pockettsql_types::CodePage::find(page).map_or(std::borrow::Cow::Borrowed(&*s), |page| page.fit(&s));
@@ -1222,7 +1222,7 @@ pub(super) fn register_string_and_convert_udfs(
                 return Ok(Arg(0));
             }
             let max_len = usize::from(ctx.get::<u16>(1)?);
-            let is_fixed = ctx.get::<bool>(2)?;
+            let is_fixed = int_arg(ctx, 2)? != 0;
             if let ValueRef::Blob(data) = raw
                 && (data.len() == max_len || (!is_fixed && data.len() < max_len))
             {

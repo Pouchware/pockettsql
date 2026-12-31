@@ -353,6 +353,12 @@ pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> Result<String, SqlEr
             let frac7 = dt.and_utc().timestamp_subsec_nanos() / 100;
             if col.type_name.eq_ignore_ascii_case("time") {
                 format!("'{}.{:07}'", dt.format("%H:%M:%S"), frac7)
+            } else if col.type_name.eq_ignore_ascii_case("datetime")
+                || col.type_name.eq_ignore_ascii_case("smalldatetime")
+            {
+                // DATETIME text takes at most three fractional digits. Its 1/300 second
+                // ticks stay distinct at that width, and never round up to a full second.
+                format!("'{}.{:03}'", dt.format("%Y-%m-%d %H:%M:%S"), (frac7 + 5_000) / 10_000)
             } else {
                 format!("'{}.{:07}'", dt.format("%Y-%m-%d %H:%M:%S"), frac7)
             }

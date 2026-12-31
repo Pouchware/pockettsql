@@ -36,6 +36,12 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Values of the common types, with the edges where two spellings are possible.
+const KINDS_COLUMNS: &str = "Id INT PRIMARY KEY, Big BIGINT, Flag BIT, Tiny TINYINT, Price DECIMAL(10,2), Cash MONEY, Ratio FLOAT, Single REAL, Code CHAR(5), Label VARCHAR(20), Note NVARCHAR(MAX), Raw VARBINARY(8), Tag UNIQUEIDENTIFIER, Day DATE, Moment DATETIME2(3)";
+const KINDS_ROWS: &str = "(1, 9007199254740993, 1, 255, 12.50, 1234.5678, 0.1, 0.1, 'ab', 'plain', N'\u{10d0} text', 0x0100, '6F9619FF-8B86-D011-B42D-00C04FC964FF', '2026-02-28', '2026-02-28 10:11:12.120'),
+               (2, -1, 0, 0, -0.10, -0.0001, -1e300, 0, '', '', N'', 0x, NULL, '0001-01-01', '9999-12-31 23:59:59.999'),
+               (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)";
+
 async fn seed_live_source_server(port: u16) {
     let mut cfg = TdsClientConfig::parse(&format!(
         "Server=127.0.0.1,{port};User Id=sa;Password=;Encrypt=Disable"
@@ -173,6 +179,23 @@ async fn seed_live_source_server(port: u16) {
         client.query(&format!("INSERT INTO dbo.Samples VALUES {samples};")).await.unwrap();
     }
     client
+        .query("CREATE TABLE dbo.Stamps (Id INT PRIMARY KEY, At DATETIME NOT NULL, Minute SMALLDATETIME NULL,
+               Clock TIME(0) NULL, Fine TIME(7) NULL);")
+        .await
+        .unwrap();
+    client
+        .query(
+            "INSERT INTO dbo.Stamps VALUES (1, '2026-06-02 09:23:10.903', '2026-06-02 09:23:00', '08:00:00', '23:59:59.9999999'),
+               (2, '2026-12-31 23:59:59.997', NULL, NULL, NULL),
+               (3, '1753-01-01 00:00:00.007', '1900-01-01 00:00:00', '00:00:00', '14:05:09.1230000');",
+        )
+        .await
+        .unwrap();
+    client.query("CREATE TABLE dbo.Zones (Id INT PRIMARY KEY, Zoned DATETIMEOFFSET(2));").await.unwrap();
+    client.query("INSERT INTO dbo.Zones VALUES (1, '2026-02-28 10:11:12.10 +05:00'), (2, '2026-02-28 00:00:00 -11:30');").await.unwrap();
+    client.query(&format!("CREATE TABLE dbo.Kinds ({KINDS_COLUMNS});")).await.unwrap();
+    client.query(&format!("INSERT INTO dbo.Kinds VALUES {KINDS_ROWS};")).await.unwrap();
+    client
         .query("CREATE TABLE dbo.Employees (EmpId INT PRIMARY KEY, FullName NVARCHAR(80) NOT NULL);")
         .await
         .unwrap();
@@ -245,6 +268,43 @@ fn verify_migrated_shop_db(data_dir: &std::path::Path) {
 
     // 5. Second database HrDb exists cleanly
     let mut hr_sess = engine.open_session("HrDb", "sa").unwrap();
+
+    // The loaded rows match the ones that an INSERT stores, value by value.
+    let out = hr_sess
+        .execute_batch(
+            "CREATE TABLE #Expected (Id INT, At DATETIME, Minute SMALLDATETIME, Clock TIME(0), Fine TIME(7));
+             INSERT INTO #Expected VALUES (1, '2026-06-02 09:23:10.903', '2026-06-02 09:23:00', '08:00:00', '23:59:59.9999999'),
+               (2, '2026-12-31 23:59:59.997', NULL, NULL, NULL),
+               (3, '1753-01-01 00:00:00.007', '1900-01-01 00:00:00', '00:00:00', '14:05:09.1230000');
+             SELECT Id, At, Minute, Clock, Fine FROM dbo.Stamps EXCEPT SELECT Id, At, Minute, Clock, Fine FROM #Expected;
+             SELECT Id FROM dbo.Stamps WHERE Clock = '08:00:00' OR Fine = '14:05:09.123' ORDER BY Id;",
+        )
+        .unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| if let ExecOutput::ResultSet(rs) = o { Some(&rs.rows) } else { None }).collect();
+    assert!(sets[0].is_empty(), "changed on the way: {:?}", sets[0]);
+    assert_eq!(sets[1].len(), 2);
+    let out = hr_sess
+        .execute_batch(&format!(
+            "CREATE TABLE dbo.ExpectedZones (Id INT PRIMARY KEY, Zoned DATETIMEOFFSET(2));
+             INSERT INTO dbo.ExpectedZones VALUES (1, '2026-02-28 10:11:12.10 +05:00'), (2, '2026-02-28 00:00:00 -11:30');
+             CREATE TABLE dbo.ExpectedKinds ({KINDS_COLUMNS}); INSERT INTO dbo.ExpectedKinds VALUES {KINDS_ROWS};
+             SELECT * FROM dbo.Kinds EXCEPT SELECT * FROM dbo.ExpectedKinds;"
+        ))
+        .unwrap();
+    let changed = out.iter().find_map(|o| if let ExecOutput::ResultSet(r) = o { Some(r) } else { None })
+        .expect("expected the changed rows");
+    assert!(changed.rows.is_empty(), "changed on the way: {:?}", changed.rows);
+    // SQLite compares the stored form, which an index on the column uses too.
+    let stored = rusqlite::Connection::open_with_flags(
+        inst.parallel_read_db_path("HrDb").unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let dump = |table: &str| -> Vec<String> {
+        let mut read = stored.prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap();
+        let width = read.column_count();
+        read.query_map([], |row| (0..width).map(|i| Ok(format!("{:?}", row.get_ref(i)?))).collect::<Result<Vec<_>, _>>())
+            .unwrap().map(|row| row.unwrap().join(" | ")).collect()
+    };
+    assert_eq!(dump("dbo__Kinds"), dump("dbo__ExpectedKinds"));
+    assert_eq!(dump("dbo__Zones"), dump("dbo__ExpectedZones"));
     hr_sess.execute_batch("INSERT INTO dbo.Events VALUES (2100, 0);").unwrap();
     let duplicate = hr_sess.execute_batch("INSERT INTO dbo.Events VALUES (-1, 0);").unwrap_err();
     assert!(matches!(duplicate.number, 2601 | 2627), "{duplicate}");

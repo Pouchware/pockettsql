@@ -5,6 +5,7 @@ use pockettsql_types::{ExecOutput, ResultSet, SqlError, SqlValue};
 use crate::ddl_emit::{
     bracket_ident, emit_add_fk, emit_create_index, emit_create_sequence, emit_create_synonym,
     emit_create_table, emit_create_table_type, escape_sql_str, format_sql_literal, qualified_name,
+    sql_type_ddl,
 };
 use crate::model::{
     ColumnDef, DatabaseMigrationResult, MigratedDatabase, MigrationWarning, TableDef,
@@ -240,6 +241,74 @@ pub fn load_table_rows_batch(
         }
     }
 
+    if sess.trancount() != 0 {
+        return Err(SqlError::internal("Migration batch requires an idle target session."));
+    }
+    if loadable_cols.iter().any(|c| {
+        c.is_clr_spatial_or_hierarchy().is_some()
+            || ["sql_variant", "datetimeoffset"].iter().any(|ty| c.type_name.eq_ignore_ascii_case(ty))
+    }) {
+        insert_literal_rows(sess, table, loadable_cols, rows, has_identity)?;
+    } else {
+        insert_bulk_rows(sess, table, loadable_cols, rows)?;
+    }
+    *max_identity = next_identity;
+    Ok(())
+}
+
+/// Binds the rows as parameters of one prepared INSERT. The load is a single
+/// statement, so a rejected row leaves none of the batch behind.
+fn insert_bulk_rows(
+    sess: &mut Session,
+    table: &TableDef,
+    loadable_cols: &[&ColumnDef],
+    rows: &[Vec<SqlValue>],
+) -> Result<(), SqlError> {
+    let tname = qualified_name(&table.schema, &table.name);
+    let col_list = loadable_cols
+        .iter()
+        .map(|c| format!("{} {}", bracket_ident(&c.name), sql_type_ddl(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sess.execute_batch(&format!(
+        "INSERT BULK {tname} ({col_list}) WITH (KEEP_IDENTITY, KEEP_NULLS, CHECK_CONSTRAINTS);"
+    ))?;
+    let mut rows = rows.to_vec();
+    for (at, col) in loadable_cols.iter().enumerate() {
+        if col.type_name.eq_ignore_ascii_case("time") {
+            for row in &mut rows {
+                store_clock_time(&mut row[at], usize::from(col.scale));
+            }
+        }
+    }
+    let count = rows.len();
+    let loaded = sess.execute_bulk_rows(&[], rows)?;
+    if loaded != count as u64 {
+        return Err(SqlError::internal(format!(
+            "Migration loaded {loaded} of {count} rows into {tname}."
+        )));
+    }
+    Ok(())
+}
+
+/// The readers return TIME as a timestamp on 1900-01-01. A bulk load stores the
+/// value as it is, so write the text that a conversion to TIME stores.
+fn store_clock_time(value: &mut SqlValue, scale: usize) {
+    if let SqlValue::DateTime2(dt) = value {
+        let frac7 = format!("{:07}", dt.and_utc().timestamp_subsec_nanos() / 100);
+        let text = format!("{}.{}", dt.format("%H:%M:%S"), &frac7[..scale.min(7)]);
+        *value = SqlValue::String(text.trim_end_matches('.').to_owned());
+    }
+}
+
+/// Types whose stored form a bulk load does not produce go through their T-SQL literals.
+fn insert_literal_rows(
+    sess: &mut Session,
+    table: &TableDef,
+    loadable_cols: &[&ColumnDef],
+    rows: &[Vec<SqlValue>],
+    has_identity: bool,
+) -> Result<(), SqlError> {
     let tname = qualified_name(&table.schema, &table.name);
     let col_list: String = loadable_cols
         .iter()
@@ -270,9 +339,6 @@ pub fn load_table_rows_batch(
 
     // Do not put COMMIT in the SQL batch. A statement error may otherwise
     // allow a later statement to commit the successfully inserted prefix.
-    if sess.trancount() != 0 {
-        return Err(SqlError::internal("Migration batch requires an idle target session."));
-    }
     sess.begin_tx()?;
     let result = (|| {
         if has_identity {
@@ -291,7 +357,6 @@ pub fn load_table_rows_batch(
         }
         return Err(error);
     }
-    *max_identity = next_identity;
     Ok(())
 }
 

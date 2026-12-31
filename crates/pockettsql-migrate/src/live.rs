@@ -8,7 +8,7 @@ use pockettsql_engine::Engine;
 use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode};
 use pockettsql_types::{ResultSet, SqlError, SqlValue};
 
-use crate::ddl_emit::{bracket_ident, escape_sql_str, qualified_name};
+use crate::ddl_emit::{bracket_ident, escape_sql_str, format_sql_literal, qualified_name};
 use crate::loader::{
     checked_count, finalize_target_database, first_rs, load_table_rows_batch,
     query_target_table_count, validate_dry_run,
@@ -775,9 +775,10 @@ pub async fn extract_live_database(
     })
 }
 
-struct TableScan {
+struct TableScan<'a> {
     select: String,
     order: Option<String>,
+    seek: Vec<(usize, &'a ColumnDef)>,
     offset: usize,
     total: usize,
     batch: usize,
@@ -803,32 +804,65 @@ impl Page {
     }
 }
 
-impl TableScan {
-    fn new(table: &TableDef, projection: &str, total: usize, batch: usize) -> Self {
+impl<'a> TableScan<'a> {
+    fn new(table: &TableDef, cols: &[&'a ColumnDef], total: usize, batch: usize) -> Self {
         // OFFSET across ties can skip or multiply rows. Only a unique key
         // permits paging. Read an unkeyed relation in a single statement.
-        let order = table.primary_key.as_ref().filter(|pk| !pk.columns.is_empty())
+        let pk = table.primary_key.as_ref().filter(|pk| !pk.columns.is_empty());
+        let order = pk
             .map(|pk| pk.columns.iter().map(|c| bracket_ident(&c.name)).collect::<Vec<_>>().join(", "));
-        let select = format!("SELECT {projection} FROM {}", qualified_name(&table.schema, &table.name));
-        Self { select, order, offset: 0, total, batch: batch.max(1) }
+        // Seeking past the last key keeps each page cheap, while OFFSET reads
+        // all the earlier rows again. It needs a key whose literal compares
+        // exactly as the stored value does, which excludes text and floats.
+        let seek = pk.and_then(|pk| {
+            pk.columns.iter().map(|key| {
+                cols.iter().enumerate()
+                    .find(|(_, c)| c.name.eq_ignore_ascii_case(&key.name))
+                    .filter(|(_, c)| matches!(
+                        c.type_name.to_ascii_lowercase().as_str(),
+                        "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "date"
+                    ))
+                    .map(|(i, c)| (i, *c))
+            }).collect::<Option<Vec<_>>>()
+        }).unwrap_or_default();
+        let select = format!("SELECT {} FROM {}", build_select_projection(cols), qualified_name(&table.schema, &table.name));
+        Self { select, order, seek, offset: 0, total, batch: batch.max(1) }
     }
-}
 
-impl Iterator for TableScan {
-    type Item = Page;
-    fn next(&mut self) -> Option<Page> {
+    /// `(a > 1) OR (a = 1 AND b > 2)` for the key that ended the last page.
+    fn after(&self, last: &[SqlValue]) -> Result<String, SqlError> {
+        let keys = self.seek.iter()
+            .map(|(i, c)| {
+                let value = last.get(*i).ok_or_else(|| SqlError::internal("Migration page lacks its key column."))?;
+                Ok((bracket_ident(&c.name), format_sql_literal(value, c)?))
+            })
+            .collect::<Result<Vec<_>, SqlError>>()?;
+        Ok((0..keys.len()).map(|n| {
+            let mut terms: Vec<_> = keys[..n].iter().map(|(name, v)| format!("{name} = {v}")).collect();
+            terms.push(format!("{} > {}", keys[n].0, keys[n].1));
+            format!("({})", terms.join(" AND "))
+        }).collect::<Vec<_>>().join(" OR "))
+    }
+
+    /// `last` is the final row of the previous page.
+    fn next_page(&mut self, last: Option<&[SqlValue]>) -> Result<Option<Page>, SqlError> {
         let offset = self.offset;
-        if offset >= self.total { return None; }
+        if offset >= self.total { return Ok(None); }
         let (sql, expected) = match &self.order {
             Some(key) if self.total > self.batch => {
                 let n = self.batch.min(self.total - offset);
-                (format!("{} ORDER BY {key} OFFSET {offset} ROWS FETCH NEXT {n} ROWS ONLY;", self.select), n)
+                let sql = match last {
+                    Some(row) if !self.seek.is_empty() =>
+                        format!("{} WHERE {} ORDER BY {key} OFFSET 0 ROWS FETCH NEXT {n} ROWS ONLY;", self.select, self.after(row)?),
+                    _ => format!("{} ORDER BY {key} OFFSET {offset} ROWS FETCH NEXT {n} ROWS ONLY;", self.select),
+                };
+                (sql, n)
             }
             Some(key) => (format!("{} ORDER BY {key};", self.select), self.total),
             None => (format!("{};", self.select), self.total),
         };
         self.offset += expected;
-        Some(Page { sql, offset, expected })
+        Ok(Some(Page { sql, offset, expected }))
     }
 }
 
@@ -848,14 +882,15 @@ async fn copy_live_table_data(
     if loadable_cols.is_empty() {
         return Err(SqlError::internal(format!("{tname} has rows but no importable columns.")));
     }
-    let projection = build_select_projection(loadable_cols);
-    let scan = TableScan::new(table, &projection, total, batch_size);
-    for page in scan {
+    let mut scan = TableScan::new(table, loadable_cols, total, batch_size);
+    let mut last: Option<Vec<SqlValue>> = None;
+    while let Some(page) = scan.next_page(last.as_deref())? {
         let rs = client.query(&page.sql).await?;
         page.validate(&rs, loadable_cols.len())?;
         for chunk in rs.rows.chunks(batch_size) {
             load_table_rows_batch(sess, table, loadable_cols, chunk, max_identity)?;
         }
+        last = rs.rows.into_iter().next_back();
     }
     Ok(total)
 }
@@ -884,9 +919,10 @@ async fn verify_live_table(
     if sample_mismatch.is_none() && target_rows > 0 {
         let cols: Vec<_> = table.columns.iter().filter(|c| c.is_loadable()).collect();
         let types: Vec<_> = cols.iter().map(|c| c.type_name.to_ascii_lowercase()).collect();
-        let scan = TableScan::new(table, &build_select_projection(&cols), current, batch);
+        let mut scan = TableScan::new(table, &cols, current, batch);
         let ordered = scan.order.is_some();
-        for page in scan {
+        let mut last: Option<Vec<SqlValue>> = None;
+        while let Some(page) = scan.next_page(last.as_deref())? {
             let src = client.query(&page.sql).await?;
             let out = sess.execute_batch(&page.sql)?;
             let dst = first_rs(&out).ok_or_else(|| SqlError::internal("Missing verification result set."))?;
@@ -896,6 +932,7 @@ async fn verify_live_table(
                 sample_mismatch = Some(format!("Value or multiplicity mismatch at target row {}", page.offset + i + 1));
                 break;
             }
+            last = src.rows.into_iter().next_back();
         }
     }
 

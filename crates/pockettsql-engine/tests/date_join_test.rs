@@ -1,0 +1,92 @@
+//! Joins on dates find their rows with an index and keep their results.
+use pockettsql_catalog::Instance;
+use pockettsql_engine::{Engine, Session};
+use pockettsql_types::ExecOutput;
+
+fn session() -> Session {
+    let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
+    for sql in [
+        "CREATE TABLE dbo.days(id int NOT NULL PRIMARY KEY, d date NULL, kind varchar(10) NOT NULL)",
+        "CREATE INDEX ix_days ON dbo.days(d)",
+        "WITH n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 799)
+         INSERT dbo.days SELECT i + 1, DATEADD(day, i, '2024-01-01'), IIF(i % 7 = 4, 'odd', 'even') FROM n OPTION (MAXRECURSION 0)",
+        "INSERT dbo.days VALUES (9001, NULL, 'none')",
+        "CREATE TABLE dbo.spans(id int NOT NULL PRIMARY KEY, a datetime NULL, b datetime2(7) NULL, s smalldatetime NULL)",
+        "INSERT dbo.spans VALUES (1, '2024-02-28 00:00:00', '2024-03-01 00:00:00', '2024-02-29 00:00:00'),
+            (2, '2024-02-28 00:00:00.003', '2024-03-01 23:59:59.9999999', '2024-02-29 12:30:00'),
+            (3, '2023-12-31 23:59:59.997', '2024-01-01', '2024-01-01'), (4, NULL, '2024-05-01', NULL),
+            (5, '2024-06-01', NULL, '2024-06-01'), (6, '2025-01-01', '2024-01-01', '2024-07-04')",
+    ] {
+        s.execute_batch(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    s
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<Vec<Option<i64>>> {
+    let out = s.execute_batch(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!("{sql}") };
+    set.rows.iter().map(|r| r.iter().map(|v| v.as_i64().unwrap()).collect()).collect()
+}
+
+fn plan(s: &mut Session, sql: &str) -> String {
+    s.execute_batch("SET SHOWPLAN_TEXT ON").unwrap();
+    let out = s.execute_batch(sql).unwrap();
+    s.execute_batch("SET SHOWPLAN_TEXT OFF").unwrap();
+    let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!("{sql}") };
+    set.rows[1..].iter().map(|r| r[0].to_display_string()).collect::<Vec<_>>().join("\n")
+}
+
+/// The conversion in the second form hides the column, so it gives the plain comparison.
+#[test]
+fn a_date_column_meets_timestamps() {
+    let mut s = session();
+    for condition in ["{d} BETWEEN p.a AND p.b", "{d} NOT BETWEEN p.a AND p.b", "NOT ({d} BETWEEN p.a AND p.b)", "{d} = p.a", "{d} <> p.a",
+        "{d} < p.a", "{d} <= p.a", "{d} > p.a", "{d} >= p.a", "p.b < {d}", "p.b <= {d}", "p.b > {d}", "p.b >= {d}", "p.s = {d}",
+        "NOT ({d} >= p.a)", "NOT (p.b > {d})", "({d} = p.s OR {d} < p.a)", "CASE WHEN {d} <= p.s THEN 1 ELSE 0 END = 0"]
+    {
+        let sql = |d: &str| format!("SELECT p.id, c.id FROM dbo.spans p JOIN dbo.days c ON {} ORDER BY p.id, c.id", condition.replace("{d}", d));
+        let expected = rows(&mut s, &sql("CAST(CAST(c.d AS varchar(30)) AS datetime2(7))"));
+        assert_eq!(rows(&mut s, &sql("c.d")), expected, "{condition}");
+    }
+    let sql = "SELECT c.id FROM dbo.spans p LEFT JOIN dbo.days c ON c.d BETWEEN p.a AND p.b";
+    assert_eq!(rows(&mut s, sql).len(), 9);
+    assert!(plan(&mut s, sql).contains("(d>? AND d<?)"), "{}", plan(&mut s, sql));
+}
+
+/// With statistics SQLite computes a constant bound while it plans, and hands
+/// the integer arguments of the conversion over as text.
+#[test]
+fn statistics_do_not_break_constant_bounds() {
+    let mut s = session();
+    let queries = ["SELECT COUNT(*) FROM dbo.days WHERE d >= '2024-02-01'",
+        "SELECT COUNT(*) FROM dbo.days WHERE d < DATEADD(day, 31, '2024-01-01')", "SELECT COUNT(*) FROM dbo.days WHERE d = DATEFROMPARTS(2024, 2, 1)",
+        "SELECT COUNT(*) FROM dbo.spans p JOIN dbo.days c ON c.d BETWEEN p.a AND p.b WHERE c.d >= '2024-02-29'"];
+    let before = queries.map(|sql| rows(&mut s, sql));
+    assert_eq!(before[..3], [[[Some(769)]], [[Some(31)]], [[Some(1)]]]);
+    s.execute_batch("EXEC sp_updatestats").unwrap();
+    assert_eq!(queries.map(|sql| rows(&mut s, sql)), before);
+}
+
+#[test]
+fn a_join_on_the_parts_of_a_date_searches() {
+    let mut s = session();
+    for join in ["JOIN", "LEFT JOIN"] {
+        for condition in ["{day} AND {month}", "c.d >= p.a AND ({day} AND {month})", "{day} OR {month}", "NOT ({day}) AND c.id < 40",
+            "{day} AND c.kind = 'odd'"]
+        {
+            let sql = |day: &str, month: &str| format!("SELECT p.id, c.id, DAY(c.d), ROW_NUMBER() OVER (ORDER BY p.id, c.id) FROM dbo.spans p {join} dbo.days c ON {} ORDER BY p.id, c.id",
+                condition.replace("{day}", day).replace("{month}", month));
+            // An addition is not a part of a date, so nothing is stored for it.
+            let expected = rows(&mut s, &sql("DAY(c.d) + 0 = DAY(p.a)", "MONTH(c.d) + 0 = MONTH(p.a)"));
+            assert_eq!(rows(&mut s, &sql("DAY(c.d) = DAY(p.a)", "MONTH(p.a) = MONTH(c.d)")), expected, "{join} {condition}");
+        }
+    }
+    let sql = "SELECT c.*, ROW_NUMBER() OVER (ORDER BY c.id) AS n FROM dbo.spans p JOIN dbo.days c ON DAY(c.d) = DAY(p.a) AND MONTH(c.d) = MONTH(p.a)";
+    let shown = plan(&mut s, sql);
+    assert!(shown.contains("AUTOMATIC") && shown.contains("__key0=? AND __key1=?"), "{shown}");
+    let out = s.execute_batch(sql).unwrap();
+    let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!() };
+    assert_eq!(set.columns.len(), 4);
+    // An ordinary key keeps its own index.
+    assert!(!plan(&mut s, "SELECT ROW_NUMBER() OVER (ORDER BY c.id) FROM dbo.spans p JOIN dbo.days c ON c.id = p.id AND DAY(c.d) = DAY(p.a)").contains("__key"));
+}

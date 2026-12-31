@@ -188,11 +188,78 @@ pub(super) fn lower_table_ref(
             scope.extend_from_slice(initial_outer_scope);
             let bon = lower_in(Clause::On, on, ctx, &scope)?;
             scope.truncate(local_len);
-            sql.push_str(&format!(" ON {}", bon.sql));
+            let mut on_sql = bon.sql;
+            if matches!(j.join_type, JoinType::Inner | JoinType::Left)
+                && matches!(j.right, TableFactor::Table { .. })
+                && let Some(keyed) = store_date_keys(&rsql, &mut on_sql, &scope, ctx)
+            {
+                let at = sql.len() - rsql.len();
+                sql.replace_range(at.., &keyed);
+            }
+            sql.push_str(&format!(" ON {on_sql}"));
         }
     }
 
     Ok((sql, scope))
+}
+
+/// The rows that a join copies to give a part of a date its own column.
+const MAX_KEYED_ROWS: i64 = 1_000_000;
+
+/// SQLite builds an index for a join only on columns. A join that has nothing
+/// but parts of a date to match, as in `DAY(c.date) = DAY(a.start)`, compares
+/// every pair of rows. Store the parts next to the columns of the joined table,
+/// so that the join can search for them. The names replace equal expressions,
+/// so the meaning of the condition does not change.
+fn store_date_keys(table: &str, on: &mut String, scope: &[ScopeColumn], ctx: &BindContext<'_>) -> Option<String> {
+    const CALL: &str = "(tsql_datepart('";
+    if !on.contains(CALL) {
+        return None;
+    }
+    let (physical, alias) = table.split_once(" AS ")?;
+    let quoted = |name: &str| name.len() > 2 && name.starts_with('"') && name.ends_with('"') && !name[1..name.len() - 1].contains('"');
+    if !quoted(physical) || !quoted(alias) {
+        return None;
+    }
+    // An ordinary column finds the rows better than a copy of the table does.
+    let own = format!("({alias}.\"");
+    let equality = |at: usize| {
+        let end = at + own.len() + on[at + own.len()..].find('"')? + 1;
+        Some(on[end..].starts_with(") = (") || on[end..].starts_with(')') && on[..at].ends_with(") = "))
+    };
+    if on.match_indices(&own).any(|(at, _)| equality(at) == Some(true)) {
+        return None;
+    }
+    let dated = |name: &str| scope.iter().any(|c| {
+        c.physical_name == name && c.computed_sql.is_none()
+            && c.qualifier.as_ref().is_some_and(|q| sqlite_ident(q) == alias)
+            && matches!(c.sql_type, SqlType::Date | SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_))
+    });
+    let mut keys: Vec<String> = Vec::new();
+    for (at, _) in on.match_indices(CALL) {
+        let call = &on[at + 1..];
+        let Some(end) = call.find(')') else { continue };
+        let call = &call[..=end];
+        let column = call.split_once(&format!("', {alias}.\"")).and_then(|(_, rest)| rest.strip_suffix("\")"));
+        let compared = on[at + 1 + call.len()..].starts_with(") = (") || on[..at].ends_with(") = ");
+        if compared && column.is_some_and(dated) && !keys.iter().any(|key| key == call) {
+            keys.push(call.to_owned());
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let rows: Option<i64> = ctx.conn.query_row(&format!("SELECT max(rowid) FROM {physical}"), [], |row| row.get(0)).ok()?;
+    if rows.unwrap_or(0) > MAX_KEYED_ROWS {
+        return None;
+    }
+    let mut columns = String::new();
+    for (i, key) in keys.iter().enumerate() {
+        columns.push_str(&format!(", {key} AS \"__key{i}\""));
+        *on = on.replace(key.as_str(), &format!("{alias}.\"__key{i}\""));
+    }
+    // The limit keeps SQLite from putting the expressions back into the condition.
+    Some(format!("(SELECT *{columns} FROM {physical} AS {alias} LIMIT -1) AS {alias}"))
 }
 
 pub(super) type TvfColSpec = (String, SqlType, bool);

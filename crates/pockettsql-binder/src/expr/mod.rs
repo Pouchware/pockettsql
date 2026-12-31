@@ -392,6 +392,37 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
     Ok(())
 }
 
+/// The name of a stored DATE column in lowered SQL, without its parentheses.
+fn date_column(value: &BoundExpr) -> Option<String> {
+    if value.sql_type != SqlType::Date {
+        return None;
+    }
+    let mut name = value.sql.as_str();
+    while let Some(inner) = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+        name = inner;
+    }
+    let quoted = |part: &str| part.len() > 2 && part.starts_with('"') && part.ends_with('"')
+        && !part[1..part.len() - 1].contains('"');
+    name.split('.').all(quoted).then(|| name.to_owned())
+}
+
+/// A DATE column takes the type of the timestamp that it meets, and the
+/// conversion hides the index of the column. The day of the timestamp bounds the
+/// column itself. That condition holds wherever the comparison does, and it is
+/// NULL wherever the comparison is, so joining the two with AND keeps the result
+/// in three-valued logic, also below a NOT.
+fn date_index_bound(column: Option<&str>, op: &str, other: &BoundExpr) -> Option<String> {
+    let op = match op {
+        "=" => "=",
+        "<" | "<=" => "<=",
+        ">" | ">=" => ">=",
+        _ => return None,
+    };
+    matches!(other.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_))
+        .then_some(column).flatten()
+        .map(|column| format!("({column} {op} substr({}, 1, 10))", other.sql))
+}
+
 /// Whether a date or time must meet each value of a list by the types of these
 /// two, since the values have several types. The first operand is the one to find.
 fn needs_pairs(operands: &[BoundExpr]) -> bool {
@@ -1384,10 +1415,16 @@ fn lower_binary_expr(
             let has_explicit_collate = matches!(left, Expr::Collate { .. })
                 || matches!(right, Expr::Collate { .. });
             check_compared((left, &l.sql_type), (right, &r.sql_type), operator_name(&op))?;
+            let columns = [date_column(&l), date_column(&r)];
             let mut operands = [l, r];
             compare_ciphertext(ctx, [left, right], &mut operands)?;
             normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
+            let swapped = match sym { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", same => same };
+            let bound = if use_ansi_null_off { None } else {
+                date_index_bound(columns[0].as_deref(), sym, &r)
+                    .or_else(|| date_index_bound(columns[1].as_deref(), swapped, &l))
+            };
             let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                 && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier
             {
@@ -1451,6 +1488,10 @@ fn lower_binary_expr(
                 format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
             } else {
                 format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
+            };
+            let sql = match bound {
+                Some(bound) => format!("({sql} AND {bound})"),
+                None => sql,
             };
             Ok(BoundExpr {
                 sql,
@@ -1733,13 +1774,18 @@ fn lower_between(
         let both = if negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(both) } } else { both };
         return lower_expr(&both, ctx, scope);
     }
+    let column = date_column(&v).filter(|_| !negated);
     let mut keys = [v, lo, hi];
     let operands = [expr, low, high];
     comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "greater than or equal to", ctx)?), ctx)?;
     let [v, lo, hi] = keys;
     let kw = if negated { "NOT BETWEEN" } else { "BETWEEN" };
     let nullable = v.nullable || lo.nullable || hi.nullable;
-    let sql = format!("(({}) {kw} ({}) AND ({}))", v.into_order_sql(), lo.into_order_sql(), hi.into_order_sql());
+    let bounds = [date_index_bound(column.as_deref(), ">=", &lo), date_index_bound(column.as_deref(), "<=", &hi)];
+    let mut sql = format!("(({}) {kw} ({}) AND ({}))", v.into_order_sql(), lo.into_order_sql(), hi.into_order_sql());
+    for bound in bounds.into_iter().flatten() {
+        sql = format!("({sql} AND {bound})");
+    }
     Ok(BoundExpr {
         sql,
         sql_type: SqlType::Bit,

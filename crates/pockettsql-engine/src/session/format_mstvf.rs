@@ -6,9 +6,9 @@ impl Session {
     pub(super) fn explain_sqlite_plan(&self, sqlite_sql: &str) -> Vec<String> {
         let eqp_sql = format!("EXPLAIN QUERY PLAN {sqlite_sql}");
         let mut details = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare(&eqp_sql)
-            && let Ok(mut rows) = stmt.query([])
-        {
+        if let Ok(mut stmt) = self.conn.prepare(&eqp_sql) {
+            // The plan does not depend on the values, so leave the parameters unbound.
+            let mut rows = stmt.raw_query();
             while let Ok(Some(r)) = rows.next() {
                 if let Ok(d) = r.get::<_, String>(3) {
                     details.push(d);

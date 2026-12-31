@@ -117,6 +117,11 @@ impl Session {
         out_vec: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let started = std::time::Instant::now();
+        // The text can hold personal data, so it goes to the log only on request.
+        let statement = std::env::var_os("POCKETTSQL_LOG_SLOW_SQL").and_then(|_| match call.params.first() {
+            Some(RpcParam { value: SqlValue::String(sql), .. }) => Some(sql.chars().take(4000).collect::<String>()),
+            _ => None,
+        });
         self.shared.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
         let name_upper = match call.proc_id {
@@ -1038,6 +1043,9 @@ impl Session {
                 rpc = %name_upper,
                 "Slow RPC execution"
             );
+            if let Some(statement) = &statement {
+                tracing::warn!(spid = self.session_id, %statement, "Slow statement");
+            }
         }
         if crate::sys_procs::scripts::sends_no_counts(&name_upper) {
             for output in outputs {

@@ -7,15 +7,12 @@ pub(super) fn register_datetime_udfs(
     // 2. Date/Time functions
     // GETDATE has the resolution of datetime, SYSDATETIME that of datetime2(7).
     for name in ["tsql_getdate", "tsql_getutcdate"] {
-        let now = |rt: &RuntimeSlot| {
-            let now = rt.with_read(|r| r.clock.statement_time());
-            pockettsql_types::temporal::milliseconds_text(round_sql_datetime(now).unwrap_or(now))
-        };
-        let rt = runtime.clone();
-        reg_volatile(conn, name, 0, move |_ctx| Ok(now(&rt)))?;
         // One time for the whole statement, so SQLite only needs it once.
         let rt = runtime.clone();
-        reg_det(conn, name, 0, move |_ctx| Ok(now(&rt)))?;
+        reg_det(conn, name, 0, move |_ctx| {
+            let now = rt.with_read(|r| r.clock.statement_time());
+            Ok(pockettsql_types::temporal::milliseconds_text(round_sql_datetime(now).unwrap_or(now)))
+        })?;
     }
     let rt_sdt = runtime.clone();
     reg_volatile(conn, "tsql_sysdatetime", 0, move |_ctx| {

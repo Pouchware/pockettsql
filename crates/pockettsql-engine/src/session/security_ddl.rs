@@ -854,6 +854,12 @@ impl Session {
                     "DROP TABLE IF EXISTS {}",
                     sqlite_ident(&meta.physical_name)
                 ));
+                // A rollback brings back a table that was made before the
+                // transaction of SQLite began. The next session on this
+                // connection would use the same name.
+                if self.transaction.storage_active() {
+                    self.cold_mut().retired_temp_storage.push(meta.physical_name);
+                }
             }
         }
     }

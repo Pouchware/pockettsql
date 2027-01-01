@@ -7,11 +7,15 @@ pub(super) fn register_datetime_udfs(
     // 2. Date/Time functions
     // GETDATE has the resolution of datetime, SYSDATETIME that of datetime2(7).
     for name in ["tsql_getdate", "tsql_getutcdate"] {
-        let rt = runtime.clone();
-        reg_volatile(conn, name, 0, move |_ctx| {
+        let now = |rt: &RuntimeSlot| {
             let now = rt.with_read(|r| r.clock.statement_time());
-            Ok(round_sql_datetime(now).unwrap_or(now).format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-        })?;
+            pockettsql_types::temporal::milliseconds_text(round_sql_datetime(now).unwrap_or(now))
+        };
+        let rt = runtime.clone();
+        reg_volatile(conn, name, 0, move |_ctx| Ok(now(&rt)))?;
+        // One time for the whole statement, so SQLite only needs it once.
+        let rt = runtime.clone();
+        reg_det(conn, name, 0, move |_ctx| Ok(now(&rt)))?;
     }
     let rt_sdt = runtime.clone();
     reg_volatile(conn, "tsql_sysdatetime", 0, move |_ctx| {
@@ -142,9 +146,9 @@ pub(super) fn register_datetime_udfs(
         if has_off {
             Ok(Value::Text(crate::tz::format_datetimeoffset(out, off)))
         } else if date_only && date_unit {
-            Ok(Value::Text(out.date().format("%Y-%m-%d").to_string()))
+            Ok(Value::Text(pockettsql_types::temporal::date_text(out.date())))
         } else {
-            Ok(Value::Text(out.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+            Ok(Value::Text(pockettsql_types::temporal::milliseconds_text(out)))
         }
     })?;
     reg_det(conn, "tsql_datediff", 3, move |ctx| {
@@ -267,7 +271,7 @@ pub(super) fn register_datetime_udfs(
         };
         let sum = pockettsql_types::convert::legacy_sum(a, b, int_arg(ctx, 2)? != 0, &target)
             .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
-        Ok(Value::Text(sum.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+        Ok(Value::Text(pockettsql_types::temporal::milliseconds_text(sum)))
     })?;
     // Computed columns of older files still use this form.
     reg_det(conn, "tsql_date_arith", 3, |ctx| {
@@ -286,7 +290,7 @@ pub(super) fn register_datetime_udfs(
             if has_off {
                 Value::Text(crate::tz::format_datetimeoffset(dt, off))
             } else {
-                Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+                Value::Text(pockettsql_types::temporal::milliseconds_text(dt))
             }
         };
         let as_num = |v: ValueRef<'_>| -> Option<f64> {
@@ -451,7 +455,7 @@ pub(super) fn register_datetime_udfs(
             tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
-        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+        Ok(Value::Text(pockettsql_types::temporal::milliseconds_text(dt)))
     })?;
     reg_det(conn, "tsql_smalldatetimefromparts", 5, |ctx| {
         for i in 0..5 {
@@ -578,7 +582,7 @@ pub(super) fn register_datetime_udfs(
                 return Ok(Value::Text(if zoned {
                     crate::tz::format_datetimeoffset(value, offset)
                 } else if date_only {
-                    value.format("%Y-%m-%d").to_string()
+                    pockettsql_types::temporal::date_text(value.date())
                 } else {
                     datetime2_text(value)
                 }));
@@ -1422,6 +1426,11 @@ pub(super) fn parse_datetime_val_fmt(v: ValueRef<'_>, dateformat: &str) -> Optio
             Some((dt, 0, false, false))
         }
         ValueRef::Text(_) => {
+            if let ValueRef::Text(text) = v && matches!(dateformat, "mdy" | "ymd")
+                && let Some((dt, date_only)) = pockettsql_types::temporal::read_stored(text)
+            {
+                return Some((dt, 0, false, date_only));
+            }
             let s = value_ref_to_string(v);
             let st = s.trim();
             let has_off = st.ends_with('Z')
@@ -1615,12 +1624,12 @@ pub(super) fn days_in_month(year: i32, month: u32) -> u32 {
 /// The storage text of a date or time value of type `ty`.
 pub(super) fn typed_date_text(ty: &SqlType, value: NaiveDateTime, offset: i16) -> Option<String> {
     Some(match ty {
-        SqlType::Date => value.format("%Y-%m-%d").to_string(),
+        SqlType::Date => pockettsql_types::temporal::date_text(value.date()),
         SqlType::Time(scale) => {
             let (rounded, fraction) = crate::tz::format_subsec_fraction(value, (*scale).into());
             format!("{}{fraction}", rounded.format("%H:%M:%S"))
         }
-        SqlType::DateTime => round_sql_datetime(value).ok()?.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        SqlType::DateTime => pockettsql_types::temporal::milliseconds_text(round_sql_datetime(value).ok()?),
         SqlType::SmallDateTime => datetime2_text(round_smalldatetime(value).ok()?),
         SqlType::DateTimeOffset(_) => format!("{} {}{:02}:{:02}", datetime2_text(value),
             if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60),

@@ -620,6 +620,35 @@ impl WindowsOrder {
     }
 
     /// `None` when a character near the first difference joins its neighbours.
+    /// [`Self::compare_alone`] for ASCII.
+    fn compare_ascii(&self, a: &[u8], b: &[u8], levels: Levels) -> Option<Ordering> {
+        let weight = |c: u8| Some(self.alone[usize::from(c)]).filter(|w| w[0] != 0);
+        let (mut accent, mut case) = (Ordering::Equal, Ordering::Equal);
+        for (at, (&x, &y)) in a.iter().zip(b).enumerate() {
+            let p = weight(x)?;
+            if x == y {
+                continue;
+            }
+            let q = weight(y)?;
+            if p[0] != q[0] {
+                for &next in [a.get(at + 1), b.get(at + 1)].into_iter().flatten() {
+                    weight(next)?;
+                }
+                return Some(p[0].cmp(&q[0]));
+            }
+            if levels.accent {
+                accent = accent.then(p[1].cmp(&q[1]));
+            }
+            if levels.case {
+                case = case.then(p[2].cmp(&q[2]));
+            }
+        }
+        if let Some(&next) = a.get(b.len()).or_else(|| b.get(a.len())) {
+            weight(next)?;
+        }
+        Some(a.len().cmp(&b.len()).then(accent).then(case))
+    }
+
     fn compare_alone(&self, a: &str, b: &str, levels: Levels) -> Option<Ordering> {
         let (mut left, mut right) = (a.chars(), b.chars());
         let (mut accent, mut case, mut width) = (Ordering::Equal, Ordering::Equal, Ordering::Equal);
@@ -1056,6 +1085,10 @@ impl Order {
                 sql.compare_alone(a, b, levels)
                     .unwrap_or_else(|| sql.keys(a, levels).cmp(&sql.keys(b, levels)))
             }
+            // No ASCII character has a second form of another width.
+            Self::Windows(win) if a.is_ascii() && b.is_ascii() => win
+                .compare_ascii(a.as_bytes(), b.as_bytes(), levels)
+                .unwrap_or_else(|| win.keys(a, levels).cmp(&win.keys(b, levels))),
             Self::Windows(win) => win
                 .compare_alone(a, b, levels)
                 .unwrap_or_else(|| win.keys(a, levels).cmp(&win.keys(b, levels))),

@@ -66,6 +66,27 @@ fn date_midnight(target: &str, value: ValueRef<'_>) -> Option<Value> {
     Some(Value::Text(result))
 }
 
+/// The common conversions between stored dates, and from text that already has
+/// their form. Everything else, also every error, takes the general way.
+fn plain_date(runtime: &RuntimeSlot, target: &str, value: ValueRef<'_>, source: &str) -> Option<Value> {
+    use pockettsql_types::temporal::{date_text, milliseconds_text, read_stored};
+    let (to_date, from) = (target == "DATE", source.strip_prefix('~')?);
+    if !to_date && target != "DATETIME" {
+        return None;
+    }
+    let ValueRef::Text(text) = value else { return None };
+    let (dt, date_only) = read_stored(text)?;
+    match from {
+        "DATE" if date_only => {}
+        "DATETIME" if to_date => {}
+        // The older types take three digits, and the order of the session.
+        _ if !to_date && text.len() <= 23 && ["VARCHAR(", "NVARCHAR("].iter().any(|ty| from.starts_with(ty))
+            && runtime.with_read(|rt| rt.dateformat.eq_ignore_ascii_case("mdy") || rt.dateformat.eq_ignore_ascii_case("ymd")) => {}
+        _ => return None,
+    }
+    Some(Value::Text(if to_date { date_text(dt.date()) } else { milliseconds_text(round_sql_datetime(dt).ok()?) }))
+}
+
 /// The table name in a truncation error. A temporary table has its internal name.
 fn target_name(runtime: &SessionRuntimeInfo, table: &str) -> String {
     match table.split_once('.') {
@@ -240,8 +261,11 @@ pub(super) fn register_string_and_convert_udfs(
             if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
                 return Ok(Value::Null);
             }
-            let s = value_ref_to_string(ctx.get_raw(0));
-            let pat = value_ref_to_string(ctx.get_raw(1));
+            let text = |value| match value {
+                ValueRef::Text(text) => String::from_utf8_lossy(text),
+                other => value_ref_to_string(other).into(),
+            };
+            let (s, pat) = (text(ctx.get_raw(0)), text(ctx.get_raw(1)));
             let esc = if matches!(ctx.get_raw(2), ValueRef::Null) {
                 None
             } else {
@@ -1298,6 +1322,13 @@ pub(super) fn typed_value(val: ValueRef<'_>, source: &SqlType, spec: &str) -> Re
             }
         }
         (_, ValueRef::Integer(i)) => SqlValue::BigInt(i),
+        // SQLite gives a constant the affinity of the column that it is compared with.
+        (ty, ValueRef::Text(t)) if ty.is_integer() => {
+            std::str::from_utf8(t).ok().and_then(|t| t.parse().ok()).map(SqlValue::BigInt).ok_or_else(invalid)?
+        }
+        (SqlType::Float | SqlType::Real, ValueRef::Text(t)) => {
+            std::str::from_utf8(t).ok().and_then(|t| t.parse().ok()).map(SqlValue::Float).ok_or_else(invalid)?
+        }
         (SqlType::Binary(_) | SqlType::VarBinary(_), ValueRef::Blob(b)) => SqlValue::Binary(b.to_vec()),
         (ty, ValueRef::Blob(b)) if ty.is_clr() => SqlValue::Binary(b.to_vec()),
         (ty, ValueRef::Text(t)) if ty.is_clr() => pockettsql_types::clr::parse(ty, &String::from_utf8_lossy(t))?,
@@ -1342,6 +1373,9 @@ pub(super) fn convert_from(
     if let Some(spec) = source.strip_prefix(['=', '~', '^']) {
         let text_target = matches!(target.split('(').next(),
             Some("NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT"));
+        if let Some(value) = plain_date(runtime, target, val, source) {
+            return Ok(value);
+        }
         if !text_target {
             let (dateformat, round_abort) = runtime.with_read(|guard| (guard.dateformat.clone(), guard.numeric_roundabort));
             return match typed_convert(target, val, spec, style, &dateformat, round_abort) {
@@ -1456,7 +1490,7 @@ pub(super) fn typed_convert(
             SqlValue::Float(f) => Value::Real(f),
             SqlValue::Real(f) => Value::Real(f64::from(f)),
             SqlValue::Decimal(d) => Value::Text(d.to_string()),
-            SqlValue::DateTime2(dt) => Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+            SqlValue::DateTime2(dt) => Value::Text(pockettsql_types::temporal::milliseconds_text(dt)),
             other => Value::Integer(other.as_i64()?.ok_or_else(invalid)?),
         });
     }
@@ -1997,7 +2031,7 @@ pub(super) fn convert_value_with_style_fmt(
                         .to_string(),
                 );
             }
-            Ok(Value::Text(dt.date().format("%Y-%m-%d").to_string()))
+            Ok(Value::Text(pockettsql_types::temporal::date_text(dt.date())))
         }
         "TIME" => {
             let explicit_scale = upper.contains('(').then(|| {
@@ -2075,7 +2109,7 @@ pub(super) fn convert_value_with_style_fmt(
                     .0
             };
             let rounded = round_sql_datetime(dt).map_err(str::to_string)?;
-            Ok(Value::Text(rounded.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+            Ok(Value::Text(pockettsql_types::temporal::milliseconds_text(rounded)))
         }
         "DATETIME2" => {
             let explicit_scale = upper.contains('(').then(|| {

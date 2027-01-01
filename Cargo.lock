@@ -956,7 +956,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pockettsql"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "pockettsql-catalog",
  "pockettsql-engine",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-binder"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "pockettsql-catalog",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-catalog"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ahash",
  "chrono",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-migrate"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "clap",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-parser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "logos",
  "pockettsql-types",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-planner"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ahash",
  "chrono",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "clap",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-tds"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "pockettsql-types"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "roxmltree",

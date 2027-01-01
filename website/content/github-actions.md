@@ -4,7 +4,7 @@ Use this step in an existing job to add both executables to the runner's PATH. T
 
 ```yaml
 steps:
-  - uses: Pouchware/pockettsql@v0.1.1
+  - uses: Pouchware/pockettsql@v0.1.2
   - run: pockettsql-server --version
 ```
 

@@ -2,13 +2,13 @@ Use the published Docker image when your test runner already manages containers.
 
 ## Run the image
 
-Start the multi-arch (`linux/amd64`, `linux/arm64`) image from Docker Hub (or `ghcr.io/pouchware/pockettsql:0.1.1`):
+Start the multi-arch (`linux/amd64`, `linux/arm64`) image from Docker Hub (or `ghcr.io/pouchware/pockettsql:0.1.2`):
 
 ```bash
 docker run --rm -d --name pockettsql-demo \
   -p 127.0.0.1:14333:1433 \
   -e MSSQL_SA_PASSWORD='LocalDemo42!' \
-  pouchware/pockettsql:0.1.1 --host 0.0.0.0 --port 1433 --memory --health-port 8080
+  pouchware/pockettsql:0.1.2 --host 0.0.0.0 --port 1433 --memory --health-port 8080
 ```
 
 To build a local image from a repository checkout instead, run `docker build -t pockettsql:local .` and replace the image name above with `pockettsql:local`.

@@ -6,7 +6,7 @@ export const repo = "https://github.com/Pouchware/pockettsql";
 const version =
   readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8").match(
     /^version\s*=\s*"([^"]+)"/m,
-  )?.[1] ?? "0.1.1";
+  )?.[1] ?? "0.1.2";
 
 const metadata = {
   home: [

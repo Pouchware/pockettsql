@@ -105,3 +105,39 @@ fn date_parts_do_not_hide_columns() {
         s.execute_batch("DROP TABLE dbo.keyed; DROP TABLE dbo.single").unwrap();
     }
 }
+
+/// An index may not make a comparison compute a random value more than once.
+#[test]
+fn a_comparison_computes_its_operand_once() {
+    let mut s = session();
+    for sql in [
+        "CREATE TABLE dbo.zeros(id int NOT NULL PRIMARY KEY, n decimal(18,0) NOT NULL, d date NOT NULL)",
+        "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT dbo.zeros SELECT i, 0, '2024-01-01' FROM n OPTION (MAXRECURSION 0)",
+        "CREATE INDEX ix_n ON dbo.zeros(n)",
+        "CREATE INDEX ix_d ON dbo.zeros(d)",
+        "CREATE FUNCTION dbo.same(@n int) RETURNS int AS BEGIN DECLARE @r int = @n; RETURN @r END",
+    ] {
+        s.execute_batch(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let coin = "ABS(CHECKSUM(NEWID())) % 2";
+    let random = [
+        format!("n = CAST({coin} AS int)"),
+        format!("CAST({coin} AS int) = n"),
+        format!("n >= CAST({coin} AS decimal(9,0))"),
+        "n = CAST(CRYPT_GEN_RANDOM(1) AS int) % 2".to_owned(),
+        format!("d = DATEADD(day, {coin}, CAST('2024-01-01' AS datetime))"),
+        format!("d >= DATEADD(day, {coin}, CAST('2024-01-01' AS datetime2))"),
+        format!("d < DATEADD(hour, 24 * ({coin}), CAST('2024-01-01' AS datetime))"),
+        format!("NOT (d < DATEADD(day, {coin}, CAST('2024-01-01' AS datetime)))"),
+    ];
+    for condition in random {
+        // About half of the rows, with more than nine standard deviations to each side.
+        let sql = format!("SELECT COUNT(*) FROM dbo.zeros WHERE {condition}");
+        let count = rows(&mut s, &sql)[0][0].unwrap();
+        assert!((790..=1210).contains(&count), "{condition}: {count}");
+    }
+    for condition in ["n = (SELECT MIN(n) FROM dbo.zeros)", "n = dbo.same(0)", "d >= (SELECT MIN(CAST(d AS datetime)) FROM dbo.zeros)"] {
+        assert_eq!(rows(&mut s, &format!("SELECT COUNT(*) FROM dbo.zeros WHERE {condition}")), [[Some(2000)]], "{condition}");
+    }
+    assert!(plan(&mut s, "SELECT id FROM dbo.zeros WHERE n = 5").contains("ix_n"));
+}

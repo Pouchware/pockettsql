@@ -397,6 +397,15 @@ fn date_column(value: &BoundExpr) -> Option<String> {
     column_name(value).filter(|_| value.sql_type == SqlType::Date)
 }
 
+/// Whether a comparison can hold the lowered expression more than once. Another
+/// call of these functions gives another value, and a subquery or a function of
+/// the user takes its time again.
+fn can_repeat(sql: &str) -> bool {
+    const ONCE: [&str; 7] = ["SELECT ", "tsql_newid(", "tsql_rand(", "tsql_crypt_gen_random(", "tsql_encryptbykey(",
+        "tsql_encryptbypassphrase(", "tsql_eval_scalar_udf("];
+    !ONCE.iter().any(|call| sql.contains(call))
+}
+
 /// The function that compares exact numbers hides the index of a column. The
 /// column itself has a collation with the same order.
 fn number_index_bound(l: &BoundExpr, op: &str, r: &BoundExpr) -> Option<String> {
@@ -408,6 +417,7 @@ fn number_index_bound(l: &BoundExpr, op: &str, r: &BoundExpr) -> Option<String> 
     let text = |value: &BoundExpr| format!("CAST(({}) AS TEXT) COLLATE TSQL_DECIMAL", value.sql);
     match (column(l), column(r)) {
         (None, None) => None,
+        _ if !can_repeat(&l.sql) || !can_repeat(&r.sql) => None,
         (l_name, r_name) => Some(format!("{} {op} {}", l_name.unwrap_or_else(|| text(l)), r_name.unwrap_or_else(|| text(r)))),
     }
 }
@@ -429,7 +439,8 @@ fn column_name(value: &BoundExpr) -> Option<String> {
 /// all other days. Each part is NULL wherever the comparison is, so the result
 /// is the same in three-valued logic, also below a NOT.
 fn date_comparison(column: Option<&str>, op: &str, other: &BoundExpr, full: &str) -> Option<String> {
-    let column = column.filter(|_| matches!(other.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_)))?;
+    let column = column.filter(|_| matches!(other.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_))
+        && can_repeat(&other.sql))?;
     let day = format!("substr({}, 1, 10)", other.sql);
     // A stored timestamp starts with its day, so as a text it comes after the
     // date of the same day. This lets it use its own index too.

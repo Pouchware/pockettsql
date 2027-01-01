@@ -3,6 +3,38 @@ use super::expr_resolve::*;
 use super::join_search::*;
 use super::*;
 
+/// Whether SQLite can look up the rows of every join in an index. It does that
+/// on its own pages, and this executor takes the rows of both sides out first,
+/// which is many times slower for tables of any size.
+fn has_index_for_every_join(sublinks: &[Expr], joins: &[RawJoinInput], rels: &[RelScanSpec]) -> bool {
+    const SMALL: i64 = 10_000;
+    if joins.is_empty() && sublinks.is_empty() || rels.iter().map(|r| r.stats.row_count).sum::<i64>() < SMALL {
+        return false;
+    }
+    // The relation whose index starts with the column, if there is one.
+    let sought = |e: &Expr| {
+        let (Some(alias), column) = extract_col_ref(e)? else { return None };
+        let rel = rels.iter().find(|r| r.alias_lower.eq_ignore_ascii_case(&alias))?;
+        let column = rel.visible_column(&column)?;
+        rel.indexes.iter().any(|ix| ix.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(column))).then_some(rel.rel_idx)
+    };
+    joins.iter().all(|join| {
+        let mut on = Vec::new();
+        join.on_expr.iter().for_each(|e| split_conjuncts(e, &mut on));
+        // The table on the left of an outer join always comes first.
+        let either = match join.join_op {
+            JoinOp::Inner => true,
+            JoinOp::Left => false,
+            _ => return false,
+        };
+        on.iter().any(|e| matches!(e, Expr::BinaryOp { op: BinaryOp::Eq, left, right }
+            if extract_col_ref(left).is_some() && extract_col_ref(right).is_some()
+                && [sought(left), sought(right)].into_iter().flatten().any(|rel| either || rel == join.right_rel)))
+    }) && sublinks.iter().all(|e| matches!(e, Expr::InSubquery { expr, negated: false, .. }
+        if sought(expr).is_some() || rels.len() == 1 && extract_col_ref(expr).is_some_and(|(_, column)|
+            rels[0].indexes.iter().any(|ix| ix.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&column))))))
+}
+
 pub(super) fn build_plan_internal(
     sel: &SelectStmt,
     conn: &Connection,
@@ -237,6 +269,9 @@ pub(super) fn build_plan_internal(
     }
 
     let orig_rel_count = rels.len();
+    if sel.query_hints.join_hint.is_none() && has_index_for_every_join(&raw_where_sublinks, &raw_joins, &rels) {
+        return None;
+    }
 
     // PG 19 `subselect.c` Semi-Join & Anti-Join Decorrelation (`IN`, `NOT IN`, `EXISTS`, `NOT EXISTS`)
     for sublink in raw_where_sublinks {

@@ -90,3 +90,18 @@ fn a_join_on_the_parts_of_a_date_searches() {
     // An ordinary key keeps its own index.
     assert!(!plan(&mut s, "SELECT ROW_NUMBER() OVER (ORDER BY c.id) FROM dbo.spans p JOIN dbo.days c ON c.id = p.id AND DAY(c.d) = DAY(p.a)").contains("__key"));
 }
+
+/// The stored parts of a date must not take the name of a column.
+#[test]
+fn date_parts_do_not_hide_columns() {
+    let mut s = session();
+    for name in ["__key0", "__KEY0", "__key0_", "__key1"] {
+        s.execute_batch(&format!("CREATE TABLE dbo.keyed(id int PRIMARY KEY, d date, {name} int); INSERT dbo.keyed VALUES (10, '2024-02-15', 999), (11, '2024-02-16', 15)")).unwrap();
+        s.execute_batch("CREATE TABLE dbo.single(id int PRIMARY KEY, d date); INSERT dbo.single VALUES (1, '2024-01-15')").unwrap();
+        for part in ["DAY(b.d) = DAY(a.d)", "DAY(b.d) = DAY(a.d) AND YEAR(b.d) = YEAR(a.d)"] {
+            let sql = format!("SELECT b.{name}, ROW_NUMBER() OVER (ORDER BY b.id) FROM dbo.single a JOIN dbo.keyed b ON {part}");
+            assert_eq!(rows(&mut s, &sql), [[Some(999), Some(1)]], "{sql}");
+        }
+        s.execute_batch("DROP TABLE dbo.keyed; DROP TABLE dbo.single").unwrap();
+    }
+}

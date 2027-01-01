@@ -255,10 +255,15 @@ fn store_date_keys(table: &str, on: &mut String, scope: &[ScopeColumn], ctx: &Bi
     if rows.unwrap_or(0) > MAX_KEYED_ROWS {
         return None;
     }
+    // A column of the table would hide a part with the same name.
+    let mut prefix = "__key".to_owned();
+    while scope.iter().any(|c| c.physical_name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix))) {
+        prefix.push('_');
+    }
     let mut columns = String::new();
     for (i, key) in keys.iter().enumerate() {
-        columns.push_str(&format!(", {key} AS \"__key{i}\""));
-        *on = on.replace(key.as_str(), &format!("{alias}.\"__key{i}\""));
+        columns.push_str(&format!(", {key} AS \"{prefix}{i}\""));
+        *on = on.replace(key.as_str(), &format!("{alias}.\"{prefix}{i}\""));
     }
     // The limit keeps SQLite from putting the expressions back into the condition.
     Some(format!("(SELECT *{columns} FROM {physical} AS {alias} LIMIT -1) AS {alias}"))

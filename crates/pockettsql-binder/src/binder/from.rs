@@ -40,6 +40,7 @@ pub(super) fn lower_table_ref(
     ctx: &mut BindContext<'_>,
     initial_outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    ctx.known = super::known::of_relation(&tref.factor, ctx);
     let (mut sql, mut scope) = lower_table_factor(&tref.factor, ctx, initial_outer_scope)?;
 
     for j in &tref.joins {
@@ -180,6 +181,7 @@ pub(super) fn lower_table_ref(
             JoinType::Cross => "CROSS JOIN",
             JoinType::CrossApply | JoinType::OuterApply => unreachable!("APPLY lowered above"),
         };
+        ctx.known = super::known::of_joined(j, tref, &scope, ctx);
         let (rsql, rscope) = lower_table_factor(&j.right, ctx, initial_outer_scope)?;
         extend_join_scope(&mut scope, rscope, &j.join_type);
         sql.push_str(&format!(" {join_kw} {rsql}"));
@@ -1041,6 +1043,8 @@ fn lower_relation(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    // Only a view or a derived table takes these, and nothing that it needs first.
+    let known = std::mem::take(&mut ctx.known);
     match factor {
         TableFactor::Nested(inner) => {
             let (sql, scope) = lower_table_ref(inner, ctx, outer_scope)?;
@@ -1052,12 +1056,18 @@ fn lower_relation(
             tablesample,
             alias,
             hints,
-        } => lower_table_source(name, system_time, tablesample, alias, hints, ctx, outer_scope),
+        } => {
+            ctx.known = known;
+            lower_table_source(name, system_time, tablesample, alias, hints, ctx, outer_scope)
+        }
         TableFactor::Derived {
             query,
             alias,
             columns,
-        } => lower_derived_table(query, alias, columns, ctx),
+        } => {
+            ctx.known = super::known::renamed(known, columns);
+            lower_derived_table(query, alias, columns, ctx)
+        }
         TableFactor::Values {
             rows,
             alias,
@@ -1148,6 +1158,7 @@ fn lower_table_source(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    let known = std::mem::take(&mut ctx.known);
     if name.parts.len() == 1 {
         let key = name.table_name().name_key();
         if let Some(cte_cols) = ctx.ctes.get(&key) {
@@ -1412,6 +1423,10 @@ fn lower_table_source(
             let outer = std::mem::replace(&mut ctx.view_time, time);
             ctx.startup.unread = matches!(cv.query.body, SetExpr::Query(_));
             ctx.gives_inputs = ctx.late.is_some() && cv.columns.is_empty();
+            ctx.known = super::known::renamed(known, &cv.columns);
+            if matches!(&cv.query.body, SetExpr::Query(q) if !q.distinct) {
+                ctx.unread_cols = Some((sqlite_ident(alias.as_deref().unwrap_or(tbl)), cv.columns.clone()));
+            }
             let sub = lower_select_with_ctx(&cv.query, ctx).map_err(|error| m.broken(error, name));
             let inputs = ctx.inputs.take();
             ctx.view_time = outer;
@@ -1449,6 +1464,9 @@ fn lower_derived_table(
     columns: &[String],
     ctx: &mut BindContext<'_>,
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    if query.for_xml.is_some() || query.for_json.is_some() {
+        ctx.known.clear();
+    }
     if let Some(fx) = &query.for_xml {
         let bx = lower_for_xml_scalar(query, fx, ctx, &[])?;
         let cname = columns

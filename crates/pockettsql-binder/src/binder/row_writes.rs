@@ -848,11 +848,16 @@ impl Statement<'_> {
         let first = ctx.table_aliases.len();
         let mark = ctx.startup.enter();
         let (mut parts, mut scope) = (Vec::new(), Vec::new());
-        for entry in &from {
+        let mut query = QuerySpec { from, where_clause: self.filter.cloned(), ..Default::default() };
+        let facts = super::known::facts(&query, Vec::new(), None, ctx);
+        let outer_facts = std::mem::replace(&mut ctx.facts, facts);
+        for entry in &query.from {
             let (sql, columns) = lower_table_ref(entry, ctx, &[])?;
             parts.push(sql);
             scope.extend(columns);
         }
+        ctx.facts = outer_facts;
+        let from = std::mem::take(&mut query.from);
         let secured: Vec<_> = ctx.table_aliases[first..].iter().map(|(q, m)| (Some(q.clone()), m.clone())).collect();
         let mut sql = parts.join(", ");
         let mut conditions = Vec::new();

@@ -394,9 +394,25 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
 
 /// The name of a stored DATE column in lowered SQL, without its parentheses.
 fn date_column(value: &BoundExpr) -> Option<String> {
-    if value.sql_type != SqlType::Date {
+    column_name(value).filter(|_| value.sql_type == SqlType::Date)
+}
+
+/// The function that compares exact numbers hides the index of a column. The
+/// column itself has a collation with the same order.
+fn number_index_bound(l: &BoundExpr, op: &str, r: &BoundExpr) -> Option<String> {
+    let exact = |ty: &SqlType| ty.is_decimal() || ty.is_integer();
+    let column = |value: &BoundExpr| column_name(value).filter(|_| value.sql_type.is_decimal());
+    if !["=", "<", "<=", ">", ">="].contains(&op) || !exact(&l.sql_type) || !exact(&r.sql_type) {
         return None;
     }
+    let text = |value: &BoundExpr| format!("CAST(({}) AS TEXT) COLLATE TSQL_DECIMAL", value.sql);
+    match (column(l), column(r)) {
+        (None, None) => None,
+        (l_name, r_name) => Some(format!("{} {op} {}", l_name.unwrap_or_else(|| text(l)), r_name.unwrap_or_else(|| text(r)))),
+    }
+}
+
+fn column_name(value: &BoundExpr) -> Option<String> {
     let mut name = value.sql.as_str();
     while let Some(inner) = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
         name = inner;
@@ -406,21 +422,33 @@ fn date_column(value: &BoundExpr) -> Option<String> {
     name.split('.').all(quoted).then(|| name.to_owned())
 }
 
-/// A DATE column takes the type of the timestamp that it meets, and the
-/// conversion hides the index of the column. The day of the timestamp bounds the
-/// column itself. That condition holds wherever the comparison does, and it is
-/// NULL wherever the comparison is, so joining the two with AND keeps the result
-/// in three-valued logic, also below a NOT.
-fn date_index_bound(column: Option<&str>, op: &str, other: &BoundExpr) -> Option<String> {
-    let op = match op {
-        "=" => "=",
-        "<" | "<=" => "<=",
-        ">" | ">=" => ">=",
+/// The comparison `full` of a DATE column with a timestamp, with the day of the
+/// timestamp. The column takes the type of the timestamp, and that conversion
+/// hides its index, takes most of the time and fails for a date that the older
+/// types do not have, which SQL Server compares. The day decides the result for
+/// all other days. Each part is NULL wherever the comparison is, so the result
+/// is the same in three-valued logic, also below a NOT.
+fn date_comparison(column: Option<&str>, op: &str, other: &BoundExpr, full: &str) -> Option<String> {
+    let column = column.filter(|_| matches!(other.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_)))?;
+    let day = format!("substr({}, 1, 10)", other.sql);
+    // A stored timestamp starts with its day, so as a text it comes after the
+    // date of the same day. This lets it use its own index too.
+    let second = " 00:00:01";
+    let stored = column_name(other).map(|time| match op {
+        "=" => format!(" AND {time} >= {column} AND {time} < {column} || '{second}'"),
+        "<" | "<=" => format!(" AND {time} >= {column}"),
+        ">" => format!(" AND {time} < {column}"),
+        _ => format!(" AND {time} < {column} || '{second}'"),
+    }).unwrap_or_default();
+    Some(match op {
+        "=" => format!("({column} = {day} AND {full}{stored})"),
+        "<>" => format!("({column} <> {day} OR {full})"),
+        // A date is the first moment of its day.
+        "<=" | ">" => format!("({column} {op} {day}{stored})"),
+        "<" => format!("({column} <= {day} AND ({column} < {day} OR {full}){stored})"),
+        ">=" => format!("({column} >= {day} AND ({column} > {day} OR {full}){stored})"),
         _ => return None,
-    };
-    matches!(other.sql_type, SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_))
-        .then_some(column).flatten()
-        .map(|column| format!("({column} {op} substr({}, 1, 10))", other.sql))
+    })
 }
 
 /// Whether a date or time must meet each value of a list by the types of these
@@ -1421,10 +1449,6 @@ fn lower_binary_expr(
             normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
             let swapped = match sym { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", same => same };
-            let bound = if use_ansi_null_off { None } else {
-                date_index_bound(columns[0].as_deref(), sym, &r)
-                    .or_else(|| date_index_bound(columns[1].as_deref(), swapped, &l))
-            };
             let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                 && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier
             {
@@ -1441,7 +1465,11 @@ fn lower_binary_expr(
                         format!("(NOT {eq_expr})")
                     }
                 } else {
-                    format!("(tsql_dec_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                    let full = format!("(tsql_dec_cmp({}, {}) {} 0)", l.sql, r.sql, sym);
+                    match number_index_bound(&l, sym, &r) {
+                        Some(bound) => format!("({bound} AND {full})"),
+                        None => full,
+                    }
                 }
             } else if matches!(l.sql_type, SqlType::DateTimeOffset(_))
                 || matches!(r.sql_type, SqlType::DateTimeOffset(_))
@@ -1489,10 +1517,11 @@ fn lower_binary_expr(
             } else {
                 format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
             };
-            let sql = match bound {
-                Some(bound) => format!("({sql} AND {bound})"),
-                None => sql,
+            let by_day = if use_ansi_null_off { None } else {
+                date_comparison(columns[0].as_deref(), sym, &r, &sql)
+                    .or_else(|| date_comparison(columns[1].as_deref(), swapped, &l, &sql))
             };
+            let sql = by_day.unwrap_or(sql);
             Ok(BoundExpr {
                 sql,
                 sql_type: SqlType::Bit,
@@ -1774,18 +1803,21 @@ fn lower_between(
         let both = if negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(both) } } else { both };
         return lower_expr(&both, ctx, scope);
     }
-    let column = date_column(&v).filter(|_| !negated);
+    let [column, first, last] = [&v, &lo, &hi].map(date_column);
     let mut keys = [v, lo, hi];
     let operands = [expr, low, high];
     comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, "greater than or equal to", ctx)?), ctx)?;
     let [v, lo, hi] = keys;
     let kw = if negated { "NOT BETWEEN" } else { "BETWEEN" };
     let nullable = v.nullable || lo.nullable || hi.nullable;
-    let bounds = [date_index_bound(column.as_deref(), ">=", &lo), date_index_bound(column.as_deref(), "<=", &hi)];
-    let mut sql = format!("(({}) {kw} ({}) AND ({}))", v.into_order_sql(), lo.into_order_sql(), hi.into_order_sql());
-    for bound in bounds.into_iter().flatten() {
-        sql = format!("({sql} AND {bound})");
-    }
+    let sides = [(lo.clone(), first, ">=", "<="), (hi.clone(), last, "<=", ">=")].map(|(side, own, op, swapped)| {
+        let full = format!("(({}) {op} ({}))", v.clone().into_order_sql(), side.clone().into_order_sql());
+        date_comparison(column.as_deref(), op, &side, &full).or_else(|| date_comparison(own.as_deref(), swapped, &v, &full)).ok_or(full)
+    });
+    let sql = match sides {
+        [Err(_), Err(_)] => format!("(({}) {kw} ({}) AND ({}))", v.into_order_sql(), lo.into_order_sql(), hi.into_order_sql()),
+        sides => format!("({}({}))", if negated { "NOT " } else { "" }, sides.map(|side| side.unwrap_or_else(|full| full)).join(" AND ")),
+    };
     Ok(BoundExpr {
         sql,
         sql_type: SqlType::Bit,
@@ -1935,8 +1967,9 @@ fn lower_subquery_expr(
     // SQLite scalar subqueries silently discard every row after the first.
     // Inspect at most two rows of the completed relation in one pass.
     // COUNT(*) includes NULLs. The bare value is read only for a singleton.
+    // A total without groups is one row, and so is a row without FROM.
     let sql = if matches!(&sq.body, pockettsql_parser::SetExpr::Query(q)
-        if q.from.is_empty() && q.group_by_sets.is_none()) {
+        if q.group_by_sets.is_none() && (q.from.is_empty() || crate::binder::is_one_total(q))) {
         format!("({})", sub.sql)
     } else {
         let source = crate::binder::private_cte_name("__scalar_input", &sub.sql);

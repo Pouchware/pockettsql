@@ -31,8 +31,11 @@ mod change_tracking;
 pub(crate) mod from;
 pub(crate) use from::one_value;
 pub use from::{function_arguments, is_value_rowset};
+mod group_keys;
 pub(crate) mod group_windows;
 mod indexed_views;
+mod known;
+mod latest;
 mod late;
 mod management_functions;
 mod module_names;
@@ -66,7 +69,7 @@ pub use dml::{column_default, required_value, simple_insert_operands, bind_bulk_
 pub use select::{
     auto_tables, bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, lower_select_with_ctx,
 };
-pub(crate) use select::{
+pub(crate) use select::{is_one_total, 
     lower_for_json_scalar, lower_for_xml_scalar,
 };
 
@@ -418,6 +421,10 @@ pub struct BindContext<'a> {
     /// Named relation (CTE, derived table, inline TVF) whose unread columns
     /// can be pruned: `(prefix, explicit_column_names)`.
     pub(crate) unread_cols: Option<(String, Vec<String>)>,
+    /// Values that the reader of the next query fixes for its columns.
+    pub(crate) known: Vec<known::Known>,
+    /// The same for the sources of the query that is being read.
+    pub(crate) facts: Vec<known::Fact>,
     /// The next query sorts its rows.
     pub(crate) takes_sorted: bool,
     /// In such a query, how to read the columns of an APPLY with one row, and
@@ -528,6 +535,8 @@ impl<'a> BindContext<'a> {
             applies: false,
             applied: None,
             unread_cols: None,
+            known: Vec::new(),
+            facts: Vec::new(),
             takes_sorted: false,
             late: None,
             computed_late: None,

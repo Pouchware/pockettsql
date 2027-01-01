@@ -113,12 +113,17 @@ fn outer_joins_apply_every_condition() {
 fn two_columns_of_one_expression_can_both_sort() {
     let mut s = Engine::new(Instance::in_memory().unwrap()).open_session("master", "sa").unwrap();
     s.execute_batch("CREATE TABLE dbo.a(id int NOT NULL, k int NULL); INSERT dbo.a VALUES (2, 2), (1, 1)").unwrap();
-    for order in ["g, h", "1, 2", "1, h"] {
+    for order in ["g, h", "1, 2", "1, h", "h, k", "k, h", "a.k, 2", "2, a.k"] {
         assert_eq!(ids(&mut s, &format!("SELECT k AS g, k AS h FROM dbo.a ORDER BY {order}")), [[Some(1), Some(1)], [Some(2), Some(2)]]);
     }
-    for order in ["g, g", "1, 1", "1, g", "g, k", "k, k"] {
+    for order in ["g, g", "1, 1", "1, g", "g, k", "k, k", "k, a.k", "a.k, 1", "h, 2"] {
         assert_eq!(s.execute_batch(&format!("SELECT k AS g, k AS h FROM dbo.a ORDER BY {order}")).unwrap_err().number, 169, "{order}");
     }
+    // TypeORM pages its rows like this.
+    let paged = |order: &str| format!("SELECT DISTINCT d.r AS ids, d.r FROM (SELECT k AS r FROM dbo.a) d ORDER BY {order} OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY");
+    assert_eq!(ids(&mut s, &paged("d.r DESC, r ASC")), [[Some(2), Some(2)], [Some(1), Some(1)]]);
+    assert_eq!(s.execute_batch(&paged("d.r DESC, ids ASC")).unwrap_err().number, 169);
+    assert_eq!(s.execute_batch("SELECT id FROM dbo.a ORDER BY k, a.k").unwrap_err().number, 169);
     let out = s.execute_batch("SELECT k FROM dbo.a INTERSECT SELECT id FROM dbo.a").unwrap();
     let Some(ExecOutput::ResultSet(set)) = out.first() else { panic!() };
     assert!(!set.columns[0].nullable);

@@ -229,3 +229,22 @@ fn a_datetime_column_meets_an_integer_variable() {
         assert_eq!(rows(&mut s, &format!("DECLARE @a {ty} = 10; SELECT COUNT(*) FROM dbo.stamps WHERE start <= @a")), [["10"]], "{ty}");
     }
 }
+
+/// A row number over an aggregate makes the whole table one group.
+#[test]
+fn an_unread_number_keeps_the_group_that_it_makes() {
+    let mut s = session();
+    for (name, number) in [
+        ("counted", "ROW_NUMBER() OVER (ORDER BY COUNT(*))"),
+        ("parted_by", "RANK() OVER (PARTITION BY MAX(customer) ORDER BY MIN(id))"),
+        ("nested", "DENSE_RANK() OVER (ORDER BY 1 + ABS(SUM(kind)))"),
+    ] {
+        s.execute_batch(&format!("CREATE VIEW dbo.{name} AS SELECT {number} AS no, 'x' AS x FROM dbo.orders")).unwrap();
+        for sql in [format!("SELECT COUNT(*) FROM dbo.{name}"), format!("SELECT COUNT(*) FROM dbo.{name} WHERE x = 'x'")] {
+            assert_eq!(rows(&mut s, &sql), [["1"]], "{sql}");
+        }
+        assert_eq!(rows(&mut s, &format!("SELECT x FROM dbo.{name}")), [["x"]], "{name}");
+    }
+    s.execute_batch("CREATE VIEW dbo.of_groups AS SELECT ROW_NUMBER() OVER (ORDER BY COUNT(*)) AS no, kind FROM dbo.orders GROUP BY kind").unwrap();
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM dbo.of_groups"), [["3"]]);
+}

@@ -151,7 +151,12 @@ pub(super) fn without_unread_numbers(q: &QuerySpec, known: &[Known], order_by: &
     }
     let mut query: Option<QuerySpec> = None;
     for (at, item) in q.projection.iter().enumerate() {
-        let SelectItem::Expr { expr: Expr::FunctionCall { name, over: Some(_), .. }, alias: Some(alias) } = item else { continue };
+        let SelectItem::Expr { expr, alias: Some(alias) } = item else { continue };
+        let Expr::FunctionCall { name, over: Some(_), .. } = expr else { continue };
+        // An aggregate in the order of the numbers makes all rows one group.
+        if q.group_by.is_empty() && grouping::has_aggregate(&mut expr.clone()) {
+            continue;
+        }
         let numbers = name.parts.len() == 1 && ["ROW_NUMBER", "RANK", "DENSE_RANK"].iter().any(|f| name.table_name().same_name(f));
         if numbers && !names.iter().any(|(_, read)| read.same_name(alias)) {
             query.get_or_insert_with(|| q.clone()).projection[at] = SelectItem::Expr {

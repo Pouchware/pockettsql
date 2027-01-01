@@ -261,10 +261,36 @@ fn pattern_rules(collation: crate::Collation, ignore_blanks: bool) -> crate::Col
     if ignore_blanks { collation } else { collation.for_type(&crate::SqlType::NVarChar(None)) }
 }
 
+/// LIKE between ASCII texts whose pattern has no wildcard but `%`.
+fn like_ascii(text: &[u8], pat: &[u8], escape: Option<char>, collation: crate::Collation, ignore_blanks: bool) -> Option<bool> {
+    if escape.is_some() || !pat.is_ascii() || !text.is_ascii() || pat.iter().any(|b| matches!(b, b'_' | b'[' | b']'))
+        || ignore_blanks && pat.last() != Some(&b'%')
+    {
+        return None;
+    }
+    let classes = collation.ascii_classes();
+    let same = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| classes[usize::from(*a)] == classes[usize::from(*b)]);
+    let mut pieces = pat.split(|b| *b == b'%');
+    let first = pieces.next()?;
+    let Some(last) = pieces.next_back() else { return Some(text.len() == pat.len() && same(text, pat)) };
+    if text.len() < first.len() + last.len() || !same(first, text) || !same(last, &text[text.len() - last.len()..]) {
+        return Some(false);
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for piece in pieces.filter(|piece| !piece.is_empty()) {
+        let Some(at) = rest.windows(piece.len()).position(|window| same(window, piece)) else { return Some(false) };
+        rest = &rest[at + piece.len()..];
+    }
+    Some(true)
+}
+
 pub fn like_collated(
     text: &str, pat: &str, escape: Option<char>, collation: crate::Collation, ignore_blanks: bool,
 ) -> bool {
     let collation = pattern_rules(collation, ignore_blanks);
+    if let Some(found) = like_ascii(text.as_bytes(), pat.as_bytes(), escape, collation, ignore_blanks) {
+        return found;
+    }
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, escape);
     first_match(&t, &tokens, collation, ignore_blanks, false).is_some()
@@ -291,6 +317,31 @@ pub fn tsql_patindex_pos(pat: &str, text: &str, collation: crate::Collation, ign
 #[cfg(test)]
 mod pattern_tests {
     use super::*;
+
+    #[test]
+    fn ascii_patterns_match_as_all_others() {
+        let mut state = 11u64;
+        let mut next = |limit: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % limit
+        };
+        let mut found = 0;
+        for name in ["SQL_Latin1_General_CP1_CI_AS", "Latin1_General_CS_AS", "Latin1_General_BIN2", "Latin1_General_CI_AI"] {
+            let own = crate::Collation::from_name(name).unwrap();
+            for round in 0..60_000 {
+                let mut make = |letters: &[u8], most: usize| (0..next(most)).map(|_| char::from(letters[next(letters.len())])).collect::<String>();
+                let (text, pat) = (make(b"abAB -'\t", 9), make(b"aAb% -'", 7));
+                let ignore_blanks = round % 2 == 0;
+                let collation = pattern_rules(own, ignore_blanks);
+                let Some(fast) = like_ascii(text.as_bytes(), pat.as_bytes(), None, collation, ignore_blanks) else { continue };
+                let chars: Vec<char> = text.chars().collect();
+                let slow = first_match(&chars, &compile_tsql_pattern(&pat, None), collation, ignore_blanks, false).is_some();
+                assert_eq!(fast, slow, "{name} {text:?} {pat:?} {ignore_blanks}");
+                found += usize::from(fast);
+            }
+        }
+        assert!(found > 5_000, "{found}");
+    }
 
     #[test]
     fn a_pattern_takes_one_pass() {

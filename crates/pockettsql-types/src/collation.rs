@@ -121,6 +121,9 @@ impl Collation {
 
     pub fn compare(self, a: &str, b: &str) -> Ordering {
         let (a, b) = (trim_trailing_spaces(a), trim_trailing_spaces(b));
+        if a == b {
+            return Ordering::Equal;
+        }
         match self.order {
             Some((order, levels)) => order.compare(a, b, levels),
             None => a.cmp(b),
@@ -178,6 +181,31 @@ impl Collation {
             }
         };
         places.get(c)
+    }
+
+    /// For each ASCII character the first one that a pattern takes as equal.
+    pub(crate) fn ascii_classes(self) -> &'static [u8; 128] {
+        type Classes = &'static [u8; 128];
+        static CLASSES: LazyLock<RwLock<HashMap<(usize, u8), Classes>>> = LazyLock::new(RwLock::default);
+        thread_local! {
+            static LAST: Cell<Option<((usize, u8), Classes)>> = const { Cell::new(None) };
+        }
+        let key = self.order.map_or((0, 0), |(order, levels)| (std::ptr::from_ref(order) as usize, levels.bits()));
+        if let Some((_, classes)) = LAST.get().filter(|(last, _)| *last == key) {
+            return classes;
+        }
+        let known = CLASSES.read().ok().and_then(|all| all.get(&key).copied());
+        let classes = known.unwrap_or_else(|| {
+            let mut classes = [0; 128];
+            for c in 0..128u8 {
+                let same = |other: &u8| self.pattern_char(char::from(*other)) == self.pattern_char(char::from(c));
+                classes[usize::from(c)] = (0..c).find(same).unwrap_or(c);
+            }
+            let classes: Classes = Box::leak(Box::new(classes));
+            CLASSES.write().map_or(classes, |mut all| *all.entry(key).or_insert(classes))
+        });
+        LAST.set(Some((key, classes)));
+        classes
     }
 
     /// The letters that a character stands for and equals, such as `ss` for `ß`.

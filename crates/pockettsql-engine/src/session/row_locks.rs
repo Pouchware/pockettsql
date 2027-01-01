@@ -306,6 +306,11 @@ impl Session {
                     continue;
                 }
                 let Some(request) = self.request(hints, query) else { continue };
+                // A lock that ends with the read only waits for other sessions,
+                // and finding its rows takes as long as the read.
+                if !request.keep && !self.instance.lock_manager.others_have_locks(self.session_id) {
+                    continue;
+                }
                 let Some(table) = self.lockable(name)? else {
                     // The rows behind a view have no locks, so storage must
                     // keep them as they are.

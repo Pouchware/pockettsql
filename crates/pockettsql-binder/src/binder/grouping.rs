@@ -453,11 +453,13 @@ impl Block<'_> {
                 }
             }
             let mut key = output.map_or_else(|| self.canonical(&o.expr), |position| outputs[position].1.clone());
-            // Two columns of the select list can hold the same expression.
-            if seen.iter().any(|(position, other)| *other == key && (position.is_none() || output.is_none() || *position == output)) {
+            // An expression means the first column of the select list that holds it.
+            // Another column can hold it too, and sorts on its own.
+            let position = output.or_else(|| outputs.iter().position(|(_, expr)| *expr == key));
+            if seen.iter().any(|(other, expr)| if position.is_some() { *other == position } else { other.is_none() && *expr == key }) {
                 return Err(repeated_order_error());
             }
-            seen.push((output, key.clone()));
+            seen.push((position, key.clone()));
             if output.is_some() || matches!(key, Expr::Var(_)) {
                 continue;
             }

@@ -226,14 +226,10 @@ impl<'a> Parser<'a> {
                     negated,
                 });
             }
-            let mut list = Vec::new();
-            if !self.check_tok(&TokenKind::RParen) {
-                loop {
-                    list.push(self.parse_expr()?);
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+            // SQLite allows an empty list, T-SQL does not.
+            let mut list = vec![self.parse_expr()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                list.push(self.parse_expr()?);
             }
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(Expr::InList {

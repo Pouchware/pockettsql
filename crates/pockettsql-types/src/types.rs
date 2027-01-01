@@ -700,6 +700,9 @@ impl SqlType {
 
     /// Parse from serialized metadata string.
     pub fn deserialize_spec(s: &str) -> Option<Self> {
+        if let Some(ty) = Self::without_parameters(s) {
+            return Some(ty);
+        }
         let upper = s.trim().to_ascii_uppercase();
         if let Some(inner) = upper.strip_prefix("DECIMAL(").or_else(|| upper.strip_prefix("NUMERIC(")).and_then(|r| r.strip_suffix(')')) {
             let mut parts = inner.split(',');
@@ -752,7 +755,11 @@ impl SqlType {
         if let Some(inner) = s.trim().strip_prefix("USERDEFINED(").and_then(|r| r.strip_suffix(')')) {
             return Some(SqlType::UserDefined(Box::new(inner.trim().to_string())));
         }
-        match upper.as_str() {
+        Self::without_parameters(&upper)
+    }
+
+    fn without_parameters(upper: &str) -> Option<Self> {
+        match upper {
             "TEXT" => Some(SqlType::Text),
             "NTEXT" => Some(SqlType::NText),
             "IMAGE" => Some(SqlType::Image),

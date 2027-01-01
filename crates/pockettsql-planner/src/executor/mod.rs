@@ -937,6 +937,14 @@ pub(super) fn exec_index_seek(
     scan_sqlite_conn(conn, &sql, &params, rel, &schema, vars)
 }
 
+/// Every worker opens the database and reads its whole schema first, which
+/// takes about as long for one object as a scan does for many rows.
+fn outweighs_schema(conn: &Connection, rows: i128) -> bool {
+    const ROWS_PER_OBJECT: i128 = 64;
+    conn.prepare_cached("SELECT COUNT(*) FROM sqlite_schema").and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+        .is_ok_and(|objects| rows >= i128::from(objects) * ROWS_PER_OBJECT)
+}
+
 pub(super) fn exec_parallel_scan(
     rel: &RelScanSpec,
     workers: usize,
@@ -971,7 +979,7 @@ pub(super) fn exec_parallel_scan(
     }
 
     let n_threads = workers.min(usize::try_from(span / 256).unwrap_or(usize::MAX)).max(1);
-    if n_threads <= 1 {
+    if n_threads <= 1 || !outweighs_schema(conn, span) {
         return exec_seq_scan(rel, &[], conn, vars, dyn_range);
     }
 

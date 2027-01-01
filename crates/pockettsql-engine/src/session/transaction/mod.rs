@@ -322,16 +322,21 @@ impl Session {
         (self.conn.get_interrupt_handle(), Arc::clone(&self.cancel_flag))
     }
 
+    /// Let other sessions see how many transactions this one has open.
+    pub fn publish_open_transactions(&self) {
+        let open = self.transaction.depth();
+        if self.runtime.read().open_transactions != open {
+            self.runtime.write().open_transactions = open;
+        }
+    }
+
     /// Clear only at the outer request boundary. Nested SQL must not
     /// consume an attention that still applies to its calling request.
     /// The end of a request.
     pub(super) fn finish_attention(&self) {
         if !self.in_execute_batch {
             self.activity.end();
-            let open = self.transaction.depth();
-            if self.runtime.read().open_transactions != open {
-                self.runtime.write().open_transactions = open;
-            }
+            self.publish_open_transactions();
         }
         if !self.in_execute_batch && self.cancel_flag.load(Ordering::Acquire) {
             self.cancel_flag.store(false, Ordering::Release);

@@ -427,6 +427,10 @@ fn lower_select(
 ) -> Result<BoundQuery, SqlError> {
     pockettsql_types::stack::check()?;
     let applied = ctx.applied.take();
+    let mut known = std::mem::take(&mut ctx.known);
+    if stmt.offset.is_some() || stmt.for_json.is_some() || stmt.for_xml.is_some() {
+        known.clear();
+    }
     let unread_cols = ctx.unread_cols.take();
     if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
         return Err(SqlError::new(10741, 15, 2, "A TOP can not be used in the same query or sub-query as a OFFSET."));
@@ -486,6 +490,7 @@ fn lower_select(
     ctx.applied = applied;
     ctx.unread_cols = unread_cols;
     ctx.gives_inputs = gives_inputs;
+    ctx.known = known;
     let (body_sql, mut columns, top_spec_opt, mut scope_for_order, mut projection_semantics) =
         match &stmt.body {
             SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
@@ -966,11 +971,13 @@ fn lower_set_expr(
 ) -> Result<LowerSetResult, SqlError> {
     pockettsql_types::stack::check()?;
     let applied = ctx.applied.take();
+    let known = std::mem::take(&mut ctx.known);
     let unread_cols = ctx.unread_cols.take();
     match set_expr {
         SetExpr::Query(q) => {
             ctx.applied = applied;
             ctx.unread_cols = unread_cols;
+            ctx.known = known;
             // Bare operands of a set operation do not pass through lower_select.
             if outer_order_by.is_empty() && let Some((outer, _)) = group_windows::split(q, &[]) {
                 lower_query_spec(&outer, ctx, &[], false)
@@ -981,6 +988,7 @@ fn lower_set_expr(
         SetExpr::Parenthesized(inner) => {
             ctx.applied = applied.filter(|_| outer_order_by.is_empty());
             ctx.unread_cols = unread_cols.filter(|_| outer_order_by.is_empty());
+            ctx.known = known;
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;
             let sub_res = lower_select_with_ctx(inner, ctx);
@@ -1019,6 +1027,8 @@ fn lower_set_expr(
             let applied = applied.filter(|_| *op == SetOp::Union && *all && outer_order_by.is_empty());
             ctx.applied.clone_from(&applied);
             ctx.set_marks.clear();
+            let known = if *op == SetOp::Union { known::by_place(known, left) } else { Vec::new() };
+            ctx.known.clone_from(&known);
             let (lsql, left_cols, _, lscope, left_info) = lower_set_operand(left, ctx)?;
             let first = if matches!(left.as_ref(), SetExpr::SetOp { .. }) {
                 std::mem::take(&mut ctx.set_marks)
@@ -1029,6 +1039,7 @@ fn lower_set_expr(
                 }).collect()
             };
             ctx.applied = applied;
+            ctx.known = known;
             let (rsql, rcols, _, _, right_info) = lower_set_operand(right, ctx)?;
             if left_cols.len() != rcols.len() {
                 return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
@@ -1934,6 +1945,22 @@ pub(super) fn totals(q: &QuerySpec) -> bool {
         matches!(item, SelectItem::Expr { expr, .. } if grouping::has_aggregate(&mut expr.clone()))))
 }
 
+/// Whether the query is one total without groups, which has exactly one row.
+/// An aggregate over a column of an enclosing query belongs to that one.
+pub(crate) fn is_one_total(q: &QuerySpec) -> bool {
+    let own = |source: &str| q.from.iter().flat_map(TableRef::relations).any(|r| relation_name(r, false).same_name(source));
+    let is_own = |e: &Expr| match e {
+        Expr::FunctionCall { args, .. } => match args.as_slice() {
+            [FunctionArg::Star] => true,
+            [FunctionArg::Expr(Expr::CompoundIdent(parts))] => matches!(parts.as_slice(), [source, _] if own(source)),
+            _ => false,
+        },
+        _ => false,
+    };
+    q.group_by.is_empty() && !q.group_all && q.group_by_sets.is_none() && q.having.is_none() && q.top.is_none() && !q.distinct
+        && matches!(q.projection.as_slice(), [SelectItem::Expr { expr, .. }] if grouping::is_aggregate(expr) && is_own(expr))
+}
+
 /// The select list of an APPLY, with marks around the columns that do not
 /// order the rows. See [`super::unread`].
 fn unread_columns(
@@ -2024,6 +2051,13 @@ fn lower_group_branch(
     let unique_rows = std::mem::take(&mut ctx.unique_rows);
     let applied = ctx.applied.take().filter(|_| !q.distinct && !unique_rows && !expanded);
     let unread_cols = ctx.unread_cols.take().filter(|_| !q.distinct && !unique_rows && !expanded);
+    let mut known = std::mem::take(&mut ctx.known);
+    if expanded || rank_page {
+        known.clear();
+    }
+    let numbered = known::without_unread_numbers(q, &known, outer_order_by);
+    let q = numbered.as_ref().unwrap_or(q);
+    let facts = known::facts(q, known, Some(outer_order_by), ctx);
     let mark = ctx.startup.enter();
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -2038,11 +2072,14 @@ fn lower_group_branch(
     let late = ((sorts || gives_inputs) && !full_unfiltered).then(Vec::new);
     let outer_late = std::mem::replace(&mut ctx.late, late);
     let force = std::mem::take(&mut ctx.force_column_aliases);
+    let own_facts = facts.clone();
+    let outer_facts = std::mem::replace(&mut ctx.facts, facts);
     for tref in &q.from {
         let (part_sql, part_scope) = lower_table_ref(tref, ctx, &query_outer)?;
         from_parts.push(part_sql);
         scope.extend(part_scope);
     }
+    ctx.facts = outer_facts;
     ctx.force_column_aliases = force;
     let late = std::mem::replace(&mut ctx.late, outer_late).unwrap_or_default();
     let block = grouping::Block { query: q, scope: &scope, quoted_identifier: ctx.vars.quoted_identifier() };
@@ -2091,6 +2128,8 @@ fn lower_group_branch(
     let mut expr_scope = scope.clone();
     expr_scope.extend(ctx.outer_scope.iter().cloned());
 
+    let (filtered, needed) = known::filtered(q, &own_facts, &scope, ctx);
+    let q = filtered.as_ref().unwrap_or(q);
     let restricted = ungrouped.is_some();
     ctx.ungrouped.extend(ungrouped);
     let saved_total = std::mem::replace(&mut ctx.one_total, q.group_by.is_empty() && keys.is_empty());
@@ -2403,6 +2442,12 @@ fn lower_group_branch(
             Err(e) => return Err(e),
         };
         where_parts.push(bw.sql);
+        if let Some(latest) = super::latest::of_groups(q, &scope).filter(|_| ctx.running.is_none()) {
+            let key = lower_in(Clause::Where, &latest.key, ctx, &expr_scope)?.sql;
+            let value = lower_in(Clause::Where, &latest.value, ctx, &expr_scope)?.sql;
+            let groups = lower_select_with_ctx(&latest.groups, ctx)?.sql;
+            where_parts.push(format!("({key}, {value}) IN ({groups})"));
+        }
     }
     where_parts.extend(rls_conds);
     if !where_parts.is_empty() {
@@ -2413,8 +2458,15 @@ fn lower_group_branch(
     let mut groups = String::new();
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
-        for g in &q.group_by {
-            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.group_key("GROUP BY")?.sql);
+        let determined = if expanded { Vec::new() } else { group_keys::determined(q, &local_aliases, &scope, &needed, ctx.conn) };
+        for (at, g) in q.group_by.iter().enumerate() {
+            let first = ctx.params.len();
+            let key = lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.group_key("GROUP BY")?.sql;
+            if determined.get(at) == Some(&true) {
+                ctx.drop_params(first);
+            } else {
+                gs.push(key);
+            }
         }
         groups = gs.join(", ");
         sql.push_str(&format!(" GROUP BY {groups}"));

@@ -19,6 +19,23 @@ fn missing_handle(handle: i32, state: u8) -> SqlError {
     SqlError::new(8179, 16, state, format!("Could not find prepared statement with handle {handle}."))
 }
 
+/// Whether the log may hold the text of slow statements. Every call asks, so
+/// the environment is read once.
+fn logs_slow_sql() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("POCKETTSQL_LOG_SLOW_SQL").is_ok_and(|value| is_enabled(&value)))
+}
+
+fn is_enabled(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+#[test]
+fn only_a_positive_value_enables_an_option() {
+    assert!(["1", "true", "TRUE"].into_iter().all(is_enabled));
+    assert!(!["", "0", "false", "no"].into_iter().any(is_enabled));
+}
+
 pub(super) struct PreparedStatement {
     database: Arc<AtomicU64>,
     ansi_nulls: bool,
@@ -117,6 +134,11 @@ impl Session {
         out_vec: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let started = std::time::Instant::now();
+        // The text can hold personal data, so it goes to the log only on request.
+        let statement = logs_slow_sql().then(|| match call.params.first() {
+            Some(RpcParam { value: SqlValue::String(sql), .. }) => Some(sql.chars().take(4000).collect::<String>()),
+            _ => None,
+        }).flatten();
         self.shared.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
         let name_upper = match call.proc_id {
@@ -1038,6 +1060,9 @@ impl Session {
                 rpc = %name_upper,
                 "Slow RPC execution"
             );
+            if let Some(statement) = &statement {
+                tracing::warn!(spid = self.session_id, %statement, "Slow statement");
+            }
         }
         if crate::sys_procs::scripts::sends_no_counts(&name_upper) {
             for output in outputs {

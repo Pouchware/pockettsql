@@ -2689,6 +2689,7 @@ fn execute_tds_request(
             s.observe_transactions();
             let body = skip_all_headers(&payload);
             let result = crate::transaction::execute(s, body);
+            s.publish_open_transactions();
             let mut tx = Notifications::from(s.take_transaction_trace());
             tx.emit(&mut resp, usize::MAX);
             if let Err(ref err) = result {

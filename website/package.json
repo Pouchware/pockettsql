@@ -22,7 +22,7 @@
     "@primer/octicons": "^19.44.0",
     "highlight.js": "^11.13.0",
     "lucide-static": "^1.94.0",
-    "marked": "^18.4.2"
+    "marked": "^18.4.4"
   },
   "devDependencies": {
     "@lhci/cli": "^0.18.0",

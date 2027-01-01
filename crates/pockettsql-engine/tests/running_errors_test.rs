@@ -102,3 +102,13 @@ fn select_into_numbers_rows() {
         assert_eq!(s.execute_batch(sql).unwrap_err().number, number, "{sql}");
     }
 }
+
+#[test]
+fn a_list_of_values_cannot_be_empty() {
+    let mut s = session();
+    for sql in ["SELECT id FROM dbo.w WHERE id IN ()", "SELECT id FROM dbo.w WHERE id NOT IN ()", "SELECT id FROM dbo.w WHERE id IN (1, )"] {
+        let error = s.execute_batch(sql).unwrap_err();
+        assert_eq!((error.number, error.message.as_str()), (102, "Incorrect syntax near ')'."), "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT id FROM dbo.w WHERE id IN (1, 5) ORDER BY id"), "1|5");
+}
